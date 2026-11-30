@@ -80,6 +80,7 @@ private:
   TDesc short_time_fresnel_diffraction(const TDesc &field, size_t win_w, size_t win_h, size_t stride_x, size_t stride_y, float lam, float dx, float dy, float z_prop, PhaseReference phase_ref, bool skip_phase_shift = true);
   void build_raw_record(const TDesc &H);
   bool build_raw_view(const TDesc &H);
+  void build_local_pca_view(const TDesc &H);
   TDesc build_preprocessing(TDesc H);
   TDesc build_time_frequency_analysis(TDesc H);
   TDesc build_aberration_correction(const TDesc &FH_current, const TDesc &FH_delayed);
@@ -178,45 +179,7 @@ holoflow::core::GraphSpec GraphBuilder::Impl::build() {
   }
 
   if (s_.pp_local_pca) {
-    using Target               = holotask::syncs::ConversionSettings::Target;
-    using Strat                = holotask::syncs::ConversionSettings::Strategy;
-    auto   frames              = build_spatial_contrast_input(H);
-    size_t source_cycle_frames = 0;
-    if (s_.import_source == ImportSource::HOLOFILE && s_.load_batch > 0 &&
-        s_.load_end > s_.load_begin) {
-      const int selected_frames = s_.load_end - s_.load_begin;
-      source_cycle_frames = static_cast<size_t>(selected_frames / s_.load_batch * s_.load_batch);
-    }
-    frames = temporal_window(frames, {.window_size         = static_cast<size_t>(s_.time_window),
-                                      .stride_size         = static_cast<size_t>(s_.time_stride),
-                                      .source_cycle_frames = source_cycle_frames});
-    frames = convert(frames, {Target::CF32, Strat::Real});
-    // Holovibes filters the complex field before Fresnel reconstruction.
-    if (s_.filter_2d && s_.spacial_method != SpacialMethod::ANGULAR_SPECTRUM)
-      frames = build_spatial_filter(frames);
-    if (s_.spacial_method != SpacialMethod::NONE) {
-      if (s_.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION)
-        frames = fresnel_diffraction(frames, {.lambda           = s_.spacial_lambda,
-                                              .dx               = s_.spacial_pixel_size,
-                                              .dy               = s_.spacial_pixel_size,
-                                              .z                = s_.spacial_z,
-                                              .axes             = {-2, -1},
-                                              .output_magnitude = false});
-      else
-        frames = build_spatial_propagation(frames);
-    }
-    frames      = ascontiguousarray(frames, {});
-    frames      = local_pca(frames, {.width_x     = s_.local_pca_width_x,
-                                     .width_y     = s_.local_pca_width_y,
-                                     .stride_x    = s_.local_pca_stride_x,
-                                     .stride_y    = s_.local_pca_stride_y,
-                                     .rank_factor = s_.local_pca_rank_factor});
-    frames      = slice(frames, {{holonp::SliceRange{s_.time_z_begin, s_.time_z_end}, {}, {}}});
-    auto result = mean_abs(frames, {{0}, true});
-    // Match the main XY path: center Fresnel output after temporal reduction.
-    if (s_.pp_fft_shift)
-      result = fftshift(result, {{-2, -1}});
-    build_xy_output(result, 0);
+    build_local_pca_view(H);
     return g_;
   }
 
@@ -338,6 +301,48 @@ bool GraphBuilder::Impl::build_raw_view(const TDesc &H) {
   }
 
   return false;
+}
+
+void GraphBuilder::Impl::build_local_pca_view(const TDesc &H) {
+  using Target               = holotask::syncs::ConversionSettings::Target;
+  using Strat                = holotask::syncs::ConversionSettings::Strategy;
+  auto   frames              = build_spatial_contrast_input(H);
+  size_t source_cycle_frames = 0;
+  if (s_.import_source == ImportSource::HOLOFILE && s_.load_batch > 0 &&
+      s_.load_end > s_.load_begin) {
+    const int selected_frames = s_.load_end - s_.load_begin;
+    source_cycle_frames = static_cast<size_t>(selected_frames / s_.load_batch * s_.load_batch);
+  }
+  frames = temporal_window(frames, {.window_size         = static_cast<size_t>(s_.time_window),
+                                    .stride_size         = static_cast<size_t>(s_.time_stride),
+                                    .source_cycle_frames = source_cycle_frames});
+  frames = convert(frames, {Target::CF32, Strat::Real});
+  // Holovibes filters the complex field before Fresnel reconstruction.
+  if (s_.filter_2d && s_.spacial_method != SpacialMethod::ANGULAR_SPECTRUM)
+    frames = build_spatial_filter(frames);
+  if (s_.spacial_method != SpacialMethod::NONE) {
+    if (s_.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION)
+      frames = fresnel_diffraction(frames, {.lambda           = s_.spacial_lambda,
+                                            .dx               = s_.spacial_pixel_size,
+                                            .dy               = s_.spacial_pixel_size,
+                                            .z                = s_.spacial_z,
+                                            .axes             = {-2, -1},
+                                            .output_magnitude = false});
+    else
+      frames = build_spatial_propagation(frames);
+  }
+  frames      = ascontiguousarray(frames, {});
+  frames      = local_pca(frames, {.width_x     = s_.local_pca_width_x,
+                                   .width_y     = s_.local_pca_width_y,
+                                   .stride_x    = s_.local_pca_stride_x,
+                                   .stride_y    = s_.local_pca_stride_y,
+                                   .rank_factor = s_.local_pca_rank_factor});
+  frames      = slice(frames, {{holonp::SliceRange{s_.time_z_begin, s_.time_z_end}, {}, {}}});
+  auto result = mean_abs(frames, {{0}, true});
+  // Match the main XY path: center Fresnel output after temporal reduction.
+  if (s_.pp_fft_shift)
+    result = fftshift(result, {{-2, -1}});
+  build_xy_output(result, 0);
 }
 
 GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_preprocessing(TDesc H) {
