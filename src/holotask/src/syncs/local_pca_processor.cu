@@ -10,11 +10,14 @@
 #include <cuda.h>
 #include <cublas_v2.h>
 #include <cusolverDn.h>
+#include "curaii/cublas.hh"
+#include "curaii/cuda.hh"
+#include "curaii/cusolver.hh"
 #include "logger.hh"
 
-namespace holotask::syncs {
+namespace holotask::syncs
+{
 std::vector<char> compile_local_pca_heev_cubin(int frames, int architecture);
-}
 
 namespace
 {
@@ -34,28 +37,9 @@ void check(cusolverStatus_t status)
         throw std::runtime_error("Local PCA cuSOLVER error: " + std::to_string(static_cast<int>(status)));
 }
 
-template <typename T>
-struct DeviceBuffer
-{
-    T* ptr = nullptr;
-    ~DeviceBuffer() { cudaFree(ptr); }
-    void allocate(size_t count) { check(cudaMalloc(reinterpret_cast<void**>(&ptr), count * sizeof(T))); }
-};
-
-struct BlasHandle
-{
-    cublasHandle_t value = nullptr;
-    BlasHandle() { check(cublasCreate(&value)); }
-    ~BlasHandle() { cublasDestroy(value); }
-};
-struct SolverHandle
-{
-    cusolverDnHandle_t value = nullptr;
-    SolverHandle() { check(cusolverDnCreate(&value)); }
-    ~SolverHandle() { cusolverDnDestroy(value); }
-};
-
-unsigned grid_size(size_t count) { return static_cast<unsigned>(std::min<size_t>((count + 255) / 256, 65535)); }
+constexpr unsigned block_size = 256;
+constexpr unsigned max_grid_size = 65535;
+unsigned grid_size(size_t count) { return static_cast<unsigned>(std::min<size_t>((count + block_size - 1) / block_size, max_grid_size)); }
 
 // Gather every tile. Modulo indexing implements periodic spatial borders.
 __global__ void gather_tiles(const cuComplex* input,
@@ -184,20 +168,18 @@ __global__ void average_overlaps(cuComplex* output, const unsigned* coverage, si
 }
 } // namespace
 
-namespace holovibes::compute
-{
-struct LocalPca::Impl
+struct LocalPcaProcessor::Impl
 {
     unsigned width, height, frames, width_x, width_y, stride_x, stride_y;
     size_t pixels, tile_pixels;
     unsigned batch_capacity;
     cudaStream_t stream;
-    BlasHandle blas;
-    std::unique_ptr<SolverHandle> solver;
-    DeviceBuffer<cuComplex> tile, scores, covariance, workspace;
-    DeviceBuffer<float> eigenvalues;
-    DeviceBuffer<unsigned> coverage;
-    DeviceBuffer<int> solver_info, error;
+    curaii::CublasHandle blas;
+    std::unique_ptr<curaii::CusolverDnHandle> solver;
+    curaii::unique_device_ptr<cuComplex> tile, scores, covariance, workspace;
+    curaii::unique_device_ptr<float> eigenvalues;
+    curaii::unique_device_ptr<unsigned> coverage;
+    curaii::unique_device_ptr<int> solver_info, error;
     int workspace_size = 0;
     CUmodule dx_module = nullptr;
     CUfunction dx_kernel = nullptr;
@@ -221,11 +203,11 @@ struct LocalPca::Impl
         }
         else
             for (unsigned batch = 0; batch < batches; ++batch)
-                check(cusolverDnCheevd(solver->value, CUSOLVER_EIG_MODE_VECTOR,
+                check(cusolverDnCheevd(solver->get(), CUSOLVER_EIG_MODE_VECTOR,
                                        CUBLAS_FILL_MODE_LOWER, frames,
                                        matrix + static_cast<size_t>(batch) * frames * frames, frames,
                                        values + static_cast<size_t>(batch) * frames,
-                                       workspace.ptr, workspace_size, info + batch));
+                                       workspace.get(), workspace_size, info + batch));
     }
 
     Impl(unsigned w, unsigned h, unsigned n, unsigned wx, unsigned wy, unsigned sx, unsigned sy, cudaStream_t s)
@@ -246,8 +228,8 @@ struct LocalPca::Impl
             throw std::invalid_argument("Local PCA needs positive dimensions, 1..65535 frames/tile sides, "
                                         "and strides no larger than their tile sides");
 
-        check(cublasSetStream(blas.value, stream));
-        check(cublasSetMathMode(blas.value, CUBLAS_PEDANTIC_MATH));
+        check(cublasSetStream(blas.get(), stream));
+        check(cublasSetMathMode(blas.get(), CUBLAS_PEDANTIC_MATH));
 
         // Allocate separate scratch for every spatial tile so one launch can solve them all.
         const size_t tile_count = ((static_cast<size_t>(w) + sx - 1) / sx) *
@@ -255,13 +237,13 @@ struct LocalPca::Impl
         if (tile_count > std::numeric_limits<int>::max())
             throw std::invalid_argument("Local PCA tile count exceeds cuBLAS batch capacity");
         batch_capacity = static_cast<unsigned>(tile_count);
-        tile.allocate(tile_pixels * frames * batch_capacity);
-        scores.allocate(tile_pixels * frames * batch_capacity);
-        covariance.allocate(static_cast<size_t>(frames) * frames * batch_capacity);
-        eigenvalues.allocate(static_cast<size_t>(frames) * batch_capacity);
-        coverage.allocate(pixels);
-        solver_info.allocate(batch_capacity);
-        error.allocate(1);
+        tile = curaii::make_unique_device_ptr<cuComplex>(tile_pixels * frames * batch_capacity);
+        scores = curaii::make_unique_device_ptr<cuComplex>(tile_pixels * frames * batch_capacity);
+        covariance = curaii::make_unique_device_ptr<cuComplex>(static_cast<size_t>(frames) * frames * batch_capacity);
+        eigenvalues = curaii::make_unique_device_ptr<float>(static_cast<size_t>(frames) * batch_capacity);
+        coverage = curaii::make_unique_device_ptr<unsigned>(pixels);
+        solver_info = curaii::make_unique_device_ptr<int>(batch_capacity);
+        error = curaii::make_unique_device_ptr<int>(1);
         try
         {
             int device = 0, major = 0, minor = 0, max_shared = 0;
@@ -269,7 +251,7 @@ struct LocalPca::Impl
             check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
             check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
             check(cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-            const auto cubin = holotask::syncs::compile_local_pca_heev_cubin(
+            const auto cubin = compile_local_pca_heev_cubin(
                 static_cast<int>(frames), major * 10 + minor);
             if (cuModuleLoadDataEx(&dx_module, cubin.data(), 0, nullptr, nullptr) != CUDA_SUCCESS ||
                 cuModuleGetFunction(&dx_kernel, dx_module, "local_pca_heev") != CUDA_SUCCESS)
@@ -300,17 +282,17 @@ struct LocalPca::Impl
         }
         if (!dx_kernel)
         {
-            solver = std::make_unique<SolverHandle>();
-            check(cusolverDnSetStream(solver->value, stream));
-            check(cusolverDnCheevd_bufferSize(solver->value, CUSOLVER_EIG_MODE_VECTOR,
-                                              CUBLAS_FILL_MODE_LOWER, frames, covariance.ptr,
-                                              frames, eigenvalues.ptr, &workspace_size));
-            workspace.allocate(workspace_size);
+            solver = std::make_unique<curaii::CusolverDnHandle>();
+            check(cusolverDnSetStream(solver->get(), stream));
+            check(cusolverDnCheevd_bufferSize(solver->get(), CUSOLVER_EIG_MODE_VECTOR,
+                                              CUBLAS_FILL_MODE_LOWER, frames, covariance.get(),
+                                              frames, eigenvalues.get(), &workspace_size));
+            workspace = curaii::make_unique_device_ptr<cuComplex>(workspace_size);
         }
     }
 };
 
-LocalPca::LocalPca(unsigned width,
+LocalPcaProcessor::LocalPcaProcessor(unsigned width,
                    unsigned height,
                    unsigned frames,
                    unsigned width_x,
@@ -321,9 +303,9 @@ LocalPca::LocalPca(unsigned width,
     : impl_(std::make_unique<Impl>(width, height, frames, width_x, width_y, stride_x, stride_y, stream))
 {
 }
-LocalPca::~LocalPca() = default;
+LocalPcaProcessor::~LocalPcaProcessor() = default;
 
-bool LocalPca::process(const cuComplex* input, cuComplex* output, float rank_factor,
+bool LocalPcaProcessor::process(const cuComplex* input, cuComplex* output, float rank_factor,
                        const std::atomic<bool>* cancelled)
 {
     if (!input || !output || input == output)
@@ -344,8 +326,8 @@ bool LocalPca::process(const cuComplex* input, cuComplex* output, float rank_fac
     }
     const int m = static_cast<int>(a.tile_pixels), n = static_cast<int>(a.frames);
     check(cudaMemsetAsync(output, 0, count * sizeof(cuComplex), a.stream));
-    check(cudaMemsetAsync(a.coverage.ptr, 0, a.pixels * sizeof(unsigned), a.stream));
-    check(cudaMemsetAsync(a.error.ptr, 0, sizeof(int), a.stream));
+    check(cudaMemsetAsync(a.coverage.get(), 0, a.pixels * sizeof(unsigned), a.stream));
+    check(cudaMemsetAsync(a.error.get(), 0, sizeof(int), a.stream));
 
     const size_t tiles_x = (static_cast<size_t>(a.width) + a.stride_x - 1) / a.stride_x;
     const size_t tiles_y = (static_cast<size_t>(a.height) + a.stride_y - 1) / a.stride_y;
@@ -356,8 +338,8 @@ bool LocalPca::process(const cuComplex* input, cuComplex* output, float rank_fac
         check(cudaStreamSynchronize(a.stream));
         return false;
     }
-    gather_tiles<<<grid_size(all_tile_elements), 256, 0, a.stream>>>(
-        input, a.tile.ptr, tile_count, tiles_x, a.width, a.height, a.width_x,
+    gather_tiles<<<grid_size(all_tile_elements), block_size, 0, a.stream>>>(
+        input, a.tile.get(), tile_count, tiles_x, a.width, a.height, a.width_x,
         a.stride_x, a.stride_y, a.tile_pixels, all_tile_elements);
     check(cudaGetLastError());
 
@@ -365,35 +347,35 @@ bool LocalPca::process(const cuComplex* input, cuComplex* output, float rank_fac
     const auto matrix_stride = static_cast<long long>(static_cast<size_t>(n) * n);
     const int batches = static_cast<int>(total_tiles);
     // Match classic PCA's uncentered complex covariance: C = H^H H.
-    check(cublasCgemmStridedBatched(a.blas.value, CUBLAS_OP_C, CUBLAS_OP_N,
-        n, n, m, &one, a.tile.ptr, m, tile_stride, a.tile.ptr, m, tile_stride,
-        &zero, a.covariance.ptr, n, matrix_stride, batches));
-    a.solve(a.covariance.ptr, a.eigenvalues.ptr, a.solver_info.ptr, a.batch_capacity);
-    remove_effective_rank<<<a.batch_capacity, 256, 0, a.stream>>>(a.covariance.ptr,
-        a.eigenvalues.ptr, a.frames, a.solver_info.ptr, a.error.ptr, rank_factor);
+    check(cublasCgemmStridedBatched(a.blas.get(), CUBLAS_OP_C, CUBLAS_OP_N,
+        n, n, m, &one, a.tile.get(), m, tile_stride, a.tile.get(), m, tile_stride,
+        &zero, a.covariance.get(), n, matrix_stride, batches));
+    a.solve(a.covariance.get(), a.eigenvalues.get(), a.solver_info.get(), a.batch_capacity);
+    remove_effective_rank<<<a.batch_capacity, block_size, 0, a.stream>>>(a.covariance.get(),
+        a.eigenvalues.get(), a.frames, a.solver_info.get(), a.error.get(), rank_factor);
     check(cudaGetLastError());
 
     // Reconstruct each residual in its own temporal basis, then average overlaps.
-    check(cublasCgemmStridedBatched(a.blas.value, CUBLAS_OP_N, CUBLAS_OP_N,
-        m, n, n, &one, a.tile.ptr, m, tile_stride,
-        a.covariance.ptr, n, matrix_stride, &zero, a.scores.ptr, m, tile_stride, batches));
-    check(cublasCgemmStridedBatched(a.blas.value, CUBLAS_OP_N, CUBLAS_OP_C,
-        m, n, n, &one, a.scores.ptr, m, tile_stride,
-        a.covariance.ptr, n, matrix_stride, &zero, a.tile.ptr, m, tile_stride, batches));
-    accumulate_tiles<<<grid_size(all_tile_elements), 256, 0, a.stream>>>(
-        a.tile.ptr, output, a.coverage.ptr, tile_count, tiles_x, a.width,
+    check(cublasCgemmStridedBatched(a.blas.get(), CUBLAS_OP_N, CUBLAS_OP_N,
+        m, n, n, &one, a.tile.get(), m, tile_stride,
+        a.covariance.get(), n, matrix_stride, &zero, a.scores.get(), m, tile_stride, batches));
+    check(cublasCgemmStridedBatched(a.blas.get(), CUBLAS_OP_N, CUBLAS_OP_C,
+        m, n, n, &one, a.scores.get(), m, tile_stride,
+        a.covariance.get(), n, matrix_stride, &zero, a.tile.get(), m, tile_stride, batches));
+    accumulate_tiles<<<grid_size(all_tile_elements), block_size, 0, a.stream>>>(
+        a.tile.get(), output, a.coverage.get(), tile_count, tiles_x, a.width,
         a.height, a.width_x, a.stride_x, a.stride_y, a.tile_pixels, all_tile_elements);
     check(cudaGetLastError());
 
-    average_overlaps<<<grid_size(count), 256, 0, a.stream>>>(output, a.coverage.ptr, a.pixels, count);
+    average_overlaps<<<grid_size(count), block_size, 0, a.stream>>>(output, a.coverage.get(), a.pixels, count);
     check(cudaGetLastError());
     // Check all eigensolves once per temporal block, avoiding a host round trip
     // for every spatial tile. Failed decompositions must not produce a displayed map.
     // int error = 0;
-    // check(cudaMemcpyAsync(&error, a.error.ptr, sizeof(int), cudaMemcpyDeviceToHost, a.stream));
+    // check(cudaMemcpyAsync(&error, a.error.get(), sizeof(int), cudaMemcpyDeviceToHost, a.stream));
     // check(cudaStreamSynchronize(a.stream));
     // if (error)
     //     throw std::runtime_error("Local PCA eigendecomposition failed: " + std::to_string(error));
     return true;
 }
-} // namespace holovibes::compute
+} // namespace holotask::syncs

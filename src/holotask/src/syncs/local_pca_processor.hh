@@ -8,7 +8,7 @@
 #include <cuComplex.h>
 #include <cuda_runtime_api.h>
 
-namespace holovibes::compute
+namespace holotask::syncs
 {
 /*! \brief Remove the strongest effective-rank components independently in each spatial tile.
  *
@@ -19,10 +19,10 @@ namespace holovibes::compute
  * original pixel/time coordinate, before the usual magnitude/phase conversion.
  * Temporal block scheduling belongs to the compute pipe, not this processor.
  */
-class LocalPca
+class LocalPcaProcessor
 {
   public:
-    LocalPca(unsigned width,
+    LocalPcaProcessor(unsigned width,
              unsigned height,
              unsigned frames,
              unsigned width_x,
@@ -30,9 +30,9 @@ class LocalPca
              unsigned stride_x,
              unsigned stride_y,
              cudaStream_t stream);
-    ~LocalPca();
-    LocalPca(const LocalPca&) = delete;
-    LocalPca& operator=(const LocalPca&) = delete;
+    ~LocalPcaProcessor();
+    LocalPcaProcessor(const LocalPcaProcessor&) = delete;
+    LocalPcaProcessor& operator=(const LocalPcaProcessor&) = delete;
 
     /*! \brief Filter a complete block using ceil(rank_factor * effective_rank) removed components.
      * Input and output must be distinct device buffers. A zero factor copies the
@@ -45,4 +45,4 @@ class LocalPca
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
-} // namespace holovibes::compute
+} // namespace holotask::syncs

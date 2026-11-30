@@ -66,7 +66,7 @@ private:
   LocalPcaSettings settings_;
   holoflow::core::TDesc desc_;
   cudaStream_t stream_;
-  holovibes::compute::LocalPca processor_;
+  LocalPcaProcessor processor_;
   std::chrono::steady_clock::time_point started_at_;
   std::chrono::steady_clock::time_point next_progress_;
   bool started_ = false;
