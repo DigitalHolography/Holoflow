@@ -38,6 +38,7 @@
 #include <QLineEdit>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -48,6 +49,7 @@
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QSlider>
+#include <QSplitter>
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QStringList>
@@ -82,6 +84,57 @@
 #include "ui/widgets/zernike_history_widget.hh"
 
 namespace {
+
+class CollapsibleControlsGroup : public QGroupBox {
+public:
+  CollapsibleControlsGroup(const QString &title, QWidget *parent)
+      : QGroupBox(parent), title_(title) {
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(6, 6, 6, 6);
+    content_ = new QWidget(this);
+    content_layout_ = new QVBoxLayout(content_);
+    content_layout_->setContentsMargins(0, 0, 0, 0);
+    layout->addWidget(content_);
+    update_title();
+  }
+
+  void add_content(QGroupBox *widget) {
+    widget->setTitle(QString());
+    widget->setObjectName(QStringLiteral("collapsibleContentGroup"));
+    widget->setStyleSheet(
+        QStringLiteral("QGroupBox#collapsibleContentGroup { border: none; margin-top: 0; }"));
+    content_layout_->addWidget(widget);
+  }
+
+  void set_on_toggle(std::function<void()> on_toggle) {
+    on_toggle_ = std::move(on_toggle);
+  }
+
+protected:
+  void mousePressEvent(QMouseEvent *event) override {
+    if (event->position().y() <= 30) {
+      expanded_ = !expanded_;
+      content_->setVisible(expanded_);
+      update_title();
+      if (on_toggle_) {
+        on_toggle_();
+      }
+      return;
+    }
+    QGroupBox::mousePressEvent(event);
+  }
+
+private:
+  void update_title() {
+    setTitle((expanded_ ? QStringLiteral("▴ ") : QStringLiteral("▾ ")) + title_);
+  }
+
+  QString      title_;
+  QWidget     *content_ = nullptr;
+  QVBoxLayout *content_layout_ = nullptr;
+  std::function<void()> on_toggle_;
+  bool         expanded_ = true;
+};
 
 static const std::map<std::string, std::string> camera_type_to_config_key{
     {"Ametek S710 Euresys Coaxlink Octo", "s710"},
@@ -562,13 +615,11 @@ void MainWindow::setup_main_layout() {
     }
   });
 
-  auto *content_row    = new QWidget(central_widget);
-  auto *content_layout = new QHBoxLayout(content_row);
-  content_layout->setContentsMargins(0, 0, 0, 0);
-  content_layout->setSpacing(8);
-  main_layout->addWidget(content_row, 1);
+  auto *content_splitter = new QSplitter(Qt::Horizontal, central_widget);
+  content_splitter->setChildrenCollapsible(false);
+  main_layout->addWidget(content_splitter, 1);
 
-  auto *controls_content = new QWidget(content_row);
+  auto *controls_content = new QWidget();
   controls_content->setObjectName("controlsContent");
   controls_content->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
   auto *controls_layout = new QHBoxLayout(controls_content);
@@ -580,10 +631,19 @@ void MainWindow::setup_main_layout() {
   auto *acquisition_layout = new QVBoxLayout(acquisition_column);
   acquisition_layout->setContentsMargins(0, 0, 0, 0);
   acquisition_layout->setSpacing(12);
-  acquisition_layout->addWidget(import_widget_);
-  acquisition_layout->addWidget(export_widget_);
-  acquisition_layout->addWidget(view_widget_);
-  acquisition_layout->addWidget(view_widget_->post_processing_group());
+  auto *import_group = new CollapsibleControlsGroup(tr("Import"), acquisition_column);
+  import_group->add_content(import_widget_);
+  acquisition_layout->addWidget(import_group);
+  auto *export_group = new CollapsibleControlsGroup(tr("Export"), acquisition_column);
+  export_group->add_content(export_widget_);
+  acquisition_layout->addWidget(export_group);
+  auto *view_group = new CollapsibleControlsGroup(tr("View"), acquisition_column);
+  view_group->add_content(view_widget_);
+  acquisition_layout->addWidget(view_group);
+  auto *post_processing_group =
+      new CollapsibleControlsGroup(tr("Post Processing"), acquisition_column);
+  post_processing_group->add_content(view_widget_->post_processing_group());
+  acquisition_layout->addWidget(post_processing_group);
   acquisition_layout->addStretch(1);
 
   auto *processing_column = new QWidget(controls_content);
@@ -591,8 +651,12 @@ void MainWindow::setup_main_layout() {
   auto *processing_layout = new QVBoxLayout(processing_column);
   processing_layout->setContentsMargins(0, 0, 0, 0);
   processing_layout->setSpacing(12);
-  processing_layout->addWidget(render_widget_);
-  processing_layout->addWidget(render_widget_->autofocus_widget());
+  auto *render_group = new CollapsibleControlsGroup(tr("Image Rendering"), processing_column);
+  render_group->add_content(render_widget_);
+  processing_layout->addWidget(render_group);
+  auto *autofocus_group = new CollapsibleControlsGroup(tr("Auto Focus"), processing_column);
+  autofocus_group->add_content(render_widget_->autofocus_widget());
+  processing_layout->addWidget(autofocus_group);
   processing_layout->addStretch(1);
 
   auto *controls_divider = new QFrame(controls_content);
@@ -604,26 +668,25 @@ void MainWindow::setup_main_layout() {
   controls_layout->addWidget(controls_divider);
   controls_layout->addWidget(processing_column);
 
-  auto *controls_scroll = new QScrollArea(content_row);
+  auto *controls_scroll = new QScrollArea();
   controls_scroll->setObjectName("controlsScrollArea");
   controls_scroll->viewport()->setObjectName("controlsScrollViewport");
   controls_scroll->setWidgetResizable(true);
   controls_scroll->setFrameShape(QFrame::NoFrame);
-  controls_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  controls_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
   controls_scroll->setWidget(controls_content);
-  const int controls_width =
-      std::max(controls_content->sizeHint().width() +
-                   controls_scroll->verticalScrollBar()->sizeHint().width() + 12,
-               430);
-  controls_scroll->setFixedWidth(controls_width);
-  controls_scroll->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+  const int controls_width = std::max(controls_content->sizeHint().width() +
+                                          controls_scroll->verticalScrollBar()->sizeHint().width() + 12,
+                                      430);
+  controls_scroll->setMinimumWidth(160);
+  controls_scroll->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
 
-  display_workspace_ = new VisualizationWorkspace(content_row);
+  display_workspace_ = new VisualizationWorkspace();
 
-  right_sidebar_ = new QWidget(content_row);
+  right_sidebar_ = new QWidget();
   right_sidebar_->setObjectName("rightSidebar");
   right_sidebar_->setMinimumWidth(280);
-  right_sidebar_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+  right_sidebar_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
   auto *right_sidebar_layout = new QVBoxLayout(right_sidebar_);
   right_sidebar_layout->setContentsMargins(0, 0, 0, 0);
   right_sidebar_layout->setSpacing(8);
@@ -642,11 +705,38 @@ void MainWindow::setup_main_layout() {
   right_sidebar_layout->addWidget(selected_widget_settings_panel_, 1);
 
   const int right_sidebar_width = std::max(280, right_sidebar_->sizeHint().width());
-  right_sidebar_->setFixedWidth(right_sidebar_width);
+  content_splitter->addWidget(controls_scroll);
+  content_splitter->addWidget(display_workspace_);
+  content_splitter->addWidget(right_sidebar_);
+  content_splitter->setStretchFactor(0, 0);
+  content_splitter->setStretchFactor(1, 1);
+  content_splitter->setStretchFactor(2, 0);
+  content_splitter->setSizes({controls_width, 1000, right_sidebar_width});
+  connect(content_splitter, &QSplitter::splitterMoved, this,
+          [this](int, int) { splitter_manually_resized_ = true; });
 
-  content_layout->addWidget(controls_scroll, 0);
-  content_layout->addWidget(display_workspace_, 1);
-  content_layout->addWidget(right_sidebar_, 0);
+  auto resize_controls = [=, this]() {
+    QTimer::singleShot(0, this, [=]() {
+      if (splitter_manually_resized_) {
+        return;
+      }
+      auto sizes = content_splitter->sizes();
+      if (sizes.size() != 3) {
+        return;
+      }
+      const int preferred_width = controls_content->sizeHint().width() +
+                                  controls_scroll->verticalScrollBar()->sizeHint().width() + 12;
+      const int width = std::max(preferred_width, controls_scroll->minimumWidth());
+      sizes[1] += sizes[0] - width;
+      sizes[0] = width;
+      const QSignalBlocker blocker(content_splitter);
+      content_splitter->setSizes(sizes);
+    });
+  };
+  for (auto *group : {import_group, export_group, view_group, post_processing_group,
+                      render_group, autofocus_group}) {
+    group->set_on_toggle(resize_controls);
+  }
 
   connect(patient_line_edit_, &QLineEdit::textChanged, this,
           &MainWindow::update_recording_path_preview);
