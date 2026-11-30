@@ -60,6 +60,7 @@ void SystemMonitorWidget::set_batch_info(double batch_bytes, qulonglong frames_p
                                  .arg(frames_per_batch)
                                  .arg(batch_bytes, 0, 'f', 2)
                                  .arg(QString::fromLatin1(units[unit_index])));
+   batch_info_value_->setMinimumWidth(batch_info_value_->sizeHint().width());
 }
 void SystemMonitorWidget::set_dropped_frames(const QString &text) {
   dropped_frames_value_->setText(text);
