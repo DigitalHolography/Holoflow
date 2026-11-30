@@ -1143,6 +1143,7 @@ void Manager::build_graph_spec(const std::filesystem::path &log_dir) {
   HOLOVIBES_CHECK(settings_dirty_, "Settings are not dirty, no need to rebuild graph spec");
 
   reset_graph_spec();
+  emit auto_plan_updated({}, 0, 0);
   guess_optimizations();
   guess_source_dims();
 
@@ -1157,6 +1158,10 @@ void Manager::build_graph_spec(const std::filesystem::path &log_dir) {
       spec_ = builder->build();
       planned_frame_bytes_ = builder->frame_bytes();
       effective_batch_frames_ = builder->target_frames_per_batch();
+      QStringList queue_depths;
+      for (const auto &[name, depth] : builder->deduced_queue_depths())
+        queue_depths.push_back(QString::fromStdString(name) + "=" + QString::number(depth));
+      emit auto_plan_updated(queue_depths, builder->target_frames_per_batch(), builder->effective_source_batch());
     }
   } catch (const std::exception &e) {
     std::string diagnostic_status;

@@ -41,10 +41,10 @@
 
 #include "bug.hh"
 #include "graph_builder_tasks.hh"
-#include "logger.hh"
-#include "pipeline/settings.hh"
-#include "pipeline/BatchPlanner.hh"
 #include "holofile/holofile.hh"
+#include "logger.hh"
+#include "pipeline/batch_planner.hh"
+#include "pipeline/settings.hh"
 #include "settings_loader.hh"
 
 namespace holovibes::pipeline {
@@ -68,6 +68,15 @@ public:
   [[nodiscard]] size_t frame_bytes() const noexcept { return frame_bytes_; }
   [[nodiscard]] size_t target_frames_per_batch() const noexcept {
     return planner_ ? planner_->target_frames_per_batch() : 0;
+  }
+  [[nodiscard]] size_t effective_source_batch() const noexcept { return effective_source_batch_; }
+  [[nodiscard]] std::vector<std::pair<std::string, size_t>> deduced_queue_depths() const {
+    std::vector<std::pair<std::string, size_t>> result;
+    for (const auto &entry : queue_plan_)
+      result.emplace_back(entry.name, entry.name == "timing dual-reader"
+                                          ? timing_dual_target_capacity_
+                                          : entry.depth);
+    return result;
   }
 
 private:
@@ -151,16 +160,18 @@ private:
   void   finish_queue_plan();
   [[noreturn]] void throw_queue_plan_error(const std::string &reason) const;
 
-  Settings                    s_;
-  std::vector<QueuePlanEntry> queue_plan_;
-  size_t                      frame_bytes_   = 0;
-  size_t                      free_vram_     = 0;
-  size_t                      total_vram_    = 0;
-  size_t                      free_ram_      = 0;
-  size_t                      total_ram_     = 0;
-  size_t                      vram_headroom_ = 0;
-  size_t                      ram_headroom_  = 0;
+  Settings                      s_;
+  std::vector<QueuePlanEntry>   queue_plan_;
+  size_t                        frame_bytes_   = 0;
+  size_t                        free_vram_     = 0;
+  size_t                        total_vram_    = 0;
+  size_t                        free_ram_      = 0;
+  size_t                        total_ram_     = 0;
+  size_t                        vram_headroom_ = 0;
+  size_t                        ram_headroom_  = 0;
   std::unique_ptr<BatchPlanner> planner_;
+  size_t                        effective_source_batch_      = 0;
+  size_t                        timing_dual_target_capacity_ = 0;
 
   std::map<LoadMethod, holotask::sources::HolofileSettings::LoadKind> load_method_map_{
       {LoadMethod::READ_LIVE, holotask::sources::HolofileSettings::LoadKind::Live},
@@ -210,6 +221,13 @@ size_t GraphBuilder::target_frames_per_batch() const noexcept {
   return impl_->target_frames_per_batch();
 }
 
+size_t GraphBuilder::effective_source_batch() const noexcept {
+  return impl_->effective_source_batch();
+}
+std::vector<std::pair<std::string, size_t>> GraphBuilder::deduced_queue_depths() const {
+  return impl_->deduced_queue_depths();
+}
+
 GraphBuilder::GraphBuilder(const Settings &settings, holoflow::core::Registry &registry)
     : impl_(std::make_unique<Impl>(settings, registry)) {}
 
@@ -243,24 +261,21 @@ void GraphBuilder::Impl::start_queue_plan(const TDesc &source) {
   if (!GlobalMemoryStatusEx(&memory_status)) {
     throw std::runtime_error("GlobalMemoryStatusEx failed while planning pipeline queues");
   }
-  free_ram_      = static_cast<size_t>(memory_status.ullAvailPhys);
-  total_ram_     = static_cast<size_t>(memory_status.ullTotalPhys);
+  free_ram_              = static_cast<size_t>(memory_status.ullAvailPhys);
+  total_ram_             = static_cast<size_t>(memory_status.ullTotalPhys);
   const size_t used_vram = total_vram_ > free_vram_ ? total_vram_ - free_vram_ : 0;
-  const double expected_fps = s_.import_source == ImportSource::HOLOFILE
-                                  ? s_.load_fps_limit.value_or(
-                                        static_cast<int>(kUnlimitedPlanningFps))
-                                  : s_.input_sampling_frequency_hz /
-                                        std::max(1, s_.time_stride);
+  const double expected_fps =
+      s_.import_source == ImportSource::HOLOFILE
+          ? s_.load_fps_limit.value_or(static_cast<int>(kUnlimitedPlanningFps))
+          : s_.input_sampling_frequency_hz / std::max(1, s_.time_stride);
   planner_ = std::make_unique<BatchPlanner>(
       BatchFrameSpec{source.shape.at(source.shape.size() - 1),
-                     source.shape.at(source.shape.size() - 2), frame_bytes_,
-                     s_.spacial_pixel_size},
-      s_.target_frames_per_batch, expected_fps, s_.max_vram_percent,
-      s_.max_ram_percent, s_.memory_share_plan,
+                     source.shape.at(source.shape.size() - 2), frame_bytes_, s_.spacial_pixel_size},
+      s_.target_frames_per_batch, expected_fps, s_.max_vram_percent, s_.max_ram_percent,
       BatchPlannerMemory{total_vram_, used_vram, total_ram_, total_ram_ - free_ram_},
       s_.queue_sizing_auto);
   vram_headroom_ = free_vram_ > planner_->budget(true) ? free_vram_ - planner_->budget(true) : 0;
-  ram_headroom_ = free_ram_ > planner_->budget(false) ? free_ram_ - planner_->budget(false) : 0;
+  ram_headroom_  = free_ram_ > planner_->budget(false) ? free_ram_ - planner_->budget(false) : 0;
 }
 
 size_t GraphBuilder::Impl::add_queue_plan(std::string name, bool device, size_t requested_depth,
@@ -291,28 +306,52 @@ size_t GraphBuilder::Impl::add_queue_plan(std::string name, bool device, size_t 
 GraphBuilder::Impl::TDesc
 GraphBuilder::Impl::planned_batch_queue(const char *name, const TDesc &desc, size_t requested_depth,
                                         size_t minimum_depth, int output_size, int output_stride) {
-  const size_t input_batch  = static_cast<size_t>(desc.shape.at(0));
-  const size_t element_size = desc.num_bytes() / input_batch;
+  const size_t      input_batch  = static_cast<size_t>(desc.shape.at(0));
+  const size_t      element_size = desc.num_bytes() / input_batch;
   const std::string queue_name(name);
-  const bool gpu_input = queue_name.find("GPU input") != std::string::npos;
-  const size_t share_index = gpu_input ? 0
-      : queue_name == "time-frequency input" ? 1
-      : queue_name.find("display") != std::string::npos ? 4
-      : queue_name.find("recording") != std::string::npos ? 5 : 0;
-  const bool device = desc.mem_loc == holoflow::core::MemLoc::Device;
-  const size_t target_bytes = planner_->queue_budget(device, share_index);
-  const size_t maximum_depth = queue_name.find("display") != std::string::npos ? 4
-                               : queue_name.find("recording") != std::string::npos ? 8 : 64;
-  const bool fixed_time_frequency = queue_name == "time-frequency input";
-  size_t depth = requested_depth;
+  const bool        gpu_input            = queue_name.find("GPU input") != std::string::npos;
+  const size_t      share_index          = gpu_input                                           ? 0
+                                           : queue_name == "time-frequency input"              ? 1
+                                           : queue_name.find("display") != std::string::npos   ? 4
+                                           : queue_name.find("recording") != std::string::npos ? 5
+                                                                                               : 0;
+  const bool        device               = desc.mem_loc == holoflow::core::MemLoc::Device;
+  const size_t      target_bytes         = planner_->queue_budget(device, share_index);
+  const size_t      maximum_depth        = queue_name.find("display") != std::string::npos     ? 4
+                                           : queue_name.find("recording") != std::string::npos ? 8
+                                                                                               : 64;
+  const bool        fixed_time_frequency = queue_name == "time-frequency input";
+  size_t            depth                = requested_depth;
+  if (!s_.queue_sizing_auto) {
+    static const std::array<const char *, kManualQueueDepthCount> names{
+        "raw display",
+        "GPU input",
+        "time-frequency input",
+        "timing dual-reader",
+        "aberration correction",
+        "Shack-Hartmann display",
+        "Shack-Hartmann xcorr display",
+        "Zernike coefficients display",
+        "Zernike phase display",
+        "spatial contrast GPU input",
+        "processed recording",
+        "processed display",
+        "sliding average"};
+    for (size_t i = 0; i < names.size(); ++i) {
+      if (queue_name == names[i] && s_.manual_queue_depths[i] > 0) {
+        depth = static_cast<size_t>(s_.manual_queue_depths[i]);
+        break;
+      }
+    }
+  }
   if (fixed_time_frequency)
     depth = std::max(depth, minimum_depth);
   if (s_.queue_sizing_auto && gpu_input && s_.target_frames_per_batch <= 0)
     depth = std::min(depth, planner_->target_frames_per_batch());
-  const size_t floor = fixed_time_frequency ? minimum_depth : 1;
+  const size_t floor   = fixed_time_frequency ? minimum_depth : 1;
   const size_t ceiling = gpu_input && s_.target_frames_per_batch <= 0
-      ? std::min(maximum_depth, planner_->target_frames_per_batch())
-      : std::max(depth, maximum_depth);
+                             ? std::min(maximum_depth, planner_->target_frames_per_batch())
+                             : std::max(depth, maximum_depth);
   const size_t slots  = aligned_batch_slots(input_batch, static_cast<size_t>(output_stride), depth);
   auto         queued = batched_queue(desc, {static_cast<int>(depth), output_size, output_stride});
   queue_plan_.push_back({name, device, depth, slots, element_size, 0, slots * element_size, floor,
@@ -342,21 +381,24 @@ void GraphBuilder::Impl::finish_queue_plan() {
   std::vector<BatchQueueRequest> requests;
   requests.reserve(queue_plan_.size());
   for (const auto &entry : queue_plan_) {
-    const size_t share_index = entry.name == "time-frequency input" ? 1
-        : entry.name == "timing dual-reader" ? 2
-        : entry.name == "sliding average" ? 3
-        : entry.name.find("display") != std::string::npos ? 4
-        : entry.name.find("recording") != std::string::npos ? 5 : 0;
-    size_t maximum = entry.ceiling;
+    const size_t share_index = entry.name == "time-frequency input"                ? 1
+                               : entry.name == "timing dual-reader"                ? 2
+                               : entry.name == "sliding average"                   ? 3
+                               : entry.name.find("display") != std::string::npos   ? 4
+                               : entry.name.find("recording") != std::string::npos ? 5
+                                                                                   : 0;
+    size_t       maximum     = entry.ceiling;
     if (entry.name == "GPU input" && s_.target_frames_per_batch <= 0)
       maximum = std::min(maximum, planner_->target_frames_per_batch());
-    const size_t request_depth = entry.name == "sliding average" ? 16
-        : entry.name == "GPU input" && s_.target_frames_per_batch <= 0
-            ? maximum : entry.depth;
+    const size_t request_depth = !s_.queue_sizing_auto             ? entry.depth
+                                 : entry.name == "sliding average" ? 16
+                                 : entry.name == "GPU input" && s_.target_frames_per_batch <= 0
+                                     ? maximum
+                                     : entry.depth;
     requests.push_back(BatchQueueRequest{
-        entry.name, entry.device, entry.bytes_per_slot, request_depth, entry.floor, maximum,
-        1, entry.sliding_average ? 0 : entry.extra_bytes, share_index, entry.adjustable, entry.input_batch, entry.stride,
-        entry.extra_slots, entry.sliding_average,
+        entry.name, entry.device, entry.bytes_per_slot, request_depth, entry.floor, maximum, 1,
+        entry.sliding_average ? 0 : entry.extra_bytes, share_index, entry.adjustable,
+        entry.input_batch, entry.stride, entry.extra_slots, entry.sliding_average,
         entry.adjustable ? 0 : entry.slots});
   }
 
@@ -367,20 +409,20 @@ void GraphBuilder::Impl::finish_queue_plan() {
     throw_queue_plan_error(error.what());
   }
 
-  size_t vram = 0, ram = 0;
+  size_t             vram = 0, ram = 0;
   std::ostringstream depths;
   for (size_t i = 0; i < queue_plan_.size(); ++i) {
-    auto &entry = queue_plan_[i];
-    const auto &plan = plans.at(i);
-    entry.depth = plan.depth;
-    entry.slots = plan.slots;
+    auto       &entry = queue_plan_[i];
+    const auto &plan  = plans.at(i);
+    entry.depth       = plan.depth;
+    entry.slots       = plan.slots;
     entry.total_bytes = plan.allocated_bytes;
     if (entry.adjustable)
       g_[entry.vertex].settings["target_capacity"] = entry.depth;
     (entry.device ? vram : ram) += entry.total_bytes;
     depths << entry.name << "=" << entry.depth << " (" << entry.slots << " slots, "
-           << entry.total_bytes << " bytes, floor=" << entry.floor
-           << ", ceiling=" << entry.ceiling << ") ";
+           << entry.total_bytes << " bytes, floor=" << entry.floor << ", ceiling=" << entry.ceiling
+           << ") ";
   }
   logger()->info(
       "[GraphBuilder] Queue plan frame_bytes={} depths=[{}] VRAM planned={} total={} free={} "
@@ -402,7 +444,7 @@ holoflow::core::GraphSpec GraphBuilder::Impl::build() {
     throw std::invalid_argument("derived signal plot sample time must be positive and finite");
   }
 
-  TDesc        H                  = build_acquisition();
+  TDesc H = build_acquisition();
   // The planner consumes actual source dimensions and per-frame bytes. Queues are aligned later
   // against each task's input batch and stride, then the finalized capacities are written to nodes.
   start_queue_plan(H);
@@ -452,7 +494,13 @@ holoflow::core::GraphSpec GraphBuilder::Impl::build() {
 
   // Batch queue with two readers. FH_delayed is used for Shack-Hartmann correction, FH_current is
   // used for propagation.
-  auto         target_capacity   = std::max<size_t>(2, 2 * FH.shape.at(0));
+  auto target_capacity =
+      !s_.queue_sizing_auto &&
+              s_.manual_queue_depths[static_cast<size_t>(ManualQueueIndex::TimingDualReader)] > 0
+          ? static_cast<size_t>(
+                s_.manual_queue_depths[static_cast<size_t>(ManualQueueIndex::TimingDualReader)])
+          : std::max<size_t>(2, 2 * FH.shape.at(0));
+  timing_dual_target_capacity_   = target_capacity;
   auto         window_size       = static_cast<size_t>(s_.pp_accumulation);
   const size_t dual_input_batch  = static_cast<size_t>(FH.shape.at(0));
   const size_t dual_element_size = FH.num_bytes() / dual_input_batch;
@@ -463,9 +511,14 @@ holoflow::core::GraphSpec GraphBuilder::Impl::build() {
   const bool   dual_device = FH.mem_loc == holoflow::core::MemLoc::Device;
   const size_t dual_bytes  = dual_slots * dual_element_size + dual_element_size;
   add_queue_plan(
-      "timing dual-reader", dual_device, dual_slots, dual_slots, dual_element_size,
-      [dual_bytes](size_t) { return dual_bytes; }, [dual_slots](size_t) { return dual_slots; },
-      dual_element_size);
+      "timing dual-reader", dual_device, dual_slots,
+      !s_.queue_sizing_auto &&
+              s_.manual_queue_depths[static_cast<size_t>(ManualQueueIndex::TimingDualReader)] > 0
+          ? static_cast<size_t>(
+                s_.manual_queue_depths[static_cast<size_t>(ManualQueueIndex::TimingDualReader)])
+          : dual_slots,
+      dual_element_size, [dual_bytes](size_t) { return dual_bytes; },
+      [dual_slots](size_t) { return dual_slots; }, dual_element_size);
   const auto  timing_outputs = dual_reader_batch_queue(FH, {target_capacity, window_size});
   TDesc       FH_current     = timing_outputs.at(0);
   const TDesc FH_delayed     = timing_outputs.at(1);
@@ -497,22 +550,22 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_acquisition() {
     int source_batch = s_.load_batch;
     if (s_.queue_sizing_auto) {
       holofile::Reader reader(s_.load_path.string());
-      const auto &header = reader.header();
-      const size_t bytes_per_frame = static_cast<size_t>(header.frame_width) *
-                                     header.frame_height * header.bits_per_pixel / 8;
-      const double expected_fps = s_.load_fps_limit.value_or(
-          static_cast<int>(kUnlimitedPlanningFps));
-      BatchPlanner source_planner(
-          BatchFrameSpec{header.frame_width, header.frame_height, bytes_per_frame,
-                         s_.spacial_pixel_size},
-          s_.target_frames_per_batch, expected_fps, s_.max_vram_percent, s_.max_ram_percent,
-          s_.memory_share_plan, {}, true);
+      const auto      &header = reader.header();
+      const size_t     bytes_per_frame =
+          static_cast<size_t>(header.frame_width) * header.frame_height * header.bits_per_pixel / 8;
+      const double expected_fps =
+          s_.load_fps_limit.value_or(static_cast<int>(kUnlimitedPlanningFps));
+      BatchPlanner source_planner(BatchFrameSpec{header.frame_width, header.frame_height,
+                                                 bytes_per_frame, s_.spacial_pixel_size},
+                                  s_.target_frames_per_batch, expected_fps, s_.max_vram_percent,
+                                  s_.max_ram_percent, {}, true);
       // PCA uses the complete temporal window as its sample axis. Grouping those frames into
       // independent source batches would change the analysis; keep its source batch at one.
       const bool pca = s_.time_method == TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS;
-      source_batch = static_cast<int>(source_planner.source_batch_frames(pca));
-      source_batch = std::min(source_batch, std::max(1, s_.load_end - s_.load_begin));
+      source_batch   = static_cast<int>(source_planner.source_batch_frames(pca));
+      source_batch   = std::min(source_batch, std::max(1, s_.load_end - s_.load_begin));
     }
+    effective_source_batch_ = static_cast<size_t>(source_batch);
     return holofile_read({.path        = s_.load_path.string(),
                           .load_kind   = load_method_map_.at(s_.load_method),
                           .start_frame = s_.load_begin,
@@ -558,9 +611,7 @@ bool GraphBuilder::Impl::build_raw_view(const TDesc &H) {
   auto Host = holotask::syncs::MemcpySettings::Target::Host;
 
   auto H_disp = memcpy(H, {Host});
-  auto H_view =
-      planned_batch_queue("raw display", H_disp, 8,
-                          s_.queue_sizing_auto ? 4 : 1, 1, 1);
+  auto H_view = planned_batch_queue("raw display", H_disp, 8, s_.queue_sizing_auto ? 4 : 1, 1, 1);
 
   if (s_.raw_view) {
     xy_raw_display(H_view, {});
@@ -582,8 +633,8 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_preprocessing(TDesc H) {
 
   if (H.mem_loc != MemLoc::Device) {
     H = memcpy(H, {Device});
-    H = planned_batch_queue("GPU input", H, 64,
-                            s_.queue_sizing_auto ? 16 : 1, s_.time_window, s_.time_stride);
+    H = planned_batch_queue("GPU input", H, 64, s_.queue_sizing_auto ? 16 : 1, s_.time_window,
+                            s_.time_stride);
   }
 
   return convert(H, {Target::F32, Strat::Real});
@@ -807,9 +858,8 @@ void GraphBuilder::Impl::build_shack_hartmann_view(const TDesc                 &
   display      = transpose(display, {{0, 1, 3, 2, 4}});
   display      = reshape(display, {{1, height, width}});
   display      = convert(display, {Target::U8, Strat::Scaled});
-  display      = planned_batch_queue("Shack-Hartmann display", display,
-                                     8,
-                                     s_.queue_sizing_auto ? 4 : 1, 1, 1);
+  display =
+      planned_batch_queue("Shack-Hartmann display", display, 8, s_.queue_sizing_auto ? 4 : 1, 1, 1);
   shack_hartmann_display(display, {});
 }
 
@@ -827,8 +877,7 @@ void GraphBuilder::Impl::build_shack_hartmann_xcorr_view(const TDesc            
   display = convert(display, {Target::U8, Strat::Scaled});
   display = transpose(display, {{0, 1, 3, 2, 4}});
   display = reshape(display, {{1, height, width}});
-  display = planned_batch_queue("Shack-Hartmann xcorr display", display,
-                                8,
+  display = planned_batch_queue("Shack-Hartmann xcorr display", display, 8,
                                 s_.queue_sizing_auto ? 4 : 1, 1, 1);
   shack_hartmann_xcorr_display(display, {});
 }
@@ -896,8 +945,7 @@ void GraphBuilder::Impl::build_zernike_outputs(const AberrationCorrectionState &
   const auto &phase  = *state.cumulative_phase_gpu;
 
   auto coeffs_reshaped = reshape(coeffs, {{1, static_cast<int64_t>(coeffs.shape.at(0))}});
-  auto queue           = planned_batch_queue("Zernike coefficients display", coeffs_reshaped,
-                                             8,
+  auto queue           = planned_batch_queue("Zernike coefficients display", coeffs_reshaped, 8,
                                              s_.queue_sizing_auto ? 4 : 1, 1, 1);
   coeffs_reshaped      = reshape(queue, {{static_cast<int64_t>(coeffs.shape.at(0))}});
   zernike_coefficients_display(coeffs_reshaped, {s_.autofocus_zernike_orders});
@@ -926,9 +974,8 @@ void GraphBuilder::Impl::build_zernike_outputs(const AberrationCorrectionState &
     auto display = copy(phase, {});
     display      = wrap2pi(display, {});
     display      = reshape(display, {{1, height, width}});
-    display      = planned_batch_queue("Zernike phase display", display,
-                                       8,
-                                       s_.queue_sizing_auto ? 4 : 1, 1, 1);
+    display = planned_batch_queue("Zernike phase display", display, 8, s_.queue_sizing_auto ? 4 : 1,
+                                  1, 1);
     zernike_phase_display(display, {});
   }
 }
@@ -1084,9 +1131,7 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_spatial_contrast_input(TDesc
   if (H.mem_loc != MemLoc::Device) {
     H = memcpy(H, {Device});
   }
-  H = planned_batch_queue("spatial contrast GPU input", H,
-                          64, s_.queue_sizing_auto ? 16 : 1,
-                          1, 1);
+  H = planned_batch_queue("spatial contrast GPU input", H, 64, s_.queue_sizing_auto ? 16 : 1, 1, 1);
   return ascontiguousarray(H, {});
 }
 
@@ -1187,7 +1232,12 @@ void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
   auto         window_size   = static_cast<size_t>(s_.pp_accumulation);
   const size_t result_bytes  = result.num_bytes() / static_cast<size_t>(result.shape.at(0));
   const size_t sliding_floor = 8;
-  const size_t target_capacity = s_.queue_sizing_auto ? size_t{16} : size_t{8};
+  const size_t target_capacity =
+      s_.queue_sizing_auto ? size_t{16}
+      : s_.manual_queue_depths[static_cast<size_t>(ManualQueueIndex::SlidingAverage)] > 0
+          ? static_cast<size_t>(
+                s_.manual_queue_depths[static_cast<size_t>(ManualQueueIndex::SlidingAverage)])
+          : size_t{8};
   auto slide_settings = SlidingAverageSettings{target_capacity, window_size, discard_first};
   result              = slide_avg(result, slide_settings);
   queue_plan_.push_back(
@@ -1218,8 +1268,7 @@ void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
   if (s_.recording_method == RecordingMethod::PROCESSED) {
     auto result_rec = convert_for_output(result);
     result_rec      = memcpy(result_rec, {Host});
-    result_rec      = planned_batch_queue("processed recording", result_rec,
-                                          8,
+    result_rec      = planned_batch_queue("processed recording", result_rec, 8,
                                           s_.queue_sizing_auto ? 4 : 1, 1, 1);
 
     auto path  = s_.recording_path.string();
@@ -1237,8 +1286,7 @@ void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
   }
 
   auto display_result = convert_for_output(result);
-  display_result      = planned_batch_queue("processed display", display_result,
-                                            4,
+  display_result      = planned_batch_queue("processed display", display_result, 4,
                                             s_.queue_sizing_auto ? 2 : 1, 1, 1);
   xy_processed_display(display_result, {});
 }

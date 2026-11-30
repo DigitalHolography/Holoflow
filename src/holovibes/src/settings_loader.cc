@@ -103,7 +103,7 @@ void write_advanced(json &j, const Settings &s) {
   advanced["buffer_size"]["max_vram_percent"] = s.max_vram_percent;
   advanced["buffer_size"]["max_ram_percent"] = s.max_ram_percent;
   advanced["buffer_size"]["target_frames_per_batch"] = s.target_frames_per_batch;
-  advanced["buffer_size"]["memory_share_plan"] = s.memory_share_plan;
+  advanced["buffer_size"]["manual_queue_depths"] = s.manual_queue_depths;
 
   advanced["filter2d_smooth"]["low"]  = s.filter_smooth_inner;
   advanced["filter2d_smooth"]["high"] = s.filter_smooth_outer;
@@ -205,9 +205,9 @@ void read_advanced(Settings &s, const json &advanced) {
   s.max_vram_percent = val(buffer_size, "max_vram_percent", s.max_vram_percent);
   s.max_ram_percent = val(buffer_size, "max_ram_percent", s.max_ram_percent);
   s.target_frames_per_batch = val(buffer_size, "target_frames_per_batch", s.target_frames_per_batch);
-  if (buffer_size.contains("memory_share_plan") && buffer_size.at("memory_share_plan").is_array() &&
-      buffer_size.at("memory_share_plan").size() == s.memory_share_plan.size())
-    s.memory_share_plan = buffer_size.at("memory_share_plan").get<std::array<int, 6>>();
+  if (buffer_size.contains("manual_queue_depths") && buffer_size.at("manual_queue_depths").is_array() &&
+      buffer_size.at("manual_queue_depths").size() == s.manual_queue_depths.size())
+    s.manual_queue_depths = buffer_size.at("manual_queue_depths").get<std::array<int, kManualQueueDepthCount>>();
 
   s.filter_smooth_inner = val(smooth, "low", s.filter_smooth_inner);
   s.filter_smooth_outer = val(smooth, "high", s.filter_smooth_outer);

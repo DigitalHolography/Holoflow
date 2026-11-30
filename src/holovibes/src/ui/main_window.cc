@@ -1757,6 +1757,19 @@ void MainWindow::connect_manager_signals() {
   connect(pipeline_manager_, &pipeline::Manager::raw_record_flushing_finished, this,
           &MainWindow::on_raw_record_flushing_finished);
 
+  connect(pipeline_manager_, &pipeline::Manager::auto_plan_updated, this,
+          [this](const QStringList &queues, qulonglong target, qulonglong source) {
+            pipeline_queues_widget_->set_auto_plan(
+                queues, static_cast<int>(target), static_cast<int>(source));
+          }, Qt::QueuedConnection);
+  connect(pipeline_queues_widget_, &PipelineQueuesWidget::copy_auto_values_requested, this, [this]() {
+    const int batch = pipeline_queues_widget_->apply_auto_values();
+    if (batch > 0) {
+      const QSignalBlocker blocker(render_widget_->batch_size_spin());
+      render_widget_->set_batch_size(batch);
+    }
+    emit pipeline_queues_widget_->settings_changed();
+  });
   connect(pipeline_manager_, &pipeline::Manager::memory_metrics_updated, this,
           &MainWindow::on_memory_metrics_updated, Qt::QueuedConnection);
 
@@ -2487,10 +2500,6 @@ void MainWindow::on_raw_record_stopped_failure(const QString &error, std::option
 }
 
 bool MainWindow::validate_inputs() {
-  const auto shares = pipeline_queues_widget_->memory_share_plan();
-  if (std::accumulate(shares.begin(), shares.end(), 0) > 100) {
-    return false;
-  }
   import_widget_->clear_validation_styles();
   export_widget_->clear_validation_styles();
   render_widget_->clear_validation_styles();
@@ -2750,8 +2759,6 @@ void MainWindow::setup_validation_connections() {
 
 void MainWindow::setup_update_connections() {
   auto cb = [this]() {
-    const auto shares = pipeline_queues_widget_->memory_share_plan();
-    if (std::accumulate(shares.begin(), shares.end(), 0) > 100) return;
     update_if_running();
     monitor_widget_->reset_pipeline_progress_bar();
   };
@@ -2887,7 +2894,7 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
     s.max_vram_percent = pipeline_queues_widget_->max_vram_percent();
     s.max_ram_percent = pipeline_queues_widget_->max_ram_percent();
     s.target_frames_per_batch = pipeline_queues_widget_->target_frames_per_batch();
-    s.memory_share_plan = pipeline_queues_widget_->memory_share_plan();
+    s.manual_queue_depths = pipeline_queues_widget_->manual_queue_depths();
   }
 
   // Import Settings
@@ -3119,7 +3126,8 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
     pipeline_queues_widget_->set_queue_sizing_auto(s.queue_sizing_auto);
     render_widget_->set_batch_size_auto(s.queue_sizing_auto);
     pipeline_queues_widget_->set_planner_settings(s.max_vram_percent, s.max_ram_percent,
-                                                  s.target_frames_per_batch, s.memory_share_plan);
+                                                  s.target_frames_per_batch);
+    pipeline_queues_widget_->set_manual_queue_depths(s.manual_queue_depths);
   }
 
   // --- Import Settings ---

@@ -66,13 +66,32 @@ enum class MomentType {
   M2,
 };
 
+enum class ManualQueueIndex : std::size_t {
+  RawDisplay,
+  GpuInput,
+  TimeFrequencyInput,
+  TimingDualReader,
+  AberrationCorrection,
+  ShackHartmannDisplay,
+  ShackHartmannXcorrDisplay,
+  ZernikeCoefficientsDisplay,
+  ZernikePhaseDisplay,
+  SpatialContrastGpuInput,
+  ProcessedRecording,
+  ProcessedDisplay,
+  SlidingAverage,
+  Count,
+};
+inline constexpr std::size_t kManualQueueDepthCount =
+    static_cast<std::size_t>(ManualQueueIndex::Count);
+
 struct Settings {
   // Advanced
   bool queue_sizing_auto = false;
   int max_vram_percent = 90;
   int max_ram_percent = 75;
   int target_frames_per_batch = 0; // 0 selects the frame-size-derived default.
-  std::array<int, 6> memory_share_plan{35, 15, 15, 15, 10, 10};
+  std::array<int, kManualQueueDepthCount> manual_queue_depths{};
   int time_accumulation;
 
   // Import

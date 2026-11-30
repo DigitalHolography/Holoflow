@@ -93,8 +93,7 @@ struct BatchQueuePlan {
 class BatchPlanner {
 public:
   BatchPlanner(BatchFrameSpec frame, int target_frames_per_batch, double expected_fps,
-               int max_vram_percent,
-               int max_ram_percent, const std::array<int, 6> &memory_share_plan,
+               int max_vram_percent, int max_ram_percent,
                const BatchPlannerMemory &memory, bool automatic);
 
   [[nodiscard]] std::size_t target_frames_per_batch() const noexcept { return target_frames_; }
@@ -108,7 +107,6 @@ public:
       const std::vector<BatchQueueRequest> &requests) const;
   void record(const BatchQueueRequest &request, std::size_t depth, std::size_t allocated_bytes);
   [[nodiscard]] std::vector<BatchQueuePlan> finish() const;
-  [[nodiscard]] const std::array<int, 6> &shares() const noexcept { return shares_; }
 
 private:
   BatchFrameSpec frame_;
@@ -116,7 +114,7 @@ private:
   std::size_t target_frames_;
   int max_vram_percent_;
   int max_ram_percent_;
-  std::array<int, 6> shares_;
+  std::array<int, 6> shares_ = kDefaultMemorySharePlan;
   BatchPlannerMemory memory_;
   bool automatic_;
   std::vector<BatchQueuePlan> plans_;

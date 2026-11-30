@@ -15,6 +15,7 @@
 #pragma once
 
 #include <QObject>
+#include <QStringList>
 #include <concepts>
 #include <filesystem>
 #include <memory>
@@ -119,6 +120,7 @@ signals:
 
   // Metric signals
   void metrics_updated(double input_fps);
+  void auto_plan_updated(const QStringList &queue_depths, qulonglong planner_target, qulonglong source_batch);
   void memory_metrics_updated(qulonglong used_vram, qulonglong total_vram, qulonglong used_ram,
                               qulonglong total_ram, qulonglong frame_bytes,
                               qulonglong target_frames_per_batch);

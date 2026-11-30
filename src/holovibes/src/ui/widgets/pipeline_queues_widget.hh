@@ -18,7 +18,11 @@
 #include <QGroupBox>
 #include <QLabel>
 #include <QSpinBox>
+#include <QPushButton>
+#include <QStringList>
 #include <array>
+
+#include "pipeline/settings.hh"
 
 namespace holovibes::ui {
 
@@ -31,11 +35,15 @@ public:
   int max_vram_percent() const;
   int max_ram_percent() const;
   int target_frames_per_batch() const;
-  std::array<int, 6> memory_share_plan() const;
-  void set_planner_settings(int max_vram, int max_ram, int target_frames, const std::array<int, 6>& shares);
+  void set_planner_settings(int max_vram, int max_ram, int target_frames);
+  void set_auto_plan(const QStringList &queues, int planner_target, int source_batch);
+  int apply_auto_values();
+  std::array<int, pipeline::kManualQueueDepthCount> manual_queue_depths() const;
+  void set_manual_queue_depths(const std::array<int, pipeline::kManualQueueDepthCount> &depths);
 
 signals:
   void settings_changed();
+  void copy_auto_values_requested();
 
 private:
   void update_queue_size_visibility();
@@ -44,10 +52,13 @@ private:
   QSpinBox *max_vram_spin_;
   QSpinBox *max_ram_spin_;
   QSpinBox *target_batch_spin_;
-  std::array<QLabel*, 6> share_labels_{};
-  std::array<QSpinBox*, 6> share_spins_{};
-  QLabel *share_label_;
-  bool valid_shares() const;
+  QPushButton *use_auto_values_button_;
+  std::array<QLabel *, pipeline::kManualQueueDepthCount> manual_queue_labels_{};
+  std::array<QSpinBox *, pipeline::kManualQueueDepthCount> manual_queue_spins_{};
+  QStringList auto_queue_values_;
+  int auto_target_frames_ = 0;
+  int auto_source_batch_ = 0;
+  std::array<int, pipeline::kManualQueueDepthCount> stored_manual_depths_{};
 };
 
 } // namespace holovibes::ui

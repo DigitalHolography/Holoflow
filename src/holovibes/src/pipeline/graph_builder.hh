@@ -15,6 +15,9 @@
 #pragma once
 
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "holoflow/core/graph_spec.hh"
 #include "holoflow/runtime/graph_display.hh"
@@ -45,6 +48,8 @@ public:
   holoflow::core::GraphSpec build();
   [[nodiscard]] std::size_t frame_bytes() const noexcept;
   [[nodiscard]] std::size_t target_frames_per_batch() const noexcept;
+  [[nodiscard]] std::size_t effective_source_batch() const noexcept;
+  [[nodiscard]] std::vector<std::pair<std::string, std::size_t>> deduced_queue_depths() const;
 
   /// Return the partial graph when a task rejects its input during graph construction.
   [[nodiscard]] std::string failure_graph_dot(
