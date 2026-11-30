@@ -197,6 +197,8 @@ private:
   Settings s_;
   std::size_t planned_frame_bytes_ = 0;
   std::size_t effective_batch_frames_ = 0;
+  std::size_t effective_source_batch_ = 1;
+  std::size_t planned_source_batch_ = 1;
   int      src_width_  = 0;
   int      src_height_ = 0;
 
