@@ -2603,8 +2603,25 @@ K = \frac{\sigma_I}{\mu_I}, \qquad
 <h2 id="holovibes-processing">Holovibes processing<a class="headerlink" href="#holovibes-processing" title="Permanent link">&para;</a></h2>
 <p>For <strong>LSCI (2D)</strong>, choose it under <strong>Space Transform</strong>. Holovibes calculates a contrast map for every input frame; <strong>Time Window</strong> and <strong>Time Stride</strong> do not set its estimator support.</p>
 <p>For <strong>LSCI (3D)</strong>, choose it under <strong>Time Transform</strong>. <strong>LSCI Window (px)</strong> sets the spatial side length, <strong>Time Window</strong> sets the number of consecutive frames pooled into each map, and <strong>Time Stride</strong> sets how many frames to advance. Set stride equal to window length for nonoverlapping blocks; a smaller stride creates overlapping windows. The two LSCI choices are mutually exclusive. <strong>LSCI method</strong> selects Kernel or <abbr title="Fast Fourier transform">FFT</abbr>.</p>
-<p>Both modes use the acquired intensity frames directly, without hologram propagation or temporal Fourier analysis. <strong>Accumulation</strong> can average successive contrast maps. If enabled, <strong>Flatfield</strong> is applied to the calculated map before accumulation, and percentile clipping is applied after accumulation. These operations change the processed result; disable them when reproducing an uncorrected <span class="arithmatex">\(K\)</span> map.</p>
-<p>The calculated map is F32 before display conversion. <strong>Display max K</strong> maps the range from 0 to the selected value onto U8 grayscale and clips larger values for display. <strong>Invert LSCI</strong> reverses that grayscale. Holovibes uses this same U8 image for the processed preview and processed recording; neither control changes the estimator's F32 output. Raw viewing and raw recording use the original intensity stream.</p>
+<p>Choose <strong><abbr title="Principal component analysis">PCA</abbr></strong> under <strong>Time Transform</strong>, then choose <strong>Local <abbr title="Principal component analysis">PCA</abbr></strong> under <strong><abbr title="Principal component analysis">PCA</abbr> type</strong>.
+<strong>Global <abbr title="Principal component analysis">PCA</abbr></strong> also appears there when a propagation Space Transform is selected.</p>
+<p><strong>Local <abbr title="Principal component analysis">PCA</abbr></strong> is based on the Holovibes <code>local_pca</code> branch. It applies the selected spatial transform to each temporal
+frame first, then gathers wrapped complex kernels (32×32 by default, step 16).
+For each kernel it diagonalizes the uncentered Gram matrix <span class="arithmatex">\(H^*H\)</span>, computes
+<span class="arithmatex">\(e=\exp(-\sum_i p_i\log p_i)\)</span> with <span class="arithmatex">\(p_i=\max(\lambda_i,0)/\sum_j\max(\lambda_j,0)\)</span>,
+and removes the strongest <span class="arithmatex">\(\min(T,\lceil f e\rceil)\)</span> modes, where <span class="arithmatex">\(f\)</span> is the
+<strong>Rank factor</strong> (default 1). The residual <span class="arithmatex">\(H V_{\rm keep}V_{\rm keep}^*\)</span> is
+accumulated at every kernel pixel. Overlapping residuals are averaged by their
+actual contribution counts. The rectangular checkbox exposes independent kernel
+widths, heights, and steps; each step must be positive and no larger than its
+kernel side. Time Stride controls the advance between temporal windows. Z and Width select residual time samples
+for display rather than <abbr title="Principal component analysis">PCA</abbr> components. With no Space Transform, real input is
+treated as complex input with zero imaginary part.</p>
+<p><strong>Global <abbr title="Principal component analysis">PCA</abbr></strong> computes <abbr title="Principal component analysis">PCA</abbr> on the full temporal frame stack. Its selected component projections
+are propagated afterward. Z and Width select the component interval.</p>
+<p>For LSCI, <strong>Accumulation</strong> can average successive maps. If enabled, <strong>Flatfield</strong> is applied to
+the calculated map before accumulation, and percentile clipping is applied after accumulation.</p>
+<p>The calculated map is F32 before display conversion. With fixed scaling, <strong>Display max K</strong> maps the range from 0 to the selected value onto U8 grayscale and clips larger values for display. <strong>Invert LSCI</strong> reverses that grayscale. Holovibes uses this same U8 image for the processed preview and processed recording; neither control changes the estimator's F32 output. Raw viewing and raw recording use the original intensity stream.</p>
 <p>For a worked configuration based on high-speed retinal imaging, see <a href="../../../applications/retinal-lsci.html">Retinal laser speckle contrast imaging</a>.</p>
 <h2 id="settings">Settings<a class="headerlink" href="#settings" title="Permanent link">&para;</a></h2>
 <p><strong>Example (spatial and temporal contrast):</strong></p>
