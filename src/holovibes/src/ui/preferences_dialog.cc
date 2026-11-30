@@ -21,6 +21,8 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QGroupBox>
+#include <QHBoxLayout>
+#include <QLabel>
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QScrollArea>
@@ -37,6 +39,7 @@ namespace holovibes::ui {
 namespace {
 constexpr auto kKeepCurrentConfigKey     = "preferences/always_keep_current_config";
 constexpr auto kAutoProcessedRecordCountKey = "preferences/auto_processed_record_count";
+constexpr auto kSaveControlsLayoutKey = "preferences/save_controls_layout_on_exit";
 
 void save_graph_preferences(QSettings &settings,
                             const holoflow::core::GraphSpecDumpPreferences &spec,
@@ -77,6 +80,23 @@ QComboBox *create_combo_box(QWidget *parent, const QStringList &items) {
   auto *combo_box = new QComboBox(parent);
   combo_box->addItems(items);
   return combo_box;
+}
+
+// Preferences convention: put interactive controls on the left and their text on the right.
+// Do not use QFormLayout's label/field overload here; it puts the control on the right.
+void add_checkbox_row(QFormLayout *form, QCheckBox *checkbox, const QString &text) {
+  checkbox->setText(text);
+  form->addRow(checkbox);
+}
+
+void add_control_row(QFormLayout *form, QWidget *control, const QString &text) {
+  auto *row = new QHBoxLayout();
+  auto *label = new QLabel(text, control->parentWidget());
+  label->setBuddy(control);
+  row->addWidget(control);
+  row->addWidget(label);
+  row->addStretch();
+  form->addRow(row);
 }
 
 } // namespace
@@ -204,6 +224,17 @@ public:
     recording_group_box->setLayout(recording_form);
     sections_layout->addWidget(recording_group_box);
 
+    auto *layout_group_box = new QGroupBox(tr("Layout"), this);
+    auto *layout_form = new QFormLayout();
+    save_controls_layout_checkbox_ = new QCheckBox(tr("Save controls layout on exit"), this);
+    save_controls_layout_checkbox_->setChecked(
+        QSettings().value(kSaveControlsLayoutKey, false).toBool());
+    save_controls_layout_checkbox_->setToolTip(
+        tr("Restore collapsed sections and pane widths the next time Holoflow starts."));
+    layout_form->addRow(save_controls_layout_checkbox_);
+    layout_group_box->setLayout(layout_form);
+    sections_layout->addWidget(layout_group_box);
+
     // Dump preferences
     auto *graph_spec_dump_group_box =
         setup_graph_spec_dump_preferences(manager_.get_graph_spec_dump_preferences());
@@ -221,7 +252,8 @@ public:
         tr("Save graph_build_failure.dot when a task rejects an input while the pipeline is being "
            "built, compilation_failure.dot for compiler errors, and runtime_failure.dot for "
            "runtime errors and Windows exceptions."));
-    runtime_failure_form->addRow(tr("Dump graph on failure"), runtime_failure_graph_checkbox_);
+    add_checkbox_row(runtime_failure_form, runtime_failure_graph_checkbox_,
+                     tr("Dump graph on failure"));
     runtime_failure_group_box->setLayout(runtime_failure_form);
     sections_layout->addWidget(runtime_failure_group_box);
     sections_layout->addStretch();
@@ -260,44 +292,47 @@ private:
       graph_spec_dump_preferences_widgets_.rankdir_combo_->setCurrentText("TB");
     }
 
-    input_form->addRow(tr("Graph rankdir"), graph_spec_dump_preferences_widgets_.rankdir_combo_);
+    add_control_row(input_form, graph_spec_dump_preferences_widgets_.rankdir_combo_,
+                    tr("Graph rankdir"));
 
     graph_spec_dump_preferences_widgets_.floating_point_precision_spin_ =
         create_spin_box(this, 0, 17, graph_spec_dump_preferences.floating_point_precision);
     graph_spec_dump_preferences_widgets_.floating_point_precision_spin_->setToolTip(
         tr("Number of digits after the decimal point in scientific notation."));
-    input_form->addRow(tr("Floating-point precision"),
-                       graph_spec_dump_preferences_widgets_.floating_point_precision_spin_);
+    add_control_row(input_form, graph_spec_dump_preferences_widgets_.floating_point_precision_spin_,
+                    tr("Floating-point precision"));
 
     graph_spec_dump_preferences_widgets_.node_name_checkbox_ = new QCheckBox(this);
     graph_spec_dump_preferences_widgets_.node_name_checkbox_->setChecked(
         graph_spec_dump_preferences.dump_node_name);
     graph_spec_dump_preferences_widgets_.node_name_checkbox_->setToolTip(
         tr("Include node names in the graph dump."));
-    input_form->addRow(tr("Node names"), graph_spec_dump_preferences_widgets_.node_name_checkbox_);
+    add_checkbox_row(input_form, graph_spec_dump_preferences_widgets_.node_name_checkbox_,
+                     tr("Node names"));
 
     graph_spec_dump_preferences_widgets_.node_kind_checkbox_ = new QCheckBox(this);
     graph_spec_dump_preferences_widgets_.node_kind_checkbox_->setChecked(
         graph_spec_dump_preferences.dump_node_kind);
     graph_spec_dump_preferences_widgets_.node_kind_checkbox_->setToolTip(
         tr("Include node kinds in the graph dump."));
-    input_form->addRow(tr("Node kinds"), graph_spec_dump_preferences_widgets_.node_kind_checkbox_);
+    add_checkbox_row(input_form, graph_spec_dump_preferences_widgets_.node_kind_checkbox_,
+                     tr("Node kinds"));
 
     graph_spec_dump_preferences_widgets_.node_settings_checkbox_ = new QCheckBox(this);
     graph_spec_dump_preferences_widgets_.node_settings_checkbox_->setChecked(
         graph_spec_dump_preferences.dump_node_settings);
     graph_spec_dump_preferences_widgets_.node_settings_checkbox_->setToolTip(
         tr("Include node settings in the graph dump."));
-    input_form->addRow(tr("Node settings"),
-                       graph_spec_dump_preferences_widgets_.node_settings_checkbox_);
+    add_checkbox_row(input_form, graph_spec_dump_preferences_widgets_.node_settings_checkbox_,
+                     tr("Node settings"));
 
     graph_spec_dump_preferences_widgets_.edge_indices_checkbox_ = new QCheckBox(this);
     graph_spec_dump_preferences_widgets_.edge_indices_checkbox_->setChecked(
         graph_spec_dump_preferences.dump_edge_indices);
     graph_spec_dump_preferences_widgets_.edge_indices_checkbox_->setToolTip(
         tr("Include edge indices in the graph dump."));
-    input_form->addRow(tr("Edge indices"),
-                       graph_spec_dump_preferences_widgets_.edge_indices_checkbox_);
+    add_checkbox_row(input_form, graph_spec_dump_preferences_widgets_.edge_indices_checkbox_,
+                     tr("Edge indices"));
 
     make_collapsible(group_box, input_form);
     return group_box;
@@ -319,8 +354,8 @@ private:
 
     graph_compiled_dump_preferences_widgets_.rankdir_combo_->setToolTip(
         tr("Direction used by the normal compiled-graph layout."));
-    input_form->addRow(tr("Rank direction"),
-                       graph_compiled_dump_preferences_widgets_.rankdir_combo_);
+    add_control_row(input_form, graph_compiled_dump_preferences_widgets_.rankdir_combo_,
+                    tr("Rank direction"));
 
     graph_compiled_dump_preferences_widgets_.layout_combo_ =
         create_combo_box(this, QStringList{tr("Normal"), tr("Stairs"), tr("Block"), tr("Snake")});
@@ -331,87 +366,89 @@ private:
            "alternating snake rows."));
     graph_compiled_dump_preferences_widgets_.rankdir_combo_->setEnabled(
         graph_compiled_dump_preferences.layout == GraphCompiledDumpPreferences::Layout::Normal);
-    input_form->addRow(tr("Section layout"),
-                       graph_compiled_dump_preferences_widgets_.layout_combo_);
+    add_control_row(input_form, graph_compiled_dump_preferences_widgets_.layout_combo_,
+                    tr("Section layout"));
 
     graph_compiled_dump_preferences_widgets_.floating_point_precision_spin_ =
         create_spin_box(this, 0, 17, graph_compiled_dump_preferences.floating_point_precision);
     graph_compiled_dump_preferences_widgets_.floating_point_precision_spin_->setToolTip(
         tr("Number of digits after the decimal point in scientific notation."));
-    input_form->addRow(tr("Floating-point precision"),
-                       graph_compiled_dump_preferences_widgets_.floating_point_precision_spin_);
+    add_control_row(input_form,
+                    graph_compiled_dump_preferences_widgets_.floating_point_precision_spin_,
+                    tr("Floating-point precision"));
 
     graph_compiled_dump_preferences_widgets_.node_name_checkbox_ = new QCheckBox(this);
     graph_compiled_dump_preferences_widgets_.node_name_checkbox_->setChecked(
         graph_compiled_dump_preferences.dump_node_name);
     graph_compiled_dump_preferences_widgets_.node_name_checkbox_->setToolTip(
         tr("Include node names in the compiled graph."));
-    input_form->addRow(tr("Node names"),
-                       graph_compiled_dump_preferences_widgets_.node_name_checkbox_);
+    add_checkbox_row(input_form, graph_compiled_dump_preferences_widgets_.node_name_checkbox_,
+                     tr("Node names"));
 
     graph_compiled_dump_preferences_widgets_.node_kind_checkbox_ = new QCheckBox(this);
     graph_compiled_dump_preferences_widgets_.node_kind_checkbox_->setChecked(
         graph_compiled_dump_preferences.dump_node_kind);
     graph_compiled_dump_preferences_widgets_.node_kind_checkbox_->setToolTip(
         tr("Include node kinds in the compiled graph."));
-    input_form->addRow(tr("Node kinds"),
-                       graph_compiled_dump_preferences_widgets_.node_kind_checkbox_);
+    add_checkbox_row(input_form, graph_compiled_dump_preferences_widgets_.node_kind_checkbox_,
+                     tr("Node kinds"));
 
     graph_compiled_dump_preferences_widgets_.node_settings_checkbox_ = new QCheckBox(this);
     graph_compiled_dump_preferences_widgets_.node_settings_checkbox_->setChecked(
         graph_compiled_dump_preferences.dump_node_settings);
     graph_compiled_dump_preferences_widgets_.node_settings_checkbox_->setToolTip(
         tr("Include node settings in the compiled graph."));
-    input_form->addRow(tr("Node settings"),
-                       graph_compiled_dump_preferences_widgets_.node_settings_checkbox_);
+    add_checkbox_row(input_form, graph_compiled_dump_preferences_widgets_.node_settings_checkbox_,
+                     tr("Node settings"));
 
     graph_compiled_dump_preferences_widgets_.node_in_out_tids_ = new QCheckBox(this);
     graph_compiled_dump_preferences_widgets_.node_in_out_tids_->setChecked(
         graph_compiled_dump_preferences.dump_node_in_out_tids);
     graph_compiled_dump_preferences_widgets_.node_in_out_tids_->setToolTip(
         tr("Include node input and output TIDs in the compiled graph."));
-    input_form->addRow(tr("Node I/O TIDs"),
-                       graph_compiled_dump_preferences_widgets_.node_in_out_tids_);
+    add_checkbox_row(input_form, graph_compiled_dump_preferences_widgets_.node_in_out_tids_,
+                     tr("Node I/O TIDs"));
 
     graph_compiled_dump_preferences_widgets_.edge_indices_checkbox_ = new QCheckBox(this);
     graph_compiled_dump_preferences_widgets_.edge_indices_checkbox_->setChecked(
         graph_compiled_dump_preferences.dump_edge_indices);
     graph_compiled_dump_preferences_widgets_.edge_indices_checkbox_->setToolTip(
         tr("Include edge indices in the compiled graph."));
-    input_form->addRow(tr("Edge indices"),
-                       graph_compiled_dump_preferences_widgets_.edge_indices_checkbox_);
+    add_checkbox_row(input_form, graph_compiled_dump_preferences_widgets_.edge_indices_checkbox_,
+                     tr("Edge indices"));
 
     graph_compiled_dump_preferences_widgets_.edge_desc_checkbox_ = new QCheckBox(this);
     graph_compiled_dump_preferences_widgets_.edge_desc_checkbox_->setChecked(
         graph_compiled_dump_preferences.dump_edge_descriptions);
     graph_compiled_dump_preferences_widgets_.edge_desc_checkbox_->setToolTip(
         tr("Include edge descriptions in the compiled graph."));
-    input_form->addRow(tr("Edge descriptions"),
-                       graph_compiled_dump_preferences_widgets_.edge_desc_checkbox_);
+    add_checkbox_row(input_form, graph_compiled_dump_preferences_widgets_.edge_desc_checkbox_,
+                     tr("Edge descriptions"));
 
     graph_compiled_dump_preferences_widgets_.section_toggle_checkbox_ = new QCheckBox(this);
     graph_compiled_dump_preferences_widgets_.section_toggle_checkbox_->setChecked(
         graph_compiled_dump_preferences.dump_section_info);
     graph_compiled_dump_preferences_widgets_.section_toggle_checkbox_->setToolTip(
         tr("Include section information in the compiled graph."));
-    input_form->addRow(tr("Section info"),
-                       graph_compiled_dump_preferences_widgets_.section_toggle_checkbox_);
+    add_checkbox_row(input_form, graph_compiled_dump_preferences_widgets_.section_toggle_checkbox_,
+                     tr("Section info"));
 
     graph_compiled_dump_preferences_widgets_.section_stream_addr_checkbox_ = new QCheckBox(this);
     graph_compiled_dump_preferences_widgets_.section_stream_addr_checkbox_->setChecked(
         graph_compiled_dump_preferences.dump_section_stream_addr);
     graph_compiled_dump_preferences_widgets_.section_stream_addr_checkbox_->setToolTip(
         tr("Include section stream addresses in the compiled graph."));
-    input_form->addRow(tr("Section stream addresses"),
-                       graph_compiled_dump_preferences_widgets_.section_stream_addr_checkbox_);
+    add_checkbox_row(input_form,
+                     graph_compiled_dump_preferences_widgets_.section_stream_addr_checkbox_,
+                     tr("Section stream addresses"));
 
     graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_ = new QCheckBox(this);
     graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_->setChecked(
         graph_compiled_dump_preferences.dump_resource_info);
     graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_->setToolTip(
         tr("Include resource information in the compiled graph."));
-    input_form->addRow(tr("Resource info"),
-                       graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_);
+    add_checkbox_row(input_form, graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_,
+                     tr("Resource info"));
 
     make_collapsible(group_box, input_form);
     return group_box;
@@ -473,6 +510,7 @@ private:
     settings.setValue(kKeepCurrentConfigKey, keep_current_config_checkbox_->isChecked());
     settings.setValue(kAutoProcessedRecordCountKey,
                       auto_processed_record_count_checkbox_->isChecked());
+    settings.setValue(kSaveControlsLayoutKey, save_controls_layout_checkbox_->isChecked());
     save_graph_preferences(settings, graph_spec_dump_preferences,
                            graph_compiled_dump_preferences);
     settings.sync();
@@ -531,6 +569,8 @@ private:
             [this](bool) { apply_button_->setEnabled(true); });
     connect(auto_processed_record_count_checkbox_, &QCheckBox::toggled, this,
             [this](bool) { apply_button_->setEnabled(true); });
+    connect(save_controls_layout_checkbox_, &QCheckBox::toggled, this,
+            [this](bool) { apply_button_->setEnabled(true); });
   }
 
   holovibes::pipeline::Manager &manager_;
@@ -577,6 +617,7 @@ private:
   QCheckBox                          *runtime_failure_graph_checkbox_ = nullptr;
   QCheckBox                          *keep_current_config_checkbox_   = nullptr;
   QCheckBox                          *auto_processed_record_count_checkbox_ = nullptr;
+  QCheckBox                          *save_controls_layout_checkbox_ = nullptr;
 };
 
 

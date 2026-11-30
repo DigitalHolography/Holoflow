@@ -110,12 +110,18 @@ public:
     on_toggle_ = std::move(on_toggle);
   }
 
+  bool is_expanded() const { return expanded_; }
+
+  void set_expanded(bool expanded) {
+    expanded_ = expanded;
+    content_->setVisible(expanded_);
+    update_title();
+  }
+
 protected:
   void mousePressEvent(QMouseEvent *event) override {
     if (event->position().y() <= 30) {
-      expanded_ = !expanded_;
-      content_->setVisible(expanded_);
-      update_title();
+      set_expanded(!expanded_);
       if (on_toggle_) {
         on_toggle_();
       }
@@ -146,6 +152,9 @@ constexpr int  kLargeSpinMax             = 1024 * 1024;
 constexpr int  kTopBarHeight             = 30;
 constexpr auto kDefaultSamplingFrequency = 37'000.0;
 constexpr auto kKeepCurrentConfigKey     = "preferences/always_keep_current_config";
+constexpr auto kSaveControlsLayoutKey    = "preferences/save_controls_layout_on_exit";
+constexpr std::array kControlsGroupIds{"import", "export", "view", "post_processing",
+                                       "image_rendering", "auto_focus"};
 constexpr auto kAutoProcessedRecordCountKey = "preferences/auto_processed_record_count";
 
 QSpinBox *create_spin_box(QWidget *parent, int minimum, int maximum, int value) {
@@ -616,6 +625,7 @@ void MainWindow::setup_main_layout() {
   });
 
   auto *content_splitter = new QSplitter(Qt::Horizontal, central_widget);
+  controls_splitter_ = content_splitter;
   content_splitter->setChildrenCollapsible(false);
   main_layout->addWidget(content_splitter, 1);
 
@@ -632,16 +642,20 @@ void MainWindow::setup_main_layout() {
   acquisition_layout->setContentsMargins(0, 0, 0, 0);
   acquisition_layout->setSpacing(12);
   auto *import_group = new CollapsibleControlsGroup(tr("Import"), acquisition_column);
+  import_group->setObjectName(QStringLiteral("import"));
   import_group->add_content(import_widget_);
   acquisition_layout->addWidget(import_group);
   auto *export_group = new CollapsibleControlsGroup(tr("Export"), acquisition_column);
+  export_group->setObjectName(QStringLiteral("export"));
   export_group->add_content(export_widget_);
   acquisition_layout->addWidget(export_group);
   auto *view_group = new CollapsibleControlsGroup(tr("View"), acquisition_column);
+  view_group->setObjectName(QStringLiteral("view"));
   view_group->add_content(view_widget_);
   acquisition_layout->addWidget(view_group);
   auto *post_processing_group =
       new CollapsibleControlsGroup(tr("Post Processing"), acquisition_column);
+  post_processing_group->setObjectName(QStringLiteral("post_processing"));
   post_processing_group->add_content(view_widget_->post_processing_group());
   acquisition_layout->addWidget(post_processing_group);
   acquisition_layout->addStretch(1);
@@ -652,9 +666,11 @@ void MainWindow::setup_main_layout() {
   processing_layout->setContentsMargins(0, 0, 0, 0);
   processing_layout->setSpacing(12);
   auto *render_group = new CollapsibleControlsGroup(tr("Image Rendering"), processing_column);
+  render_group->setObjectName(QStringLiteral("image_rendering"));
   render_group->add_content(render_widget_);
   processing_layout->addWidget(render_group);
   auto *autofocus_group = new CollapsibleControlsGroup(tr("Auto Focus"), processing_column);
+  autofocus_group->setObjectName(QStringLiteral("auto_focus"));
   autofocus_group->add_content(render_widget_->autofocus_widget());
   processing_layout->addWidget(autofocus_group);
   processing_layout->addStretch(1);
@@ -990,8 +1006,21 @@ void MainWindow::save_persistent_state() {
                                       : dump_runtime_failure_graphs_);
   settings.endGroup();
 
+  const bool save_controls_layout = settings.value(kSaveControlsLayoutKey, false).toBool();
   settings.beginGroup("main_window");
   settings.setValue("geometry", saveGeometry());
+  if (save_controls_layout) {
+    settings.beginGroup("controls_layout");
+    settings.setValue("splitter_state", controls_splitter_->saveState());
+    for (const char *id : kControlsGroupIds) {
+      if (auto *group = static_cast<CollapsibleControlsGroup *>(
+              findChild<QGroupBox *>(QString::fromLatin1(id)))) {
+        settings.setValue(QStringLiteral("expanded/%1").arg(QLatin1String(id)),
+                          group->is_expanded());
+      }
+    }
+    settings.endGroup();
+  }
   settings.endGroup();
 
   settings.beginGroup("session");
@@ -1121,9 +1150,27 @@ void MainWindow::restore_persistent_state() {
   dump_runtime_failure_graphs_ = settings.value("dump_runtime_failure_graphs", false).toBool();
   settings.endGroup();
 
+  const bool save_controls_layout = settings.value(kSaveControlsLayoutKey, false).toBool();
   settings.beginGroup("main_window");
   if (settings.contains("geometry")) {
     geometry_restored_ = restoreGeometry(settings.value("geometry").toByteArray());
+  }
+  if (save_controls_layout) {
+    settings.beginGroup("controls_layout");
+    const QByteArray splitter_state = settings.value("splitter_state").toByteArray();
+    if (!splitter_state.isEmpty()) {
+      const QSignalBlocker blocker(controls_splitter_);
+      splitter_manually_resized_ = controls_splitter_->restoreState(splitter_state);
+    }
+    for (const char *id : kControlsGroupIds) {
+      if (auto *group = static_cast<CollapsibleControlsGroup *>(
+              findChild<QGroupBox *>(QString::fromLatin1(id)))) {
+        const bool expanded =
+            settings.value(QStringLiteral("expanded/%1").arg(QLatin1String(id)), true).toBool();
+        group->set_expanded(expanded);
+      }
+    }
+    settings.endGroup();
   }
   settings.endGroup();
 

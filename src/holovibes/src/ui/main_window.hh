@@ -42,6 +42,8 @@
 #include "ui/widgets/system_monitor_widget.hh"
 #include "ui/widgets/view_widget.hh"
 
+class QSplitter;
+
 namespace holovibes::ui {
 
 class ZernikeHistoryWidget;
@@ -198,6 +200,7 @@ private:
   QLabel                 *fps_status_label_           = nullptr;
   QLabel                 *recording_status_label_     = nullptr;
   VisualizationWorkspace *display_workspace_          = nullptr;
+  QSplitter              *controls_splitter_          = nullptr;
   QWidget                *right_sidebar_              = nullptr;
   bool                    splitter_manually_resized_   = false;
   QToolButton            *update_indicator_           = nullptr;
