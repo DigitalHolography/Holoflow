@@ -35,6 +35,12 @@ public:
   int max_vram_percent() const;
   int max_ram_percent() const;
   int target_frames_per_batch() const;
+  int input_batch_size() const;
+  void set_input_batch_size(int value);
+  void set_input_batch_available(bool available);
+  QSpinBox *input_batch_size_spin();
+  void mark_input_batch_invalid();
+  void clear_input_batch_validation();
   void set_planner_settings(int max_vram, int max_ram, int target_frames);
   void set_auto_plan(const QStringList &queues, int planner_target, int source_batch);
   int apply_auto_values();
@@ -49,15 +55,18 @@ private:
   void update_queue_size_visibility();
   QCheckBox *queue_sizing_auto_check_;
   QLabel *target_batch_label_;
+  QLabel *input_batch_label_;
   QSpinBox *max_vram_spin_;
   QSpinBox *max_ram_spin_;
   QSpinBox *target_batch_spin_;
+  QSpinBox *input_batch_spin_;
   QPushButton *use_auto_values_button_;
   std::array<QLabel *, pipeline::kManualQueueDepthCount> manual_queue_labels_{};
   std::array<QSpinBox *, pipeline::kManualQueueDepthCount> manual_queue_spins_{};
   QStringList auto_queue_values_;
   int auto_target_frames_ = 0;
   int auto_source_batch_ = 0;
+  bool input_batch_available_ = true;
   std::array<int, pipeline::kManualQueueDepthCount> stored_manual_depths_{};
 };
 

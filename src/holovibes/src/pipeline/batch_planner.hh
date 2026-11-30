@@ -40,9 +40,11 @@ inline constexpr std::size_t kMaximumQueueDepth = 4096;
 // The target transfer chunk is 64 MiB. At 5 GB/s it represents 12.8 ms; for a frame size F,
 // default frames/batch = clamp(round((5 GB/s * 12.8 ms) / F), 1, 4096). Thus each input batch
 // approximates a 64 MiB chunk, the scale at which the assumed ~5 GB/s GPU input throughput is
-// attainable without making the batching period depend on resolution.
+// attainable without making the batching period depend on resolution. Holofile source reads use
+// a separate FPS-aware 100 ms cadence, bounded by the same chunk size.
 inline constexpr std::size_t kTargetInputBandwidthBytesPerSecond = 5'000'000'000ULL;
 inline constexpr std::size_t kDefaultBatchPeriodMicroseconds = 12'800;
+inline constexpr std::size_t kSourceBatchPeriodMicroseconds = 100'000;
 inline constexpr std::size_t kTargetBatchBytes =
     kTargetInputBandwidthBytesPerSecond * kDefaultBatchPeriodMicroseconds / 1'000'000;
 // Unlimited playback has no declared cadence. Use a bounded 1 kHz planning rate only; this is
@@ -97,7 +99,10 @@ public:
                const BatchPlannerMemory &memory, bool automatic);
 
   [[nodiscard]] std::size_t target_frames_per_batch() const noexcept { return target_frames_; }
-  [[nodiscard]] std::size_t source_batch_frames(bool independent_pca_windows = false) const noexcept;
+  [[nodiscard]] std::size_t source_batch_frames(bool independent_pca_windows = false,
+                                               std::size_t maximum_frames = kMaximumQueueDepth,
+                                               std::size_t temporal_window = kMaximumQueueDepth,
+                                               std::size_t temporal_stride = 1) const noexcept;
   [[nodiscard]] double expected_fps() const noexcept { return expected_fps_; }
   [[nodiscard]] const BatchFrameSpec &frame() const noexcept { return frame_; }
   [[nodiscard]] std::size_t budget(bool device) const noexcept;

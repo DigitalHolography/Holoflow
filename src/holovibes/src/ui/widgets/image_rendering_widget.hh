@@ -35,7 +35,6 @@ public:
 
   // Getters
   QString get_image_mode() const;
-  int     get_batch_size() const;
   int     get_time_stride() const;
   bool    is_filter_2d_enabled() const;
   int     get_filter_inner() const;
@@ -58,7 +57,6 @@ public:
   bool    is_spatial_contrast_display_inverted() const;
 
   // Setters
-  void set_batch_size(int value);
   void set_time_stride(int value);
   void set_filter_2d_enabled(bool enabled);
   void set_filter_inner(int value);
@@ -83,7 +81,6 @@ public:
 
   // Validation
   void clear_validation_styles();
-  void mark_batch_size_invalid();
   void mark_time_stride_invalid();
   void mark_filter_2d_invalid();
   void mark_filter_inner_invalid();
@@ -99,8 +96,6 @@ public:
 
   // Access to widgets for connection setup
   QComboBox       *image_combo();
-  QSpinBox        *batch_size_spin();
-  void set_batch_size_auto(bool enabled);
   QSpinBox        *time_stride_spin();
   QCheckBox       *filter_2d_check();
   QSpinBox        *filter_2d_inner_spin();
@@ -137,7 +132,6 @@ private:
   void        update_time_window_limits();
 
   QComboBox       *image_combo_;
-  QSpinBox        *batch_size_spin_;
   QSpinBox        *time_stride_spin_;
   QCheckBox       *filter_2d_check_;
   QSpinBox        *filter_2d_inner_spin_;

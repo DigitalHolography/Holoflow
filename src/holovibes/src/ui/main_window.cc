@@ -498,9 +498,6 @@ void MainWindow::setup_main_layout() {
 
   render_widget_          = new ImageRenderingWidget(this);
   pipeline_queues_widget_ = new PipelineQueuesWidget(this);
-  connect(pipeline_queues_widget_, &PipelineQueuesWidget::settings_changed, this, [this]() {
-    render_widget_->set_batch_size_auto(pipeline_queues_widget_->is_queue_sizing_auto());
-  });
   view_widget_            = new ViewWidget(this);
   import_widget_          = new ImportWidget(this);
   export_widget_          = new ExportWidget(this);
@@ -917,7 +914,7 @@ void MainWindow::save_persistent_state() {
 
   settings.beginGroup("rendering");
   settings.setValue("image_mode", render_widget_->get_image_mode());
-  settings.setValue("batch_size", render_widget_->get_batch_size());
+  settings.setValue("batch_size", pipeline_queues_widget_->input_batch_size());
   settings.setValue("time_stride", render_widget_->get_time_stride());
   settings.setValue("filter_2d", render_widget_->is_filter_2d_enabled());
   settings.setValue("filter_inner", render_widget_->get_filter_inner());
@@ -1056,8 +1053,8 @@ void MainWindow::restore_persistent_state() {
 
   settings.beginGroup("rendering");
   restore_combo_text(settings, "image_mode", render_widget_->image_combo());
-  render_widget_->set_batch_size(
-      settings.value("batch_size", render_widget_->get_batch_size()).toInt());
+  pipeline_queues_widget_->set_input_batch_size(
+      settings.value("batch_size", pipeline_queues_widget_->input_batch_size()).toInt());
   render_widget_->set_time_stride(
       settings.value("time_stride", render_widget_->get_time_stride()).toInt());
   render_widget_->set_filter_2d_enabled(
@@ -1415,8 +1412,8 @@ void MainWindow::connect_manager_signals() {
   connect(pipeline_queues_widget_, &PipelineQueuesWidget::copy_auto_values_requested, this, [this]() {
     const int batch = pipeline_queues_widget_->apply_auto_values();
     if (batch > 0) {
-      const QSignalBlocker blocker(render_widget_->batch_size_spin());
-      render_widget_->set_batch_size(batch);
+      const QSignalBlocker blocker(pipeline_queues_widget_->input_batch_size_spin());
+      pipeline_queues_widget_->set_input_batch_size(batch);
     }
     emit pipeline_queues_widget_->settings_changed();
   });
@@ -1464,6 +1461,10 @@ void MainWindow::connect_manager_signals() {
 }
 
 void MainWindow::connect_import_controls() {
+  pipeline_queues_widget_->set_input_batch_available(!import_widget_->is_camera_mode());
+  connect(import_widget_, &ImportWidget::settings_changed, this, [this]() {
+    pipeline_queues_widget_->set_input_batch_available(!import_widget_->is_camera_mode());
+  });
   connect(import_widget_, &ImportWidget::start_clicked, this, &MainWindow::on_import_start_clicked);
   connect(import_widget_, &ImportWidget::stop_clicked, this, &MainWindow::on_import_stop_clicked);
   connect(import_widget_, &ImportWidget::browse_clicked, this, [=]() {
@@ -2154,6 +2155,7 @@ bool MainWindow::validate_inputs() {
   import_widget_->clear_validation_styles();
   export_widget_->clear_validation_styles();
   render_widget_->clear_validation_styles();
+  pipeline_queues_widget_->clear_input_batch_validation();
   view_widget_->clear_validation_styles();
   render_widget_->autofocus_widget()->clear_validation_styles();
   configure_unsupported_features();
@@ -2215,7 +2217,7 @@ void MainWindow::apply_validation_result(const pipeline::ValidationResult &resul
         import_widget_->mark_end_index_invalid();
         break;
       case SettingsField::LoadBatch:
-        render_widget_->mark_batch_size_invalid();
+        pipeline_queues_widget_->mark_input_batch_invalid();
         break;
       case SettingsField::Filter2D:
         render_widget_->mark_filter_2d_invalid();
@@ -2297,7 +2299,7 @@ void MainWindow::refresh_validation_tooltips(const pipeline::ValidationResult &r
                    import_widget_->sampling_frequency_spin()},
       FieldBinding{SettingsField::LoadBegin, import_widget_->start_index_spin()},
       FieldBinding{SettingsField::LoadEnd, import_widget_->end_index_spin()},
-      FieldBinding{SettingsField::LoadBatch, render_widget_->batch_size_spin()},
+      FieldBinding{SettingsField::LoadBatch, pipeline_queues_widget_->input_batch_size_spin()},
       FieldBinding{SettingsField::Filter2D, render_widget_->filter_2d_check()},
       FieldBinding{SettingsField::Filter2DInnerRadius, render_widget_->filter_2d_inner_spin()},
       FieldBinding{SettingsField::Filter2DOuterRadius, render_widget_->filter_2d_outer_spin()},
@@ -2571,7 +2573,7 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
       s.load_fps_limit = import_widget_->get_fps_limit();
       QString method   = import_widget_->get_load_method();
       s.load_method    = method_from_str.at(method.toStdString());
-      s.load_batch     = render_widget_->get_batch_size();
+      s.load_batch     = pipeline_queues_widget_->input_batch_size();
 
     } else {
       QString source       = import_widget_->get_camera_type();
@@ -2776,7 +2778,6 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
   // --- Advanced Settings ---
   {
     pipeline_queues_widget_->set_queue_sizing_auto(s.queue_sizing_auto);
-    render_widget_->set_batch_size_auto(s.queue_sizing_auto);
     pipeline_queues_widget_->set_planner_settings(s.max_vram_percent, s.max_ram_percent,
                                                   s.target_frames_per_batch);
     pipeline_queues_widget_->set_manual_queue_depths(s.manual_queue_depths);
@@ -2846,7 +2847,7 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
       method = "None";
       break;
     }
-    render_widget_->set_batch_size(s.load_batch);
+    pipeline_queues_widget_->set_input_batch_size(s.load_batch);
     render_widget_->set_space_transform(method);
     render_widget_->set_lambda(s.spacial_lambda * 1e9); // nm
     render_widget_->set_focus(s.spacial_z * 1e3);       // mm
