@@ -40,7 +40,7 @@ PipelineQueuesWidget::PipelineQueuesWidget(QWidget *parent)
   int row                  = 0;
   queue_sizing_auto_check_ = new QCheckBox(tr("Automatically size pipeline queues"), this);
   queue_sizing_auto_check_->setToolTip(
-      tr("Choose queue depth from frame size; manual values are maximum depths."));
+      tr("Auto chooses Holofile source batch and pipeline queue capacities from frame dimensions, expected FPS, available memory, and task window/stride alignment. Unlimited playback uses a bounded planning rate only; it is not throttled. Manual mode leaves Holofile Batch Size user-controlled."));
   layout->addWidget(queue_sizing_auto_check_, row++, 0, 1, 2);
   auto add_queue_spin = [&](const QString &name, QLabel *&label, QSpinBox *&spin, int value) {
     label = new QLabel(name, this);
@@ -70,7 +70,7 @@ PipelineQueuesWidget::PipelineQueuesWidget(QWidget *parent)
   max_ram_spin_->setSuffix(" %");
 
   const QString batch_tip =
-      tr("Auto (0) derives frames per batch from frame size to approach ~5 GB/s input throughput.");
+      tr("Manual target frames per batch. In auto mode pipeline queue sizes and Holofile source batch are planned automatically.");
   target_batch_label_ = new QLabel(tr("Target frames per batch:"), this);
   layout->addWidget(target_batch_label_, row, 0);
   target_batch_spin_ = new QSpinBox(this);

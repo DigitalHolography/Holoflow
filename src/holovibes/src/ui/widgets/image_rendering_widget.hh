@@ -100,6 +100,7 @@ public:
   // Access to widgets for connection setup
   QComboBox       *image_combo();
   QSpinBox        *batch_size_spin();
+  void set_batch_size_auto(bool enabled);
   QSpinBox        *time_stride_spin();
   QCheckBox       *filter_2d_check();
   QSpinBox        *filter_2d_inner_spin();

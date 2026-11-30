@@ -15,23 +15,27 @@
 #include "pipeline/BatchPlanner.hh"
 
 #include <algorithm>
+#include <cmath>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
 
 namespace holovibes::pipeline {
 
-BatchPlanner::BatchPlanner(std::size_t frame_bytes, int target_frames_per_batch,
-                           int max_vram_percent, int max_ram_percent,
+BatchPlanner::BatchPlanner(BatchFrameSpec frame, int target_frames_per_batch,
+                           double expected_fps, int max_vram_percent, int max_ram_percent,
                            const std::array<int, 6> &memory_share_plan,
                            const BatchPlannerMemory &memory, bool automatic)
-    : frame_bytes_(frame_bytes), target_frames_(target_frames_per_batch > 0
-                                                    ? static_cast<std::size_t>(target_frames_per_batch)
-                                                    : std::clamp<std::size_t>(
-                                                          frame_bytes == 0 ? 1 :
-                                                              (kTargetBatchBytes + frame_bytes / 2) /
-                                                                  frame_bytes,
-                                                          1, kMaximumQueueDepth)),
+    : frame_(frame),
+      expected_fps_(std::isfinite(expected_fps) && expected_fps > 0.0
+                        ? std::min(expected_fps, kUnlimitedPlanningFps)
+                        : kUnlimitedPlanningFps),
+      target_frames_(target_frames_per_batch > 0
+                         ? static_cast<std::size_t>(target_frames_per_batch)
+                         : std::clamp<std::size_t>(
+                               frame.bytes == 0 ? 1 : (kTargetBatchBytes + frame.bytes / 2) /
+                                                              frame.bytes,
+                               1, kMaximumQueueDepth)),
       max_vram_percent_(max_vram_percent), max_ram_percent_(max_ram_percent),
       shares_(memory_share_plan), memory_(memory), automatic_(automatic) {
   if (max_vram_percent_ < 0 || max_vram_percent_ > 100 || max_ram_percent_ < 0 ||
@@ -44,6 +48,17 @@ BatchPlanner::BatchPlanner(std::size_t frame_bytes, int target_frames_per_batch,
       100 - std::accumulate(shares_.begin(), shares_.end(), 0));
   for (std::size_t i = 0; i < remaining; ++i)
     ++shares_[i % shares_.size()];
+}
+
+std::size_t BatchPlanner::source_batch_frames(bool independent_pca_windows) const noexcept {
+  if (!automatic_ || independent_pca_windows || frame_.bytes == 0)
+    return 1;
+  // Bound latency by a 12.8 ms cadence and the 64 MiB transfer chunk. The FPS is a
+  // sizing input only; the source's optional playback limit remains entirely user-owned.
+  const auto cadence = static_cast<std::size_t>(std::max(1.0, std::ceil(
+      expected_fps_ * static_cast<double>(kDefaultBatchPeriodMicroseconds) / 1'000'000.0)));
+  const auto byte_bound = std::max<std::size_t>(1, kTargetBatchBytes / frame_.bytes);
+  return std::clamp<std::size_t>(std::min(cadence, byte_bound), 1, kMaximumQueueDepth);
 }
 
 std::size_t BatchPlanner::budget(bool device) const noexcept {
@@ -81,7 +96,74 @@ std::size_t BatchPlanner::depth_for(const BatchQueueRequest &request) const {
 void BatchPlanner::record(const BatchQueueRequest &request, std::size_t depth,
                           std::size_t allocated_bytes) {
   plans_.push_back({request.name, request.device, depth, allocated_bytes,
-                    static_cast<std::size_t>(shares_.at(request.share_index))});
+                    static_cast<std::size_t>(shares_.at(request.share_index)), 0});
+}
+
+std::vector<BatchQueuePlan> BatchPlanner::plan(
+    const std::vector<BatchQueueRequest> &requests) const {
+  std::vector<BatchQueuePlan> result;
+  result.reserve(requests.size());
+  for (const auto &request : requests) {
+    std::size_t depth = depth_for(request);
+    if (!automatic_ || !request.adjustable)
+      depth = request.requested_depth;
+    const std::size_t batch = std::max<std::size_t>(1, request.input_batch);
+    const std::size_t stride = std::max<std::size_t>(1, request.stride);
+    const std::size_t alignment = std::lcm(batch, stride);
+    if (alignment == 0)
+      throw std::overflow_error("queue slot alignment overflow for " + request.name);
+    const std::size_t slots = request.fixed_slots
+        ? request.fixed_slots
+        : request.sliding_average ? depth + request.extra_slots
+        : ((std::max(depth, stride) + batch + alignment - 1) / alignment) * alignment;
+    const std::size_t allocated = slots * request.slot_bytes + request.fixed_extra_bytes +
+        (request.sliding_average ? request.slot_bytes : 0);
+    result.push_back({request.name, request.device, depth, allocated,
+                      static_cast<std::size_t>(shares_.at(request.share_index)), slots});
+  }
+
+  auto totals = [&]() {
+    std::pair<std::size_t, std::size_t> used{};
+    for (const auto &entry : result)
+      (entry.device ? used.first : used.second) += entry.allocated_bytes;
+    return used;
+  };
+  auto used = totals();
+  while (automatic_ && (used.first > budget(true) || used.second > budget(false))) {
+    std::size_t largest = result.size();
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      if (!requests[i].adjustable || result[i].depth <= requests[i].minimum_depth ||
+          (result[i].device ? used.first <= budget(true) : used.second <= budget(false)))
+        continue;
+      if (largest == result.size() || result[i].allocated_bytes > result[largest].allocated_bytes)
+        largest = i;
+    }
+    if (largest == result.size())
+      break;
+    auto &entry = result[largest];
+    const auto &request = requests[largest];
+    --entry.depth;
+    const std::size_t batch = std::max<std::size_t>(1, request.input_batch);
+    const std::size_t stride = std::max<std::size_t>(1, request.stride);
+    const std::size_t alignment = std::lcm(batch, stride);
+    entry.slots = request.fixed_slots ? request.fixed_slots
+        : request.sliding_average ? entry.depth + request.extra_slots
+        : ((std::max(entry.depth, stride) + batch + alignment - 1) / alignment) * alignment;
+    entry.allocated_bytes = entry.slots * request.slot_bytes + request.fixed_extra_bytes +
+        (request.sliding_average ? request.slot_bytes : 0);
+    used = totals();
+  }
+  std::size_t used_vram = 0, used_ram = 0;
+  for (const auto &entry : result)
+    (entry.device ? used_vram : used_ram) += entry.allocated_bytes;
+  if (used_vram > budget(true) || used_ram > budget(false)) {
+    std::ostringstream error;
+    error << "queue plan exceeds memory budget; VRAM requested=" << used_vram
+          << " budget=" << budget(true) << ", RAM requested=" << used_ram
+          << " budget=" << budget(false);
+    throw std::runtime_error(error.str());
+  }
+  return result;
 }
 
 std::vector<BatchQueuePlan> BatchPlanner::finish() const {
@@ -92,7 +174,7 @@ std::vector<BatchQueuePlan> BatchPlanner::finish() const {
   if (used_vram > budget(true) || used_ram > budget(false)) {
     std::ostringstream error;
     error << (automatic_ ? "automatic" : "manual") << " queue plan exceeds memory budget; frame_bytes="
-          << frame_bytes_ << ", target_frames_per_batch=" << target_frames_ << ", VRAM requested="
+          << frame_.bytes << ", target_frames_per_batch=" << target_frames_ << ", VRAM requested="
           << used_vram << " budget=" << budget(true) << ", RAM requested=" << used_ram
           << " budget=" << budget(false) << "\nqueue | share | allocated bytes\n";
     for (const auto &entry : plans_)

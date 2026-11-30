@@ -45,6 +45,16 @@ inline constexpr std::size_t kTargetInputBandwidthBytesPerSecond = 5'000'000'000
 inline constexpr std::size_t kDefaultBatchPeriodMicroseconds = 12'800;
 inline constexpr std::size_t kTargetBatchBytes =
     kTargetInputBandwidthBytesPerSecond * kDefaultBatchPeriodMicroseconds / 1'000'000;
+// Unlimited playback has no declared cadence. Use a bounded 1 kHz planning rate only; this is
+// not passed to HolofileSettings::max_fps and therefore never throttles playback.
+inline constexpr double kUnlimitedPlanningFps = 1'000.0;
+
+struct BatchFrameSpec {
+  std::size_t width = 0;
+  std::size_t height = 0;
+  std::size_t bytes = 0;
+  double pixel_size_m = 0.0;
+};
 
 struct BatchPlannerMemory {
   std::size_t total_vram = 0;
@@ -64,6 +74,11 @@ struct BatchQueueRequest {
   std::size_t fixed_extra_bytes = 0;
   std::size_t share_index = 0;
   bool adjustable = true;
+  std::size_t input_batch = 1;
+  std::size_t stride = 1;
+  std::size_t extra_slots = 0;
+  bool sliding_average = false;
+  std::size_t fixed_slots = 0;
 };
 
 struct BatchQueuePlan {
@@ -72,24 +87,32 @@ struct BatchQueuePlan {
   std::size_t depth = 0;
   std::size_t allocated_bytes = 0;
   std::size_t share_percent = 0;
+  std::size_t slots = 0;
 };
 
 class BatchPlanner {
 public:
-  BatchPlanner(std::size_t frame_bytes, int target_frames_per_batch, int max_vram_percent,
+  BatchPlanner(BatchFrameSpec frame, int target_frames_per_batch, double expected_fps,
+               int max_vram_percent,
                int max_ram_percent, const std::array<int, 6> &memory_share_plan,
                const BatchPlannerMemory &memory, bool automatic);
 
   [[nodiscard]] std::size_t target_frames_per_batch() const noexcept { return target_frames_; }
+  [[nodiscard]] std::size_t source_batch_frames(bool independent_pca_windows = false) const noexcept;
+  [[nodiscard]] double expected_fps() const noexcept { return expected_fps_; }
+  [[nodiscard]] const BatchFrameSpec &frame() const noexcept { return frame_; }
   [[nodiscard]] std::size_t budget(bool device) const noexcept;
   [[nodiscard]] std::size_t queue_budget(bool device, std::size_t share_index) const;
   [[nodiscard]] std::size_t depth_for(const BatchQueueRequest &request) const;
+  [[nodiscard]] std::vector<BatchQueuePlan> plan(
+      const std::vector<BatchQueueRequest> &requests) const;
   void record(const BatchQueueRequest &request, std::size_t depth, std::size_t allocated_bytes);
   [[nodiscard]] std::vector<BatchQueuePlan> finish() const;
   [[nodiscard]] const std::array<int, 6> &shares() const noexcept { return shares_; }
 
 private:
-  std::size_t frame_bytes_;
+  BatchFrameSpec frame_;
+  double expected_fps_;
   std::size_t target_frames_;
   int max_vram_percent_;
   int max_ram_percent_;

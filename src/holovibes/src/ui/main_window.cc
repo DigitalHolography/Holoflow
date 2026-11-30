@@ -878,6 +878,9 @@ void MainWindow::setup_main_layout() {
 
   render_widget_          = new ImageRenderingWidget(this);
   pipeline_queues_widget_ = new PipelineQueuesWidget(this);
+  connect(pipeline_queues_widget_, &PipelineQueuesWidget::settings_changed, this, [this]() {
+    render_widget_->set_batch_size_auto(pipeline_queues_widget_->is_queue_sizing_auto());
+  });
   view_widget_            = new ViewWidget(this);
   import_widget_          = new ImportWidget(this);
   export_widget_          = new ExportWidget(this);
@@ -3114,6 +3117,7 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
   // --- Advanced Settings ---
   {
     pipeline_queues_widget_->set_queue_sizing_auto(s.queue_sizing_auto);
+    render_widget_->set_batch_size_auto(s.queue_sizing_auto);
     pipeline_queues_widget_->set_planner_settings(s.max_vram_percent, s.max_ram_percent,
                                                   s.target_frames_per_batch, s.memory_share_plan);
   }

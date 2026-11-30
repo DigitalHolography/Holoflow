@@ -240,6 +240,12 @@ void ImageRenderingWidget::mark_spatial_contrast_method_invalid() {
 
 QComboBox *ImageRenderingWidget::image_combo() { return image_combo_; }
 QSpinBox  *ImageRenderingWidget::batch_size_spin() { return batch_size_spin_; }
+void ImageRenderingWidget::set_batch_size_auto(bool enabled) {
+  batch_size_spin_->setEnabled(!enabled);
+  batch_size_spin_->setToolTip(enabled
+      ? tr("Automatic source batching is planned from frame dimensions and expected input rate. Playback FPS is unchanged.")
+      : tr("Holofile frames per read when automatic queue sizing is off."));
+}
 QSpinBox  *ImageRenderingWidget::time_stride_spin() { return time_stride_spin_; }
 QCheckBox *ImageRenderingWidget::filter_2d_check() { return filter_2d_check_; }
 QSpinBox  *ImageRenderingWidget::filter_2d_inner_spin() { return filter_2d_inner_spin_; }
@@ -288,7 +294,10 @@ void ImageRenderingWidget::setup_ui() {
   };
 
   add_combo_row("Image:", image_combo_, QStringList{"Raw", "Processed"});
-  add_spin_row("Batch Size:", batch_size_spin_, 1, kLargeSpinMax, 32);
+  add_spin_row("Manual Batch Size:", batch_size_spin_, 1, kLargeSpinMax, 32);
+  batch_size_spin_->setToolTip(
+      tr("Holofile frames per read when automatic queue sizing is off.\n"
+         "In auto mode the pipeline planner chooses a bounded source batch; this is not an FPS limit."));
   add_spin_row("Time Stride:", time_stride_spin_, 1, kLargeSpinMax, 32);
   image_combo_->setCurrentText("Processed");
 
