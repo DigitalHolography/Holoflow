@@ -1190,22 +1190,8 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_spatial_contrast_input(TDesc
     H = memcpy(H, {Device});
   }
     
-  int queue_capacity = s_.gpu_in_size;
-  if (s_.pp_local_pca) {
-    size_t available = 0, total = 0;
-    CUDA_CHECK(cudaMemGetInfo(&available, &total));
-    const size_t frame_bytes = H.num_bytes() / H.shape[0];
-    // Leave GPU memory for the temporal window, PCA workspace and propagation. The queue
-    // allocates another input batch of slots beyond its requested capacity.
-    const size_t max_frames = (std::min)(available, total) / 16 / frame_bytes;
-    queue_capacity          = static_cast<int>(
-        (std::min)(static_cast<size_t>(queue_capacity), (std::max)(size_t{1}, max_frames)));
-    if (queue_capacity < s_.gpu_in_size)
-      logger()->info("[LocalPca] GPU input queue reduced from {} to {} frames ({} MiB available, "
-                     "{} bytes/frame)",
-                     s_.gpu_in_size, queue_capacity, available / (1024 * 1024), frame_bytes);
-  }
-  H = planned_batch_queue("spatial contrast GPU input", H, 64, queue_capacity, 1, 1);
+  H = planned_batch_queue("spatial contrast GPU input", H, 64,
+                          s_.queue_sizing_auto ? 16 : 1, 1, 1);
   return ascontiguousarray(H, {});
 }
 
@@ -1364,7 +1350,7 @@ void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
 
   auto display_result = convert_for_output(result);
   display_result      = planned_batch_queue("processed display", display_result, 4,
-                                           s_.gpu_out_size, 1, 1);
+                                            s_.queue_sizing_auto ? 2 : 1, 1, 1);
   xy_processed_display(display_result, {});
 }
 

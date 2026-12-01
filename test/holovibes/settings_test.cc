@@ -165,7 +165,8 @@ TEST(RecordingSettingsTest, ProcessedCountDoesNotNeedToMatchQueueCapacity) {
   settings.recording_method = RecordingMethod::PROCESSED;
   settings.recording_path = "recording.holo";
   settings.recording_count = 7;
-  settings.cpu_out_size = 32;
+  settings.manual_queue_depths[static_cast<std::size_t>(
+      ManualQueueIndex::ProcessedRecording)] = 32;
 
   EXPECT_FALSE(has_issue(validate_settings(settings, {}), "recording_count_batch_mismatch"));
 
