@@ -23,6 +23,7 @@
 #include <QSpacerItem>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <limits>
 
 namespace holovibes::ui {
 
@@ -56,6 +57,7 @@ QString ExportWidget::get_resize_algorithm() const {
   return resize_algorithm_combo_->currentData().toString();
 }
 QString ExportWidget::get_file_path() const { return file_line_edit_->text(); }
+QString ExportWidget::get_file_name_template() const { return file_name_template_edit_->text(); }
 QString ExportWidget::get_tag() const { return tag_combo_->currentText(); }
 bool    ExportWidget::is_frame_count_enabled() const { return frames_check_->isChecked(); }
 int     ExportWidget::get_frame_count() const { return frames_spin_->value(); }
@@ -63,7 +65,13 @@ int     ExportWidget::get_queue_count() const { return queues_spin_->value(); }
 bool    ExportWidget::isChecked() const { return enable_check_->isChecked(); }
 
 void ExportWidget::set_file_path(const QString &path) { file_line_edit_->setText(path); }
-void ExportWidget::set_frame_count(int count) { frames_spin_->setValue(count); }
+void ExportWidget::set_frame_count(int count) {
+  frames_spin_->setValue(count);
+  frames_lower_button_->setEnabled(frames_spin_->value() > frame_batch_size_);
+}
+void ExportWidget::set_file_name_template(const QString &name) {
+  file_name_template_edit_->setText(name);
+}
 void ExportWidget::set_frame_batch_size(int batch_size) {
   frame_batch_size_ = std::max(1, batch_size);
   const auto value  = frames_spin_->value();
@@ -90,6 +98,7 @@ QComboBox   *ExportWidget::format_combo() { return format_combo_; }
 QComboBox   *ExportWidget::codec_combo() { return codec_combo_; }
 QComboBox   *ExportWidget::resize_algorithm_combo() { return resize_algorithm_combo_; }
 QLineEdit   *ExportWidget::file_line_edit() { return file_line_edit_; }
+QLineEdit   *ExportWidget::file_name_template_edit() { return file_name_template_edit_; }
 QPushButton *ExportWidget::browse_button() { return browse_button_; }
 QComboBox   *ExportWidget::tag_combo() { return tag_combo_; }
 QCheckBox   *ExportWidget::frames_check() { return frames_check_; }
@@ -148,6 +157,16 @@ void ExportWidget::setup_ui() {
   layout->addWidget(resize_algorithm_combo_, row, 1);
   ++row;
 
+  layout->addWidget(new QLabel("File name", content_container_), row, 0);
+  file_name_template_edit_ = new QLineEdit(content_container_);
+  file_name_template_edit_->setText("{patient}_{eye}_{date}");
+  file_name_template_edit_->setToolTip(
+      "File name template (without extension). Available placeholders, case insensitive:\n"
+      "{patient}: patient field\n{eye}: eye field\n{date}: YYYYMMDD_HHMMSS.\n"
+      "An acquisition number (AQ001, AQ002, ...) is added; existing names are skipped.");
+  layout->addWidget(file_name_template_edit_, row, 1);
+  ++row;
+
   file_line_edit_ = new QLineEdit(content_container_);
   file_line_edit_->setText("holovibes\\capture");
   file_line_edit_->setReadOnly(true);
@@ -167,7 +186,7 @@ void ExportWidget::setup_ui() {
   frames_check_->setChecked(true);
   layout->addWidget(frames_check_, row, 0);
   auto *frame_controls  = new QHBoxLayout();
-  frames_spin_          = create_spin_box(content_container_, 1, 999999, 2048);
+  frames_spin_          = create_spin_box(content_container_, 0, std::numeric_limits<int>::max(), 2048);
   frames_lower_button_  = new QPushButton("−", content_container_);
   frames_higher_button_ = new QPushButton("+", content_container_);
   frames_lower_button_->setFixedWidth(28);
@@ -182,7 +201,7 @@ void ExportWidget::setup_ui() {
   queues_spin_ = create_spin_box(content_container_, 1, 5, 3);
   queues_spin_->setToolTip(
       tr("This is the number of queues for recording. The only configuration where it will be used "
-         "is when recording raw files with the AmetekS711."));
+         "is when recording raw images files in holofile format (.holo) with the camera."));
   layout->addWidget(queues_spin_, row, 1);
   ++row;
 
@@ -221,6 +240,7 @@ void ExportWidget::connect_signals() {
           &ExportWidget::settings_changed);
   connect(format_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
     update_codec_choices();
+    update_record_queue_count_spin();
     emit settings_changed();
   });
   connect(file_line_edit_, &QLineEdit::textChanged, this, &ExportWidget::file_path_changed);
@@ -240,8 +260,8 @@ void ExportWidget::connect_signals() {
   connect(frames_higher_button_, &QPushButton::clicked, this, [this] {
     const auto batch  = frame_batch_size_;
     const auto value  = frames_spin_->value();
-    const auto higher = ((value / batch) + 1) * batch;
-    frames_spin_->setValue(std::min(frames_spin_->maximum(), higher));
+    const auto higher = (static_cast<long long>(value / batch) + 1) * batch;
+    frames_spin_->setValue(static_cast<int>(std::min<long long>(frames_spin_->maximum(), higher)));
   });
   set_frame_batch_size(1);
 
@@ -280,4 +300,17 @@ void ExportWidget::update_codec_choices() {
   codec_combo_->setToolTip({});
 }
 
+void ExportWidget::set_camera_recording_enabled(bool enabled) {
+  camera_recording_enabled_ = enabled;
+  update_record_queue_count_spin();
+}
+
+void ExportWidget::update_record_queue_count_spin() {
+  if (camera_recording_enabled_ && get_format() == "holo" && get_image_type() == "Raw Image") {
+    queues_spin_->setEnabled(true);
+  } else {
+    queues_spin_->setValue(1);
+    queues_spin_->setEnabled(false);
+  }
+}
 } // namespace holovibes::ui

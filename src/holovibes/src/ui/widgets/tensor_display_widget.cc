@@ -48,12 +48,22 @@ uniform sampler2D colormap_tex;
 uniform int use_colormap;
 uniform float vmin;
 uniform float vmax;
+uniform int invert_display;
+uniform int flip_x;
+uniform int flip_y;
 
 void main(){
-  float raw_val = texture(tex, uv).r;
+  vec2 display_uv = vec2(flip_x == 1 ? 1.0 - uv.x : uv.x,
+                         flip_y == 1 ? 1.0 - uv.y : uv.y);
+  float raw_val = texture(tex, display_uv).r;
   
   // Normalize the value to 0.0 - 1.0 based on bounds
-  float g = clamp((raw_val - vmin) / (vmax - vmin), 0.0, 1.0);
+  float range = vmax - vmin;
+  float g = range > 0.0 ? clamp((raw_val - vmin) / range, 0.0, 1.0)
+                        : (raw_val > vmax ? 1.0 : 0.0);
+  if (invert_display == 1) {
+    g = 1.0 - g;
+  }
 
   if (use_colormap == 1) {
     // Sample the colormap lookup texture
@@ -128,6 +138,21 @@ void TensorDisplayWidget::set_value_range(float vmin, float vmax) {
   update();
 }
 
+void TensorDisplayWidget::set_display_inverted(bool inverted) {
+  if (display_inverted_ == inverted)
+    return;
+  display_inverted_ = inverted;
+  update();
+}
+
+void TensorDisplayWidget::set_axis_flips(bool flip_x, bool flip_y) {
+  if (flip_x_ == flip_x && flip_y_ == flip_y)
+    return;
+  flip_x_ = flip_x;
+  flip_y_ = flip_y;
+  update();
+}
+
 void TensorDisplayWidget::initializeGL() {
   initializeOpenGLFunctions();
   const QColor background = palette().color(QPalette::Window);
@@ -163,6 +188,9 @@ void TensorDisplayWidget::initializeGL() {
   use_cmap_loc_ = glGetUniformLocation(prog_, "use_colormap");
   vmin_loc_     = glGetUniformLocation(prog_, "vmin");
   vmax_loc_     = glGetUniformLocation(prog_, "vmax");
+  invert_display_loc_ = glGetUniformLocation(prog_, "invert_display");
+  flip_x_loc_ = glGetUniformLocation(prog_, "flip_x");
+  flip_y_loc_ = glGetUniformLocation(prog_, "flip_y");
 
   glGenTextures(1, &tex_);
   glBindTexture(GL_TEXTURE_2D, tex_);
@@ -458,6 +486,9 @@ void TensorDisplayWidget::paintGL() {
   // Pass bounds
   glUniform1f(vmin_loc_, vmin_);
   glUniform1f(vmax_loc_, vmax_);
+  glUniform1i(invert_display_loc_, display_inverted_ ? 1 : 0);
+  glUniform1i(flip_x_loc_, flip_x_ ? 1 : 0);
+  glUniform1i(flip_y_loc_, flip_y_ ? 1 : 0);
 
   // Bind Main Image Texture
   glActiveTexture(GL_TEXTURE0);
