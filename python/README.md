@@ -42,6 +42,28 @@ the existing FetchContent mechanism. With fetching disabled, supply that exact
 pybind11 CMake package. The demo uses PyYAML, NumPy, and Matplotlib from the
 `examples` dependency group. Use `uv sync --group examples` to install it.
 
+## Native logs
+
+Set `HOLOFLOW_LOG_FILE` before launching Holoflow. The demo keeps Python output
+and live metrics in the terminal.
+
+```powershell
+$env:HOLOFLOW_LOG_FILE = "$PWD\logs\holoflow.log"
+uv run hf-demo .\example\python\holography_demo.yaml
+```
+
+Once the file exists, follow it in a second Windows Terminal pane:
+
+```powershell
+Get-Content .\logs\holoflow.log -Tail 50 -Wait
+```
+
+Holoflow creates missing parent directories and appends to the file. Choose a new
+filename for each run to keep separate histories. Graph diagnostics also write
+their own `compiler.log` artifact. Clear the variable with
+`Remove-Item Env:HOLOFLOW_LOG_FILE` to restore console logging. If Holoflow cannot
+open the requested file, it reports the error and uses console logging.
+
 ## Local installation
 
 ```powershell

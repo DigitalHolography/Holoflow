@@ -14,6 +14,8 @@
 
 #include "holoflow_event/router.hh"
 
+#include "native_logging.hh"
+
 #include <iostream>
 
 namespace holoflow_event {
@@ -75,8 +77,12 @@ Router::NodeHandles Router::bind_node(const NodeId &node_id) {
   auto &counters      = router_to_node_counters_[node_id];
 
   if (!inserted) {
-    std::cerr << "[holoflow_event::Router] Error: Node '" << node_id
-              << "' is already bound to the router." << std::endl;
+    if (auto *log = holoflow::logging::file_diagnostics()) {
+      log->error("[holoflow_event::Router] Node '{}' is already bound to the router.", node_id);
+    } else {
+      std::cerr << "[holoflow_event::Router] Error: Node '" << node_id
+                << "' is already bound to the router." << std::endl;
+    }
     std::abort();
   }
 
@@ -125,8 +131,12 @@ void Router::tick(size_t budget) {
 
     auto it = router_to_nodes_.find(event->node_id);
     if (it == router_to_nodes_.end()) {
-      std::cerr << "[holoflow_event::Router] Warning: Dropping event for unknown node '"
-                << event->node_id << "'." << std::endl;
+      if (auto *log = holoflow::logging::file_diagnostics()) {
+        log->warn("[holoflow_event::Router] Dropping event for unknown node '{}'.", event->node_id);
+      } else {
+        std::cerr << "[holoflow_event::Router] Warning: Dropping event for unknown node '"
+                  << event->node_id << "'." << std::endl;
+      }
       ui_to_router_counters_.dropped_events.fetch_add(1, std::memory_order_relaxed);
       continue;
     }
@@ -154,8 +164,12 @@ MailboxCounters::Snapshot Router::nodes_to_router_counters() const noexcept {
 MailboxCounters::Snapshot Router::router_to_node_counters(const NodeId &node_id) const noexcept {
   auto it = router_to_node_counters_.find(node_id);
   if (it == router_to_node_counters_.end()) {
-    std::cerr << "[holoflow_event::Router] Warning: No counters for unknown node '" << node_id
-              << "'." << std::endl;
+    if (auto *log = holoflow::logging::file_diagnostics()) {
+      log->warn("[holoflow_event::Router] No counters for unknown node '{}'.", node_id);
+    } else {
+      std::cerr << "[holoflow_event::Router] Warning: No counters for unknown node '" << node_id
+                << "'." << std::endl;
+    }
     return MailboxCounters::Snapshot{0, 0, 0};
   }
   return it->second.snapshot();

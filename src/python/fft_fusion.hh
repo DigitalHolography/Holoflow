@@ -8,11 +8,11 @@
 #include "holotask/syncs/fresnel_diffraction.hh"
 #include "holotask/syncs/short_time_fresnel_diffraction.hh"
 
+#include "native_logging.hh"
 #include <algorithm>
 #include <array>
 #include <map>
 #include <set>
-#include <spdlog/spdlog.h>
 
 namespace holoflow::python {
 
@@ -109,7 +109,8 @@ public:
       try {
         return ShortTimeFresnelDiffractionFactory{}.create_with_lens(inputs, config, ctx);
       } catch (const std::exception &error) {
-        spdlog::warn("Fused tiled FFT2 setup failed, using primitive tasks: {}", error.what());
+        holoflow::logging::diagnostics()->warn(
+            "Fused tiled FFT2 setup failed, using primitive tasks: {}", error.what());
         return std::make_unique<FusedFft2Fallback>(registry_, inputs, settings, ctx);
       }
     }
@@ -130,7 +131,8 @@ public:
           inputs, config, ctx, multiply.fft_fusion().device_source,
           magnitude.fft_fusion().device_source);
     } catch (const std::exception &error) {
-      spdlog::warn("Fused FFT2 setup failed, using primitive tasks: {}", error.what());
+      holoflow::logging::diagnostics()->warn("Fused FFT2 setup failed, using primitive tasks: {}",
+                                             error.what());
       return std::make_unique<FusedFft2Fallback>(registry_, inputs, settings, ctx);
     }
   }

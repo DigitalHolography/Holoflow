@@ -21,6 +21,7 @@
 
 #include "holoflow/runtime/tracing.hh"
 
+#include "native_logging.hh"
 #include <atomic>
 #include <exception>
 #include <fstream>
@@ -28,7 +29,6 @@
 #include <mutex>
 #include <nvtx3/nvtx3.hpp>
 #include <shared_mutex>
-#include <spdlog/spdlog.h>
 #include <stdexcept>
 
 #ifdef HOLOFLOW_ENABLE_PERFETTO
@@ -61,7 +61,7 @@ uint8_t category_id(std::string_view category) {
 
 void warn(const char *action, const std::exception &error) noexcept {
   try {
-    spdlog::warn("Could not {} Perfetto trace: {}", action, error.what());
+    holoflow::logging::diagnostics()->warn("Could not {} Perfetto trace: {}", action, error.what());
   } catch (...) {
   }
 }
@@ -75,9 +75,9 @@ void initialize() {
     args.log_message_callback = [](perfetto::LogMessageCallbackArgs message) {
       try {
         if (message.level == perfetto::base::kLogError)
-          spdlog::error("[Perfetto] {}", message.message);
+          holoflow::logging::diagnostics()->error("[Perfetto] {}", message.message);
         else if (message.level == perfetto::base::kLogImportant)
-          spdlog::warn("[Perfetto] {}", message.message);
+          holoflow::logging::diagnostics()->warn("[Perfetto] {}", message.message);
       } catch (...) {
       }
     };

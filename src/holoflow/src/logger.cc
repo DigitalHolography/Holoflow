@@ -14,9 +14,9 @@
 
 #include "logger.hh"
 
+#include "native_logging.hh"
 #include <spdlog/async_logger.h>
 #include <spdlog/details/thread_pool.h>
-#include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 
 #include "holoflow/runtime/tracing.hh"
@@ -30,8 +30,7 @@ std::shared_ptr<spdlog::logger> logger() {
   static auto thread_pool = std::make_shared<spdlog::details::thread_pool>(
       8192, 1, [] { runtime::tracing::set_thread_name("Holoflow Logger"); });
   static std::shared_ptr<spdlog::logger> logger = [] {
-    auto sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
-    sink->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%n] [thread %t] [%^%l%$] %v");
+    auto sink = holoflow::logging::native_sink();
 
     auto log = std::make_shared<spdlog::async_logger>("holoflow", sink, thread_pool,
                                                       spdlog::async_overflow_policy::block);

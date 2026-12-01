@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -50,6 +51,50 @@ class ExecutionTest(unittest.TestCase):
         self.input = Path(self.directory.name) / "input.holo"
         self.output = Path(self.directory.name) / "output.holo"
         write_holo(self.input)
+
+    def test_native_logs_can_be_routed_to_a_file(self):
+        root = Path(self.directory.name)
+        destination = root / "logs été" / "native.log"
+        script = f"""
+import sys
+import holoflow as hf
+
+graph = hf.trace(lambda: hf.sinks.holofile(
+    hf.sources.holofile({str(self.input)!r}, batch_size=32), {str(self.output)!r}, count=32))
+with graph.compile(log_dir=sys.argv[1] or None, capture=False) as executable:
+    executable.start()
+    executable.stop()
+    executable.wait()
+print("Python output")
+"""
+        env = os.environ.copy()
+        env.pop("HOLOFLOW_LOG_FILE", None)
+
+        def run(artifacts=""):
+            result = subprocess.run([sys.executable, "-c", script, str(artifacts)], env=env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result
+
+        self.assertIn("Scheduler stopped", run().stdout)
+        env["HOLOFLOW_LOG_FILE"] = str(root)
+        fallback = run()
+        self.assertEqual(fallback.stderr.count("HOLOFLOW_LOG_FILE:"), 1)
+        self.assertIn("Scheduler stopped", fallback.stdout)
+
+        env["HOLOFLOW_LOG_FILE"] = str(destination)
+        self.assertEqual(run().stdout.strip(), "Python output")
+        first = destination.read_text(encoding="utf-8")
+        self.assertIn("[compiler]", first)
+        self.assertIn("HolofileFactory::create", first)
+        self.assertIn("Scheduler stopped", first)
+
+        artifacts = root / "graph"
+        self.assertEqual(run(artifacts).stdout.strip(), "Python output")
+        appended = destination.read_text(encoding="utf-8")
+        self.assertTrue(appended.startswith(first))
+        self.assertIn("[compiler]", appended[len(first):])
+        self.assertTrue(next(artifacts.glob("*/compiler.log")).read_bytes())
 
     def test_pca_demo_records_and_cleans_up(self):
         graph = hf.trace(load_demo().simple_doppler, self.input, self.output)

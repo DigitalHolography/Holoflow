@@ -45,6 +45,7 @@
 #include "holoflow/core/tensor.hh"
 #include "holoflow/runtime/graph_display.hh"
 #include "holoflow/runtime/graph_exec.hh"
+#include "native_logging.hh"
 #include "spdlog/sinks/base_sink.h"
 #include "spdlog/sinks/stdout_color_sinks.h"
 #include "spdlog/spdlog.h"
@@ -342,9 +343,14 @@ void Compiler::Impl::setup_logging() {
     log_buffer_ = std::make_shared<CompilerLogBufferSink>();
     logger_     = std::make_shared<spdlog::logger>("compiler", log_buffer_);
     spdlog::initialize_logger(logger_);
+  } else if (logging::file_sink()) {
+    logger_ = std::make_shared<spdlog::logger>("compiler");
+    spdlog::initialize_logger(logger_);
   } else {
     logger_ = spdlog::stdout_color_mt("compiler");
   }
+  if (auto sink = logging::file_sink())
+    logger_->sinks().push_back(std::move(sink));
   ScopedTrace configuration("Configure Compiler Logger", "detail");
   logger_->set_level(config_.verbose_tracing ? spdlog::level::trace : spdlog::level::info);
 }
@@ -360,7 +366,7 @@ void Compiler::Impl::publish_log() noexcept {
   } catch (...) {
     // Diagnostic failures must not mask a successful compilation or its original exception.
     try {
-      spdlog::warn("Could not submit compiler log for background writing");
+      logging::diagnostics()->warn("Could not submit compiler log for background writing");
     } catch (...) {
     }
   }
@@ -1441,8 +1447,7 @@ void Compiler::Impl::instantiate_tasks() {
 
 std::shared_ptr<spdlog::logger> create_task_logger(const std::string &node_name,
                                                    const std::string &node_kind) {
-  auto sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
-  sink->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%n] [thread %t] [%^%l%$] %v");
+  auto sink        = logging::native_sink();
   auto logger_name = fmt::format("TaskLogger-{}-{}", node_kind, node_name);
   auto logger      = std::make_shared<spdlog::logger>(logger_name, sink);
   logger->set_level(spdlog::default_logger()->level());

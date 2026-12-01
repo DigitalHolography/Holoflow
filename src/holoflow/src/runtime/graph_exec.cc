@@ -50,6 +50,7 @@
 #include "holoflow/core/tasks.hh"
 #include "holoflow/core/tensor.hh"
 #include "logger.hh"
+#include "native_logging.hh"
 #include "prequeue_nvtx.hh"
 #include "section_cuda_graph.hh"
 
@@ -142,28 +143,31 @@ private:
 log_and_abort_current_exception(std::string_view thread_name, std::string_view node_name,
                                 const Scheduler::FailureCallback &failure_callback,
                                 std::atomic_flag                 &failure_dumped) {
+  auto *fatal_logger = logging::file_diagnostics();
+  if (!fatal_logger)
+    fatal_logger = logger().get();
   std::string error_message;
   try {
     throw;
   } catch (const std::exception &e) {
     error_message = e.what();
-    logger()->critical("[{}] Fatal runtime exception:\n{}", thread_name, e.what());
+    fatal_logger->critical("[{}] Fatal runtime exception:\n{}", thread_name, e.what());
   } catch (...) {
     error_message = "<non-std exception>";
-    logger()->critical("[{}] Fatal runtime exception: <non-std exception>", thread_name);
+    fatal_logger->critical("[{}] Fatal runtime exception: <non-std exception>", thread_name);
   }
 
   if (failure_callback && !failure_dumped.test_and_set(std::memory_order_relaxed)) {
     try {
       failure_callback(thread_name, node_name, error_message);
     } catch (const std::exception &e) {
-      logger()->error("Failed to write runtime failure graph: {}", e.what());
+      fatal_logger->error("Failed to write runtime failure graph: {}", e.what());
     } catch (...) {
-      logger()->error("Failed to write runtime failure graph: unknown error");
+      fatal_logger->error("Failed to write runtime failure graph: unknown error");
     }
   }
 
-  logger()->flush();
+  fatal_logger->flush();
   std::abort();
 }
 

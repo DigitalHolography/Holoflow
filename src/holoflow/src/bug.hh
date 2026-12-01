@@ -19,7 +19,7 @@
 #include <string_view>
 #include <utility>
 
-#include <spdlog/spdlog.h>
+#include "native_logging.hh"
 
 namespace holoflow::runtime::detail {
 
@@ -59,10 +59,13 @@ inline void notify_bug(std::string_view file, std::size_t line) noexcept {
 
 #define HOLOFLOW_BUG(fmt, ...)                                                                     \
   do {                                                                                             \
-    spdlog::critical(ANSI_RED "THIS IS A BUG!\nPlease report it to [{}] at [{}].\n" fmt            \
-                              "\n(File: {}, Line: {})" ANSI_RESET,                                 \
-                     DH_ORG, DH_CONTACT, ##__VA_ARGS__, __FILE__, __LINE__);                       \
-    holoflow::runtime::detail::notify_bug(__FILE__, __LINE__);                                    \
+    auto *file = holoflow::logging::file_diagnostics();                                            \
+    auto *log  = file ? file : spdlog::default_logger_raw();                                       \
+    log->critical("{}THIS IS A BUG!\nPlease report it to [{}] at [{}].\n" fmt                      \
+                  "\n(File: {}, Line: {}){}",                                                      \
+                  file ? "" : ANSI_RED, DH_ORG, DH_CONTACT, ##__VA_ARGS__, __FILE__, __LINE__,     \
+                  file ? "" : ANSI_RESET);                                                         \
+    holoflow::runtime::detail::notify_bug(__FILE__, __LINE__);                                     \
     std::abort();                                                                                  \
   } while (0)
 

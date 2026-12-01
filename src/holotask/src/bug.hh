@@ -14,7 +14,7 @@
 
 #pragma once
 
-#include <spdlog/spdlog.h>
+#include "native_logging.hh"
 
 // TODO: Move to a config file
 #define DH_ORG "Digital Holography"
@@ -26,9 +26,12 @@
 
 #define HOLOVIBES_BUG(fmt, ...)                                                                    \
   do {                                                                                             \
-    spdlog::critical(ANSI_RED "THIS IS A BUG!\nPlease report it to [{}] at [{}].\n" fmt            \
-                              "\n(File: {}, Line: {})" ANSI_RESET,                                 \
-                     DH_ORG, DH_CONTACT, ##__VA_ARGS__, __FILE__, __LINE__);                       \
+    auto *file = holoflow::logging::file_diagnostics();                                            \
+    auto *log  = file ? file : spdlog::default_logger_raw();                                       \
+    log->critical("{}THIS IS A BUG!\nPlease report it to [{}] at [{}].\n" fmt                      \
+                  "\n(File: {}, Line: {}){}",                                                      \
+                  file ? "" : ANSI_RED, DH_ORG, DH_CONTACT, ##__VA_ARGS__, __FILE__, __LINE__,     \
+                  file ? "" : ANSI_RESET);                                                         \
     std::abort();                                                                                  \
   } while (0)
 
