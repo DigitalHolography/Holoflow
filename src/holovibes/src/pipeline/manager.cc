@@ -128,6 +128,7 @@
 #include "holotask/syncs/shack_hartmann_slopes.hh"
 #include "holotask/syncs/short_time_fresnel_diffraction.hh"
 #include "holotask/syncs/spatial_contrast.hh"
+#include "holotask/syncs/local_pca.hh"
 #include "holotask/syncs/unfold2d.hh"
 #include "holotask/syncs/wrap2pi.hh"
 #include "holotask/syncs/zernike_defocus_z_prop.hh"
@@ -290,6 +291,7 @@ void Manager::register_components() {
   reg_sync<syncs::FlatfieldFactory>(registry_, "Flatfield");
   reg_sync<syncs::Filter2DFactory>(registry_, "Filter2D");
   reg_sync<syncs::SpatialContrastFactory>(registry_, "SpatialContrast");
+  reg_sync<syncs::LocalPcaFactory>(registry_, "LocalPca");
   reg_sync<syncs::RegistrationFactory>(registry_, "Registration");
   reg_sync<syncs::ResizeFactory>(registry_, "Resize");
   reg_sync<syncs::ShortTimeFresnelDiffractionFactory>(registry_, "ShortTimeFresnelDiffraction");
@@ -686,16 +688,15 @@ void Manager::update_pipeline(const Settings &settings) {
   } catch (const std::exception &e) {
     stop_zernike_history(true);
     settings_dirty_ = true;
-    if (compiler_output_ != nullptr) {
-      try {
-        run_compiled_graph();
-        logger()->warn("[Manager::update_pipeline] New graph failed; resumed previous graph: {}",
-                       e.what());
-      } catch (const std::exception &resume_error) {
-        logger()->error("[Manager::update_pipeline] Failed to resume previous graph: {}",
-                        resume_error.what());
-      }
+    if (scheduler_ && scheduler_->is_running()) {
+      scheduler_->request_stop();
+      scheduler_->wait();
     }
+    stop_metrics_updates();
+    stop_event_polling();
+#if defined(_WIN32)
+    uninstall_windows_crash_handler();
+#endif
 
     const QString msg = QString("Failed to update pipeline: %1").arg(e.what());
     logger()->error("[Manager::update_pipeline] {}", msg.toStdString());
