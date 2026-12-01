@@ -44,6 +44,8 @@ void from_json(const nlohmann::json &j, Filter2DSettings &f);
 
 class Filter2DFactory : public holoflow::core::ISyncTaskFactory {
 public:
+  explicit Filter2DFactory(bool separate_output = false) : separate_output_(separate_output) {}
+
   holoflow::core::ExecutionUpdatePolicy execution_update_policy() const noexcept override {
     return holoflow::core::ExecutionUpdatePolicy::ExplicitInvalidation;
   }
@@ -59,6 +61,9 @@ public:
   update(std::unique_ptr<holoflow::core::ISyncTask> old_task,
          std::span<const holoflow::core::TDesc> input_descs, const nlohmann::json &jsettings,
          const holoflow::core::SyncCreateCtx &ctx) const override;
+
+private:
+  bool separate_output_;
 };
 
 } // namespace holotask::syncs

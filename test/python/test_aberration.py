@@ -30,6 +30,92 @@ from holography_demo.viewer import create_viewer
 
 
 class AberrationTest(unittest.TestCase):
+    def test_filter2d_array_graph_matches_native_and_preserves_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for h, w, dtype, normalize in (
+                (9, 10, hf.float32, False), (10, 9, hf.float32, True),
+                (9, 11, hf.float16, True), (9, 11, hf.complex64, False),
+                (10, 12, hf.complex64, False),
+            ):
+                with self.subTest(shape=(h, w), dtype=dtype, normalize=normalize):
+                    path = root / "filter.holo"
+                    write_holo(path, frames=8, width=w, height=h)
+                    original = np.frombuffer(path.read_bytes(), dtype="<u2", offset=64)
+                    original = original.reshape(4, 2, h, w).astype(np.float32)
+                    expected_source = original * (1 + 0.25j) if dtype == hf.complex64 else original
+                    forward_name = "fft2" if dtype == hf.complex64 else "rfft2"
+                    forward = getattr(hf.fft, forward_name)
+
+                    def pipeline(shared):
+                        x = hf.sources.holofile(path, batch_size=4, loop=False).to("device")
+                        x = x.astype(hf.float32).reshape((2, 2, h, w))
+                        if dtype == hf.complex64:
+                            x = x * (1 + 0.25j)
+                        elif dtype == hf.float16:
+                            x = x.astype(hf.float16)
+                        reference = hf.filter2d(hf.copy(x), 1, 4, 2, 0, normalize=normalize)
+                        spectra = []
+
+                        def keep_spectrum(*args, **kwargs):
+                            result = forward(*args, **kwargs)
+                            spectra.append(result)
+                            return result
+
+                        with patch.object(hf.fft, forward_name, keep_spectrum):
+                            result = hf.filter2d_decomposed(x, 1, 4, 2, 0, normalize=normalize,
+                                                            node_id="filter")
+                        if dtype == hf.float16:
+                            reference, result, x = (t.astype(hf.float32) for t in (reference, result, x))
+                        outputs = (reference, result, x)
+                        if shared:
+                            outputs += (spectra[0],)
+                        return tuple(hf.sinks.numpy(t) for t in outputs)
+
+                    for fuse, shared in ((False, False), (True, False), (True, True)):
+                        graph = hf.trace(pipeline, shared)
+                        with graph.compile(root, capture=False, fuse_tasks=fuse) as run:
+                            run.start()
+                            reference, result, source, *_ = run.result()
+                            dot = run.artifacts.compiled_dot
+                        self.assertEqual("(FusedFilter2D)" in dot.read_text(encoding="utf-8"),
+                                         fuse and not shared)
+                        np.testing.assert_array_equal(
+                            source, expected_source.astype(np.float16) if dtype == hf.float16 else expected_source)
+                        atol = (0.25 if dtype == hf.float16 else
+                                2e-6 * max(1.0, np.max(np.abs(reference))))
+                        np.testing.assert_allclose(result, reference, rtol=2e-4, atol=atol)
+
+    def test_filter2d_all_pass_and_recompile_with_changed_mask(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "filter_update.holo"
+            write_holo(path, frames=4, width=9, height=8)
+            expected = np.frombuffer(path.read_bytes(), dtype="<u2", offset=64).reshape(4, 8, 9)
+
+            def pipeline(cutoff):
+                x = hf.sources.holofile(path, batch_size=1, loop=False).to("device").astype(hf.float32)
+                return hf.sinks.numpy(hf.filter2d_decomposed(x, 0, cutoff, 0, 0,
+                                                               normalize=True, node_id="filter"))
+
+            graph = hf.trace(pipeline, 100)
+            with graph.compile(root, capture=False) as first:
+                first.start()
+                np.testing.assert_allclose(first.result(), expected, rtol=2e-6)
+                updated = hf.trace(pipeline, 0)
+                with updated._compile(hf.Artifacts.create(root), capture=False, previous=first) as run:
+                    run.start()
+                    np.testing.assert_array_equal(run.result(), np.zeros_like(expected))
+                    dot = run.artifacts.compiled_dot
+                self.assertIn("(FusedFilter2D)", dot.read_text(encoding="utf-8"))
+
+            restored = hf.Graph(hf._native.Graph(json.dumps(graph.to_json())))
+            with restored.compile(root, capture=False) as run:
+                run.start()
+                run.wait()
+                dot = run.artifacts.compiled_dot
+            self.assertIn("(FusedFilter2D)", dot.read_text(encoding="utf-8"))
+
     def test_slope_recipes_match_legacy_and_preserve_shared_peaks(self):
         from holoflow._graph import operation
         from holography_demo.slope_ops import fit_zernike, phase_correlated_slopes
@@ -544,9 +630,13 @@ class HolographyDemoTest(unittest.TestCase):
                 config = self.config(space={"method": method}, spatial_filter=spatial_filter,
                                      postprocessing={"flatfield_cutoff_m": 0.001},
                                      viewer={"enabled": True})
-                graph = hf.trace(pipeline, config)
+                with patch.object(hf, "filter2d", side_effect=AssertionError):
+                    graph = hf.trace(pipeline, config)
                 spec = graph.to_json()
-                self.assertEqual(spec["nodes"]["spatial_filter"]["type"], "Filter2D")
+                self.assertEqual(spec["nodes"]["spatial_filter"]["params"]["_slope_recipe"]["kind"],
+                                 "Filter2D")
+                self.assertTrue({"RFFT2", "IRFFT2", "Multiply"} <=
+                                {n["type"] for n in spec["nodes"].values()})
                 self.assertTrue(any(e["from"] == "spatial_filter" and e["to"] == "propagation_windows"
                                     for e in spec["edges"]))
                 self.assertNotIn("Flatfield", {n["type"] for n in spec["nodes"].values()})
@@ -1002,8 +1092,10 @@ class HolographyDemoTest(unittest.TestCase):
                 with patch("holoflow._native.supports_sm120", return_value=sm120):
                     nodes = hf.trace(pipeline, settings).to_json()["nodes"].values()
                 by_type = {node["type"]: node["params"] for node in nodes}
-                self.assertTrue(by_type["Filter2D"]["normalize"])
-                self.assertEqual(by_type["Filter2D"].get("use_fused_f16", False), sm120)
+                filter_params, = (n["params"]["_slope_recipe"]["params"] for n in nodes
+                                  if n["params"].get("_slope_recipe", {}).get("kind") == "Filter2D")
+                self.assertTrue(filter_params["normalize"])
+                self.assertEqual(filter_params["use_fused_f16"], sm120)
                 self.assertEqual(any(node["type"] == "FFT2" and node["params"].get("prefer_fp16")
                                      for node in nodes), sm120 or not settings.aberration["enabled"])
                 if settings.aberration["enabled"]:

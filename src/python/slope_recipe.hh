@@ -3,6 +3,7 @@
 #pragma once
 
 #include "holoflow/runtime/compiler.hh"
+#include "holotask/syncs/filter2d.hh"
 #include "holotask/syncs/slope_model.hh"
 
 #include <cmath>
@@ -298,12 +299,91 @@ inline Recipe fit(const core::TDesc &input, const Json &params) {
   return r;
 }
 
+inline Json filter_response(const core::TDesc &input, const Json &params) {
+  using namespace holotask::syncs;
+  (void)Filter2DFactory{}.infer(std::span(&input, 1), params);
+  const auto config = params.get<Filter2DSettings>();
+  const auto h = input.shape[input.rank() - 2], w = input.shape.back();
+  if (!h || !w)
+    throw std::invalid_argument("Filter2D needs nonempty spatial axes");
+  const bool         complex = input.dtype == core::DType::CF32;
+  const auto         columns = complex ? w : w / 2 + 1;
+  std::vector<float> values(h * columns);
+  const auto         lowpass = [](float radius, int cutoff, int transition) {
+    const auto start = static_cast<float>(cutoff);
+    const auto width = static_cast<float>(transition);
+    if (radius < start)
+      return 1.0f;
+    if (transition && radius < start + width)
+      return std::cos((radius - start) / width * std::numbers::pi_v<float> / 2.0f);
+    return 0.0f;
+  };
+  for (size_t y = 0; y < h; ++y) {
+    for (size_t x = 0; x < columns; ++x) {
+      float fx = static_cast<float>(x);
+      float fy = static_cast<float>(y);
+      if (complex) {
+        // The native quadrant swap leaves the final row and column of odd grids intact.
+        if (x < 2 * (w / 2) && y < 2 * (h / 2)) {
+          fx = static_cast<float>((x + w / 2) % (2 * (w / 2)));
+          fy = static_cast<float>((y + h / 2) % (2 * (h / 2)));
+        }
+        fx -= static_cast<float>(w) / 2.0f;
+        fy -= static_cast<float>(h) / 2.0f;
+      } else if (y > h / 2) {
+        fy -= static_cast<float>(h);
+      }
+      const auto radius       = std::hypot(fx, fy);
+      values[y * columns + x] = lowpass(radius, config.r_outer, config.s_outer) *
+                                (1.0f - lowpass(radius, config.r_inner, config.s_inner));
+    }
+  }
+  return {{"input_desc", input}, {"shape", {h, columns}}, {"values", std::move(values)}};
+}
+
+inline std::string filter_response_json(const core::TDesc &input, const std::string &settings) {
+  return filter_response(input, Json::parse(settings)).dump();
+}
+
+inline Recipe filter_recipe(const core::TDesc &input, const Json &params) {
+  auto       response = filter_response(input, params);
+  const bool complex  = input.dtype == core::DType::CF32;
+  const bool half     = input.dtype == core::DType::F16;
+  const auto h = input.shape[input.rank() - 2], w = input.shape.back();
+  const auto inverse_norm = params.value("normalize", false) ? "backward" : "forward";
+  Recipe     r;
+  const auto x    = half ? r.op("Conversion", {0}, {{"target", "F32"}, {"strategy", "Real"}}) : 0;
+  const auto axes = Json::array({-2, -1});
+  const auto spectrum =
+      complex ? r.fft(x, false) : r.op("RFFT2", {x}, {{"axes", axes}, {"norm", "backward"}});
+  auto mask = r.op("ArrayLiteral", {},
+                   {{"shape", response.at("shape")},
+                    {"dtype", "F32"},
+                    {"values", std::move(response.at("values"))}});
+  if (complex) {
+    const auto scale = r.op(
+        "AsArray", {}, {{"value", 1.0}, {"imag", 1.0}, {"dtype", "CF32"}, {"device", "Device"}});
+    mask = r.op("Multiply", {mask, scale});
+  }
+  const auto weighted = r.op("Multiply", {spectrum, mask});
+  auto       filtered =
+      complex
+          ? r.op("FFT2", {weighted}, {{"axes", axes}, {"norm", inverse_norm}, {"inverse", true}})
+          : r.op("IRFFT2", {weighted}, {{"axes", axes}, {"norm", inverse_norm}, {"s", {h, w}}});
+  if (half)
+    filtered = r.op("Conversion", {filtered}, {{"target", "F16"}, {"strategy", "Real"}});
+  r.outputs.push_back(r.reshape(filtered, input.shape));
+  return r;
+}
+
 inline Recipe make_recipe(const std::string &kind, const core::TDesc &input, const Json &settings) {
   Recipe result;
   if (kind == "ShackHartmannSlopes")
     result = measurement(input, settings);
   else if (kind == "ZernikeFromSlopes")
     result = fit(input, settings);
+  else if (kind == "Filter2D")
+    result = filter_recipe(input, settings);
   else
     throw std::invalid_argument("Unknown slope recipe");
   for (size_t i = 0; i < result.outputs.size(); ++i)

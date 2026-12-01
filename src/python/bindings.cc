@@ -119,6 +119,7 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
                      std::make_unique<holotask::syncs::FusedPhaseCorrectionFactory>());
     r->register_sync("FusedFFT2", std::make_unique<holoflow::python::FusedFft2Factory>(*r));
     r->register_sync("FusedMatmul", std::make_unique<holotask::syncs::FusedMatmulFactory>());
+    r->register_sync("FusedFilter2D", std::make_unique<holotask::syncs::Filter2DFactory>(true));
     r->register_sync("FusedShackHartmannSlopes",
                      std::make_unique<holotask::syncs::ShackHartmannSlopesFactory>());
     r->register_sync("FusedZernikeFromSlopes",
@@ -272,7 +273,8 @@ public:
     for (const auto v : boost::make_iterator_range(vertices(spec))) {
       if (spec[v].kind == "FusedFFT2" || spec[v].kind == "FusedMatmul" ||
           spec[v].kind == "FusedPhaseCorrection" || spec[v].kind == "FusedSpatialFlatfield" ||
-          spec[v].kind == "FusedShackHartmannSlopes" || spec[v].kind == "FusedZernikeFromSlopes")
+          spec[v].kind == "FusedFilter2D" || spec[v].kind == "FusedShackHartmannSlopes" ||
+          spec[v].kind == "FusedZernikeFromSlopes")
         throw std::invalid_argument(spec[v].kind + " is an internal compiler task");
       node_ids_.insert(spec[v].name);
     }
@@ -741,6 +743,7 @@ PYBIND11_MODULE(_native, m) {
   m.def("flush_diagnostics", &hr::flush_diagnostics, py::call_guard<py::gil_scoped_release>());
   m.def("_slope_recipe", &holoflow::python::slope::recipe_json);
   m.def("_slope_constants", &holoflow::python::slope::constants_json);
+  m.def("_filter2d_response", &holoflow::python::slope::filter_response_json);
   m.def("perfetto_available", &hr::tracing::Session::available);
   m.def("supports_sm120", [] {
     int device = 0, major = 0, minor = 0;

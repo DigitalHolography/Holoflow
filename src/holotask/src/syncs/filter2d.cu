@@ -297,11 +297,11 @@ public:
   Filter2D(Filter2DSettings settings, holoflow::core::TDesc idesc, curaii::CufftHandle &&fwd_plan,
            curaii::CufftHandle &&inv_plan, DevPtr<cuFloatComplex> &&d_filter,
            DevPtr<cuFloatComplex> &&d_spectrum, DevPtr<void> &&d_caller_info,
-           std::vector<char> &&filter_lto)
+           std::vector<char> &&filter_lto, bool separate_output)
       : settings_(std::move(settings)), idesc_(std::move(idesc)), fwd_plan_(std::move(fwd_plan)),
         inv_plan_(std::move(inv_plan)), d_filter_(std::move(d_filter)),
         d_spectrum_(std::move(d_spectrum)), d_caller_info_(std::move(d_caller_info)),
-        filter_lto_(std::move(filter_lto)) {}
+        filter_lto_(std::move(filter_lto)), separate_output_(separate_output) {}
 
   bool supports_cuda_graph() const noexcept override { return true; }
 
@@ -318,10 +318,11 @@ public:
       CUFFT_CHECK(cufftXtExec(fwd_plan_.get(), idata, d_spectrum_.get(), CUFFT_FORWARD));
       CUFFT_CHECK(cufftXtExec(inv_plan_.get(), d_spectrum_.get(), odata, CUFFT_INVERSE));
     } else {
-      auto *odata = reinterpret_cast<cuFloatComplex *>(ctx.outputs[0].data());
-      auto *idata = reinterpret_cast<cuFloatComplex *>(ctx.inputs[0].data());
-      CUFFT_CHECK(cufftXtExec(fwd_plan_.get(), idata, idata, CUFFT_FORWARD));
-      CUFFT_CHECK(cufftXtExec(inv_plan_.get(), idata, odata, CUFFT_INVERSE));
+      auto *odata    = reinterpret_cast<cuFloatComplex *>(ctx.outputs[0].data());
+      auto *idata    = reinterpret_cast<cuFloatComplex *>(ctx.inputs[0].data());
+      auto *spectrum = separate_output_ ? odata : idata;
+      CUFFT_CHECK(cufftXtExec(fwd_plan_.get(), idata, spectrum, CUFFT_FORWARD));
+      CUFFT_CHECK(cufftXtExec(inv_plan_.get(), spectrum, odata, CUFFT_INVERSE));
     }
 
     return holoflow::core::OpResult::Ok;
@@ -344,6 +345,7 @@ private:
   DevPtr<cuFloatComplex> d_spectrum_;
   DevPtr<void>           d_caller_info_;
   std::vector<char>      filter_lto_;
+  bool                   separate_output_;
 };
 
 __global__ void widen_filter_input(const __half *input, float *output, size_t count) {
@@ -442,9 +444,11 @@ Filter2DFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
 
   holoflow::core::TDesc                odesc = idesc;
   std::vector<holoflow::core::InPlace> in_place;
-  if (idesc.dtype == holoflow::core::DType::CF32) {
+  if (idesc.dtype == holoflow::core::DType::CF32 && !separate_output_) {
     in_place.push_back({0, 0});
   }
+  if (separate_output_)
+    odesc = holoflow::core::TDesc(idesc.shape, idesc.dtype, idesc.mem_loc);
 
   return holoflow::core::InferResult{
       .input_descs   = {idesc},
@@ -542,7 +546,7 @@ Filter2DFactory::create(std::span<const holoflow::core::TDesc> input_descs,
 
   return std::make_unique<Filter2D>(settings, idesc, std::move(fwd_plan), std::move(inv_plan),
                                     std::move(d_filter), std::move(d_spectrum), std::move(d_info),
-                                    filter_lto.take());
+                                    filter_lto.take(), separate_output_);
 }
 
 std::unique_ptr<holoflow::core::ISyncTask>

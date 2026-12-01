@@ -42,14 +42,14 @@ def _slope_constants(kind, x, params):
     return json.loads(_native._slope_constants(kind, x._desc, json.dumps(params, allow_nan=False)))
 
 
-def _finish_slope_recipe(kind, params, constants, first, outputs):
+def _finish_slope_recipe(kind, params, constants, first, outputs, *, node_id=None):
     """Mark the boundary of a primitive graph for compiler verification."""
     terminals = tuple(
         operation("Reshape", (value,), {
             "shape": list(shape), "copy": False,
             "_slope_recipe": {"kind": kind, "params": params,
                               "input_desc": constants["input_desc"], "output": i},
-        })
+        }, node_id if i == 0 else None)
         for i, (value, shape) in enumerate(outputs)
     )
     anchor = terminals[0]
@@ -342,6 +342,44 @@ def filter2d(x: Tensor, r_inner: int, r_outer: int, s_inner: int = 0,
     if normalize:
         settings["normalize"] = True
     return operation("Filter2D", (x,), settings, node_id)
+
+
+def _filter2d_response(x, r_inner, r_outer, s_inner, s_outer, *, normalize, use_fused_f16):
+    from . import _native
+
+    params = dict(r_inner=index(r_inner), r_outer=index(r_outer), s_inner=index(s_inner),
+                  s_outer=index(s_outer), normalize=normalize, use_fused_f16=use_fused_f16)
+    return params, json.loads(_native._filter2d_response(x._desc, json.dumps(params)))
+
+
+def _filter2d_mask(response):
+    rows, columns = response["shape"]
+    values = response["values"]
+    return asarray([values[i * columns:(i + 1) * columns] for i in range(rows)])
+
+
+def filter2d_decomposed(x: Tensor, r_inner: int, r_outer: int, s_inner: int = 0,
+                         s_outer: int = 1, *, use_fused_f16: bool = False,
+                         normalize: bool = False, node_id: str | None = None) -> Tensor:
+    """Apply the legacy radial filter through array FFTs and a spectral multiply."""
+    from . import fft, _native
+
+    params, response = _filter2d_response(x, r_inner, r_outer, s_inner, s_outer,
+                                            normalize=normalize, use_fused_f16=use_fused_f16)
+    half = x.dtype == _native.DType.float16
+    complex_input = x.dtype == _native.DType.complex64
+    field = x.astype(_native.DType.float32) if half else x
+    spectrum = fft.fft2(field) if complex_input else fft.rfft2(field)
+    mask = _filter2d_mask(response)
+    norm = "backward" if normalize else "forward"
+    if complex_input:
+        result = fft.ifft2(spectrum * (mask * (1 + 1j)), norm=norm)
+    else:
+        result = fft.irfft2(spectrum * mask, s=x.shape[-2:], norm=norm)
+    if half:
+        result = result.astype(_native.DType.float16)
+    return _finish_slope_recipe("Filter2D", params, response, field if half else spectrum,
+                                [(result, x.shape)], node_id=node_id)
 
 
 def pct_clip(x: Tensor, min_pct: float, max_pct: float, *, roi_radius: float = 0.9,

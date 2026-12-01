@@ -107,6 +107,11 @@ full-pairwise recovery. Use `fuse_tasks=False` on graph compilation or
 `hf.benchmark` to run the array operations directly. Consuming an intermediate
 from either region prevents that region from fusing as a whole.
 
+The demo also expresses the radial spatial filter as FFT, spectral multiply,
+and inverse FFT. Use `hf.filter2d_decomposed` for the same composition with
+real or complex device tensors. With fusion enabled, eligible graphs use
+the native filter, including its normalized FP16 path.
+
 Set `graph.enabled: true` to save the declarative and compiled DOT files and
 a local HTML report for each graph with a **Copy DOT** button. The demo prints
 the paths and opens both reports after the run. Set `graph.open_browser: false`

@@ -7,14 +7,28 @@ from math import isfinite, pi
 
 import holoflow as hf
 from holoflow import _native
+from holoflow._ops import _filter2d_mask, _filter2d_response, _finish_slope_recipe
 
 
 def spatial_filter(field, settings, *, precision):
     half = precision == "fp16" and field.dtype == hf.float16
-    return hf.filter2d(
+    if field.dtype == hf.complex64:
+        return hf.filter2d_decomposed(
+            field, settings["r_inner"], settings["r_outer"], settings["s_inner"],
+            settings["s_outer"], node_id="spatial_filter",
+        )
+    params, response = _filter2d_response(
         field, settings["r_inner"], settings["r_outer"], settings["s_inner"], settings["s_outer"],
-        use_fused_f16=half and _native.supports_sm120(), normalize=half, node_id="spatial_filter",
+        use_fused_f16=half and _native.supports_sm120(), normalize=half,
     )
+    widened = field.astype(hf.float32) if half else field
+    spectrum = hf.fft.rfft2(widened)
+    filtered = hf.fft.irfft2(spectrum * _filter2d_mask(response), s=field.shape[-2:],
+                             norm="backward" if half else "forward")
+    if half:
+        filtered = filtered.astype(hf.float16)
+    return _finish_slope_recipe("Filter2D", params, response, widened if half else spectrum,
+                                [(filtered, field.shape)], node_id="spatial_filter")
 
 
 def reconstruct_image(field, config, *, precision, fresnel):
