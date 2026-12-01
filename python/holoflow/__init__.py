@@ -53,6 +53,7 @@ from ._ops import multi_reader_batch_queue, pca_covariance, symmetric_eigendecom
 
 uint8 = DType.uint8
 uint16 = DType.uint16
+uint32 = DType.uint32
 float16 = DType.float16
 float32 = DType.float32
 complex64 = DType.complex64
@@ -67,3 +68,4 @@ from ._ops import (short_time_fresnel_diffraction, causal_sliding_average,
                    correct_phase, normalize, transpose, copy, wrap2pi)
 
 from ._ops import pad, sliding_window_view, sum
+from ._ops import conj, real, greater, where, argmax, take, take_along_axis, roll, concatenate, add_at

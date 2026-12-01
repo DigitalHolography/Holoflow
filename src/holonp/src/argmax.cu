@@ -28,6 +28,8 @@ namespace holonp {
 
 void to_json(nlohmann::json &j, const ArgmaxSettings &s) {
   j["keepdims"] = s.keepdims;
+  if (s.wide_indices)
+    j["wide_indices"] = true;
   if (s.axis.empty())
     j["axis"] = nullptr;
   else if (s.axis.size() == 1)
@@ -38,7 +40,8 @@ void to_json(nlohmann::json &j, const ArgmaxSettings &s) {
 
 void from_json(const nlohmann::json &j, ArgmaxSettings &s) {
   s.axis.clear();
-  s.keepdims = j.value("keepdims", false);
+  s.keepdims     = j.value("keepdims", false);
+  s.wide_indices = j.value("wide_indices", false);
 
   const auto parse_axes = [&](const std::string &key) {
     if (!j.contains(key) || j[key].is_null())
@@ -189,31 +192,40 @@ holoflow::core::OpResult Argmax::execute(holoflow::core::SyncCtx &ctx) {
   constexpr int block_size = 256;
   const int     grid_size  = static_cast<int>((total_out_ + block_size - 1) / block_size);
 
-#define LAUNCH_ARGMAX_KERNEL(Type)                                                                 \
-  argmax_kernel<Type, std::uint16_t><<<grid_size, block_size, 0, stream_>>>(                       \
-      reinterpret_cast<const Type *>(idata), reinterpret_cast<std::uint16_t *>(odata), total_out_, \
+#define LAUNCH_ARGMAX(Type)                                                                        \
+  argmax_kernel<Type, Index><<<grid_size, block_size, 0, stream_>>>(                               \
+      reinterpret_cast<const Type *>(idata), reinterpret_cast<Index *>(odata), total_out_,         \
       total_red_, out_ndim_, red_ndim_, d_out_strides_.get(), d_out_to_in_map_.get(),              \
       d_in_strides_.get(), d_red_strides_.get(), d_red_axes_map_.get())
 
-  switch (idesc.dtype) {
-  case holoflow::core::DType::U8:
-    LAUNCH_ARGMAX_KERNEL(std::uint8_t);
-    break;
-  case holoflow::core::DType::U16:
-    LAUNCH_ARGMAX_KERNEL(std::uint16_t);
-    break;
-  case holoflow::core::DType::F32:
-    LAUNCH_ARGMAX_KERNEL(float);
-    break;
-  case holoflow::core::DType::CF32:
-    LAUNCH_ARGMAX_KERNEL(cuFloatComplex);
-    break;
-  default:
-    logger()->error("[Argmax::execute] unsupported dtype");
-    std::abort();
-  }
+  const auto launch = [&]<typename Index>() {
+    switch (idesc.dtype) {
+    case holoflow::core::DType::U8:
+      LAUNCH_ARGMAX(std::uint8_t);
+      break;
+    case holoflow::core::DType::U16:
+      LAUNCH_ARGMAX(std::uint16_t);
+      break;
+    case holoflow::core::DType::U32:
+      LAUNCH_ARGMAX(std::uint32_t);
+      break;
+    case holoflow::core::DType::F32:
+      LAUNCH_ARGMAX(float);
+      break;
+    case holoflow::core::DType::CF32:
+      LAUNCH_ARGMAX(cuFloatComplex);
+      break;
+    default:
+      logger()->error("[Argmax::execute] unsupported dtype");
+      std::abort();
+    }
+  };
+  if (settings_.wide_indices)
+    launch.operator()<std::uint32_t>();
+  else
+    launch.operator()<std::uint16_t>();
 
-#undef LAUNCH_ARGMAX_KERNEL
+#undef LAUNCH_ARGMAX
 
   CUDA_CHECK(cudaGetLastError());
   return holoflow::core::OpResult::Ok;
@@ -251,20 +263,21 @@ holoflow::core::InferResult ArgmaxFactory::infer(std::span<const holoflow::core:
     }
   }
 
-  // Safety check for U16 output
   size_t total_red = 1;
   for (int a : axes) {
     total_red *= idesc.shape[static_cast<size_t>(a)];
   }
   constexpr size_t max_u16 = static_cast<size_t>(std::numeric_limits<std::uint16_t>::max());
   check(total_red > 0, "reduction has zero elements");
-  check(total_red <= max_u16, "reduction size exceeds U16 index range");
+  check(settings.wide_indices ? total_red - 1 <= std::numeric_limits<std::uint32_t>::max()
+                              : total_red <= max_u16,
+        "reduction size exceeds index range");
   check(out_shape.size() > 0, "output shape cannot be empty");
 
   // Use constructor to default to compact strides
-  // Fixed Output DType: U16
-  const auto odesc =
-      utils::make_contiguous_desc(out_shape, holoflow::core::DType::U16, idesc.mem_loc);
+  const auto dtype =
+      settings.wide_indices ? holoflow::core::DType::U32 : holoflow::core::DType::U16;
+  const auto odesc = utils::make_contiguous_desc(out_shape, dtype, idesc.mem_loc);
 
   return {.input_descs   = {idesc},
           .output_descs  = {odesc},

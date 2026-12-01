@@ -115,6 +115,7 @@ def run_demo(config):
             if label is not None:
                 print(f"{label} graph", flush=True)
             show_graph_report(artifacts.compiled_dot, config.graph["open_browser"])
+            show_graph_report(artifacts.descriptor_dot, config.graph["open_browser"], descriptor=True)
             if artifacts.perfetto.is_file():
                 print(f"Perfetto trace: {artifacts.perfetto}")
     return images

@@ -27,6 +27,8 @@ size_t size_of(DType dtype) noexcept {
     return 1;
   case DType::U16:
     return 2;
+  case DType::U32:
+    return 4;
   case DType::F32:
     return 4;
   case DType::CF32:
@@ -46,6 +48,8 @@ std::string_view to_string(DType dtype) noexcept {
     return "U8";
   case DType::U16:
     return "U16";
+  case DType::U32:
+    return "U32";
   case DType::F32:
     return "F32";
   case DType::CF32:
@@ -67,6 +71,8 @@ void from_json(const nlohmann::json &j, DType &dtype) {
     dtype = DType::U8;
   } else if (s == "U16") {
     dtype = DType::U16;
+  } else if (s == "U32") {
+    dtype = DType::U32;
   } else if (s == "F32") {
     dtype = DType::F32;
   } else if (s == "CF32") {

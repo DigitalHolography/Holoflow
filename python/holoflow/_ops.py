@@ -14,9 +14,48 @@
 
 """Typed wrappers mapping Python settings to native factory settings."""
 
+import json
 from operator import index
+from struct import pack, unpack
 
 from ._graph import Tensor, operation
+
+
+def _slope_recipe(kind, x, settings, node_id):
+    from . import _native
+
+    recipe = json.loads(_native._slope_recipe(kind, x._desc, json.dumps(settings, allow_nan=False)))
+    primary = recipe["outputs"][0]
+    tensors = [x]
+    for slot, (op, inputs, params) in enumerate(recipe["steps"], start=1):
+        tensors.append(operation(op, tuple(tensors[i] for i in inputs), params,
+                                 node_id if slot == primary else None))
+    anchor = tensors[primary]
+    anchor._builder._group_slope_recipe(anchor._vertex, [t._vertex for t in tensors[1:]])
+    outputs = tuple(tensors[i] for i in recipe["outputs"])
+    return outputs[0] if len(outputs) == 1 else outputs
+
+
+def _slope_constants(kind, x, params):
+    from . import _native
+
+    return json.loads(_native._slope_constants(kind, x._desc, json.dumps(params, allow_nan=False)))
+
+
+def _finish_slope_recipe(kind, params, constants, first, outputs):
+    """Mark the boundary of a primitive graph for compiler verification."""
+    terminals = tuple(
+        operation("Reshape", (value,), {
+            "shape": list(shape), "copy": False,
+            "_slope_recipe": {"kind": kind, "params": params,
+                              "input_desc": constants["input_desc"], "output": i},
+        })
+        for i, (value, shape) in enumerate(outputs)
+    )
+    anchor = terminals[0]
+    anchor._builder._group_slope_recipe(
+        anchor._vertex, list(range(first._vertex, terminals[-1]._vertex + 1)))
+    return anchor if len(terminals) == 1 else terminals
 
 
 def batch_queue(x: Tensor, target_capacity: int, output_size: int,
@@ -131,9 +170,99 @@ def arange(start, stop, step=1, *, dtype=None, device="device", node_id=None):
     return operation("Arange", (), dict(start=start, stop=stop, step=step, dtype="F32", device=device.title()), node_id)
 
 
-def asarray(value, *, node_id=None):
+def asarray(value, dtype=None, *, node_id=None):
+    """Create a symbolic device constant from a scalar or a rectangular array."""
+    from . import _native
+
+    if isinstance(value, Tensor):
+        return value if dtype is None or value.dtype == dtype else value.astype(dtype, node_id=node_id)
+    array_shape = None
+    if hasattr(value, "tolist"):
+        array_shape = getattr(value, "shape", None)
+        value = value.tolist()
+    if isinstance(value, (list, tuple)) or dtype is not None:
+        types = {_native.DType.float32: "F32", _native.DType.uint8: "U8",
+                 _native.DType.uint32: "U32"}
+        dtype = _native.DType.float32 if dtype is None else dtype
+        if dtype not in types:
+            raise ValueError("Array constants support float32, uint8 and uint32")
+        limit = 255 if dtype == _native.DType.uint8 else (1 << 32) - 1
+        values = []
+
+        def append(item):
+            if not isinstance(item, (list, tuple)):
+                if dtype == _native.DType.float32:
+                    values.append(float(item))
+                else:
+                    integer = index(item)
+                    if not 0 <= integer <= limit:
+                        raise ValueError("Array constant is outside the dtype range")
+                    values.append(integer)
+                return ()
+            shapes = [append(child) for child in item]
+            if shapes and any(shape != shapes[0] for shape in shapes):
+                raise ValueError("Array constants must be rectangular")
+            return (len(item), *(shapes[0] if shapes else ()))
+
+        inferred_shape = append(value)
+        shape = inferred_shape if array_shape is None else array_shape
+        return operation("ArrayLiteral", (), dict(shape=list(shape), dtype=types[dtype],
+                                                  values=values), node_id)
     value = complex(value)
-    return operation("AsArray", (), dict(value=value.real, imag=value.imag, dtype="CF32" if value.imag else "F32", device="Device"), node_id)
+    settings = dict(value=value.real, dtype="CF32" if value.imag else "F32", device="Device")
+    if value.imag:
+        settings["imag"] = value.imag
+    return operation("AsArray", (), settings, node_id)
+
+
+def conj(x):
+    return operation("Conj", (x,), {})
+
+
+def real(x):
+    return operation("Real", (x,), {})
+
+
+def greater(x, value):
+    """Compare a float32 tensor with a real scalar."""
+    value, = unpack("f", pack("f", value))
+    return operation("Greater", (x,), {"value": value})
+
+
+def where(condition, x, y):
+    return operation("Where", (condition, x, y), {})
+
+
+def argmax(x, axis, keepdims=False):
+    return operation("Argmax", (x,), dict(axis=index(axis), keepdims=keepdims, wide_indices=True))
+
+
+def take(x, indices, axis=0):
+    if axis != 0:
+        raise ValueError("take supports axis 0")
+    return operation("Take", (x, indices), {})
+
+
+def take_along_axis(x, indices, axis):
+    if axis not in (-1, 1):
+        raise ValueError("take_along_axis supports the last axis of a matrix")
+    return operation("TakeAlongAxis", (x, indices), {})
+
+
+def roll(x, shift, axis):
+    if tuple(axis) != (-2, -1):
+        raise ValueError("roll supports the last two axes of a stack of planes")
+    dy, dx = map(index, shift)
+    return operation("Roll", (x,), dict(shift_y=dy, shift_x=dx))
+
+
+def concatenate(arrays, axis=0):
+    return operation("Concatenate", tuple(arrays), dict(axis=index(axis)))
+
+
+def add_at(x, indices, values):
+    """Return a copy with values added to the indexed rows, including repeated rows."""
+    return operation("AddAt", (x, indices, values), {})
 
 
 def meshgrid(x, y, *, indexing="xy", node_id=None):
@@ -176,8 +305,10 @@ def _float_binary(kind, x, y, node_id):
         x = asarray(x)
     if isinstance(y, (int, float)):
         y = asarray(y)
-    if not all(isinstance(t, Tensor) and t.dtype == DType.float32 for t in (x, y)):
-        raise TypeError(f"{kind} requires float32 tensors or real scalars")
+    if not (isinstance(x, Tensor) and isinstance(y, Tensor) and y.dtype == DType.float32
+            and (x.dtype == DType.float32 or (kind == "Divide" and x.dtype == DType.complex64))):
+        allowed = "float32 operands or a complex64 numerator with a float32 denominator"
+        raise TypeError(f"{kind} requires {allowed if kind == 'Divide' else 'float32 operands'}")
     for a, b in zip_longest(reversed(x.shape), reversed(y.shape), fillvalue=1):
         if a != b and (a == 0 or b == 0 or (a != 1 and b != 1)):
             raise ValueError(f"{kind} input shapes are not broadcastable")
@@ -249,7 +380,7 @@ def shack_hartmann_slopes(x, wavelength, dx, dy, z, subaperture_height,
                           skip_subapertures_outside_pupil=True,
                           output_xcorr_maps=False, pair_batch_size=256, node_id=None):
     roi = dict(angle=0.0, cx=0.5, cy=0.5, rx=0.9, ry=0.9) if correlation_roi is None else correlation_roi
-    return operation("ShackHartmannSlopes", (x,), {
+    return _slope_recipe("ShackHartmannSlopes", x, {
         "lambda": wavelength, "dx": dx, "dy": dy, "z": z,
         "subaperture_height": subaperture_height, "subaperture_width": subaperture_width,
         "stride_y": stride_y, "stride_x": stride_x, "mode": mode,
@@ -260,7 +391,7 @@ def shack_hartmann_slopes(x, wavelength, dx, dy, z, subaperture_height,
 def zernike_from_slopes(x, indexes, wavelength, dx, dy, subaperture_height,
                          subaperture_width, stride_y, stride_x, *, ny=1, nx=1,
                          skip_subapertures_outside_pupil=True, node_id=None):
-    return operation("ZernikeFromSlopes", (x,), {
+    return _slope_recipe("ZernikeFromSlopes", x, {
         "indexes": list(indexes), "lambda": wavelength, "dx": dx, "dy": dy,
         "subaperture_height": subaperture_height, "subaperture_width": subaperture_width,
         "stride_y": stride_y, "stride_x": stride_x, "ny": ny, "nx": nx,

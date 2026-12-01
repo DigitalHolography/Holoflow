@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "holotask/syncs/zernike_from_slopes.hh"
+#include "holotask/syncs/slope_model.hh"
 
 #include <algorithm>
 #include <array>
@@ -461,6 +461,24 @@ private:
 };
 
 } // namespace
+
+ZernikeFitModel make_zernike_fit_model(const holoflow::core::TDesc     &input,
+                                       const ZernikeFromSlopesSettings &settings) {
+  auto                data    = make_gpu_fit_data(input, settings);
+  const auto          modes   = data.kernel_settings.observable_count;
+  const auto          samples = data.active_samples.size();
+  std::vector<float>  derivatives(2 * modes * samples);
+  std::vector<size_t> positions;
+  for (size_t mode = 0; mode < modes; ++mode) {
+    positions.push_back(data.kernel_settings.observable_positions[mode]);
+    for (size_t i = 0; i < samples; ++i) {
+      derivatives[mode * 2 * samples + 2 * i]     = data.derivatives_x[i * modes + mode];
+      derivatives[mode * 2 * samples + 2 * i + 1] = data.derivatives_y[i * modes + mode];
+    }
+  }
+  return {std::move(data.active_samples), std::move(derivatives), std::move(data.regularized_gram),
+          std::move(positions), data.kernel_settings.radians_per_meter};
+}
 
 // -------------------------------------------------------------------------------------------------
 // ZernikeFromSlopesFactory

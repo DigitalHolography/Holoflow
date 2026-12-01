@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import struct
 import sys
 from contextlib import redirect_stdout
 from io import StringIO
@@ -29,6 +30,165 @@ from holography_demo.viewer import create_viewer
 
 
 class AberrationTest(unittest.TestCase):
+    def test_slope_recipes_match_legacy_and_preserve_shared_peaks(self):
+        from holoflow._graph import operation
+        from holography_demo.slope_ops import fit_zernike, phase_correlated_slopes
+
+        argmax = hf.argmax
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for h, w, mode in ((9, 10, "single_reference"), (8, 11, "full_pairwise")):
+                with self.subTest(mode=mode):
+                    path = root / f"{mode}.holo"
+                    y, x = np.indices((h, w))
+                    frames = [np.zeros((3, 3, h, w), np.uint16)]
+                    for offset in (0.25, -0.5):
+                        images = []
+                        for sy, sx in np.ndindex(3, 3):
+                            distance = ((x - w // 2 - (sx - 1) * 1.5 - offset) ** 2 +
+                                        (y - h // 2 - (sy - 1) - offset) ** 2)
+                            images.append((2000 * np.exp(-0.3 * distance)).astype(np.uint16))
+                        frames.append(np.array(images).reshape(3, 3, h, w))
+                    data = np.array(frames, dtype="<u2").tobytes()
+                    path.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, w, 9 * h,
+                                                 len(frames), len(data), 0, bytes(35)) + data)
+
+                    geometry = dict(dx=1.0, dy=1.0, subaperture_height=h, subaperture_width=w,
+                                    stride_y=h, stride_x=w, skip_subapertures_outside_pupil=True)
+                    slope_params = dict(**geometry, z=2.0, mode=mode, pair_batch_size=7,
+                                        output_xcorr_maps=mode == "single_reference")
+                    roi = dict(angle=8.0, cx=0.52, cy=0.48, rx=0.75, ry=0.8)
+                    indexes = [8, 2, 4, 3, 6]
+
+                    def pipeline(shared):
+                        source = hf.sources.holofile(path, batch_size=1, loop=False).to("device")
+                        images = source.astype(hf.float32).reshape((1, 3, 3, h, w))
+                        baseline = operation("ShackHartmannSlopes", (images,),
+                                             {**slope_params, "lambda": 1.0, "correlation_roi": roi})
+                        peaks = []
+
+                        def keep_peak(*args, **kwargs):
+                            tensor = argmax(*args, **kwargs)
+                            peaks.append(tensor)
+                            return tensor
+
+                        with patch.object(hf, "argmax", keep_peak):
+                            slopes = phase_correlated_slopes(
+                                images, wavelength=1.0, correlation_roi=roi, **slope_params)
+                        baseline = baseline if isinstance(baseline, tuple) else (baseline,)
+                        slopes = slopes if isinstance(slopes, tuple) else (slopes,)
+                        expected = operation("ZernikeFromSlopes", (baseline[0],),
+                                             {**geometry, "lambda": 1.0, "indexes": indexes})
+                        coefficients = fit_zernike(slopes[0], indexes, 1.0, **geometry)
+
+                        def phase(fit):
+                            return hf.zernike_phase(fit[0, 0, :], indexes, h, w).reshape((1, h, w))
+
+                        outputs = (*baseline, expected, phase(expected),
+                                   *slopes, coefficients, phase(coefficients))
+                        if shared:
+                            outputs += (peaks[0],)
+                        return tuple(hf.sinks.numpy(tensor) for tensor in outputs)
+
+                    for fuse, shared in ((False, False), (True, False), (True, True)):
+                        with self.subTest(fuse=fuse, shared=shared):
+                            graph = hf.trace(pipeline, shared)
+                            with graph.compile(root, capture=False, fuse_tasks=fuse) as run:
+                                run.start()
+                                result = run.result()
+                                dot = run.artifacts.compiled_dot
+                            report = dot.read_text(encoding="utf-8")
+                            self.assertEqual("(FusedShackHartmannSlopes)" in report, fuse and not shared)
+                            self.assertEqual("(FusedZernikeFromSlopes)" in report, fuse)
+                            outputs = 4 if mode == "single_reference" else 3
+                            for expected, actual in zip(result[:outputs], result[outputs:2 * outputs]):
+                                np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=5e-5)
+                            np.testing.assert_array_equal(result[2 * outputs - 2][..., [1, 3]], 0)
+                            np.testing.assert_array_equal(result[outputs][0], 0)
+                            self.assertTrue(np.any(result[outputs][1:] != 0))
+                            if shared:
+                                self.assertEqual(result[-1].dtype, np.dtype("uint32"))
+
+                    graph = hf.trace(pipeline, False)
+                    restored = hf.Graph(hf._native.Graph(json.dumps(graph.to_json())))
+                    with restored.compile(root, capture=False) as run:
+                        run.start()
+                        run.wait()
+                        dot = run.artifacts.compiled_dot
+                    report = dot.read_text(encoding="utf-8")
+                    self.assertIn("(FusedShackHartmannSlopes)", report)
+                    self.assertIn("(FusedZernikeFromSlopes)", report)
+
+    def test_tip_tilt_only_and_degenerate_fits_emit_host_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "host_slopes.holo"
+            write_holo(path, frames=4, width=6, height=3)
+
+            def pipeline():
+                source = hf.sources.holofile(path, batch_size=1, loop=False)
+                slopes = source.to("device").astype(hf.float32).to("host")
+                slopes = slopes.reshape((1, 3, 3, 2)).transpose(0, 2, 1, 3)
+                tip_tilt = hf.zernike_from_slopes(slopes, [3, 2], 1, 1, 1, 3, 3, 3, 3)
+                one_sample = slopes[:, 1:2, 1:2, :]
+                fit = hf.zernike_from_slopes(one_sample, [4, 5, 6], 1, 1, 1, 3, 3, 3, 3)
+                return hf.sinks.numpy(tip_tilt), hf.sinks.numpy(fit)
+
+            for fuse in (False, True):
+                with hf.trace(pipeline).compile(capture=False, fuse_tasks=fuse) as run:
+                    run.start()
+                    tip_tilt, fit = run.result()
+                np.testing.assert_array_equal(tip_tilt, np.zeros((4, 1, 2), np.float32))
+                np.testing.assert_array_equal(fit, np.zeros((4, 1, 3), np.float32))
+
+    def test_device_solve_matches_numpy_and_rejects_singular_matrix(self):
+        from holoflow._graph import operation
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "solve.holo"
+            write_holo(path, frames=2, width=2, height=1)
+            rhs = np.frombuffer(path.read_bytes(), dtype="<u2", offset=64).reshape(2, 2)
+
+            def pipeline(matrix):
+                vector = hf.sources.holofile(path, batch_size=1, loop=False).to("device")
+                vector = vector.astype(hf.float32).reshape((2,))
+                a = operation("ArrayLiteral", (), {
+                    "shape": [2, 2], "dtype": "F32", "values": matrix.flatten().tolist(),
+                })
+                return hf.sinks.numpy(hf.linalg.solve(a, vector).reshape((1, 2)))
+
+            matrix = np.array([[0, 3], [2, 1]], dtype=np.float32)
+            with hf.trace(pipeline, matrix).compile() as run:
+                run.start()
+                np.testing.assert_allclose(run.result(), np.linalg.solve(matrix, rhs.T).T)
+
+            with self.assertRaisesRegex(hf.ExecutionError, "singular matrix"):
+                with hf.trace(pipeline, np.ones((2, 2), np.float32)).compile() as run:
+                    run.start()
+                    run.result()
+
+    def test_argmax_wide_indices_keep_first_peak_above_uint16_range(self):
+        from holoflow._graph import operation
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "wide_argmax.holo"
+            w, h = 257, 256
+            image = np.zeros(w * h, dtype="<u2")
+            image[-2:] = 1
+            path.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, w, h, 1,
+                                         image.nbytes, 0, bytes(35)) + image.tobytes())
+
+            def pipeline():
+                source = hf.sources.holofile(path, batch_size=1, loop=False).to("device")
+                flat = source.reshape((1, w * h))
+                peak = operation("Argmax", (flat,), {"axis": -1, "wide_indices": True})
+                return hf.sinks.numpy(peak)
+
+            with hf.trace(pipeline).compile() as run:
+                run.start()
+                result = run.result()
+            np.testing.assert_array_equal(result, np.array([w * h - 2], dtype=np.uint32))
+
     def test_ranges_and_rounding(self):
         self.assertEqual(input_range(163840), (0, 36864, 1024))
         self.assertEqual(input_range(163840, 128, 2), (128, 4224, 2))
@@ -117,8 +277,8 @@ class AberrationTest(unittest.TestCase):
             graph = hf.trace(pipeline, str(path), 0, 4096).to_json()
             kinds = [node["type"] for node in graph["nodes"].values()]
             self.assertEqual(kinds.count("ArrayCollector"), 4)
-            for kind in ("ShortTimeFresnelDiffraction", "CausalSlidingAverage", "ShackHartmannSlopes",
-                         "ZernikeFromSlopes", "ZernikePhase", "CorrectPhase", "Slice", "Transpose", "FFT2"):
+            for kind in ("ShortTimeFresnelDiffraction", "CausalSlidingAverage", "Argmax",
+                         "Solve", "ZernikePhase", "CorrectPhase", "Slice", "Transpose", "FFT2"):
                 self.assertIn(kind, kinds)
             result = collect_frames(str(path), 0, 4096, 1)
             self.assertEqual(result["xy"].shape, (1, 20, 20))
@@ -431,7 +591,8 @@ class HolographyDemoTest(unittest.TestCase):
                                        fuse_tasks=enabled) as run:
                         run.start()
                         results.append(run.result())
-                        dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+                        compiled_dot = run.artifacts.compiled_dot
+                    dot = compiled_dot.read_text(encoding="utf-8")
                     self.assertEqual("(FusedSpatialFlatfield)" in dot, enabled and not fft)
                     if fft:
                         self.assertIn("(IRFFT2)", dot)
@@ -692,17 +853,21 @@ class HolographyDemoTest(unittest.TestCase):
                     postprocessing={"average_window": 3},
                     viewer={"enabled": True, "cao_diagnostics": True},
                 )
-                with patch("holography_demo.pipeline.fresnel_diffraction", hf.fresnel_diffraction):
+                with patch("holography_demo.pipeline.fresnel_diffraction", hf.fresnel_diffraction), \
+                        patch.object(hf, "shack_hartmann_slopes", side_effect=AssertionError), \
+                        patch.object(hf, "zernike_from_slopes", side_effect=AssertionError):
                     graph = hf.trace(pipeline, config)
                 nodes = graph.to_json()["nodes"].values()
                 kinds = {node["type"] for node in nodes}
-                self.assertTrue({"FFT2", "Exp", "ShackHartmannSlopes", "ZernikeFromSlopes"} <= kinds)
+                self.assertTrue({"FFT2", "Exp", "Argmax", "Roll", "Solve"} <= kinds)
+                self.assertTrue({"ShackHartmannSlopes", "ZernikeFromSlopes"}.isdisjoint(kinds))
                 self.assertTrue({"ShortTimeFresnelDiffraction", "ZernikePhase", "CorrectPhase"}.isdisjoint(kinds))
                 self.assertIn("Remainder", kinds)
                 self.assertNotIn("Wrap2Pi", kinds)
                 self.assertTrue({"Min", "Max", "Subtract", "Divide"} <= kinds)
                 self.assertNotIn("Normalize", kinds)
-                fit, = (node for node in nodes if node["type"] == "ZernikeFromSlopes")
+                fit, = (node["params"]["_slope_recipe"] for node in nodes
+                        if node["params"].get("_slope_recipe", {}).get("kind") == "ZernikeFromSlopes")
                 self.assertEqual(fit["params"]["indexes"], [6, 4, 5])
                 with graph.compile(log_dir=self.root / mode, capture=False) as run:
                     run.start()
@@ -714,6 +879,8 @@ class HolographyDemoTest(unittest.TestCase):
                 for name in ("phase", "shack_hartmann"):
                     self.assertEqual(images[name].shape, (config.temporal_count, 20, 20))
                 report = dot.read_text(encoding="utf-8")
+                self.assertIn("(FusedShackHartmannSlopes)", report)
+                self.assertIn("(FusedZernikeFromSlopes)", report)
                 self.assertGreaterEqual(report.count("\\n(Exp)\\nConstant (runs once per scheduler)"), 1)
                 self.assertGreaterEqual(report.count("\\n(Square)\\nConstant (runs once per scheduler)"), 4)
 
@@ -1042,6 +1209,35 @@ class HolographyDemoTest(unittest.TestCase):
         self.assertIn("Graphviz rendering is unavailable", report)
         self.assertIn("cluster_section_", report)
         self.assertIn(str(dot.resolve()), output.getvalue())
+        descriptor = dot.with_name("descriptor.dot")
+        report = dot.with_name("descriptor_graph.html").read_text(encoding="utf-8")
+        self.assertIn("Declarative Holoflow graph", report)
+        self.assertIn('href="descriptor.dot"', report)
+        self.assertIn("Copy DOT", report)
+        self.assertIn(str(descriptor.resolve()), output.getvalue())
+
+        config.graph["open_browser"] = True
+        with patch("holography_demo.graph.shutil.which", return_value=None), \
+                patch("holography_demo.graph.webbrowser.open", return_value=True) as browser, \
+                redirect_stdout(StringIO()):
+            run_demo(config)
+        self.assertEqual(browser.call_count, 2)
+        self.assertTrue(browser.call_args_list[0].args[0].endswith("/compiled_graph.html"))
+        self.assertTrue(browser.call_args_list[1].args[0].endswith("/descriptor_graph.html"))
+        self.assertTrue(all(call.kwargs == {"new": 2} for call in browser.call_args_list))
+
+        with patch("holography_demo.graph.shutil.which", return_value="dot"), \
+                patch("holography_demo.graph.subprocess.run") as render:
+            from holography_demo.graph import write_graph_report
+
+            full_dot = descriptor.read_bytes()
+            self.assertIn(b"batch_size", full_dot)
+            report_path = write_graph_report(descriptor, descriptor=True)
+            preview = render.call_args.kwargs["input"]
+            self.assertIn(b"Holofile", preview)
+            self.assertNotIn(b"batch_size", preview)
+            self.assertIn("batch_size", report_path.read_text(encoding="utf-8"))
+            self.assertEqual(full_dot, descriptor.read_bytes())
 
 
 if __name__ == "__main__":

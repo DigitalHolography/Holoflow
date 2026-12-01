@@ -9,12 +9,13 @@ from math import pi
 import holoflow as hf
 from holoflow import _native
 
-from . import aberration_ops
+from . import aberration_ops, slope_ops
 from .postprocessing import flatfield
 from .queues import host_queue
 
 
-def _correct_aberration(field, config, *, subaperture_fresnel, zernike_phase, apply_phase, normalize):
+def _correct_aberration(field, config, *, subaperture_fresnel, measure_slopes, fit_slopes,
+                        zernike_phase, apply_phase, normalize):
     settings = config.aberration
     correction_window = config.correction_window
     height, width = field.shape[-2:]
@@ -67,7 +68,7 @@ def _correct_aberration(field, config, *, subaperture_fresnel, zernike_phase, ap
         raise ValueError(
             "Single-reference CAO requires an odd reconstructed subaperture grid"
         )
-    slopes = hf.shack_hartmann_slopes(
+    slopes = measure_slopes(
         shack_hartmann_images,
         wavelength_m,
         pixel_pitch_m,
@@ -81,7 +82,7 @@ def _correct_aberration(field, config, *, subaperture_fresnel, zernike_phase, ap
         skip_subapertures_outside_pupil=skip_outside_pupil,
     )
     zernike_modes = settings["zernike_modes"]
-    coefficients = hf.zernike_from_slopes(
+    coefficients = fit_slopes(
         slopes,
         zernike_modes,
         wavelength_m,
@@ -134,6 +135,8 @@ def correct_aberration_native(field, config, *, precision="fp32"):
         field,
         config,
         subaperture_fresnel=hf.short_time_fresnel_diffraction,
+        measure_slopes=hf.shack_hartmann_slopes,
+        fit_slopes=hf.zernike_from_slopes,
         zernike_phase=hf.zernike_phase,
         apply_phase=partial(hf.correct_phase, output_cf16=_uses_complex_half(field, precision)),
         normalize=hf.normalize,
@@ -145,6 +148,8 @@ def correct_aberration_decomposed(field, config, *, precision="fp32"):
         field,
         config,
         subaperture_fresnel=aberration_ops.subaperture_fresnel,
+        measure_slopes=slope_ops.phase_correlated_slopes,
+        fit_slopes=slope_ops.fit_zernike,
         zernike_phase=aberration_ops.zernike_phase,
         apply_phase=partial(aberration_ops.apply_phase, output_cf16=_uses_complex_half(field, precision)),
         normalize=aberration_ops.normalize,

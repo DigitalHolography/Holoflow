@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "holotask/syncs/shack_hartmann_slopes.hh"
+#include "holotask/syncs/slope_model.hh"
 
 #include <array>
 #include <cfloat>
@@ -366,6 +366,16 @@ private:
 };
 
 } // namespace
+
+std::vector<size_t> active_shack_hartmann_samples(const holoflow::core::TDesc      &input,
+                                                  const ShackHartmannSlopeSettings &settings) {
+  const auto geometry = detail::make_shack_hartmann_geometry(geometry_settings(input, settings));
+  std::vector<size_t> active;
+  for (size_t i = 0; i < geometry.samples.size(); ++i)
+    if (geometry.samples[i].active)
+      active.push_back(i);
+  return active;
+}
 
 // -------------------------------------------------------------------------------------------------
 // ShackHartmannSlopesFactory

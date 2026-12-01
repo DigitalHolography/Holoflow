@@ -33,6 +33,7 @@ enum class DType : uint8_t {
   CF32, ///< 32-bit complex float
   F16,  ///< IEEE binary16 float
   CF16, ///< Interleaved IEEE binary16 real and imaginary components
+  U32,  ///< Unsigned 32-bit integer
 };
 
 /// Returns the size in bytes of a given DType.

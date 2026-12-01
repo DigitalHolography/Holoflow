@@ -100,9 +100,17 @@ The preview limit also applies to the diagnostic updates.
 Device queues hand off CAO diagnostics before copying them to host, so those
 transfers run in separate sections from the correction CUDA graph.
 
-Set `graph.enabled: true` to save the native compiled DOT and a local HTML
-report with a **Copy DOT** button. The demo prints both paths after the run.
-Set `graph.open_browser: false` to save without opening a browser. If Graphviz
+The demo's `holography_demo/slope_ops.py` composes Shack-Hartmann slope recovery
+and Zernike fitting from NumPy-like array operations. The compiler fuses the
+complete regions into the CUDA implementations by default, including bounded FFT batches for
+full-pairwise recovery. Use `fuse_tasks=False` on graph compilation or
+`hf.benchmark` to run the array operations directly. Consuming an intermediate
+from either region prevents that region from fusing as a whole.
+
+Set `graph.enabled: true` to save the declarative and compiled DOT files and
+a local HTML report for each graph with a **Copy DOT** button. The demo prints
+the paths and opens both reports after the run. Set `graph.open_browser: false`
+to save both reports without opening a browser. If Graphviz
 `dot` is on PATH, the report also displays the compiled graph. The report
 uses the compiler's execution plan and does not require Perfetto. Set
 `graph.perfetto: true` alongside `graph.enabled: true` to also save

@@ -261,6 +261,7 @@ std::unique_ptr<CompilerOutput> Compiler::Impl::run(const core::GraphSpec       
         }
       });
     };
+    lower(config_.lower_slope_tasks, "Fuse Slope Tasks");
     lower(config_.lower_tasks, "Fuse FFT Tasks");
     lower(config_.lower_matmul_tasks, "Specialize Matrix Multiplication");
     lower(config_.lower_phase_tasks, "Fuse Phase Correction");

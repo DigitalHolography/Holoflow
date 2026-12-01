@@ -28,7 +28,8 @@ namespace holonp {
 
 struct ArgmaxSettings {
   std::vector<int> axis; // Empty => reduce all
-  bool             keepdims = false;
+  bool             keepdims     = false;
+  bool             wide_indices = false;
 
   bool operator==(const ArgmaxSettings &) const = default;
 };

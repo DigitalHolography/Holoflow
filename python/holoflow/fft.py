@@ -20,11 +20,20 @@ from . import _native
 from ._graph import operation
 from ._ops import fftshift as _fftshift
 
-__all__ = ["fft2", "fftshift", "rfft2", "irfft2"]
+__all__ = ["fft2", "ifft2", "fftshift", "rfft2", "irfft2"]
 
 
 def fft2(a, *, axes=(-2, -1), norm=None, prefer_fp16=False, node_id=None):
     """Transform the last two axes, optionally allowing FP16 compute in a fused task."""
+    return _complex_fft(a, axes, norm, False, prefer_fp16, node_id)
+
+
+def ifft2(a, *, axes=(-2, -1), norm=None, node_id=None):
+    """Invert the complex transform over the last two axes."""
+    return _complex_fft(a, axes, norm, True, False, node_id)
+
+
+def _complex_fft(a, axes, norm, inverse, prefer_fp16, node_id):
     rank = len(a.shape)
     axes = range(rank) if axes is None else axes
     axes = tuple(i + rank if i < 0 else i for i in map(index, axes))
@@ -37,7 +46,7 @@ def fft2(a, *, axes=(-2, -1), norm=None, prefer_fp16=False, node_id=None):
     if a.dtype != _native.DType.complex64:
         a = a.astype(_native.DType.complex64)
     return operation(
-        "FFT2", (a,), {"axes": [-2, -1], "inverse": False, "norm": norm,
+        "FFT2", (a,), {"axes": [-2, -1], "inverse": inverse, "norm": norm,
                         **({"prefer_fp16": True} if prefer_fp16 else {})}, node_id
     )
 

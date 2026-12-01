@@ -17,6 +17,7 @@
 
 #include "curaii/cuda.hh"
 
+#include <cstring>
 #include <numeric>
 #include <stdexcept>
 
@@ -203,7 +204,9 @@ public:
   Reshape(ReshapeSettings settings, holoflow::core::TDesc idesc)
       : is_view_(true), settings_(std::move(settings)), idesc_(std::move(idesc)) {}
 
-  bool supports_cuda_graph() const noexcept override { return true; }
+  bool supports_cuda_graph() const noexcept override {
+    return is_view_ || idesc_.mem_loc == holoflow::core::MemLoc::Device;
+  }
 
   void record_cuda_graph(holoflow::core::CudaGraphCtx &ctx) override {
     std::atomic<bool>       cancelled{false};
@@ -320,6 +323,11 @@ ReshapeFactory::create(std::span<const holoflow::core::TDesc> input_descs,
   if (!doing_copy) {
     return std::make_unique<Reshape>(settings, src);
   }
+  if (src.mem_loc == holoflow::core::MemLoc::Host) {
+    return std::make_unique<Reshape>(settings, src, src.rank(), src.num_elements(),
+                                     holoflow::core::size_of(src.dtype), nullptr, nullptr,
+                                     ctx.stream);
+  }
 
   // Copy mode: Prepare kernel arguments
   size_t               ndim = src.shape.size();
@@ -380,6 +388,18 @@ holoflow::core::OpResult Reshape::execute(holoflow::core::SyncCtx &ctx) {
 
   const std::byte *src_ptr = reinterpret_cast<const std::byte *>(ctx.inputs[0].data());
   std::byte       *dst_ptr = reinterpret_cast<std::byte *>(ctx.outputs[0].data());
+
+  if (idesc_.mem_loc == holoflow::core::MemLoc::Host) {
+    for (size_t i = 0; i < total_elems_; ++i) {
+      size_t remaining = i, offset = 0;
+      for (size_t axis = ndim_; axis-- > 0;) {
+        offset += (remaining % idesc_.shape[axis]) * idesc_.strides[axis];
+        remaining /= idesc_.shape[axis];
+      }
+      std::memcpy(dst_ptr + i * elem_size_, src_ptr + offset, elem_size_);
+    }
+    return holoflow::core::OpResult::Ok;
+  }
 
   constexpr int block_size = 256;
   int           grid_size  = static_cast<int>((total_elems_ + block_size - 1) / block_size);

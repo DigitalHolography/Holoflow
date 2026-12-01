@@ -73,6 +73,18 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
                                            "DualReaderBatchQueue",
                                            "Arange",
                                            "AsArray",
+                                           "ArrayLiteral",
+                                           "Argmax",
+                                           "Concatenate",
+                                           "Conj",
+                                           "Real",
+                                           "Where",
+                                           "Take",
+                                           "TakeAlongAxis",
+                                           "Roll",
+                                           "AddAt",
+                                           "Greater",
+                                           "Solve",
                                            "Meshgrid",
                                            "Square",
                                            "Add",
@@ -103,7 +115,7 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
       inputs.at(port)   = metadata.at(source(e, spec)).outputs.at(spec[e].out_idx);
     }
     auto &m    = metadata[v];
-    m.constant = node.kind == "Arange" || node.kind == "AsArray";
+    m.constant = node.kind == "Arange" || node.kind == "AsArray" || node.kind == "ArrayLiteral";
     if (degree && node.kind != "ArrayCollector" && node.kind != "Void") {
       m.constant = true;
       for (auto u : upstream)

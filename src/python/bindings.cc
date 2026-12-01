@@ -6,6 +6,7 @@
 #include "finite_graph.hh"
 #include "latency.hh"
 #include "phase_fusion.hh"
+#include "slope_fusion.hh"
 #include "spatial_flatfield_fusion.hh"
 #include "throughput.hh"
 #include <algorithm>
@@ -27,12 +28,16 @@
 #include "holonp/abs.hh"
 #include "holonp/add.hh"
 #include "holonp/arange.hh"
+#include "holonp/argmax.hh"
 #include "holonp/asarray.hh"
+#include "holonp/concatenate.hh"
+#include "holonp/conj.hh"
 #include "holonp/copy.hh"
 #include "holonp/divide.hh"
 #include "holonp/exp.hh"
 #include "holonp/fft2.hh"
 #include "holonp/fftshift.hh"
+#include "holonp/indexed_ops.hh"
 #include "holonp/irfft2.hh"
 #include "holonp/matmul.hh"
 #include "holonp/max.hh"
@@ -40,6 +45,7 @@
 #include "holonp/meshgrid.hh"
 #include "holonp/min.hh"
 #include "holonp/multiply.hh"
+#include "holonp/real.hh"
 #include "holonp/remainder.hh"
 #include "holonp/reshape.hh"
 #include "holonp/rfft2.hh"
@@ -48,6 +54,7 @@
 #include "holonp/subtract.hh"
 #include "holonp/sum.hh"
 #include "holonp/transpose.hh"
+#include "holonp/where.hh"
 #include "holonp/window_ops.hh"
 #include "holotask/asyncs/batch_queue.hh"
 #include "holotask/asyncs/dual_reader_batch_queue.hh"
@@ -112,6 +119,10 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
                      std::make_unique<holotask::syncs::FusedPhaseCorrectionFactory>());
     r->register_sync("FusedFFT2", std::make_unique<holoflow::python::FusedFft2Factory>(*r));
     r->register_sync("FusedMatmul", std::make_unique<holotask::syncs::FusedMatmulFactory>());
+    r->register_sync("FusedShackHartmannSlopes",
+                     std::make_unique<holotask::syncs::ShackHartmannSlopesFactory>());
+    r->register_sync("FusedZernikeFromSlopes",
+                     std::make_unique<holotask::syncs::ZernikeFromSlopesFactory>());
   }
   r->register_sync("ArrayCollector", std::make_unique<holoflow::python::ArrayCollectorFactory>());
   r->register_sync("Holofile", std::make_unique<holotask::sources::HolofileFactory>());
@@ -149,6 +160,22 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
   r->register_async("SlidingAverage", std::make_unique<holotask::asyncs::SlidingAverageFactory>());
   r->register_sync("Arange", std::make_unique<holonp::ArangeFactory>());
   r->register_sync("AsArray", std::make_unique<holonp::AsArrayFactory>());
+  r->register_sync("Argmax", std::make_unique<holonp::ArgmaxFactory>());
+  r->register_sync("Concatenate", std::make_unique<holonp::ConcatenateFactory>());
+  r->register_sync("Conj", std::make_unique<holonp::ConjFactory>());
+  r->register_sync("Real", std::make_unique<holonp::RealFactory>());
+  r->register_sync("Where", std::make_unique<holonp::WhereFactory>());
+  using ArrayOperation = holonp::ArrayOperation;
+  for (const auto &[name, operation] : {
+           std::pair{"ArrayLiteral", ArrayOperation::Literal},
+           std::pair{"Take", ArrayOperation::Take},
+           std::pair{"TakeAlongAxis", ArrayOperation::TakeAlongAxis},
+           std::pair{"Roll", ArrayOperation::Roll},
+           std::pair{"AddAt", ArrayOperation::AddAt},
+           std::pair{"Greater", ArrayOperation::Greater},
+           std::pair{"Solve", ArrayOperation::Solve},
+       })
+    r->register_sync(name, std::make_unique<holonp::ArrayOperationFactory>(operation));
   r->register_sync("Meshgrid", std::make_unique<holonp::MeshgridFactory>());
   r->register_sync("Square", std::make_unique<holonp::SquareFactory>());
   r->register_sync("Add", std::make_unique<holonp::AddFactory>());
@@ -240,10 +267,12 @@ public:
                 .lower_matmul_tasks  = fuse_tasks ? holotask::syncs::lower_matmul_tasks : nullptr,
                 .lower_phase_tasks   = fuse_tasks ? holoflow::python::lower_phase_tasks : nullptr,
                 .lower_spatial_flatfield_tasks =
-                    fuse_tasks ? holoflow::python::lower_spatial_flatfield_tasks : nullptr})) {
+                    fuse_tasks ? holoflow::python::lower_spatial_flatfield_tasks : nullptr,
+                .lower_slope_tasks = fuse_tasks ? holoflow::python::lower_slope_tasks : nullptr})) {
     for (const auto v : boost::make_iterator_range(vertices(spec))) {
       if (spec[v].kind == "FusedFFT2" || spec[v].kind == "FusedMatmul" ||
-          spec[v].kind == "FusedPhaseCorrection" || spec[v].kind == "FusedSpatialFlatfield")
+          spec[v].kind == "FusedPhaseCorrection" || spec[v].kind == "FusedSpatialFlatfield" ||
+          spec[v].kind == "FusedShackHartmannSlopes" || spec[v].kind == "FusedZernikeFromSlopes")
         throw std::invalid_argument(spec[v].kind + " is an internal compiler task");
       node_ids_.insert(spec[v].name);
     }
@@ -603,13 +632,26 @@ public:
     outputs_.push_back(inferred.output_descs);
     return {v, std::move(inferred.output_descs)};
   }
+
+  void group_slope_recipe(size_t anchor, const std::vector<size_t> &steps) {
+    if (finished_ || anchor >= num_vertices(spec_))
+      throw std::invalid_argument("Invalid slope recipe anchor");
+    for (auto step : steps) {
+      if (step != anchor) {
+        if (step >= num_vertices(spec_) || !spec_[step].name.empty() ||
+            !slope_steps_.emplace(step, anchor).second)
+          throw std::invalid_argument("Invalid slope recipe step");
+      }
+    }
+  }
+
   std::unique_ptr<Graph> finalize() {
     if (finished_ || num_vertices(spec_) == 0)
       throw std::invalid_argument("Cannot finalize an empty or finished trace");
     auto   ids  = explicit_ids_;
     size_t next = 0;
     for (const auto v : boost::make_iterator_range(vertices(spec_))) {
-      if (!spec_[v].name.empty())
+      if (!spec_[v].name.empty() || slope_steps_.contains(v))
         continue;
       std::string id;
       do {
@@ -618,11 +660,22 @@ public:
       spec_[v].name = id;
       ids.insert(id);
     }
+    // Keep auto-generated IDs outside the recipe stable across mode and batch-size changes.
+    std::map<size_t, size_t> next_step;
+    for (const auto &[step, anchor] : slope_steps_) {
+      auto       &number = next_step[anchor];
+      std::string id;
+      do {
+        id = spec_[anchor].name + "_slope_" + std::to_string(number++);
+      } while (!ids.insert(id).second);
+      spec_[step].name = std::move(id);
+    }
     finished_ = true;
     return std::make_unique<Graph>(spec_);
   }
 
 private:
+  std::map<size_t, size_t>            slope_steps_;
   std::unique_ptr<hc::Registry>       registry_;
   hc::GraphSpec                       spec_;
   std::vector<std::vector<hc::TDesc>> outputs_;
@@ -638,6 +691,7 @@ PYBIND11_MODULE(_native, m) {
   py::enum_<holoflow::core::DType>(m, "DType")
       .value("uint8", holoflow::core::DType::U8)
       .value("uint16", holoflow::core::DType::U16)
+      .value("uint32", holoflow::core::DType::U32)
       .value("float16", holoflow::core::DType::F16)
       .value("float32", holoflow::core::DType::F32)
       .value("complex32", holoflow::core::DType::CF16)
@@ -653,6 +707,7 @@ PYBIND11_MODULE(_native, m) {
   py::class_<Builder>(m, "Builder")
       .def(py::init<>())
       .def("add", &Builder::add)
+      .def("_group_slope_recipe", &Builder::group_slope_recipe)
       .def("finalize", &Builder::finalize);
   py::class_<Graph>(m, "Graph")
       .def(py::init<const std::string &>())
@@ -684,6 +739,8 @@ PYBIND11_MODULE(_native, m) {
       .def("end_trace", &ProfileCapture::end_trace)
       .def("close", &ProfileCapture::close, py::call_guard<py::gil_scoped_release>());
   m.def("flush_diagnostics", &hr::flush_diagnostics, py::call_guard<py::gil_scoped_release>());
+  m.def("_slope_recipe", &holoflow::python::slope::recipe_json);
+  m.def("_slope_constants", &holoflow::python::slope::constants_json);
   m.def("perfetto_available", &hr::tracing::Session::available);
   m.def("supports_sm120", [] {
     int device = 0, major = 0, minor = 0;

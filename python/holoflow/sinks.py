@@ -54,7 +54,7 @@ def numpy(x: Tensor, *, axis: int = 0, length: int | None = None,
         raise ValueError("node_id must be a nonempty string")
     # A private contiguous transfer can write directly into the final host buffer.
     if x.device == "device" and axis == 0:
-        itemsize = {"uint8": 1, "uint16": 2, "float32": 4, "complex64": 8}[x.dtype.name]
+        itemsize = {"uint8": 1, "uint16": 2, "uint32": 4, "float32": 4, "complex64": 8}[x.dtype.name]
         strides = []
         for dim in reversed(x.shape):
             strides.append(itemsize)

@@ -106,6 +106,9 @@ public:
     case core::DType::U16:
       dtype = py::dtype("uint16");
       break;
+    case core::DType::U32:
+      dtype = py::dtype("uint32");
+      break;
     case core::DType::F32:
       dtype = py::dtype("float32");
       break;
