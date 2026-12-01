@@ -63,7 +63,9 @@ jobs:
           -StageDirectory build/stage
 
       - name: Package
-        run: cmake --build --preset build-Release --target package -j
+        run: >-
+          cpack --config build/msvc-multi/CPackConfig.cmake -C Release
+          -D CPACK_HOLOFLOW_PACKAGE_MODE=release
 
       - name: Publish GitHub Release
         shell: pwsh

@@ -240,7 +240,16 @@ To generate the installer, run:
 cmake --build --preset build-Release --target package -j
 ```
 
-It will generate the installer inside the `build\msvc-multi\` folder.
+The package target generates an uncompressed installer in `build\msvc-multi\`.
+CI package checks use the same mode. Tagged GitHub releases use zlib compression.
+To build the release variant from an existing Release build, run:
+
+```powershell
+cpack --config build/msvc-multi/CPackConfig.cmake -C Release -D CPACK_HOLOFLOW_PACKAGE_MODE=release
+```
+
+CPack stages files in a short directory under the Windows user profile. To override
+its parent directory, pass `-D CPACK_HOLOFLOW_STAGING_ROOT=C:/short-path` to CPack.
 
 Each version installs independently under
 `Program Files\Holovibes\<version>` and creates a versioned desktop shortcut.
