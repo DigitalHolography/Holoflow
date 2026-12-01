@@ -53,6 +53,20 @@ target_link_libraries(${TARGET}
     Qt6::Network
 )
 
+if(TARGET holoflow_ffmpeg)
+    target_link_libraries(${TARGET} PRIVATE holoflow_ffmpeg)
+
+    get_target_property(FFMPEG_RUNTIME_DLLS holoflow_ffmpeg HOLOFLOW_FFMPEG_RUNTIME_DLLS)
+    foreach(FFMPEG_RUNTIME_DLL IN LISTS FFMPEG_RUNTIME_DLLS)
+        add_custom_command(TARGET ${TARGET} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${FFMPEG_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:${TARGET}>"
+            COMMENT "Copying FFmpeg runtime ${FFMPEG_RUNTIME_DLL}"
+        )
+    endforeach()
+endif()
+
 holoflow_discover_tests(${TARGET}
     LABELS fast
     TIMEOUT 10
