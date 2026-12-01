@@ -346,10 +346,10 @@ GraphBuilder::Impl::planned_batch_queue(const char *name, const TDesc &desc, siz
   }
   if (fixed_time_frequency)
     depth = std::max(depth, minimum_depth);
-  if (s_.queue_sizing_auto && gpu_input && s_.target_frames_per_batch <= 0)
+  if (s_.queue_sizing_auto && gpu_input)
     depth = std::min(depth, planner_->target_frames_per_batch());
   const size_t floor   = fixed_time_frequency ? minimum_depth : 1;
-  const size_t ceiling = gpu_input && s_.target_frames_per_batch <= 0
+  const size_t ceiling = s_.queue_sizing_auto && gpu_input
                              ? std::min(maximum_depth, planner_->target_frames_per_batch())
                              : std::max(depth, maximum_depth);
   const size_t slots  = aligned_batch_slots(input_batch, static_cast<size_t>(output_stride), depth);
@@ -388,11 +388,11 @@ void GraphBuilder::Impl::finish_queue_plan() {
                                : entry.name.find("recording") != std::string::npos ? 5
                                                                                    : 0;
     size_t       maximum     = entry.ceiling;
-    if (entry.name == "GPU input" && s_.target_frames_per_batch <= 0)
+    if (s_.queue_sizing_auto && entry.name == "GPU input")
       maximum = std::min(maximum, planner_->target_frames_per_batch());
     const size_t request_depth = !s_.queue_sizing_auto             ? entry.depth
                                  : entry.name == "sliding average" ? 16
-                                 : entry.name == "GPU input" && s_.target_frames_per_batch <= 0
+                                 : s_.queue_sizing_auto && entry.name == "GPU input"
                                      ? maximum
                                      : entry.depth;
     requests.push_back(BatchQueueRequest{

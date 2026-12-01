@@ -113,6 +113,8 @@ void SystemMonitorWidget::setup_ui() {
   add_metric_row(8, "Dropped Frames:", &dropped_frames_value_, "N/A");
   add_metric_row(9, "Latency:", &pipeline_latency_value_, "N/A");
   add_metric_row(10, "Batch Size:", &batch_info_value_, "N/A");
+  metrics_layout->itemAtPosition(10, 0)->widget()->hide();
+  batch_info_value_->hide();
 
   layout->addLayout(metrics_layout);
 

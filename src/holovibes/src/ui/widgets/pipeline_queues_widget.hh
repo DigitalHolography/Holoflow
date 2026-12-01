@@ -54,11 +54,9 @@ signals:
 private:
   void update_queue_size_visibility();
   QCheckBox *queue_sizing_auto_check_;
-  QLabel *target_batch_label_;
   QLabel *input_batch_label_;
   QSpinBox *max_vram_spin_;
   QSpinBox *max_ram_spin_;
-  QSpinBox *target_batch_spin_;
   QSpinBox *input_batch_spin_;
   QPushButton *use_auto_values_button_;
   std::array<QLabel *, pipeline::kManualQueueDepthCount> manual_queue_labels_{};

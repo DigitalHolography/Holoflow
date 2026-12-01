@@ -17,7 +17,6 @@
 #include "ui/widgets/validation_style.hh"
 
 #include <QGridLayout>
-#include <QHBoxLayout>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QWidget>
@@ -49,7 +48,14 @@ PipelineQueuesWidget::PipelineQueuesWidget(QWidget *parent)
          "expected FPS, available memory, and task window/stride alignment. Unlimited playback "
          "uses a bounded planning rate only; it is not throttled. Manual mode leaves Input batch "
          "size user-controlled."));
-  layout->addWidget(queue_sizing_auto_check_, row++, 0, 1, 2);
+  layout->addWidget(queue_sizing_auto_check_, row, 0);
+  use_auto_values_button_ = new QPushButton(tr("Apply Auto Values"), this);
+  use_auto_values_button_->setToolTip(
+      tr("Copy the latest finalized Auto Holofile read batch and active queue capacities into "
+         "Manual controls."));
+  layout->addWidget(use_auto_values_button_, row++, 1);
+  connect(use_auto_values_button_, &QPushButton::clicked, this,
+          &PipelineQueuesWidget::copy_auto_values_requested);
   auto add_queue_spin = [&](const QString &name, QLabel *&label, QSpinBox *&spin, int value) {
     label = new QLabel(name, this);
     layout->addWidget(label, row, 0);
@@ -77,28 +83,6 @@ PipelineQueuesWidget::PipelineQueuesWidget(QWidget *parent)
   max_vram_spin_->setSuffix(" %");
   max_ram_spin_->setSuffix(" %");
 
-  const QString batch_tip = tr("Manual target frames per batch. In auto mode pipeline queue sizes "
-                               "and Holofile source batch are planned automatically.");
-  target_batch_label_     = new QLabel(tr("Target frames per batch:"), this);
-  layout->addWidget(target_batch_label_, row, 0);
-  target_batch_spin_ = new QSpinBox(this);
-  target_batch_spin_->setRange(0, 4096);
-  target_batch_spin_->setValue(0);
-  target_batch_spin_->setSpecialValueText(tr("Auto"));
-  target_batch_spin_->setToolTip(batch_tip);
-  target_batch_label_->setToolTip(batch_tip);
-  auto *batch_controls = new QWidget(this);
-  auto *batch_layout   = new QHBoxLayout(batch_controls);
-  batch_layout->setContentsMargins(0, 0, 0, 0);
-  batch_layout->addWidget(target_batch_spin_, 1);
-  use_auto_values_button_ = new QPushButton(tr("Apply Auto Values"), batch_controls);
-  use_auto_values_button_->setToolTip(
-      tr("Copy the latest finalized Auto planner target, Holofile read batch, and active queue "
-         "capacities into Manual controls."));
-  batch_layout->addWidget(use_auto_values_button_);
-  layout->addWidget(batch_controls, row++, 1);
-  connect(use_auto_values_button_, &QPushButton::clicked, this,
-          &PipelineQueuesWidget::copy_auto_values_requested);
   input_batch_label_ = new QLabel(tr("Input batch size:"), this);
   input_batch_label_->setToolTip(tr("Number of Holofile frames read per input batch."));
   layout->addWidget(input_batch_label_, row, 0);
@@ -141,8 +125,6 @@ PipelineQueuesWidget::PipelineQueuesWidget(QWidget *parent)
               emit settings_changed();
             });
   }
-  connect(target_batch_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
-          &PipelineQueuesWidget::settings_changed);
   update_queue_size_visibility();
   connect(queue_sizing_auto_check_, &QCheckBox::toggled, this, [this]() {
     update_queue_size_visibility();
@@ -161,7 +143,7 @@ void PipelineQueuesWidget::set_queue_sizing_auto(bool enabled) {
 
 int  PipelineQueuesWidget::max_vram_percent() const { return max_vram_spin_->value(); }
 int  PipelineQueuesWidget::max_ram_percent() const { return max_ram_spin_->value(); }
-int  PipelineQueuesWidget::target_frames_per_batch() const { return target_batch_spin_->value(); }
+int  PipelineQueuesWidget::target_frames_per_batch() const { return 0; }
 int  PipelineQueuesWidget::input_batch_size() const { return input_batch_spin_->value(); }
 void PipelineQueuesWidget::set_input_batch_size(int value) { input_batch_spin_->setValue(value); }
 void PipelineQueuesWidget::set_input_batch_available(bool available) {
@@ -213,10 +195,6 @@ int PipelineQueuesWidget::apply_auto_values() {
     const QSignalBlocker blocker(input_batch_spin_);
     input_batch_spin_->setValue(auto_source_batch_);
   }
-  {
-    const QSignalBlocker blocker(target_batch_spin_);
-    target_batch_spin_->setValue(auto_target_frames_);
-  }
   const std::array<QString, pipeline::kManualQueueDepthCount> names{
       QStringLiteral("raw display"),
       QStringLiteral("GPU input"),
@@ -254,10 +232,9 @@ int PipelineQueuesWidget::apply_auto_values() {
 void PipelineQueuesWidget::set_planner_settings(int vram, int ram, int target) {
   const QSignalBlocker vram_blocker(max_vram_spin_);
   const QSignalBlocker ram_blocker(max_ram_spin_);
-  const QSignalBlocker target_blocker(target_batch_spin_);
   max_vram_spin_->setValue(vram);
   max_ram_spin_->setValue(ram);
-  target_batch_spin_->setValue(is_queue_sizing_auto() ? 0 : target);
+  (void)target;
   update_queue_size_visibility();
 }
 
@@ -267,8 +244,6 @@ void PipelineQueuesWidget::update_queue_size_visibility() {
   input_batch_label_->setVisible(input_batch_visible);
   input_batch_spin_->setVisible(input_batch_visible);
   input_batch_spin_->setEnabled(input_batch_visible);
-  target_batch_label_->setVisible(!automatic);
-  target_batch_spin_->setVisible(!automatic);
   use_auto_values_button_->setVisible(!automatic);
   for (auto *label : manual_queue_labels_)
     label->setVisible(true);
@@ -305,10 +280,6 @@ void PipelineQueuesWidget::update_queue_size_visibility() {
       spin->setValue(stored_manual_depths_[i]);
       spin->setEnabled(true);
     }
-  }
-  if (!automatic && target_batch_spin_->value() != 0) {
-    const QSignalBlocker blocker(target_batch_spin_);
-    target_batch_spin_->setValue(0);
   }
 }
 
