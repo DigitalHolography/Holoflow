@@ -17,12 +17,30 @@ include(GoogleTest)
 
 function(holoflow_discover_tests TARGET)
     cmake_parse_arguments(
-        TEST
+        PARSE_ARGV 1 TEST
         ""
-        "TIMEOUT;RESOURCE_LOCK;FILTER;PREFIX"
+        "TIMEOUT;RESOURCE_LOCK;FILTER;PREFIX;BATCH_TIMEOUT"
         "LABELS"
-        ${ARGN}
     )
+
+    if(TEST_BATCH_TIMEOUT AND HOLOFLOW_BATCH_GPU_TESTS AND NOT ENABLE_COVERAGE)
+        set(batch_name "${TEST_PREFIX}${TARGET}")
+        set(batch_arguments)
+        if(TEST_FILTER)
+            list(APPEND batch_arguments "--gtest_filter=${TEST_FILTER}")
+        endif()
+        add_test(NAME "${batch_name}" COMMAND ${TARGET} ${batch_arguments}
+            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+        )
+        set_tests_properties("${batch_name}" PROPERTIES
+            TIMEOUT "${TEST_BATCH_TIMEOUT}"
+            LABELS "${TEST_LABELS}"
+        )
+        if(TEST_RESOURCE_LOCK)
+            set_property(TEST "${batch_name}" PROPERTY RESOURCE_LOCK "${TEST_RESOURCE_LOCK}")
+        endif()
+        return()
+    endif()
 
     if(NOT TEST_TIMEOUT)
         set(TEST_TIMEOUT 60)
@@ -40,7 +58,23 @@ function(holoflow_discover_tests TARGET)
         list(APPEND DISCOVERY_ARGUMENTS TEST_PREFIX "${TEST_PREFIX}")
     endif()
 
-    if(TEST_RESOURCE_LOCK)
+    if(TEST_RESOURCE_LOCK MATCHES ";")
+        # Older GoogleTest modules split list-valued properties during discovery.
+        string(MAKE_C_IDENTIFIER "${TARGET}_${TEST_PREFIX}" test_group)
+        set(test_list "${test_group}_TESTS")
+        gtest_discover_tests(${TARGET}
+            ${DISCOVERY_ARGUMENTS}
+            TEST_LIST "${test_list}"
+            PROPERTIES TIMEOUT "${TEST_TIMEOUT}" LABELS "${TEST_LABELS}"
+        )
+        set(lock_script "${CMAKE_CURRENT_BINARY_DIR}/${test_group}_locks.cmake")
+        file(CONFIGURE OUTPUT "${lock_script}" CONTENT [=[
+if(@test_list@)
+    set_tests_properties(${@test_list@} PROPERTIES RESOURCE_LOCK "@TEST_RESOURCE_LOCK@")
+endif()
+]=] @ONLY)
+        set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES "${lock_script}")
+    elseif(TEST_RESOURCE_LOCK)
         gtest_discover_tests(${TARGET}
             ${DISCOVERY_ARGUMENTS}
             PROPERTIES

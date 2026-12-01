@@ -149,8 +149,12 @@ print("Python output")
                 self.assertIn("FFT2" if filename == "fresnel_doppler_decomposed.py" else "FresnelDiffraction", kinds)
                 with graph.compile() as executable:
                     executable.start()
-                    time.sleep(1)
-                    executable.receive_event()
+                    deadline = time.monotonic() + 10
+                    while executable.progress()["successful_emissions"]["output"] == 0:
+                        executable.receive_event()
+                        if time.monotonic() >= deadline:
+                            self.fail(f"{filename} did not reach the output sink within 10 seconds")
+                        time.sleep(.005)
                     executable.stop()
                     executable.wait()
 

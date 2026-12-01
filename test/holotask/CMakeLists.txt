@@ -78,6 +78,7 @@ target_compile_definitions(${TARGET} PRIVATE
 holoflow_discover_tests(${TARGET}
     LABELS gpu
     TIMEOUT 120
+    BATCH_TIMEOUT 300
     RESOURCE_LOCK holoflow_gpu
     FILTER "-*Performance*"
 )
@@ -85,7 +86,7 @@ holoflow_discover_tests(${TARGET}
 holoflow_discover_tests(${TARGET}
     LABELS performance
     TIMEOUT 180
-    RESOURCE_LOCK holoflow_gpu
+    RESOURCE_LOCK "${HOLOFLOW_GPU_RESOURCE_LOCKS}"
     FILTER "*Performance*"
     PREFIX "performance::"
 )

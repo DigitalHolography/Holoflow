@@ -19,7 +19,8 @@ add_test(NAME python::benchmark
         "PYTHONPATH=${CMAKE_BINARY_DIR}/python/$<CONFIG>"
         ${Python3_EXECUTABLE} -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}" -p test_benchmark.py
 )
-set_tests_properties(python::benchmark PROPERTIES LABELS gpu TIMEOUT 120 RESOURCE_LOCK holoflow_gpu)
+set_tests_properties(python::benchmark PROPERTIES
+    LABELS gpu TIMEOUT 120 RESOURCE_LOCK "${HOLOFLOW_GPU_RESOURCE_LOCKS}")
 
 add_test(NAME python::tracing
     COMMAND ${CMAKE_COMMAND} -E env
@@ -34,7 +35,7 @@ add_test(NAME python::doppler
         ${Python3_EXECUTABLE} -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}" -p test_execution.py
 )
 set_tests_properties(python::doppler PROPERTIES
-    LABELS gpu TIMEOUT 180 RESOURCE_LOCK holoflow_gpu
+    LABELS gpu TIMEOUT 180 RESOURCE_LOCK "${HOLOFLOW_GPU_RESOURCE_LOCKS}"
 )
 
 add_test(NAME python::finite
@@ -42,18 +43,21 @@ add_test(NAME python::finite
         "PYTHONPATH=${CMAKE_BINARY_DIR}/python/$<CONFIG>"
         ${Python3_EXECUTABLE} -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}" -p test_finite.py
 )
-set_tests_properties(python::finite PROPERTIES LABELS gpu TIMEOUT 120 RESOURCE_LOCK holoflow_gpu)
+set_tests_properties(python::finite PROPERTIES
+    LABELS gpu TIMEOUT 120 RESOURCE_LOCK "${HOLOFLOW_GPU_RESOURCE_LOCKS}")
 
 add_test(NAME python::fresnel_viewer
     COMMAND ${CMAKE_COMMAND} -E env
         "PYTHONPATH=${CMAKE_BINARY_DIR}/python/$<CONFIG>"
         ${Python3_EXECUTABLE} -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}" -p test_fresnel_viewer.py
 )
-set_tests_properties(python::fresnel_viewer PROPERTIES LABELS gpu TIMEOUT 180 RESOURCE_LOCK holoflow_gpu)
+set_tests_properties(python::fresnel_viewer PROPERTIES
+    LABELS gpu TIMEOUT 180 RESOURCE_LOCK "${HOLOFLOW_GPU_RESOURCE_LOCKS}")
 
 add_test(NAME python::aberration
     COMMAND ${CMAKE_COMMAND} -E env
         "PYTHONPATH=${CMAKE_BINARY_DIR}/python/$<CONFIG>"
         ${Python3_EXECUTABLE} -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}" -p test_aberration.py
 )
-set_tests_properties(python::aberration PROPERTIES LABELS gpu TIMEOUT 180 RESOURCE_LOCK holoflow_gpu)
+set_tests_properties(python::aberration PROPERTIES
+    LABELS gpu TIMEOUT 180 RESOURCE_LOCK "${HOLOFLOW_ABERRATION_RESOURCE_LOCK}")

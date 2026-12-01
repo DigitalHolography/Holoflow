@@ -29,5 +29,6 @@ if(ENABLE_TESTING)
     target_compile_definitions(fresnel_propagation_validation PRIVATE FRESNEL_BENCH_SM=${FRESNEL_BENCH_SM})
     set_target_properties(fresnel_propagation_validation PROPERTIES CUDA_ARCHITECTURES ${FRESNEL_BENCH_CUDA_ARCH})
     add_test(NAME FresnelBenchmarkValidation COMMAND fresnel_propagation_validation)
-    set_tests_properties(FresnelBenchmarkValidation PROPERTIES LABELS gpu RESOURCE_LOCK holoflow_gpu TIMEOUT 600)
+    set_tests_properties(FresnelBenchmarkValidation PROPERTIES
+        LABELS "gpu;benchmark-validation" RESOURCE_LOCK "${HOLOFLOW_GPU_RESOURCE_LOCKS}" TIMEOUT 600)
 endif()

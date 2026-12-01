@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "kernels.cuh"
+#include "validation_checks.cuh"
+
+#include <memory>
 
 namespace {
 bool failed = false;
@@ -106,10 +108,15 @@ void run(benchmark::State *state, bool half) {
       return Pipeline{find_configuration(xs, x.elements, x.batch),
                       find_configuration(ys, y.elements, y.batch), Layout::Strided};
     };
-    std::vector<__half>      host(N), downloaded_input(N);
-    std::vector<float>       widened(N), downloaded_real(N);
-    std::vector<HalfComplex> actual(N), replay(N);
-    std::vector<float2>      reference(N), explicit_reference(N);
+    auto checks         = state ? nullptr : std::make_unique<DeviceValidation>(stream);
+    auto original_input = state ? nullptr : curaii::make_unique_device_ptr<__half>(N);
+    auto original_real  = state ? nullptr : curaii::make_unique_device_ptr<float>(N);
+    auto first_output   = state ? nullptr : curaii::make_unique_device_ptr<HalfComplex>(N);
+    auto fp32_reference = static_cast<const float2 *>(complex_output.data());
+    std::vector<__half>      host(N), downloaded_input(state ? N : 0);
+    std::vector<float>       widened(N), downloaded_real(state ? N : 0);
+    std::vector<HalfComplex> actual(state ? N : 0), replay(state ? N : 0);
+    std::vector<float2>      reference(state ? N : 0), explicit_reference(state ? N : 0);
     auto                     upload = [&](int test) {
       std::mt19937 rng(12345);
       for (int i = 0; i < N; ++i) {
@@ -133,12 +140,24 @@ void run(benchmark::State *state, bool half) {
                                  cudaMemcpyHostToDevice, stream));
       CUDA_CHECK(cudaMemcpyAsync(real_input.data(), widened.data(), N * sizeof(float),
                                  cudaMemcpyHostToDevice, stream));
+      if (checks) {
+        CUDA_CHECK(cudaMemcpyAsync(original_input.get(), input.get(), N * sizeof(__half),
+                                   cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(original_real.get(), real_input.data(), N * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream));
+      }
       fp32();
-      CUDA_CHECK(cudaMemcpyAsync(reference.data(), complex_output.data(), N * sizeof(float2),
-                                 cudaMemcpyDeviceToHost, stream));
+      if (!checks)
+        CUDA_CHECK(cudaMemcpyAsync(reference.data(), complex_output.data(), N * sizeof(float2),
+                                   cudaMemcpyDeviceToHost, stream));
       prepare_reference<<<(N + 255) / 256, 256, 0, stream>>>(input.get(), explicit_output.get());
       CUFFT_CHECK(cufftExecC2C(explicit_plan.get(), explicit_output.get(), explicit_output.get(),
                                CUFFT_FORWARD));
+      if (checks) {
+        checks->compare(explicit_output.get(), fp32_reference, N);
+        require(checks->read_error().relative() < 1e-5, "Production reference mismatch");
+        return;
+      }
       CUDA_CHECK(cudaMemcpyAsync(explicit_reference.data(), explicit_output.get(),
                                  N * sizeof(float2), cudaMemcpyDeviceToHost, stream));
       CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -201,14 +220,51 @@ void run(benchmark::State *state, bool half) {
     };
 
     if (!state) {
+      auto validate_candidate = [&](const Pipeline &p, bool stress) {
+        enqueue(p);
+        checks->compare(output.get(), fp32_reference, N);
+        const auto error = checks->read_error();
+        require(error.nonfinite_reference == 0, "Nonfinite FP32 reference");
+        if (!stress)
+          require(error.relative() < .01, "FP16 accuracy validation failed");
+
+        CUDA_CHECK(cudaMemcpyAsync(first_output.get(), output.get(), N * sizeof(HalfComplex),
+                                   cudaMemcpyDeviceToDevice, stream));
+        checks->reset_mismatches();
+        if (p.layout == Layout::YShared || p.layout == Layout::FusedTransposed) {
+          enqueue(matched_reference(p));
+          checks->compare_bits(output.get(), first_output.get(), N * sizeof(HalfComplex),
+                               DeviceValidation::FusedOutput);
+        }
+
+        GraphResources replay_graph;
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        enqueue(p);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &replay_graph.graph));
+        CUDA_CHECK(cudaGraphInstantiateWithFlags(&replay_graph.exec, replay_graph.graph, 0));
+        for (int repeat = 0; repeat < 2; ++repeat)
+          CUDA_CHECK(cudaGraphLaunch(replay_graph.exec, stream));
+        checks->compare_bits(output.get(), first_output.get(), N * sizeof(HalfComplex),
+                             DeviceValidation::ReplayOutput);
+        checks->compare_bits(input.get(), original_input.get(), N * sizeof(__half),
+                             DeviceValidation::HalfInput);
+        checks->compare_bits(real_input.data(), original_real.get(), N * sizeof(float),
+                             DeviceValidation::RealInput);
+        const auto mismatches = checks->read_mismatches();
+        require(!(mismatches & DeviceValidation::FusedOutput),
+                "Fused output differs from matching unfused descriptors");
+        require(!(mismatches & DeviceValidation::ReplayOutput), "Graph replay changed output");
+        require(!(mismatches & DeviceValidation::HalfInput), "FP16 input modified");
+        require(!(mismatches & DeviceValidation::RealInput), "FP32 input modified");
+      };
       for (int test = 0; test < 6; ++test) {
         upload(test);
         for (auto layout :
              {Layout::Strided, Layout::Transposed, Layout::YShared, Layout::FusedTransposed}) {
           for (int x = 0; x < int(xconfigs(layout).size()); ++x)
-            validate({x, 0, layout}, test == 5, true);
-          for (int y = 0; y < int(yconfigs(layout).size()); ++y)
-            validate({0, y, layout}, test == 5, true);
+            validate_candidate({x, 0, layout}, test == 5);
+          for (int y = 1; y < int(yconfigs(layout).size()); ++y)
+            validate_candidate({0, y, layout}, test == 5);
         }
       }
       return;

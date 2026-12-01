@@ -126,13 +126,31 @@ Build the desired configuration first, then use the CTest presets:
 
 ```powershell
 ctest --preset test-fast
+ctest --preset test-iteration
 ctest --preset test-gpu
 ctest --preset test-Release
 ```
 
-`test-fast` contains deterministic host tests. `test-gpu` contains CUDA tests and serializes
-access to the GPU. `test-Release` runs every CTest-registered Release test except tests labelled
-`performance`.
+`test-fast` contains deterministic host tests. `test-gpu` contains CUDA tests.
+`test-Release` runs every CTest-registered Release test except tests labelled `performance`.
+`test-iteration` also excludes the Fresnel and PCA benchmark validators.
+
+CTest runs `holoflow_runtime_test`, `holonp_test`, and the regular `holotask_test` cases
+once per executable. GoogleTest prints the individual case results. To rerun a case from
+a batch, pass its name to the executable:
+
+```powershell
+.\build\msvc-multi\Release\holonp_test.exe --gtest_filter=FFTOracleTest.F32Axis1ForwardNorm
+```
+
+For per-case CTest reporting, configure with
+`cmake --preset msvc-multi -DHOLOFLOW_BATCH_GPU_TESTS=OFF` and rebuild. Coverage builds
+always use per-case reporting.
+
+Release tests run host checks alongside GPU checks. GPU checks have exclusive access by
+default. To let the regular `holotask_test` batch and `python::aberration` share the GPU
+in a batched Python-enabled build, configure with
+`cmake --preset msvc-multi -DHOLOFLOW_PARALLEL_GPU_TESTS=ON` and rebuild.
 
 ### Coverage
 

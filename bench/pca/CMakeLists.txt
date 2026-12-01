@@ -45,5 +45,6 @@ if(ENABLE_TESTING)
     target_include_directories(pca_bench_validation SYSTEM PRIVATE "${cusolverdx_cutlass_INCLUDE_DIR}")
     set_target_properties(pca_bench_validation PROPERTIES CUDA_ARCHITECTURES ${PCA_BENCH_CUDA_ARCH})
     add_test(NAME PcaBenchmarkValidation COMMAND pca_bench_validation)
-    set_tests_properties(PcaBenchmarkValidation PROPERTIES LABELS gpu RESOURCE_LOCK holoflow_gpu TIMEOUT 600)
+    set_tests_properties(PcaBenchmarkValidation PROPERTIES
+        LABELS "gpu;benchmark-validation" RESOURCE_LOCK "${HOLOFLOW_GPU_RESOURCE_LOCKS}" TIMEOUT 600)
 endif()

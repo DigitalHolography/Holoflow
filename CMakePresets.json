@@ -82,6 +82,18 @@
             },
             "output": {
                 "outputOnFailure": true
+            },
+            "execution": {
+                "jobs": 4
+            }
+        },
+        {
+            "name": "test-iteration",
+            "inherits": "test-Release",
+            "filter": {
+                "exclude": {
+                    "label": "^(performance|benchmark-validation)$"
+                }
             }
         },
         {

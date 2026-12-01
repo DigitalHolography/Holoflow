@@ -84,5 +84,6 @@ target_link_libraries(${TARGET}
 holoflow_discover_tests(${TARGET}
     LABELS gpu
     TIMEOUT 120
-    RESOURCE_LOCK holoflow_gpu
+    BATCH_TIMEOUT 180
+    RESOURCE_LOCK "${HOLOFLOW_GPU_RESOURCE_LOCKS}"
 )

@@ -730,7 +730,8 @@ class HolographyDemoTest(unittest.TestCase):
         with hf.trace(pipeline).compile(log_dir=self.root / "shared_flatfield", capture=False) as run:
             run.start()
             corrected, horizontal = run.result()
-            dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+        # Closing the executable flushes the background diagnostics writer.
+        dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
         self.assertNotIn("(FusedSpatialFlatfield)", dot)
         self.assertEqual(corrected.shape, horizontal.shape)
 
@@ -816,7 +817,7 @@ class HolographyDemoTest(unittest.TestCase):
                                        fuse_tasks=enabled) as run:
                         run.start()
                         results.append(run.result())
-                        dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+                    dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
                     self.assertEqual(dot.count("(FusedPhaseCorrection)"), 2 if enabled and not shared else 0)
                 for expected, actual in zip(*results, strict=True):
                     np.testing.assert_allclose(actual, expected, rtol=2e-4,
@@ -852,7 +853,7 @@ class HolographyDemoTest(unittest.TestCase):
                                        fuse_tasks=enabled) as run:
                         run.start()
                         results.append(run.result())
-                        dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+                    dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
                     self.assertEqual("(FusedPhaseCorrection)" in dot, enabled)
                     self.assertEqual(r'phase_widen\n{' in dot, not enabled or shared == "input")
                     if output_cf16:
@@ -886,8 +887,8 @@ class HolographyDemoTest(unittest.TestCase):
                     with graph.compile(log_dir=self.root / "tiles", fuse_tasks=enabled) as run:
                         run.start()
                         results.append(run.result())
-                        dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
-                        self.assertEqual(dot.count("tiled cuFFT callbacks"), 3 if enabled else 0)
+                    dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+                    self.assertEqual(dot.count("tiled cuFFT callbacks"), 3 if enabled else 0)
                 for expected, actual in zip(*results, strict=True):
                     np.testing.assert_allclose(actual, expected, rtol=2e-4,
                                                atol=2e-6 * np.max(np.abs(expected)))
@@ -906,7 +907,7 @@ class HolographyDemoTest(unittest.TestCase):
         with hf.trace(trace_tiles).compile(log_dir=self.root / "shared_tiles") as run:
             run.start()
             magnitude, packed = run.result()
-            dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+        dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
         self.assertNotIn("tiled cuFFT callbacks", dot)
         np.testing.assert_allclose(magnitude, np.abs(np.fft.fft2(packed)), rtol=2e-4,
                                    atol=2e-6 * np.max(magnitude))
@@ -1120,7 +1121,7 @@ class HolographyDemoTest(unittest.TestCase):
             run.start()
             outputs = run.result()
             self.assertTrue(run.completed())
-            dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+        dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
         self.assertIn("tiled cuFFT callbacks", dot)
         if hf._native.supports_sm120():
             self.assertIn("SM120 cuFFTDx", dot)
@@ -1136,7 +1137,7 @@ class HolographyDemoTest(unittest.TestCase):
             run.start()
             run.wait()
             self.assertTrue(run.completed())
-            dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+        dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
         self.assertIn("(FusedPhaseCorrection)", dot)
         self.assertIn("tiled cuFFT callbacks", dot)
         self.assertIn(r'\"target\": \"F32\"', dot)
@@ -1168,11 +1169,11 @@ class HolographyDemoTest(unittest.TestCase):
                     matrix = result[0] if shared else result
                     if not smaller:
                         outputs.append(matrix)
-                    compiled = run.artifacts.compiled_dot.read_text(encoding="utf-8")
-                    fused = fuse_tasks and not smaller
-                    self.assertEqual("FusedMatmul" in compiled, fused)
-                    self.assertEqual("gram_cast" in compiled, shared or not fused)
-                    np.testing.assert_allclose(matrix, matrix.transpose(0, 2, 1), rtol=2e-5)
+                compiled = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+                fused = fuse_tasks and not smaller
+                self.assertEqual("FusedMatmul" in compiled, fused)
+                self.assertEqual("gram_cast" in compiled, shared or not fused)
+                np.testing.assert_allclose(matrix, matrix.transpose(0, 2, 1), rtol=2e-5)
         for actual in outputs[1:]:
             np.testing.assert_allclose(actual, outputs[0], rtol=2e-5)
 
@@ -1201,10 +1202,10 @@ class HolographyDemoTest(unittest.TestCase):
                         outputs.append(run.result())
                         self.assertEqual(outputs[-1].shape, (4, 320, 512))
                         self.assertTrue(run.completed())
-                        compiled = run.artifacts.compiled_dot.read_text(encoding="utf-8")
-                        self.assertEqual("FusedMatmul" in compiled, fuse_tasks)
-                        for name in ("pca_gram_cast", "pca_vector_cast", "pca_input_cast"):
-                            self.assertEqual(name in compiled, not fuse_tasks)
+                    compiled = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+                    self.assertEqual("FusedMatmul" in compiled, fuse_tasks)
+                    for name in ("pca_gram_cast", "pca_vector_cast", "pca_input_cast"):
+                        self.assertEqual(name in compiled, not fuse_tasks)
                 np.testing.assert_allclose(*outputs, rtol=1e-2, atol=2e-3)
 
     def test_fp16_fresnel_fuses_and_matches_coarse(self):
