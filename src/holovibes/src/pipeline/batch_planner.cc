@@ -41,23 +41,16 @@ BatchPlanner::BatchPlanner(BatchFrameSpec frame, int target_frames_per_batch, do
     throw std::invalid_argument("memory limits must be between 0 and 100 percent");
 }
 
-std::size_t BatchPlanner::source_batch_frames(bool independent_pca_windows,
-                                             std::size_t maximum_frames,
-                                             std::size_t temporal_window,
+std::size_t BatchPlanner::source_batch_frames(std::size_t maximum_frames,
                                              std::size_t temporal_stride) const noexcept {
-  if (!automatic_ || independent_pca_windows || frame_.bytes == 0)
+  if (!automatic_ || frame_.bytes == 0)
     return 1;
-  // A 100 ms target gives ordinary capped playback multiple frames per read; the byte cap keeps
-  // large frames bounded to the existing 64 MiB transfer chunk. Never batch beyond the selected
-  // range or temporal window. Align to stride when a complete stride fits, without forcing a
-  // partial stride into a larger source read.
-  const auto cadence = static_cast<std::size_t>(
-      std::max(1.0, std::ceil(expected_fps_ * static_cast<double>(kSourceBatchPeriodMicroseconds) /
-                              1'000'000.0)));
-  const auto byte_bound = std::max<std::size_t>(1, kTargetBatchBytes / frame_.bytes);
-  const auto limit = std::max<std::size_t>(1, std::min({maximum_frames, temporal_window,
-                                                        kMaximumQueueDepth}));
-  std::size_t frames = std::max<std::size_t>(1, std::min({cadence, byte_bound, limit}));
+  // Bound automatic source-read memory independently of downstream temporal windows. The
+  // reader still cannot consume more frames than the selected input range; batching here does
+  // not alter the temporal-window scheduling performed downstream.
+  const auto byte_bound = std::max<std::size_t>(
+      1, kMaximumAutomaticSourceBatchBytes / frame_.bytes);
+  std::size_t frames = std::max<std::size_t>(1, std::min(byte_bound, maximum_frames));
   temporal_stride = std::max<std::size_t>(1, temporal_stride);
   if (frames >= temporal_stride)
     frames -= frames % temporal_stride;

@@ -564,20 +564,14 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_acquisition() {
                                                    bytes_per_frame, s_.spacial_pixel_size},
                                     s_.target_frames_per_batch, expected_fps, s_.max_vram_percent,
                                     s_.max_ram_percent, {}, true);
-        // PCA uses the complete temporal window as its sample axis. Grouping those frames into
-        // independent source batches would change the analysis; keep its source batch at one.
-        const bool pca = s_.time_method == TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS;
         const size_t selected_frames = s_.load_end > s_.load_begin
                                            ? static_cast<size_t>(s_.load_end - s_.load_begin)
-                                           : kMaximumQueueDepth;
-        const size_t temporal_window = s_.time_window > 0
-                                           ? static_cast<size_t>(s_.time_window)
                                            : kMaximumQueueDepth;
         const size_t temporal_stride = s_.time_stride > 0
                                            ? static_cast<size_t>(s_.time_stride)
                                            : 1;
-        source_batch = static_cast<int>(source_planner.source_batch_frames(
-            pca, selected_frames, temporal_window, temporal_stride));
+        source_batch = static_cast<int>(
+            source_planner.source_batch_frames(selected_frames, temporal_stride));
       }
     }
     effective_source_batch_ = static_cast<size_t>(source_batch);
