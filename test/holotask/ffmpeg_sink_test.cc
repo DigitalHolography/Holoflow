@@ -262,9 +262,10 @@ TEST(FfmpegSinkTest, EncodesAviMjpegAtNormalAndMaximumRates) {
       std::memset(tensor.data(), batch % 2 == 0 ? 32 : 224, input_descs[0].num_bytes());
       ASSERT_EQ(task->execute(ctx), holoflow::core::OpResult::Ok);
     }
-    const auto event = receive_event(recording);
-    ASSERT_TRUE(event.has_value());
-    ASSERT_EQ(event->data.at("type"), "recording_finished") << event->data;
+    const auto events = pump_until_terminal(*task, ctx, recording);
+    ASSERT_TRUE(std::any_of(events.begin(), events.end(), [](const auto &event) {
+      return event.data.at("type") == "recording_finished";
+    }));
 
     int                       width  = 0;
     int                       height = 0;
@@ -321,9 +322,10 @@ TEST(FfmpegSinkTest, EncodesMpeg4WithFractionalFrameRates) {
       start_recording(recording, path.string());
       for (int frame = 0; frame < 8; ++frame)
         ASSERT_EQ(task->execute(ctx), holoflow::core::OpResult::Ok);
-      const auto event = receive_event(recording);
-      ASSERT_TRUE(event.has_value());
-      ASSERT_EQ(event->data.at("type"), "recording_finished") << event->data;
+      const auto events = pump_until_terminal(*task, ctx, recording);
+      ASSERT_TRUE(std::any_of(events.begin(), events.end(), [](const auto &event) {
+        return event.data.at("type") == "recording_finished";
+      }));
 
       AVFormatContext *output = nullptr;
       ASSERT_EQ(avformat_open_input(&output, path.string().c_str(), nullptr, nullptr), 0);
