@@ -38,7 +38,6 @@
 #include <QLineEdit>
 #include <QMenuBar>
 #include <QMessageBox>
-#include <QMouseEvent>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -80,67 +79,11 @@
 #include "ui/update_checker.hh"
 #include "ui/visualization_workspace.hh"
 #include "ui/widgets/selected_widget_settings_panel.hh"
+#include "ui/widgets/collapsible_section.hh"
 #include "ui/widgets/tensor_display_widget.hh"
 #include "ui/widgets/zernike_history_widget.hh"
 
 namespace {
-
-class CollapsibleControlsGroup : public QGroupBox {
-public:
-  CollapsibleControlsGroup(const QString &title, QWidget *parent)
-      : QGroupBox(parent), title_(title) {
-    auto *layout = new QVBoxLayout(this);
-    layout->setContentsMargins(6, 6, 6, 6);
-    content_ = new QWidget(this);
-    content_layout_ = new QVBoxLayout(content_);
-    content_layout_->setContentsMargins(0, 0, 0, 0);
-    layout->addWidget(content_);
-    update_title();
-  }
-
-  void add_content(QGroupBox *widget) {
-    widget->setTitle(QString());
-    widget->setObjectName(QStringLiteral("collapsibleContentGroup"));
-    widget->setStyleSheet(
-        QStringLiteral("QGroupBox#collapsibleContentGroup { border: none; margin-top: 0; }"));
-    content_layout_->addWidget(widget);
-  }
-
-  void set_on_toggle(std::function<void()> on_toggle) {
-    on_toggle_ = std::move(on_toggle);
-  }
-
-  bool is_expanded() const { return expanded_; }
-
-  void set_expanded(bool expanded) {
-    expanded_ = expanded;
-    content_->setVisible(expanded_);
-    update_title();
-  }
-
-protected:
-  void mousePressEvent(QMouseEvent *event) override {
-    if (event->position().y() <= 30) {
-      set_expanded(!expanded_);
-      if (on_toggle_) {
-        on_toggle_();
-      }
-      return;
-    }
-    QGroupBox::mousePressEvent(event);
-  }
-
-private:
-  void update_title() {
-    setTitle((expanded_ ? QStringLiteral("▴ ") : QStringLiteral("▾ ")) + title_);
-  }
-
-  QString      title_;
-  QWidget     *content_ = nullptr;
-  QVBoxLayout *content_layout_ = nullptr;
-  std::function<void()> on_toggle_;
-  bool         expanded_ = true;
-};
 
 static const std::map<std::string, std::string> camera_type_to_config_key{
     {"Ametek S710 Euresys Coaxlink Octo", "s710"},
@@ -641,22 +584,22 @@ void MainWindow::setup_main_layout() {
   auto *acquisition_layout = new QVBoxLayout(acquisition_column);
   acquisition_layout->setContentsMargins(0, 0, 0, 0);
   acquisition_layout->setSpacing(12);
-  auto *import_group = new CollapsibleControlsGroup(tr("Import"), acquisition_column);
+  auto *import_group = new CollapsibleSection(tr("Import"), acquisition_column);
   import_group->setObjectName(QStringLiteral("import"));
-  import_group->add_content(import_widget_);
+  import_group->setContentWidget(import_widget_);
   acquisition_layout->addWidget(import_group);
-  auto *export_group = new CollapsibleControlsGroup(tr("Export"), acquisition_column);
+  auto *export_group = new CollapsibleSection(tr("Export"), acquisition_column);
   export_group->setObjectName(QStringLiteral("export"));
-  export_group->add_content(export_widget_);
+  export_group->setContentWidget(export_widget_);
   acquisition_layout->addWidget(export_group);
-  auto *view_group = new CollapsibleControlsGroup(tr("View"), acquisition_column);
+  auto *view_group = new CollapsibleSection(tr("View"), acquisition_column);
   view_group->setObjectName(QStringLiteral("view"));
-  view_group->add_content(view_widget_);
+  view_group->setContentWidget(view_widget_);
   acquisition_layout->addWidget(view_group);
   auto *post_processing_group =
-      new CollapsibleControlsGroup(tr("Post Processing"), acquisition_column);
+      new CollapsibleSection(tr("Post Processing"), acquisition_column);
   post_processing_group->setObjectName(QStringLiteral("post_processing"));
-  post_processing_group->add_content(view_widget_->post_processing_group());
+  post_processing_group->setContentWidget(view_widget_->post_processing_group());
   acquisition_layout->addWidget(post_processing_group);
   acquisition_layout->addStretch(1);
 
@@ -665,13 +608,13 @@ void MainWindow::setup_main_layout() {
   auto *processing_layout = new QVBoxLayout(processing_column);
   processing_layout->setContentsMargins(0, 0, 0, 0);
   processing_layout->setSpacing(12);
-  auto *render_group = new CollapsibleControlsGroup(tr("Image Rendering"), processing_column);
+  auto *render_group = new CollapsibleSection(tr("Image Rendering"), processing_column);
   render_group->setObjectName(QStringLiteral("image_rendering"));
-  render_group->add_content(render_widget_);
+  render_group->setContentWidget(render_widget_);
   processing_layout->addWidget(render_group);
-  auto *autofocus_group = new CollapsibleControlsGroup(tr("Auto Focus"), processing_column);
+  auto *autofocus_group = new CollapsibleSection(tr("Auto Focus"), processing_column);
   autofocus_group->setObjectName(QStringLiteral("auto_focus"));
-  autofocus_group->add_content(render_widget_->autofocus_widget());
+  autofocus_group->setContentWidget(render_widget_->autofocus_widget());
   processing_layout->addWidget(autofocus_group);
   processing_layout->addStretch(1);
 
@@ -751,7 +694,7 @@ void MainWindow::setup_main_layout() {
   };
   for (auto *group : {import_group, export_group, view_group, post_processing_group,
                       render_group, autofocus_group}) {
-    group->set_on_toggle(resize_controls);
+    connect(group, &CollapsibleSection::expandedChanged, this, resize_controls);
   }
 
   connect(patient_line_edit_, &QLineEdit::textChanged, this,
@@ -1013,10 +956,9 @@ void MainWindow::save_persistent_state() {
     settings.beginGroup("controls_layout");
     settings.setValue("splitter_state", controls_splitter_->saveState());
     for (const char *id : kControlsGroupIds) {
-      if (auto *group = static_cast<CollapsibleControlsGroup *>(
-              findChild<QGroupBox *>(QString::fromLatin1(id)))) {
+      if (auto *group = findChild<CollapsibleSection *>(QString::fromLatin1(id))) {
         settings.setValue(QStringLiteral("expanded/%1").arg(QLatin1String(id)),
-                          group->is_expanded());
+                          group->isExpanded());
       }
     }
     settings.endGroup();
@@ -1163,11 +1105,10 @@ void MainWindow::restore_persistent_state() {
       splitter_manually_resized_ = controls_splitter_->restoreState(splitter_state);
     }
     for (const char *id : kControlsGroupIds) {
-      if (auto *group = static_cast<CollapsibleControlsGroup *>(
-              findChild<QGroupBox *>(QString::fromLatin1(id)))) {
+      if (auto *group = findChild<CollapsibleSection *>(QString::fromLatin1(id))) {
         const bool expanded =
             settings.value(QStringLiteral("expanded/%1").arg(QLatin1String(id)), true).toBool();
-        group->set_expanded(expanded);
+        group->setExpanded(expanded);
       }
     }
     settings.endGroup();

@@ -22,7 +22,6 @@
 #include <QFrame>
 #include <QGroupBox>
 #include <QLabel>
-#include <QMouseEvent>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
@@ -32,6 +31,7 @@
 #include <algorithm>
 
 #include "pipeline/manager.hh"
+#include "ui/widgets/collapsible_section.hh"
 
 namespace holovibes::ui {
 
@@ -83,6 +83,7 @@ QComboBox *create_combo_box(QWidget *parent, const QStringList &items) {
 
 // Preferences convention: align labels in the left column and controls in the right column.
 // Keep checkboxes separate from their labels so every interactive control shares the same edge.
+// For rows with multiple controls, order them label, action button, then selector.
 void add_control_row(QFormLayout *form, QWidget *control, const QString &text) {
   auto *label = new QLabel(text, control->parentWidget());
   label->setFixedWidth(280);
@@ -139,45 +140,6 @@ void restore_graph_preferences(QSettings &settings,
 
 
 namespace {
-
-class CollapsiblePreferencesGroup : public QGroupBox {
-public:
-  CollapsiblePreferencesGroup(const QString &title, QWidget *parent)
-      : QGroupBox(parent), title_(title) {
-    update_title();
-  }
-
-  void set_content(QFormLayout *form) {
-    form_ = form;
-    set_rows_visible(false);
-  }
-
-protected:
-  void mousePressEvent(QMouseEvent *event) override {
-    if (event->position().y() <= 30) {
-      expanded_ = !expanded_;
-      set_rows_visible(expanded_);
-      update_title();
-      return;
-    }
-    QGroupBox::mousePressEvent(event);
-  }
-
-private:
-  void set_rows_visible(bool visible) {
-    for (int row = 0; row < form_->rowCount(); ++row) {
-      form_->setRowVisible(row, visible);
-    }
-  }
-
-  void update_title() {
-    setTitle((expanded_ ? QStringLiteral("▴ ") : QStringLiteral("▾ ")) + title_);
-  }
-
-  QString  title_;
-  QFormLayout *form_ = nullptr;
-  bool     expanded_ = false;
-};
 
 class PreferencesDialog : public QDialog {
 public:
@@ -277,14 +239,13 @@ public:
   }
 
 private:
-  void make_collapsible(CollapsiblePreferencesGroup *group_box, QFormLayout *form) {
-    group_box->setLayout(form);
-    group_box->set_content(form);
+  void make_collapsible(CollapsibleSection *group_box, QFormLayout *form) {
+    group_box->setContentForm(form);
   }
 
   QGroupBox *
   setup_graph_spec_dump_preferences(const GraphSpecDumpPreferences &graph_spec_dump_preferences) {
-    auto *group_box  = new CollapsiblePreferencesGroup(tr("Graph Dump Spec"), this);
+    auto *group_box  = new CollapsibleSection(tr("Graph Dump Spec"), this, false);
     auto *input_form = new QFormLayout();
     input_form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
 
@@ -343,7 +304,7 @@ private:
   // TODO add compiled graph preferences args
   QGroupBox *setup_graph_compiled_dump_preferences(
       const GraphCompiledDumpPreferences &graph_compiled_dump_preferences) {
-    auto *group_box  = new CollapsiblePreferencesGroup(tr("Graph Compiled Spec"), this);
+    auto *group_box  = new CollapsibleSection(tr("Graph Compiled Spec"), this, false);
     auto *input_form = new QFormLayout();
     input_form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
 
