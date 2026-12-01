@@ -21,7 +21,6 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QGroupBox>
-#include <QHBoxLayout>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPushButton>
@@ -82,21 +81,18 @@ QComboBox *create_combo_box(QWidget *parent, const QStringList &items) {
   return combo_box;
 }
 
-// Preferences convention: put interactive controls on the left and their text on the right.
-// Do not use QFormLayout's label/field overload here; it puts the control on the right.
-void add_checkbox_row(QFormLayout *form, QCheckBox *checkbox, const QString &text) {
-  checkbox->setText(text);
-  form->addRow(checkbox);
+// Preferences convention: align labels in the left column and controls in the right column.
+// Keep checkboxes separate from their labels so every interactive control shares the same edge.
+void add_control_row(QFormLayout *form, QWidget *control, const QString &text) {
+  auto *label = new QLabel(text, control->parentWidget());
+  label->setFixedWidth(280);
+  label->setBuddy(control);
+  form->addRow(label, control);
 }
 
-void add_control_row(QFormLayout *form, QWidget *control, const QString &text) {
-  auto *row = new QHBoxLayout();
-  auto *label = new QLabel(text, control->parentWidget());
-  label->setBuddy(control);
-  row->addWidget(control);
-  row->addWidget(label);
-  row->addStretch();
-  form->addRow(row);
+void add_checkbox_row(QFormLayout *form, QCheckBox *checkbox, const QString &text) {
+  checkbox->setText(QString());
+  add_control_row(form, checkbox, text);
 }
 
 } // namespace
@@ -151,16 +147,16 @@ public:
     update_title();
   }
 
-  void set_content(QWidget *content) {
-    content_ = content;
-    content_->hide();
+  void set_content(QFormLayout *form) {
+    form_ = form;
+    set_rows_visible(false);
   }
 
 protected:
   void mousePressEvent(QMouseEvent *event) override {
     if (event->position().y() <= 30) {
       expanded_ = !expanded_;
-      content_->setVisible(expanded_);
+      set_rows_visible(expanded_);
       update_title();
       return;
     }
@@ -168,12 +164,18 @@ protected:
   }
 
 private:
+  void set_rows_visible(bool visible) {
+    for (int row = 0; row < form_->rowCount(); ++row) {
+      form_->setRowVisible(row, visible);
+    }
+  }
+
   void update_title() {
     setTitle((expanded_ ? QStringLiteral("▴ ") : QStringLiteral("▾ ")) + title_);
   }
 
   QString  title_;
-  QWidget *content_  = nullptr;
+  QFormLayout *form_ = nullptr;
   bool     expanded_ = false;
 };
 
@@ -207,7 +209,8 @@ public:
     keep_current_config_checkbox_->setToolTip(
         tr("Keep the current processing settings, including Time Window and Time Stride, when "
            "opening a new .holo file. When off, load settings saved in the file if available."));
-    import_form->addRow(keep_current_config_checkbox_);
+    add_checkbox_row(import_form, keep_current_config_checkbox_,
+                     tr("Always keep current config"));
     import_group_box->setLayout(import_form);
     sections_layout->addWidget(import_group_box);
 
@@ -220,7 +223,8 @@ public:
     auto_processed_record_count_checkbox_->setToolTip(
         tr("For processed recording from a .holo file, set Nb. of frames to "
            "(End index - Start index) / Time Stride."));
-    recording_form->addRow(auto_processed_record_count_checkbox_);
+    add_checkbox_row(recording_form, auto_processed_record_count_checkbox_,
+                     tr("Set processed frame count automatically"));
     recording_group_box->setLayout(recording_form);
     sections_layout->addWidget(recording_group_box);
 
@@ -231,7 +235,8 @@ public:
         QSettings().value(kSaveControlsLayoutKey, false).toBool());
     save_controls_layout_checkbox_->setToolTip(
         tr("Restore collapsed sections and pane widths the next time Holoflow starts."));
-    layout_form->addRow(save_controls_layout_checkbox_);
+    add_checkbox_row(layout_form, save_controls_layout_checkbox_,
+                     tr("Save controls layout on exit"));
     layout_group_box->setLayout(layout_form);
     sections_layout->addWidget(layout_group_box);
 
@@ -273,11 +278,8 @@ public:
 
 private:
   void make_collapsible(CollapsiblePreferencesGroup *group_box, QFormLayout *form) {
-    auto *content = new QWidget(group_box);
-    content->setLayout(form);
-    auto *layout = new QVBoxLayout(group_box);
-    layout->addWidget(content);
-    group_box->set_content(content);
+    group_box->setLayout(form);
+    group_box->set_content(form);
   }
 
   QGroupBox *
