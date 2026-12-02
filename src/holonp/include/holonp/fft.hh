@@ -43,6 +43,7 @@ struct FFTSettings {
   int     axis    = -1;
   FftNorm norm    = FftNorm::Backward;
   bool    inverse = false;
+  bool    power   = false;
 
   bool operator==(const FFTSettings &) const = default;
 };

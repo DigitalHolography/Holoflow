@@ -235,13 +235,21 @@ public:
       : settings_(std::move(settings)), stream_(stream), inner_(inner), out_axis_dim_(out_axis_dim),
         inputs_(std::move(inputs)), input_descs_(std::move(input_descs)) {}
 
-  holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override;
+  holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
+    enqueue(ctx.inputs, ctx.outputs[0]);
+    return holoflow::core::OpResult::Ok;
+  }
+  bool supports_cuda_graph() const noexcept override { return true; }
+  void record_cuda_graph(holoflow::core::CudaGraphCtx &ctx) override {
+    enqueue(ctx.inputs, ctx.outputs[0]);
+  }
 
   const ConcatenateSettings                &settings() const { return settings_; }
   const std::vector<holoflow::core::TDesc> &input_descs() const { return input_descs_; }
   void                                      update_stream(cudaStream_t stream) { stream_ = stream; }
 
 private:
+  void enqueue(std::span<holoflow::core::TView> inputs, holoflow::core::TView &output);
   ConcatenateSettings                settings_;
   cudaStream_t                       stream_;
   std::int64_t                       inner_;
@@ -252,17 +260,17 @@ private:
 
 } // namespace
 
-holoflow::core::OpResult Concatenate::execute(holoflow::core::SyncCtx &ctx) {
-  if (ctx.outputs.size() != 1 || ctx.inputs.size() != inputs_.size()) {
+void Concatenate::enqueue(std::span<holoflow::core::TView> inputs, holoflow::core::TView &output) {
+  if (inputs.size() != inputs_.size()) {
     logger()->error("[Concatenate::execute] expected N inputs and 1 output");
     std::abort();
   }
 
-  auto      *odata     = ctx.outputs[0].data();
-  const auto odesc     = ctx.outputs[0].desc;
-  const auto total_out = static_cast<std::int64_t>(odesc.num_elements());
+  auto       *odata     = output.data();
+  const auto &odesc     = output.desc;
+  const auto  total_out = static_cast<std::int64_t>(odesc.num_elements());
   if (total_out <= 0) {
-    return holoflow::core::OpResult::Ok;
+    return;
   }
 
   constexpr int block_size = 256;
@@ -275,7 +283,7 @@ holoflow::core::OpResult Concatenate::execute(holoflow::core::SyncCtx &ctx) {
       continue;
     }
 
-    auto *idata = ctx.inputs[i].data();
+    auto *idata = inputs[i].data();
 
     const int grid_size = static_cast<int>((total_in + block_size - 1) / block_size);
 
@@ -315,8 +323,6 @@ holoflow::core::OpResult Concatenate::execute(holoflow::core::SyncCtx &ctx) {
 
     CUDA_CHECK(cudaGetLastError());
   }
-
-  return holoflow::core::OpResult::Ok;
 }
 
 // -------------------------------------------------------------------------------------------------

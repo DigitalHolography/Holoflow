@@ -1,0 +1,11 @@
+pipeline: fast
+input:
+  path: null
+  end_frame: 2048
+  batch_size: 32
+  load_kind: cpu_cached
+  sampling_hz: 60000
+time:
+  method: pca
+  window_frames: 64
+  component_end: 16

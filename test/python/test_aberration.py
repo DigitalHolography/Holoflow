@@ -16,6 +16,7 @@ import json
 import struct
 import sys
 from contextlib import redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from unittest.mock import patch
 from pathlib import Path
@@ -1015,11 +1016,19 @@ class HolographyDemoTest(unittest.TestCase):
                     np.testing.assert_allclose(decomposed, fused, rtol=2e-4,
                                                atol=2e-6 * fused.max())
 
-        with hf.trace(compare, path, False, .49, True).compile(self.root / "shared_fft") as run:
+        graph = hf.trace(compare, path, False, .49, True)
+        with graph.compile(self.root / "shared_fft", fuse_tasks=False) as run:
+            run.start()
+            _, reference_fft = run.result()
+        with graph.compile(self.root / "shared_fft") as run:
             run.start()
             actual, raw_fft = run.result()
             dot = run.artifacts.compiled_dot
-        self.assertNotIn("(FusedFFT2)", dot.read_text(encoding="utf-8"))
+        report = dot.read_text(encoding="utf-8")
+        self.assertIn("(FusedFFT2)", report)
+        self.assertIn("(Abs)", report)
+        np.testing.assert_allclose(raw_fft, reference_fft, rtol=2e-4,
+                                   atol=2e-6 * np.abs(reference_fft).max())
         np.testing.assert_allclose(actual, np.abs(raw_fft), rtol=2e-4)
 
     def test_demo_with_decomposed_fresnel(self):
@@ -1309,7 +1318,7 @@ class HolographyDemoTest(unittest.TestCase):
         self.assertIn("Copy DOT", report)
         self.assertIn(str(descriptor.resolve()), output.getvalue())
 
-        config.graph["open_browser"] = True
+        config = replace(config, graph=replace(config.graph, open_browser=True))
         with patch("holography_demo.graph.shutil.which", return_value=None), \
                 patch("holography_demo.graph.webbrowser.open", return_value=True) as browser, \
                 redirect_stdout(StringIO()):
@@ -1329,8 +1338,14 @@ class HolographyDemoTest(unittest.TestCase):
             preview = render.call_args.kwargs["input"]
             self.assertIn(b"Holofile", preview)
             self.assertNotIn(b"batch_size", preview)
-            self.assertIn("batch_size", report_path.read_text(encoding="utf-8"))
+            report = report_path.read_text(encoding="utf-8")
+            self.assertIn("batch_size", report)
+            self.assertIn('id="zoom-fit"', report)
+            self.assertIn('href="descriptor_graph.svg"', report)
             self.assertEqual(full_dot, descriptor.read_bytes())
+            compiled = write_graph_report(dot).read_text(encoding="utf-8")
+            self.assertIn('id="zoom-in"', compiled)
+            self.assertIn('href="compiled_graph.svg"', compiled)
 
 
 if __name__ == "__main__":

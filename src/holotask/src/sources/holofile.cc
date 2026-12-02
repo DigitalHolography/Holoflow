@@ -92,6 +92,8 @@ void to_json(nlohmann::json &j, const HolofileSettings &hs) {
   if (hs.max_fps.has_value()) {
     j["max_fps"] = *hs.max_fps;
   }
+  if (hs.window_stride)
+    j["window_stride"] = *hs.window_stride;
 }
 
 void from_json(const nlohmann::json &j, HolofileSettings &hs) {
@@ -104,9 +106,12 @@ void from_json(const nlohmann::json &j, HolofileSettings &hs) {
   if (j.contains("max_fps") && !j.at("max_fps").is_null()) {
     hs.max_fps = j.at("max_fps").get<int>();
   }
-  hs.loop        = j.value("loop", true);
-  hs.tail        = j.value("tail", std::string{"error"});
-  hs.keep_cursor = j.value("keep_cursor", true);
+  hs.loop          = j.value("loop", true);
+  hs.tail          = j.value("tail", std::string{"error"});
+  hs.keep_cursor   = j.value("keep_cursor", true);
+  hs.window_stride = j.contains("window_stride") && !j.at("window_stride").is_null()
+                         ? std::optional<int>{j.at("window_stride").get<int>()}
+                         : std::nullopt;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -312,7 +317,8 @@ public:
     }
 
     auto batch_period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(
-        static_cast<double>(settings.batch_size) / *settings.max_fps));
+        static_cast<double>(settings.window_stride.value_or(settings.batch_size)) /
+        *settings.max_fps));
 
     if (batch_period <= Clock::duration::zero()) {
       batch_period = Clock::duration{1};
@@ -358,7 +364,8 @@ public:
   }
 
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
-    if (!settings.loop && frame_idx + settings.batch_size > settings.end_frame)
+    const auto last_start = settings.end_frame - settings.batch_size;
+    if (!settings.loop && frame_idx > last_start)
       return holoflow::core::OpResult::Eof;
     if (!pace_before_batch(ctx)) {
       return holoflow::core::OpResult::Cancelled;
@@ -369,7 +376,7 @@ public:
     size_t bytes_per_frame  = bits_per_frame / 8;
 
     // Loop back to start when EOF would be bypassed when reading next batch
-    if (frame_idx + settings.batch_size > settings.end_frame) {
+    if (frame_idx > last_start) {
       if (settings.load_kind == HolofileSettings::LoadKind::Live) {
         reader->seek(settings.start_frame);
       }
@@ -382,6 +389,8 @@ public:
     // Read frames into buffer
     if (settings.load_kind == HolofileSettings::LoadKind::Live) {
       auto *odata = reinterpret_cast<uint8_t *>(ctx.outputs[0].data());
+      if (reader->tell() != static_cast<size_t>(frame_idx))
+        reader->seek(frame_idx);
       reader->read_frames(odata, settings.batch_size);
     } else {
       // Cached storage starts at start_frame, not at frame zero of the original file.
@@ -395,7 +404,8 @@ public:
       };
     }
 
-    frame_idx += settings.batch_size;
+    const auto stride = settings.window_stride.value_or(settings.batch_size);
+    frame_idx = stride > settings.end_frame - frame_idx ? settings.end_frame : frame_idx + stride;
     return holoflow::core::OpResult::Ok;
   }
 };
@@ -423,6 +433,7 @@ HolofileFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
   check(settings.start_frame >= 0 && (settings.loop ? settings.start_frame < settings.end_frame : settings.start_frame <= settings.end_frame), "Invalid frame range");
   check(settings.tail == "error" || settings.tail == "drop", "tail must be error or drop");
   check(settings.batch_size > 0, "Batch size must be positive");
+  check(!settings.window_stride || *settings.window_stride > 0, "Window stride must be positive");
   check(!settings.max_fps.has_value() || *settings.max_fps > 0, "max_fps must be positive when provided");
   check(settings.end_frame <= static_cast<int>(header.frame_count), "end_frame exceeds total frames in file");
   check(!settings.loop || settings.batch_size <= (settings.end_frame - settings.start_frame), "Batch size exceeds available frames");
@@ -435,8 +446,10 @@ HolofileFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
       settings.load_kind == HolofileSettings::LoadKind::GPUCached ? holoflow::core::MemLoc::Device
                                                                   : holoflow::core::MemLoc::Host);
 
-  check(settings.loop || settings.tail == "drop" ||
-            (settings.end_frame - settings.start_frame) % settings.batch_size == 0,
+  const auto selected = settings.end_frame - settings.start_frame;
+  const auto stride   = settings.window_stride.value_or(settings.batch_size);
+  check(settings.loop || settings.tail == "drop" || selected == 0 ||
+            (selected >= settings.batch_size && (selected - settings.batch_size) % stride == 0),
         "Incomplete final source batch");
 
   bool owned_output = settings.load_kind != HolofileSettings::LoadKind::Live;
@@ -491,9 +504,10 @@ HolofileFactory::create(std::span<const holoflow::core::TDesc> input_descs,
   case HolofileSettings::LoadKind::CPUCached: {
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
-    const auto chunk = preload_chunk_size(checked_product(bytes_per_frame, settings.batch_size),
-                                          system.dwPageSize);
-    if (chunk && bytes_to_load > chunk) {
+    const auto chunk  = preload_chunk_size(checked_product(bytes_per_frame, settings.batch_size),
+                                           system.dwPageSize);
+    const auto stride = settings.window_stride.value_or(settings.batch_size);
+    if (chunk && bytes_to_load > chunk && stride % settings.batch_size == 0) {
       ScopedTrace timing("Holofile Pipelined CPU Preload", "detail");
       registered_buf = std::make_unique<RegisteredPreload>(bytes_to_load, chunk, system.dwPageSize);
       registered_buf->load(*reader, bytes_to_load, bytes_per_frame);
@@ -580,13 +594,15 @@ HolofileFactory::update(std::unique_ptr<holoflow::core::ISyncTask> old_task,
   bool       kind_same   = (old_holofile->settings.load_kind == settings.load_kind);
   bool       start_same  = (old_holofile->settings.start_frame == settings.start_frame);
   bool       end_same    = (old_holofile->settings.end_frame == settings.end_frame);
-  bool       batch_same  = (old_holofile->settings.batch_size == settings.batch_size);
   bool       fps_same    = (old_holofile->settings.max_fps == settings.max_fps);
-  bool       pace_same   = batch_same && fps_same;
+  const auto stride      = settings.window_stride.value_or(settings.batch_size);
+  bool       pace_same   = fps_same && stride == old_holofile->settings.window_stride.value_or(
+                                                     old_holofile->settings.batch_size);
   bool       bounds_same = start_same && end_same;
   const bool batch_compatible =
       !old_holofile->registered_buf ||
-      old_holofile->registered_buf->supports_batch(infer.output_descs[0].num_bytes());
+      (stride % settings.batch_size == 0 &&
+       old_holofile->registered_buf->supports_batch(infer.output_descs[0].num_bytes()));
   bool can_reuse = path_same && kind_same && (is_live || bounds_same) && batch_compatible;
 
   if (!can_reuse) {

@@ -1,0 +1,72 @@
+# Use --input to select the recording and set its sampling and optical parameters below.
+pipeline: default
+input:
+  path: null
+  load_kind: live
+  start_frame: 0
+  end_frame: 2048
+  batch_size: 32
+  frame_step: 1
+  sampling_hz: 60000
+time:
+  window_frames: 64
+  stride_frames: 64
+  band_hz: [3000, 18000]
+  bands_hz: [[3000, 9000], [9000, 18000]]
+space:
+  method: fresnel
+  wavelength_m: 8.52e-7
+  pixel_pitch_m: [2.0e-5, 2.0e-5]
+  distance_m: 0.49
+  padding: [0, 0]
+  output_kernel: false
+spatial_filter:
+  enabled: false
+  low_fraction: 0.03
+svd:
+  mode: number_of_values
+  threshold: 4
+  remove_dc: true
+welch:
+  enabled: false
+  window_frames: 32
+  stride_frames: 16
+  window: hann
+aberration:
+  mode: none # fixed, per_window, or sliding
+  grid_yx: [5, 5]
+  image: moment0 # or pca_sum
+  zernike_modes: [4, 5, 6]
+registration:
+  enabled: false
+  image: moment0ff
+  radius: 0.8
+  subpixel: true
+  ecc: false
+postprocessing:
+  flatfield_sigma_px: 35.0
+  square: false
+doppler:
+  moment_ranges_hz: [[4500, 12000]]
+  cumulative_frequency: true
+  gaussian_width: false
+  directional: false
+  pca: false
+  pca_window_frames: 32
+  spectrogram_binning: 4
+  spectrogram_shape: [256, 256]
+pca:
+  index_range: [0, 16]
+output:
+  path: null # Set a .h5 path to export. The optional hdf5 dependency group is required.
+  format: hdf5
+  products: [moment0, moment1, moment2, moment0ff, cumsum]
+viewer:
+  enabled: false
+graph:
+  enabled: false
+  fuse_tasks: true
+execution:
+  backend: auto
+  warmup_seconds: 2
+  benchmark_seconds: 10

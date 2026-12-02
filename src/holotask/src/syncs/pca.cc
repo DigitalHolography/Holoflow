@@ -593,6 +593,79 @@ private:
   curaii::CublasHandle         cublas_;
 };
 
+class HermitianEighTask final : public holoflow::core::ISyncTask {
+public:
+  HermitianEighTask(const holoflow::core::TDesc &input, bool lower, cudaStream_t stream)
+      : order_(static_cast<int>(input.shape.back())),
+        batches_(input.rank() == 3 ? input.shape[0] : 1),
+        solver_batches_((std::max)(batches_, size_t{2})),
+        elements_(static_cast<size_t>(order_) * order_),
+        uplo_(lower ? CUBLAS_FILL_MODE_UPPER : CUBLAS_FILL_MODE_LOWER), stream_(stream),
+        matrices_(curaii::make_unique_device_ptr<cuComplex>(elements_ * solver_batches_)),
+        values_(curaii::make_unique_device_ptr<float>(order_ * solver_batches_)),
+        info_(curaii::make_unique_device_ptr<int>(solver_batches_)) {
+    CUBLAS_CHECK(cublasSetStream(blas_.get(), stream_));
+    CUSOLVER_CHECK(cusolverDnSetStream(solver_.get(), stream_));
+    size_t host_bytes = 0;
+    CUSOLVER_CHECK(cusolverDnXsyevBatched_bufferSize(
+        solver_.get(), params_.get(), CUSOLVER_EIG_MODE_VECTOR, uplo_, order_, CUDA_C_32F,
+        matrices_.get(), order_, CUDA_R_32F, values_.get(), CUDA_C_32F, &device_bytes_, &host_bytes,
+        static_cast<int64_t>(solver_batches_)));
+    if (device_bytes_)
+      device_workspace_ = curaii::make_unique_device_ptr<std::byte>(device_bytes_);
+    host_workspace_.resize(host_bytes);
+  }
+
+  bool supports_cuda_graph() const noexcept override { return true; }
+  void record_cuda_graph(holoflow::core::CudaGraphCtx &ctx) override {
+    enqueue(ctx.inputs[0], ctx.outputs);
+  }
+  holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
+    enqueue(ctx.inputs[0], ctx.outputs);
+    return holoflow::core::OpResult::Ok;
+  }
+
+private:
+  void enqueue(holoflow::core::TView &input, std::span<holoflow::core::TView> outputs) {
+    // Column-major cuSOLVER reads a row-major Hermitian matrix as its conjugate.
+    // Flip the stored triangle and conjugate the returned eigenvectors during the layout change.
+    CUDA_CHECK(cudaMemcpyAsync(matrices_.get(), input.data(), input.desc.num_bytes(),
+                               cudaMemcpyDeviceToDevice, stream_));
+    if (batches_ == 1)
+      CUDA_CHECK(
+          cudaMemsetAsync(matrices_.get() + elements_, 0, elements_ * sizeof(cuComplex), stream_));
+    CUSOLVER_CHECK(cusolverDnXsyevBatched(
+        solver_.get(), params_.get(), CUSOLVER_EIG_MODE_VECTOR, uplo_, order_, CUDA_C_32F,
+        matrices_.get(), order_, CUDA_R_32F, values_.get(), CUDA_C_32F, device_workspace_.get(),
+        device_bytes_, host_workspace_.data(), host_workspace_.size(), info_.get(),
+        static_cast<int64_t>(solver_batches_)));
+    CUDA_CHECK(cudaMemcpyAsync(outputs[0].data(), values_.get(), outputs[0].desc.num_bytes(),
+                               cudaMemcpyDeviceToDevice, stream_));
+    const auto one = make_cuComplex(1, 0), zero = make_cuComplex(0, 0);
+    auto      *vectors = reinterpret_cast<cuComplex *>(outputs[1].data());
+    for (size_t batch = 0; batch < batches_; ++batch) {
+      const auto  offset = batch * elements_;
+      const auto *matrix = matrices_.get() + offset;
+      CUBLAS_CHECK(cublasCgeam(blas_.get(), CUBLAS_OP_C, CUBLAS_OP_N, order_, order_, &one, matrix,
+                               order_, &zero, matrix, order_, vectors + offset, order_));
+    }
+  }
+
+  int                                  order_;
+  size_t                               batches_, solver_batches_, elements_;
+  cublasFillMode_t                     uplo_;
+  cudaStream_t                         stream_;
+  curaii::CublasHandle                 blas_;
+  curaii::CusolverDnHandle             solver_;
+  curaii::CusolverDnParams             params_;
+  curaii::unique_device_ptr<cuComplex> matrices_;
+  curaii::unique_device_ptr<float>     values_;
+  curaii::unique_device_ptr<int>       info_;
+  size_t                               device_bytes_ = 0;
+  curaii::unique_device_ptr<std::byte> device_workspace_;
+  std::vector<std::byte>               host_workspace_;
+};
+
 class PcaEvent {
 public:
   PcaEvent() { CUDA_CHECK(cudaEventCreateWithFlags(&event_, cudaEventDisableTiming)); }
@@ -1635,12 +1708,20 @@ holoflow::core::InferResult EighFactory::infer(std::span<const holoflow::core::T
   if ((uplo != "L" && uplo != "U") || inputs.size() != 1)
     throw std::invalid_argument("Eigh expects one input and UPLO L or U");
   const auto &a = inputs[0];
-  const TDesc vectors(a.shape, DType::F32, MemLoc::Device);
+  const TDesc vectors(a.shape, a.dtype, MemLoc::Device);
   if ((a.rank() != 2 && a.rank() != 3) || a.shape.back() != a.shape[a.rank() - 2] ||
-      std::ranges::find(a.shape, 0) != a.shape.end() || a.dtype != vectors.dtype ||
-      a.mem_loc != vectors.mem_loc || a.strides != vectors.strides ||
+      std::ranges::find(a.shape, 0) != a.shape.end() ||
+      (a.dtype != DType::F32 && a.dtype != DType::CF32) || a.mem_loc != vectors.mem_loc ||
+      a.strides != vectors.strides ||
       a.shape.back() > static_cast<size_t>((std::numeric_limits<int>::max)()))
-    throw std::invalid_argument("Eigh expects contiguous device FP32 square matrices");
+    throw std::invalid_argument(
+        "Eigh expects contiguous device float32 or complex64 square matrices");
+  if (a.dtype == DType::CF32) {
+    const auto n     = a.shape.back();
+    const auto batch = (std::max)(a.rank() == 3 ? a.shape.front() : size_t{1}, size_t{2});
+    if (static_cast<size_t>((std::numeric_limits<int>::max)()) / n / n < batch)
+      throw std::invalid_argument("Hermitian Eigh matrices exceed the cuSOLVER batch limit");
+  }
   auto values_shape = a.shape;
   values_shape.pop_back();
   return {.input_descs   = {a},
@@ -1654,6 +1735,9 @@ std::unique_ptr<holoflow::core::ISyncTask>
 EighFactory::create(std::span<const holoflow::core::TDesc> inputs, const nlohmann::json &settings,
                     const holoflow::core::SyncCreateCtx &ctx) const {
   (void)infer(inputs, settings);
+  if (inputs[0].dtype == holoflow::core::DType::CF32)
+    return std::make_unique<HermitianEighTask>(
+        inputs[0], settings.value("uplo", std::string("L")) == "L", ctx.stream);
   return std::make_unique<EighTask>(inputs[0], settings.value("uplo", std::string("L")) == "L",
                                     ctx.stream);
 }

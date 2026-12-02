@@ -6,6 +6,7 @@ dependencies = []
 
 [dependency-groups]
 examples = ["numpy", "matplotlib", "PyYAML"]
+hdf5 = ["h5py"]
 
 [tool.uv]
 package = false

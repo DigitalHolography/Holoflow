@@ -34,12 +34,17 @@ def write_graph_report(dot_path, *, descriptor=False):
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             pass
         else:
-            if descriptor:
-                diagram = ('<input id="full-size" type="checkbox">'
-                           '<label for="full-size">Show full size</label>')
-            else:
-                diagram = ""
-            diagram += f'<div class="diagram"><img src="{svg.name}" alt="{kind} Holoflow graph"></div>'
+            diagram = f"""
+<div class="actions" role="group" aria-label="Graph zoom">
+  <button id="zoom-out" type="button" aria-label="Zoom out">−</button>
+  <button id="zoom-reset" type="button" title="Reset to actual size">100%</button>
+  <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
+  <button id="zoom-fit" type="button">Fit</button>
+  <a href="{escape(svg.name)}">Open SVG</a>
+</div>
+<div id="diagram" class="diagram" tabindex="0" aria-label="{kind} graph viewport">
+  <img id="graph-image" src="{escape(svg.name)}" alt="{kind} Holoflow graph" draggable="false">
+</div>"""
 
     report = dot_path.with_name(f"{stem}.html")
     report.write_text(f"""<!doctype html>
@@ -50,9 +55,9 @@ def write_graph_report(dot_path, *, descriptor=False):
 <style>
   body {{ font: 16px system-ui; margin: 2rem; color: #17212e; }}
   .actions {{ display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; }}
-  .diagram {{ overflow: auto; max-height: 70vh; border: 1px solid #b8c3d1; margin: 1rem 0; }}
-  img {{ display: block; }}
-  #full-size:not(:checked) ~ .diagram img {{ max-width: 100%; max-height: 70vh; margin: auto; }}
+  .diagram {{ overflow: auto; height: 70vh; border: 1px solid #b8c3d1; margin: 1rem 0; }}
+  .diagram img {{ display: block; max-width: none; height: auto; cursor: grab; }}
+  .diagram.dragging img {{ cursor: grabbing; }}
   textarea {{ box-sizing: border-box; width: 100%; min-height: 16rem; font-family: monospace; }}
 </style>
 <h1>{kind} Holoflow graph</h1>
@@ -82,6 +87,46 @@ document.getElementById("copy").addEventListener("click", async () => {{
   try {{ copied = document.execCommand("copy"); }} catch {{}}
   status.textContent = copied ? "DOT copied." : "DOT selected. Use your clipboard shortcut to copy.";
 }});
+const viewport = document.getElementById("diagram");
+if (viewport) {{
+  const image = document.getElementById("graph-image");
+  const reset = document.getElementById("zoom-reset");
+  let zoom = 1;
+  function setZoom(requested, fit = false) {{
+    if (!image.naturalWidth) return;
+    const next = Math.max(0.005, Math.min(8, requested));
+    const ratio = next / zoom;
+    const centerX = viewport.clientWidth / 2;
+    const centerY = viewport.clientHeight / 2;
+    const left = (viewport.scrollLeft + centerX) * ratio - centerX;
+    const top = (viewport.scrollTop + centerY) * ratio - centerY;
+    zoom = next;
+    image.style.width = `${{image.naturalWidth * zoom}}px`;
+    viewport.scrollTo(fit ? 0 : left, fit ? 0 : top);
+    reset.textContent = `${{Math.round(zoom * 100)}}%`;
+  }}
+  document.getElementById("zoom-in").addEventListener("click", () => setZoom(zoom * 1.25));
+  document.getElementById("zoom-out").addEventListener("click", () => setZoom(zoom / 1.25));
+  reset.addEventListener("click", () => setZoom(1));
+  document.getElementById("zoom-fit").addEventListener("click", () => setZoom(Math.min(
+    viewport.clientWidth / image.naturalWidth, viewport.clientHeight / image.naturalHeight
+  ), true));
+
+  let drag;
+  image.addEventListener("pointerdown", event => {{
+    if (event.pointerType !== "mouse" || event.button !== 0) return;
+    drag = {{ x: event.clientX + viewport.scrollLeft, y: event.clientY + viewport.scrollTop }};
+    image.setPointerCapture(event.pointerId);
+    viewport.classList.add("dragging");
+  }});
+  image.addEventListener("pointermove", event => {{
+    if (drag) viewport.scrollTo(drag.x - event.clientX, drag.y - event.clientY);
+  }});
+  image.addEventListener("lostpointercapture", () => {{
+    drag = undefined;
+    viewport.classList.remove("dragging");
+  }});
+}}
 </script>
 </html>
 """, encoding="utf-8")

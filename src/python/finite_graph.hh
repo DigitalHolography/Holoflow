@@ -20,7 +20,8 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
   bool finite = false, collecting = false;
   for (auto v : boost::make_iterator_range(vertices(spec))) {
     finite |= spec[v].kind == "Holofile" && !spec[v].settings.value("loop", true);
-    collecting |= spec[v].kind == "ArrayCollector";
+    collecting |= spec[v].kind == "ArrayCollector" || spec[v].kind == "ArrayStream" ||
+                  spec[v].kind == "NpyStream";
   }
   if (!finite && !collecting)
     return spec;
@@ -39,6 +40,8 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
                                            "Transpose",
                                            "Slice",
                                            "ArrayCollector",
+                                           "ArrayStream",
+                                           "NpyStream",
                                            "Void",
                                            "Throughput",
                                            "LatencyStart",
@@ -64,6 +67,9 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
                                            "Filter2D",
                                            "Pad",
                                            "SlidingWindowView",
+                                           "Correlate1d",
+                                           "HoldFirst",
+                                           "CorrelationPeak",
                                            "Sum",
                                            "RFFT2",
                                            "IRFFT2",
@@ -92,6 +98,15 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
                                            "Remainder",
                                            "Exp",
                                            "FFT2",
+                                           "FFT",
+                                           "Sqrt",
+                                           "Log",
+                                           "Angle",
+                                           "Isfinite",
+                                           "Maximum",
+                                           "Minimum",
+                                           "Std",
+                                           "Quantile",
                                            "Abs",
                                            "FFTShiftNp"};
   struct Metadata {
@@ -116,7 +131,8 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
     }
     auto &m    = metadata[v];
     m.constant = node.kind == "Arange" || node.kind == "AsArray" || node.kind == "ArrayLiteral";
-    if (degree && node.kind != "ArrayCollector" && node.kind != "Void") {
+    if (degree && node.kind != "ArrayCollector" && node.kind != "ArrayStream" &&
+        node.kind != "NpyStream" && node.kind != "Void") {
       m.constant = true;
       for (auto u : upstream)
         m.constant &= metadata[u].constant;
@@ -140,9 +156,16 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
       if (node.settings.value("loop", true))
         throw std::invalid_argument(
             "Finite execution requires every changing source to use loop=False");
-      const auto n = node.settings.at("end_frame").get<size_t>() -
-                     node.settings.at("start_frame").get<size_t>();
-      m.emissions  = n / node.settings.at("batch_size").get<size_t>();
+      const auto n     = node.settings.at("end_frame").get<size_t>() -
+                         node.settings.at("start_frame").get<size_t>();
+      const auto batch = node.settings.at("batch_size").get<size_t>();
+      const auto stride =
+          node.settings.contains("window_stride") && !node.settings["window_stride"].is_null()
+              ? node.settings["window_stride"].get<size_t>()
+              : batch;
+      if (!stride || !batch)
+        throw std::invalid_argument("Holofile batch size and window stride must be positive");
+      m.emissions = n < batch ? 0 : 1 + (n - batch) / stride;
     } else if ((node.kind == "BatchQueue" || node.kind == "MultiReaderBatchQueue") && m.emissions) {
       m.emissions = checked_product(*m.emissions, inputs[0].shape[0]) /
                     node.settings.at("output_stride").get<size_t>();

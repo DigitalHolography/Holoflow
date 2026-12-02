@@ -1,8 +1,23 @@
+// Copyright 2026 Digital Holography Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include "holotask/sinks/npyfile.hh"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
 #include <utility>
 
@@ -37,7 +52,11 @@ std::string header_text(const Header &header) {
 } // namespace
 
 Writer::Writer(const std::string &path, const Header &header) {
+#ifdef _WIN32
+  file_ = _wfopen(std::filesystem::path(std::u8string(path.begin(), path.end())).c_str(), L"wb");
+#else
   file_ = std::fopen(path.c_str(), "wb");
+#endif
   if (!file_)
     throw std::runtime_error("Failed to open NPY file for writing: " + path);
   try {
@@ -65,6 +84,11 @@ Writer::~Writer() {
 
 void Writer::write_frames(const void *data, std::size_t count, std::size_t frame_size) {
   write_checked(file_, data, count * frame_size, "data");
+}
+
+void Writer::close() {
+  if (file_ && std::fclose(std::exchange(file_, nullptr)) != 0)
+    throw std::runtime_error("Failed to close NPY output");
 }
 } // namespace npyfile
 

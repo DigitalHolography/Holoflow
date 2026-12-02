@@ -1,0 +1,18 @@
+pipeline: fast
+input:
+  path: null
+  end_frame: null
+  batch_size: 32
+  load_kind: cpu_cached
+  sampling_hz: 37000
+time:
+  method: fft
+  window_frames: 256
+  frequency_ranges: [[42, 110], [146, 214]]
+output:
+  path: fast_fft.h5
+  format: hdf5
+  products: [moment0, moment1, moment2, moment0ff]
+graph:
+  enabled: true
+  open_browser: true

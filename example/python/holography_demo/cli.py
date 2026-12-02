@@ -6,6 +6,7 @@
 import argparse
 from contextlib import ExitStack
 from dataclasses import replace
+import json
 import sys
 import time
 
@@ -63,7 +64,8 @@ def _run_pipeline(config, stack, previous=None):
     graph = hf.trace(pipeline, config)
     artifacts = hf.Artifacts.create(config.graph["log_dir"]) if config.graph["enabled"] else None
     run = stack.enter_context(
-        graph._compile(artifacts, capture=config.graph.get("perfetto", False), previous=previous)
+        graph._compile(artifacts, capture=config.graph.perfetto, previous=previous,
+                       fuse_tasks=config.graph.fuse_tasks)
     )
     run.start()
     duration = config.input["duration_seconds"]
@@ -92,6 +94,10 @@ _SOLVERS = {
 
 
 def run_demo(config):
+    if config.pipeline != "legacy":
+        from .execution import run_profile
+
+        return run_profile(config)
     reports = []
     with ExitStack() as stack:
         if config.viewer["cao_compare_modes"]:
@@ -100,7 +106,7 @@ def run_demo(config):
             for mode, (label, _) in _SOLVERS.items():
                 setup = "graph update" if previous is not None else "fresh compile"
                 print(f"{label} ({setup})", flush=True)
-                settings = replace(config, aberration={**config.aberration, "slope_mode": mode})
+                settings = replace(config, aberration=replace(config.aberration, slope_mode=mode))
                 result, previous = _run_pipeline(settings, stack, previous)
                 reports.append((label, previous.artifacts))
                 if result is None:
@@ -172,12 +178,43 @@ def create_coefficient_viewer(coefficients, modes, discard_first, *,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", help="Path to the YAML configuration")
+    parser.add_argument("--input", help="Override input.path")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--preview", action="store_true", help="Display the first complete processing group")
+    modes.add_argument("--benchmark", action="store_true", help="Measure headless processing and print JSON")
+    parser.add_argument("--no-fusion", action="store_true", help="Disable graph task fusion")
     args = parser.parse_args()
     try:
-        config = load_config(args.config)
+        config = load_config(args.config, input_path=args.input, preview=args.preview)
+        if args.no_fusion:
+            config = replace(config, graph=replace(config.graph, fuse_tasks=False))
+        if args.benchmark:
+            if config.pipeline == "legacy":
+                config = replace(config, viewer=replace(config.viewer, enabled=False, cao_diagnostics=False,
+                                                        cao_coefficients_only=False, cao_compare_modes=False))
+                report = hf.benchmark(pipeline, args=(config,), mode=config.input.mode,
+                                      fuse_tasks=config.graph.fuse_tasks,
+                                      warmup_seconds=config.execution.warmup_seconds,
+                                      duration_seconds=config.execution.benchmark_seconds).to_json()
+            else:
+                from .execution import run_profile
+
+                report = run_profile(config, benchmark=True)
+            print(json.dumps(report, indent=2))
+            return
         images = run_demo(config)
     except (OSError, ValueError, RuntimeError, yaml.YAMLError) as error:
         parser.error(str(error))
+    if config.pipeline != "legacy":
+        if images and (config.viewer.enabled or args.preview):
+            from .execution import preview_product
+
+            name = preview_product(config)
+            if name not in images:
+                name = next((name for name, result in images.items() if result.ndim == 3), None)
+            if name is not None:
+                show_images(images[name])
+        return
     if images is not None and config.viewer["cao_coefficients_only"]:
         import matplotlib.pyplot as plt
 

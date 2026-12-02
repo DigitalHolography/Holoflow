@@ -21,7 +21,8 @@ from ._graph import Tensor, operation, _active
 
 def holofile(path, batch_size: int = 32, load_kind: str = "live",
              start_frame: int = 0, end_frame: int | None = None,
-             max_fps: int | None = None, *, loop: bool = True, tail: str = "error", node_id: str | None = None) -> Tensor:
+             max_fps: int | None = None, *, loop: bool = True, tail: str = "error",
+             window_stride: int | None = None, node_id: str | None = None) -> Tensor:
     if _active.get() is None:
         raise RuntimeError("Holoflow operations require hf.trace()")
     kinds = {"live": "Live", "cpu_cached": "CPUCached", "gpu_cached": "GPUCached"}
@@ -38,4 +39,5 @@ def holofile(path, batch_size: int = 32, load_kind: str = "live",
         "path": path, "batch_size": batch_size, "load_kind": kinds[load_kind],
         "start_frame": start_frame, "end_frame": end_frame,
         "max_fps": max_fps, "keep_cursor": False, "loop": loop, "tail": tail,
+        **({"window_stride": window_stride} if window_stride is not None else {}),
     }, node_id)

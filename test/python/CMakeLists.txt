@@ -61,3 +61,11 @@ add_test(NAME python::aberration
 )
 set_tests_properties(python::aberration PROPERTIES
     LABELS gpu TIMEOUT 180 RESOURCE_LOCK "${HOLOFLOW_ABERRATION_RESOURCE_LOCK}")
+
+add_test(NAME python::scientific_profiles
+    COMMAND ${CMAKE_COMMAND} -E env
+        "PYTHONPATH=${CMAKE_BINARY_DIR}/python/$<CONFIG>;${PROJECT_SOURCE_DIR}/example/python"
+        ${Python3_EXECUTABLE} -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}" -p test_scientific_profiles.py
+)
+set_tests_properties(python::scientific_profiles PROPERTIES
+    LABELS gpu TIMEOUT 180 RESOURCE_LOCK "${HOLOFLOW_GPU_RESOURCE_LOCKS}")

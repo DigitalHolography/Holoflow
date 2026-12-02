@@ -52,8 +52,9 @@ struct HolofileSettings {
   std::optional<int> max_fps;            ///< Optional playback cap in frames per second.
   bool               keep_cursor = true; ///< Maintain cursor across updates.
 
-  bool        loop = true;    ///< Repeat the selected frame range.
-  std::string tail = "error"; ///< Incomplete finite batch: error or drop.
+  bool               loop = true;    ///< Repeat the selected frame range.
+  std::string        tail = "error"; ///< Incomplete finite batch: error or drop.
+  std::optional<int> window_stride;  ///< Step between batch starts, defaults to batch_size.
 
   bool operator==(const HolofileSettings &) const = default;
 };

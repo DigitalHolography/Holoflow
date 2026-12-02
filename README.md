@@ -329,20 +329,65 @@ pipx install commitizen==4.16.3
 pre-commit install --hook-type pre-commit --hook-type commit-msg
 ```
 
-To prepare a release, first run the manually dispatched Windows Verification
-workflow against `main`. Once it succeeds, create the version commit and tag
-locally. Development versions use an explicit version to preserve the
-`dev.<number>` spelling:
+### Make a release
+
+[Windows Verification](.github/workflows/verify.yml) is an optional manual check
+on `main`. It confirms that the self-hosted Windows runner can build and test
+the project, validate the staged runtime, and create a check-mode installer.
+It has no publishing step. The Release workflow runs independently when you
+push the release tag.
+
+**1. Open a release pull request.** Start with a clean working tree and an
+authenticated GitHub CLI (`gh`). Enter an unused version without the `v`
+prefix, such as `0.2.0-dev.6`, to preserve the `dev.<number>` spelling.
+Commitizen commits the updates to `.cz.yaml`, `VERSION`, and `CHANGELOG.md` and
+creates an annotated tag locally. Push the branch to this repository and keep
+the tag local until the PR merges.
 
 ```powershell
-cz bump 0.2.0-dev.1 --check-consistency
-git push origin main --follow-tags
+$version = Read-Host "Release version"
+$branch = "release/$version"
+git fetch origin main --tags
+git switch -c $branch origin/main
+cz bump $version --check-consistency
+git push --no-follow-tags -u origin $branch
+gh pr create --base main --head $branch --fill
 ```
 
-Only protected `v*` tags publish installers. Internal pull requests run Release
-builds and tests on the persistent self-hosted Windows runner. Pull request
-workflows from forks must never be approved; review their changes first, then
-move trusted commits to a branch in this repository before running Windows CI.
+**2. Merge the PR and publish the tag.** Wait for `PR Gate` to pass and merge
+the PR. In the same PowerShell session, enter the merged PR number. Use the
+commit recorded by GitHub so the tag points to the merged code even after a
+squash or rebase merge. The `git tag --force` command moves the unpublished
+local tag.
+
+```powershell
+$pr = Read-Host "Merged release PR number"
+$sha = gh pr view $pr --json state,mergeCommit --jq 'select(.state == "MERGED") | .mergeCommit.oid'
+if ($LASTEXITCODE -ne 0 -or -not $sha) { throw "Could not find the merged PR commit." }
+$tag = "v$version"
+
+git fetch origin main
+if ($LASTEXITCODE -ne 0) { throw "Could not fetch origin/main." }
+git merge-base --is-ancestor $sha origin/main
+if ($LASTEXITCODE -ne 0) { throw "Release commit is missing from origin/main." }
+if ((git show "${sha}:VERSION") -ne $version) { throw "VERSION does not match $tag." }
+
+git tag --force --annotate $tag $sha --message $tag
+if ($LASTEXITCODE -ne 0) { throw "Could not create the local release tag." }
+git push --no-follow-tags origin "refs/tags/$tag"
+```
+
+The [Release workflow](.github/workflows/release.yml) validates the `v*` tag,
+builds and tests the tagged commit, and publishes the Windows installer on
+GitHub. If a tag was pushed early and its commit has since landed on `main`,
+rerun the failed Release job using the existing tag.
+
+### CI and coverage
+
+Internal pull requests run Release builds and tests on the persistent
+self-hosted Windows runner. Pull request workflows from forks must never be
+approved. Review their changes first, then move trusted commits to a branch in
+this repository before running Windows CI.
 
 Native coverage runs on `main` after merge and is published with the
 documentation. Packaging is additionally checked on pull requests that change

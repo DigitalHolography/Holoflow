@@ -69,3 +69,6 @@ from ._ops import (short_time_fresnel_diffraction, causal_sliding_average,
 
 from ._ops import pad, sliding_window_view, sum
 from ._ops import conj, real, greater, where, argmax, take, take_along_axis, roll, concatenate, add_at
+from ._ops import correlation_peak, hold_first
+
+from . import cv2, numpy, scipy

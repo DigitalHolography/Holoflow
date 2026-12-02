@@ -382,12 +382,14 @@ def filter2d_decomposed(x: Tensor, r_inner: int, r_outer: int, s_inner: int = 0,
                                 [(result, x.shape)], node_id=node_id)
 
 
-def pct_clip(x: Tensor, min_pct: float, max_pct: float, *, roi_radius: float = 0.9,
+def pct_clip(x: Tensor, min_pct: float, max_pct: float, *, roi_radius: float | None = 0.9,
              node_id: str | None = None) -> Tensor:
-    """Clip to percentiles measured within a centered elliptical ROI."""
+    """Clip within an ellipse, or interpolate percentiles over the full input with roi_radius=None."""
+    radius = 0.9 if roi_radius is None else roi_radius
     return operation("PctClip", (x,), {
         "min_pct": min_pct, "max_pct": max_pct,
-        "roi": {"cx": 0.5, "cy": 0.5, "rx": roi_radius, "ry": roi_radius, "angle": 0.0},
+        "roi": {"cx": 0.5, "cy": 0.5, "rx": radius, "ry": radius, "angle": 0.0},
+        **({"whole_image": True} if roi_radius is None else {}),
     }, node_id)
 
 
@@ -410,6 +412,16 @@ def short_time_fresnel_diffraction(x, wavelength, dx, dy, z, win_h, win_w,
 
 def causal_sliding_average(x, window_size, *, node_id=None):
     return operation("CausalSlidingAverage", (x,), {"window_size": window_size}, node_id)
+
+
+def hold_first(x, *, node_id=None):
+    """Replay the first device tensor for every emission of a changing stream."""
+    return operation("HoldFirst", (x,), {}, node_id)
+
+
+def correlation_peak(x, *, subpixel=True, node_id=None):
+    """Measure the signed peak offset of a periodic correlation surface."""
+    return operation("CorrelationPeak", (x,), {"subpixel": subpixel}, node_id)
 
 
 def shack_hartmann_slopes(x, wavelength, dx, dy, z, subaperture_height,

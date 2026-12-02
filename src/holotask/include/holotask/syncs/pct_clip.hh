@@ -38,6 +38,7 @@ struct PctClipSettings {
   float   min_pct;
   float   max_pct;
   Ellipse roi;
+  bool    whole_image = false; ///< Use all pixels and interpolate fractional order statistics.
 
   bool operator==(const PctClipSettings &) const = default;
 };

@@ -1,0 +1,13 @@
+pipeline: fast
+input:
+  path: null
+  end_frame: 2048
+  batch_size: 32
+  load_kind: cpu_cached
+  sampling_hz: 60000
+time:
+  method: fft
+  window_frames: 64
+  frequency_ranges: [[4, 31], [33, 60]]
+registration:
+  enabled: true

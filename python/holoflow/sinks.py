@@ -16,6 +16,7 @@
 
 from os import fspath
 from ._graph import Tensor, ArrayResult, operation, _active
+from ._ops import copy
 import json
 import operator
 
@@ -28,6 +29,31 @@ def holofile(image: Tensor, path, *, count: int, node_id: str | None = None) -> 
 
 def void(x: Tensor, *, node_id: str | None = None) -> None:
     operation("Void", (x,), {}, node_id)
+
+
+def _array_stream(x: Tensor, batch_size: int, *, node_id: str) -> None:
+    if x.offset:
+        x = copy(x)
+    if x.device == "device":
+        x = x.to("host")
+    operation("ArrayStream", (x,), {"batch_size": batch_size}, node_id)
+
+
+def npy(x: Tensor, path, *, length, node_id=None):
+    """Stream a finite tensor sequence to an NPY file along axis zero."""
+    length = operator.index(length)
+    if length < 0:
+        raise ValueError("NPY stream length must be nonnegative")
+    itemsize = {"uint8": 1, "uint16": 2, "uint32": 4, "float32": 4, "complex64": 8}[x.dtype.name]
+    compact = True
+    for dim, stride in zip(reversed(x.shape), reversed(x.strides)):
+        compact &= stride == itemsize
+        itemsize *= dim
+    if not compact:
+        x = copy(x)
+    if x.device == "device":
+        x = x.to("host")
+    operation("NpyStream", (x,), {"path": fspath(path), "length": length}, node_id)
 
 
 def numpy(x: Tensor, *, axis: int = 0, length: int | None = None,

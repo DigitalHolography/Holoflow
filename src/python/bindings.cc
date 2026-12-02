@@ -34,23 +34,28 @@
 #include "holonp/conj.hh"
 #include "holonp/copy.hh"
 #include "holonp/divide.hh"
+#include "holonp/elementwise_minmax.hh"
 #include "holonp/exp.hh"
+#include "holonp/fft.hh"
 #include "holonp/fft2.hh"
 #include "holonp/fftshift.hh"
 #include "holonp/indexed_ops.hh"
 #include "holonp/irfft2.hh"
+#include "holonp/math_unary.hh"
 #include "holonp/matmul.hh"
 #include "holonp/max.hh"
 #include "holonp/mean.hh"
 #include "holonp/meshgrid.hh"
 #include "holonp/min.hh"
 #include "holonp/multiply.hh"
+#include "holonp/quantile.hh"
 #include "holonp/real.hh"
 #include "holonp/remainder.hh"
 #include "holonp/reshape.hh"
 #include "holonp/rfft2.hh"
 #include "holonp/slice.hh"
 #include "holonp/square.hh"
+#include "holonp/std.hh"
 #include "holonp/subtract.hh"
 #include "holonp/sum.hh"
 #include "holonp/transpose.hh"
@@ -126,6 +131,8 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
                      std::make_unique<holotask::syncs::ZernikeFromSlopesFactory>());
   }
   r->register_sync("ArrayCollector", std::make_unique<holoflow::python::ArrayCollectorFactory>());
+  r->register_sync("ArrayStream", std::make_unique<holoflow::python::ArrayStreamFactory>());
+  r->register_sync("NpyStream", std::make_unique<holoflow::python::NpyStreamFactory>());
   r->register_sync("Holofile", std::make_unique<holotask::sources::HolofileFactory>());
   r->register_sync("HolofileWriter", std::make_unique<holotask::sinks::HolofileFactory>());
   r->register_sync("Memcpy", std::make_unique<holotask::syncs::MemcpyFactory>());
@@ -139,6 +146,9 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
   r->register_sync("Filter2D", std::make_unique<holotask::syncs::Filter2DFactory>());
   r->register_sync("Pad", std::make_unique<holonp::PadFactory>());
   r->register_sync("SlidingWindowView", std::make_unique<holonp::SlidingWindowViewFactory>());
+  r->register_sync("Correlate1d", std::make_unique<holonp::Correlate1dFactory>());
+  r->register_sync("HoldFirst", std::make_unique<holonp::HoldFirstFactory>());
+  r->register_sync("CorrelationPeak", std::make_unique<holonp::CorrelationPeakFactory>());
   r->register_sync("Sum", std::make_unique<holonp::SumFactory>());
   r->register_sync("RFFT2", std::make_unique<holonp::RFFT2Factory>());
   r->register_sync("IRFFT2", std::make_unique<holonp::IRFFT2Factory>());
@@ -184,6 +194,15 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
   r->register_sync("Remainder", std::make_unique<holonp::RemainderFactory>());
   r->register_sync("Exp", std::make_unique<holonp::ExpFactory>());
   r->register_sync("FFT2", std::make_unique<holonp::FFT2Factory>());
+  r->register_sync("FFT", std::make_unique<holonp::FFTFactory>());
+  r->register_sync("Sqrt", std::make_unique<holonp::SqrtFactory>());
+  r->register_sync("Log", std::make_unique<holonp::LogFactory>());
+  r->register_sync("Angle", std::make_unique<holonp::AngleFactory>());
+  r->register_sync("Isfinite", std::make_unique<holonp::IsfiniteFactory>());
+  r->register_sync("Maximum", std::make_unique<holonp::MaximumFactory>());
+  r->register_sync("Minimum", std::make_unique<holonp::MinimumFactory>());
+  r->register_sync("Quantile", std::make_unique<holonp::QuantileFactory>());
+  r->register_sync("Std", std::make_unique<holonp::StdFactory>());
   r->register_sync("Abs", std::make_unique<holonp::AbsFactory>());
   r->register_sync("FFTShiftNp", std::make_unique<holonp::FFTShiftFactory>());
   r->register_sync("Void", std::make_unique<VoidFactory>());
@@ -402,6 +421,24 @@ public:
     if (!collector)
       throw std::invalid_argument("Result handle does not identify an array collector");
     return collector->array();
+  }
+  py::tuple read_array_batch(const std::string &node_id) const {
+    check_failure();
+    auto *stream =
+        dynamic_cast<holoflow::python::ArrayStream *>(output_->resources.tasks.at(node_id).get());
+    if (!stream)
+      throw std::invalid_argument("Node is not an array stream");
+    auto result = [&] {
+      py::gil_scoped_release release;
+      return stream->read();
+    }();
+    check_failure();
+    auto &[finished, batch] = result;
+    if (batch)
+      return py::make_tuple(finished, stream->array(std::move(batch)));
+    if (!finished && !scheduler_->is_running())
+      throw ExecutionError("Array stream stopped before EOF");
+    return py::make_tuple(finished, py::none());
   }
   bool is_running() const { return scheduler_->is_running(); }
   bool stop_requested() const { return scheduler_->stop_requested(); }
@@ -726,6 +763,7 @@ PYBIND11_MODULE(_native, m) {
            py::call_guard<py::gil_scoped_release>())
       .def("completed", &Executable::completed)
       .def("array_result", &Executable::array_result)
+      .def("_read_array_batch", &Executable::read_array_batch)
       .def("is_running", &Executable::is_running)
       .def("stop_requested", &Executable::stop_requested)
       .def("check_failure", &Executable::check_failure)

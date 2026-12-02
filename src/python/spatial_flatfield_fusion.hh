@@ -7,6 +7,7 @@
 #include "holotask/syncs/flatfield.hh"
 
 #include <array>
+#include <cmath>
 #include <map>
 #include <set>
 
@@ -37,6 +38,54 @@ lower_spatial_flatfield_tasks(const runtime::GraphPlan &graph, const core::Regis
     return port.second == 0 && graph[port.first].spec.kind == kind &&
            out_degree(port.first, graph) == 1;
   };
+
+  const auto scalar = [&](Port port, double expected) {
+    const auto &node = graph[port.first].spec;
+    if (node.kind != "AsArray" || desc(port).dtype != core::DType::F32 ||
+        desc(port).num_elements() != 1)
+      return false;
+    const auto value = node.settings.value("value", nlohmann::json{});
+    return value.is_number() && value.get<double>() == expected &&
+           !std::signbit(value.get<double>());
+  };
+  for (auto terminal : boost::make_iterator_range(vertices(graph))) {
+    if (graph[terminal].spec.kind != "Where")
+      continue;
+    const auto valid = input(terminal, 0), quotient = input(terminal, 1), zero = input(terminal, 2);
+    if (!valid || !quotient || !zero || !exclusive(*quotient, "Divide") || !scalar(*zero, 0.0))
+      continue;
+    const auto &greater = graph[valid->first].spec;
+    if (greater.kind != "Greater" || valid->second != 0 || out_degree(valid->first, graph) != 2 ||
+        greater.settings.value("value", nlohmann::json{}) != 0.0)
+      continue;
+    const auto image = input(quotient->first, 0), safe = input(quotient->first, 1);
+    const auto background = input(valid->first, 0);
+    if (!image || !safe || !background || !exclusive(*safe, "Where") ||
+        input(safe->first, 0) != valid || input(safe->first, 1) != background)
+      continue;
+    const auto one = input(safe->first, 2);
+    if (!one || !scalar(*one, 1.0))
+      continue;
+
+    auto node     = graph[terminal].spec;
+    node.kind     = "Divide";
+    node.settings = {{"positive_only", true},
+                     {"absorbed",
+                      {greater.name, graph[safe->first].spec.name, graph[quotient->first].spec.name,
+                       node.name}}};
+    const std::array args{desc(*image), desc(*background)};
+    const auto      &original = desc({terminal, 0});
+    if (args[0].dtype != core::DType::F32 || args[1].dtype != core::DType::F32 ||
+        registry.get_sync(node.kind).infer(args, node.settings).output_descs.front().shape !=
+            original.shape)
+      continue;
+    removed.insert({valid->first, safe->first, quotient->first});
+    for (const auto literal : {*zero, *one}) {
+      if (exclusive(literal, "AsArray"))
+        removed.insert(literal.first);
+    }
+    replacements.emplace(terminal, Replacement{std::move(node), {*image, *background}});
+  }
 
   struct Pass {
     Port                  source, weights;

@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <list>
@@ -56,12 +57,15 @@ void to_json(nlohmann::json &j, const PctClipSettings &s) {
       {"max_pct", s.max_pct},
       {"roi", s.roi},
   };
+  if (s.whole_image)
+    j["whole_image"] = true;
 }
 
 void from_json(const nlohmann::json &j, PctClipSettings &s) {
   j.at("min_pct").get_to(s.min_pct);
   j.at("max_pct").get_to(s.max_pct);
   j.at("roi").get_to(s.roi);
+  s.whole_image = j.value("whole_image", false);
 }
 
 namespace {
@@ -108,14 +112,30 @@ __global__ void load_percentile_bounds_kernel(float *bounds, const float *sorted
   }
 }
 
-__global__ void clip_kernel(float *odata, const float *idata, int n, const float *bounds) {
+__device__ float interpolated_percentile(const float *sorted, int count, float percent) {
+  if (isnan(sorted[0]) || isnan(sorted[count - 1]))
+    return NAN;
+  const double rank   = (static_cast<double>(percent) / 100) * (count - 1);
+  const int    left   = static_cast<int>(rank);
+  const float  weight = static_cast<float>(rank - left);
+  return weight == 0 ? sorted[left] : sorted[left] + weight * (sorted[left + 1] - sorted[left]);
+}
+
+__global__ void load_interpolated_bounds(float *bounds, const float *sorted, int count, float low,
+                                         float high) {
+  bounds[0] = interpolated_percentile(sorted, count, low);
+  bounds[1] = interpolated_percentile(sorted, count, high);
+}
+
+__global__ void clip_kernel(float *odata, const float *idata, int n, const float *bounds,
+                            bool propagate_nan) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= n) {
     return;
   }
 
-  float val  = idata[idx];
-  val        = fminf(fmaxf(val, bounds[0]), bounds[1]);
+  float val = idata[idx];
+  val = propagate_nan && isnan(bounds[0]) ? bounds[0] : fminf(fmaxf(val, bounds[0]), bounds[1]);
   odata[idx] = val;
 }
 
@@ -323,18 +343,28 @@ private:
     const int count      = static_cast<int>(ctx.inputs[0].desc.num_elements());
     const int plane_size = static_cast<int>(idesc_.shape[1] * idesc_.shape[2]);
 
-    constexpr int block_size    = 256;
-    const int     roi_grid_size = (roi_count_ + block_size - 1) / block_size;
-    gather_roi_kernel<<<roi_grid_size, block_size, 0, stream_>>>(
-        d_roi_.get(), idata, d_spatial_indices_.get(), spatial_roi_count_, plane_size, roi_count_);
+    constexpr int block_size = 256;
+    auto         *samples    = idata;
+    if (!settings_.whole_image) {
+      const int roi_grid_size = (roi_count_ + block_size - 1) / block_size;
+      gather_roi_kernel<<<roi_grid_size, block_size, 0, stream_>>>(
+          d_roi_.get(), idata, d_spatial_indices_.get(), spatial_roi_count_, plane_size,
+          roi_count_);
+      samples = d_roi_.get();
+    }
+    CUDA_CHECK(cub::DeviceRadixSort::SortKeys(d_sort_tmp_.get(), sort_tmp_bytes_, samples, odata,
+                                              roi_count_, 0, 32, stream_));
 
-    CUDA_CHECK(cub::DeviceRadixSort::SortKeys(d_sort_tmp_.get(), sort_tmp_bytes_, d_roi_.get(),
-                                              odata, roi_count_, 0, 32, stream_));
-
-    load_percentile_bounds_kernel<<<1, 1, 0, stream_>>>(d_bounds_.get(), odata, min_idx_, max_idx_);
+    if (settings_.whole_image)
+      load_interpolated_bounds<<<1, 1, 0, stream_>>>(d_bounds_.get(), odata, roi_count_,
+                                                     settings_.min_pct, settings_.max_pct);
+    else
+      load_percentile_bounds_kernel<<<1, 1, 0, stream_>>>(d_bounds_.get(), odata, min_idx_,
+                                                          max_idx_);
 
     const int grid_size = (count + block_size - 1) / block_size;
-    clip_kernel<<<grid_size, block_size, 0, stream_>>>(odata, idata, count, d_bounds_.get());
+    clip_kernel<<<grid_size, block_size, 0, stream_>>>(odata, idata, count, d_bounds_.get(),
+                                                       settings_.whole_image);
 
     CUDA_CHECK(cudaGetLastError());
     return holoflow::core::OpResult::Ok;
@@ -386,6 +416,8 @@ PctClipFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
   check(idesc.rank() == 3, "input must be 3D");
   check(idesc.mem_loc == holoflow::core::MemLoc::Device, "input must be in device memory");
   check(is_c_contiguous(idesc), "input must be C-contiguous");
+  check(idesc.num_elements() > 0 && idesc.num_elements() <= INT_MAX - 255,
+        "input size exceeds percentile clip limits");
 
   return holoflow::core::InferResult{
       .input_descs   = {idesc},
@@ -410,17 +442,23 @@ PctClipFactory::create(std::span<const holoflow::core::TDesc> input_descs,
   const int  depth               = static_cast<int>(idesc.shape[0]);
   const int  height              = static_cast<int>(idesc.shape[1]);
   const int  width               = static_cast<int>(idesc.shape[2]);
-  const auto spatial_roi_indices = make_spatial_roi_indices(width, height, settings.roi);
-  HOLOVIBES_CHECK(!spatial_roi_indices.empty(), "No pixels in ROI");
-  const int spatial_roi_count = static_cast<int>(spatial_roi_indices.size());
-  const int h_roi_count       = depth * spatial_roi_count;
+  const auto spatial_roi_indices = settings.whole_image
+                                       ? std::vector<int>{}
+                                       : make_spatial_roi_indices(width, height, settings.roi);
+  HOLOVIBES_CHECK(settings.whole_image || !spatial_roi_indices.empty(), "No pixels in ROI");
+  const int spatial_roi_count =
+      settings.whole_image ? height * width : static_cast<int>(spatial_roi_indices.size());
+  const int h_roi_count = depth * spatial_roi_count;
 
   const int min_idx = static_cast<int>(settings.min_pct / 100.0f * (h_roi_count - 1));
   const int max_idx = static_cast<int>(settings.max_pct / 100.0f * (h_roi_count - 1));
 
-  auto d_spatial_indices = make_unique_device_ptr<int>(spatial_roi_count);
-  CUDA_CHECK(cudaMemcpy(d_spatial_indices.get(), spatial_roi_indices.data(),
-                        spatial_roi_indices.size() * sizeof(int), cudaMemcpyHostToDevice));
+  DevPtr<int> d_spatial_indices;
+  if (!settings.whole_image) {
+    d_spatial_indices = make_unique_device_ptr<int>(spatial_roi_count);
+    CUDA_CHECK(cudaMemcpy(d_spatial_indices.get(), spatial_roi_indices.data(),
+                          spatial_roi_indices.size() * sizeof(int), cudaMemcpyHostToDevice));
+  }
   auto d_bounds = make_unique_device_ptr<float>(2);
 
   size_t sort_tmp_bytes = 0;
@@ -429,7 +467,7 @@ PctClipFactory::create(std::span<const holoflow::core::TDesc> input_descs,
                                             ctx.stream));
   auto d_sort_tmp = make_unique_device_ptr<uint8_t>(sort_tmp_bytes);
 
-  auto d_roi = make_unique_device_ptr<float>(h_roi_count);
+  auto d_roi = settings.whole_image ? DevPtr<float>{} : make_unique_device_ptr<float>(h_roi_count);
 
   return std::make_unique<PctClip>(settings, idesc, spatial_roi_count, h_roi_count, min_idx,
                                    max_idx, std::move(d_spatial_indices), std::move(d_bounds),

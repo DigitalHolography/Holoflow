@@ -180,6 +180,29 @@ class FiniteTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "last two axes"):
             hf.trace(lambda: hf.fft.fft2(self.source(), axes=(0, 1)))
 
+    def test_fft_power_store_with_batched_offsets_and_shared_spectrum(self):
+        def pipeline():
+            x = self.source().to("device").astype(hf.float32)
+            temporal = hf.fft.fft(x, axis=0, norm="ortho")
+            rows = hf.fft.ifft(x * (1 + 0.5j), axis=1, norm="forward")
+            prime = hf.fft.fft(x * 1j, n=131, axis=1)
+            shared = hf.fft.fft(x, axis=2, node_id="shared_spectrum")
+            power = tuple(hf.square(hf.abs(y)) for y in (temporal, rows, prime, shared))
+            return tuple(hf.sinks.numpy(y) for y in (*power, shared))
+
+        graph = hf.trace(pipeline)
+        results = []
+        for enabled in (False, True):
+            with graph.compile(Path(self.directory.name) / "fft_power",
+                               capture=False, fuse_tasks=enabled) as run:
+                run.start()
+                results.append(run.result())
+                dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+                self.assertEqual(dot.count("cuFFT power store callback"), 3 if enabled else 0)
+                self.assertIn(r"shared_spectrum\n{", dot)
+        for reference, actual in zip(*results, strict=True):
+            np.testing.assert_allclose(actual, reference, rtol=2e-6, atol=1e-5)
+
     def test_remainder_matches_numpy_and_preserves_input(self):
         from math import pi
 

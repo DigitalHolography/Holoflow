@@ -333,6 +333,15 @@ class Executable:
         finally:
             self._lifecycle.release()
 
+    def _read_array_batch(self, node_id):
+        self._acquire()
+        try:
+            if not self._started:
+                raise RuntimeError("Executable has not been started")
+            return self._get()._read_array_batch(node_id)
+        finally:
+            self._lifecycle.release()
+
     def send_event(self, node_id: str, data: dict[str, Any]) -> bool:
         if not isinstance(data, dict):
             raise TypeError("Event data must be a JSON object")

@@ -9,7 +9,7 @@ from ._graph import Tensor, operation
 
 
 def eigh(a: Tensor, UPLO: str = "L", *, node_id: str | None = None):
-    """Return ascending eigenvalues and column eigenvectors of real symmetric matrices."""
+    """Return ascending eigenvalues and column eigenvectors of symmetric or Hermitian matrices."""
     return operation("Eigh", (a,), {"uplo": UPLO}, node_id)
 
 

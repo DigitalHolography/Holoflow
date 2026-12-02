@@ -117,19 +117,22 @@ public:
     holotask::syncs::FresnelDiffractionSettings config;
     config.lambda = config.dx = config.dy = config.z = 1;
     config.axes                                      = {-2, -1};
-    config.output_magnitude                          = true;
+    config.output_magnitude                          = settings.value("magnitude", true);
     config.skip_phase_shift                          = true;
     config.use_fused_f16 = config.reduce_magnitude = settings.at("fp16").get<bool>();
     const auto &chain                              = settings.at("chain");
     const bool  widened                            = chain.front().at("kind") == "Conversion";
     const auto &multiply =
         registry_.get_sync(chain.at(widened ? 1 : 0).at("kind").get<std::string>());
-    const auto &magnitude =
-        registry_.get_sync(chain.at(widened ? 3 : 2).at("kind").get<std::string>());
+    const auto store =
+        config.output_magnitude
+            ? registry_.get_sync(chain.at(widened ? 3 : 2).at("kind").get<std::string>())
+                  .fft_fusion()
+                  .device_source
+            : std::string_view{};
     try {
       return holotask::syncs::FresnelDiffractionFactory{}.create_with_lens(
-          inputs, config, ctx, multiply.fft_fusion().device_source,
-          magnitude.fft_fusion().device_source);
+          inputs, config, ctx, multiply.fft_fusion().device_source, store);
     } catch (const std::exception &error) {
       holoflow::logging::diagnostics()->warn("Fused FFT2 setup failed, using primitive tasks: {}",
                                              error.what());
@@ -157,14 +160,15 @@ inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &
            std::ranges::find(d.shape, 0u) == d.shape.end();
   };
   struct Replacement {
-    Vertex         field, lens;
-    core::NodeSpec node;
+    Vertex                field;
+    std::optional<Vertex> lens;
+    core::NodeSpec        node;
   };
   std::map<Vertex, Replacement> replacements;
   std::set<Vertex>              removed;
-  const auto                    replace = [&](Vertex field, Vertex lens, Vertex terminal,
-                                              const std::vector<Vertex> &chain, bool fp16,
-                                              std::optional<std::array<size_t, 2>> tile) {
+  const auto replace = [&](Vertex field, Vertex lens, Vertex terminal,
+                           const std::vector<Vertex> &chain, bool fp16,
+                           std::optional<std::array<size_t, 2>> tile, bool magnitude = true) {
     auto node   = graph[terminal].spec;
     node.kind   = "FusedFFT2";
     auto stages = nlohmann::json::array();
@@ -178,6 +182,7 @@ inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &
     node.settings = {{"chain", stages},
                      {"absorbed", names},
                      {"fp16", fp16},
+                     {"magnitude", magnitude},
                      {"backend", fp16 ? "SM120 cuFFTDx" : "cuFFT callbacks"}};
     if (tile) {
       node.settings["tile"]    = *tile;
@@ -186,6 +191,30 @@ inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &
     replacements.emplace(terminal, Replacement{field, lens, std::move(node)});
   };
   const auto desc = [&](Vertex v) -> const core::TDesc & { return graph[v].infer.output_descs[0]; };
+  for (auto square : boost::make_iterator_range(vertices(graph))) {
+    if (graph[square].spec.kind != "Square")
+      continue;
+    const auto abs = input(square, 0);
+    if (!abs || graph[*abs].spec.kind != "Abs" || !single(*abs))
+      continue;
+    const auto fft = input(*abs, 0);
+    if (!fft || graph[*fft].spec.kind != "FFT" || !single(*fft) || desc(*fft).dtype != DType::CF32)
+      continue;
+    const auto field = input(*fft, 0);
+    if (!field || !compact(desc(*field)) || !compact(desc(square)) ||
+        desc(square).dtype != DType::F32 || desc(square).shape != desc(*field).shape)
+      continue;
+
+    auto node                 = graph[square].spec;
+    node.kind                 = "FFT";
+    node.settings             = graph[*fft].spec.settings;
+    node.settings["power"]    = true;
+    node.settings["absorbed"] = {graph[*fft].spec.name, graph[*abs].spec.name, node.name};
+    node.settings["backend"]  = "cuFFT power store callback";
+    removed.insert(*fft);
+    removed.insert(*abs);
+    replacements.emplace(square, Replacement{*field, {}, std::move(node)});
+  }
   const auto match_tiles = [&](Vertex pack, Vertex fft, Vertex abs) {
     if (graph[pack].spec.kind != "Reshape" ||
         graph[pack].spec.settings.find("copy") == graph[pack].spec.settings.end() ||
@@ -254,7 +283,7 @@ inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &
     replace(*field, *lens, abs, chain, false, std::array{th, tw});
   };
   for (auto fft : boost::make_iterator_range(vertices(graph))) {
-    if (role(fft).role != Role::Transform || !single(fft))
+    if (role(fft).role != Role::Transform)
       continue;
     const auto &fft_settings = graph[fft].spec.settings;
     if (fft_settings.value("inverse", false) ||
@@ -262,11 +291,12 @@ inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &
         fft_settings.value("axes", std::vector<int>{}) != std::vector<int>{-2, -1})
       continue;
     const auto mul = input(fft, 0);
-    const auto abs = target(*out_edges(fft, graph).first, graph);
-    if (!mul || !single(*mul) || role(abs).role != Role::Magnitude || input(abs, 0) != fft)
+    if (!mul || !single(*mul))
       continue;
+    const auto abs       = single(fft) ? target(*out_edges(fft, graph).first, graph) : fft;
+    const bool magnitude = abs != fft && role(abs).role == Role::Magnitude && input(abs, 0) == fft;
     if (role(*mul).role != Role::Load) {
-      if (!fft_settings.value("prefer_fp16", false))
+      if (magnitude && !fft_settings.value("prefer_fp16", false))
         match_tiles(*mul, fft, abs);
       continue;
     }
@@ -275,14 +305,16 @@ inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &
     if (!field || !lens || graph[*lens].infer.constness != core::ConstInferenceState::Constant)
       continue;
     const bool          fp16     = fft_settings.value("prefer_fp16", false);
-    Vertex              terminal = abs;
-    std::vector<Vertex> chain{*mul, fft, abs};
+    Vertex              terminal = magnitude ? abs : fft;
+    std::vector<Vertex> chain{*mul, fft};
+    if (magnitude)
+      chain.push_back(abs);
     if (fp16) {
       int            device = 0;
       cudaDeviceProp properties{};
       if (cudaGetDevice(&device) != cudaSuccess ||
           cudaGetDeviceProperties(&properties, device) != cudaSuccess || properties.major != 12 ||
-          properties.minor != 0 || !single(abs))
+          properties.minor != 0 || !magnitude || !single(abs))
         continue;
       terminal = target(*out_edges(abs, graph).first, graph);
       if (input(terminal, 0) != abs || role(terminal).role != Role::Mean)
@@ -301,11 +333,22 @@ inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &
         }
       }
     }
+    if (!fp16 && graph[*field].spec.kind == "Conversion" && single(*field)) {
+      const auto  original = input(*field, 0);
+      const auto &settings = graph[*field].spec.settings;
+      if (original && compact(desc(*original)) &&
+          (desc(*original).dtype == DType::U8 || desc(*original).dtype == DType::U16) &&
+          desc(*field).dtype == DType::F32 &&
+          settings.value("strategy", std::string("Real")) == "Real") {
+        chain.insert(chain.begin(), *field);
+        field = original;
+      }
+    }
     const auto &d   = graph[*field].infer.output_descs[0];
     const auto &l   = graph[*lens].infer.output_descs[0];
     const auto &out = graph[terminal].infer.output_descs[0];
     if (!compact(d) || !compact(l) || !compact(out) || l.dtype != DType::CF32 ||
-        out.dtype != DType::F32 || d.rank() < 2 ||
+        out.dtype != (magnitude ? DType::F32 : DType::CF32) || d.rank() < 2 ||
         l.shape != std::vector<size_t>{d.shape[d.rank() - 2], d.shape.back()})
       continue;
     if (fp16) {
@@ -323,10 +366,12 @@ inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &
         shape.erase(shape.end() - 3);
       if (out.shape != shape)
         continue;
-    } else if ((d.dtype != DType::F32 && d.dtype != DType::CF32) || out.shape != d.shape) {
+    } else if ((d.dtype != DType::F32 && d.dtype != DType::CF32 && d.dtype != DType::U8 &&
+                d.dtype != DType::U16) ||
+               out.shape != d.shape) {
       continue;
     }
-    replace(*field, *lens, terminal, chain, fp16, {});
+    replace(*field, *lens, terminal, chain, fp16, {}, magnitude);
   }
   if (replacements.empty())
     return {};
@@ -347,7 +392,8 @@ inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &
   }
   for (const auto &[v, replacement] : replacements) {
     add_edge(mapped.at(replacement.field), mapped.at(v), core::EdgeSpec{0, 0}, spec);
-    add_edge(mapped.at(replacement.lens), mapped.at(v), core::EdgeSpec{0, 1}, spec);
+    if (replacement.lens)
+      add_edge(mapped.at(*replacement.lens), mapped.at(v), core::EdgeSpec{0, 1}, spec);
   }
   return spec;
 }

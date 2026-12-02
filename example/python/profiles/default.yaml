@@ -1,0 +1,10 @@
+pipeline: default
+input:
+  path: null
+  end_frame: 2048
+  batch_size: 32
+  load_kind: cpu_cached
+  sampling_hz: 60000
+time:
+  window_frames: 64
+  band_hz: [3000, 18000]

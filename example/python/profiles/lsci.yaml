@@ -1,0 +1,12 @@
+pipeline: lsci
+input:
+  path: null
+  end_frame: 2048
+  batch_size: 32
+  load_kind: cpu_cached
+  sampling_hz: 60000
+time:
+  window_frames: 32
+lsci:
+  pixel_window: 5
+  boundary: reflect

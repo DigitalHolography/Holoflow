@@ -27,8 +27,8 @@ struct ApplyLensCallerInfo {
 __device__ cuFloatComplex apply_lens_callback2(void *data, size_t offset, void *callerInfo,
                                                void *sharedPtr) {
   auto *info = static_cast<ApplyLensCallerInfo *>(callerInfo);
-#if FRESNEL_REAL_INPUT
-  auto val = make_cuComplex(static_cast<float *>(data)[offset], 0.f);
+#ifdef FRESNEL_REAL_TYPE
+  auto val = make_cuComplex(static_cast<FRESNEL_REAL_TYPE *>(data)[offset], 0.f);
 #else
   auto val = static_cast<cuFloatComplex *>(data)[offset];
 #endif

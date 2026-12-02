@@ -25,7 +25,9 @@ namespace holonp {
 // Settings
 // -------------------------------------------------------------------------------------------------
 
-struct DivideSettings {};
+struct DivideSettings {
+  bool positive_only = false;
+};
 
 void to_json(nlohmann::json &j, const DivideSettings &s);
 void from_json(const nlohmann::json &j, DivideSettings &s);

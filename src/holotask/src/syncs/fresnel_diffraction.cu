@@ -18,6 +18,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <list>
 #include <ranges>
@@ -255,24 +256,27 @@ CachedLto compile_source_to_lto(const std::string &source, const std::string &na
   return CachedLto(source, name, get_nvrtc_args());
 }
 
-CachedLto apply_lens_lto(bool is_fast, bool is_real, unsigned int width, unsigned long long idist,
-                         unsigned long long stride_h, unsigned long long istride,
-                         std::string_view load, std::string_view store) {
+CachedLto apply_lens_lto(bool is_fast, std::string_view input_type, unsigned int width,
+                         unsigned long long idist, unsigned long long stride_h,
+                         unsigned long long istride, std::string_view load,
+                         std::string_view store) {
   // Inject compile-time constants for the NVRTC compiler
   std::string src = "#define WIDTH " + std::to_string(width) + "u\n" + "#define IDIST " +
                     std::to_string(idist) + "ull\n" + "#define STRIDE_H " +
                     std::to_string(stride_h) + "ull\n" + "#define ISTRIDE " +
                     std::to_string(istride) + "ull\n";
 
-  src += "#define FRESNEL_REAL_INPUT " + std::to_string(is_real ? 1 : 0) + "\n";
+  if (!input_type.empty())
+    src += "#define FRESNEL_REAL_TYPE " + std::string(input_type) + "\n";
   src += "#define FRESNEL_CONTIGUOUS " + std::to_string(is_fast ? 1 : 0) + "\n";
   src += holotask::detail::fresnel_callback_source;
 
   if (!load.empty()) {
-    auto source = "#include <cuComplex.h>\n" + std::string(load) + "\n" + std::string(store) +
-                  "\n#define FRESNEL_MULTIPLY fused_multiply\n"
-                  "#define FRESNEL_MAGNITUDE fused_magnitude\n" +
-                  src;
+    const auto magnitude = store.empty() ? "cuCabsf" : "fused_magnitude";
+    auto       source = "#include <cuComplex.h>\n" + std::string(load) + "\n" + std::string(store) +
+                        "\n#define FRESNEL_MULTIPLY fused_multiply\n"
+                        "#define FRESNEL_MAGNITUDE " +
+                        magnitude + "\n" + src;
     return compile_source_to_lto(source, "fused_fft2_callbacks.cu");
   }
   return compile_source_to_lto(src, "apply_lens_callback2.cu");
@@ -416,6 +420,11 @@ public:
   holoflow::core::OpResult enqueue(holoflow::core::SyncCtx &ctx) {
     auto *idata_base = reinterpret_cast<uint8_t *>(ctx.inputs[0].data());
     auto *odata_base = reinterpret_cast<uint8_t *>(ctx.outputs[0].data());
+    auto *lens =
+        ctx.inputs.size() == 2 ? reinterpret_cast<cuFloatComplex *>(ctx.inputs[1].data()) : nullptr;
+    if (lens && !settings.output_magnitude)
+      set_magnitude_output_kernel<<<1, 1, 0, stream>>>(
+          static_cast<ApplyLensCallerInfo *>(d_caller_info.get()), nullptr, lens);
 
     for (const auto &offset : offsets) {
       auto *in_ptr  = idata_base + offset.in_bytes;
@@ -424,9 +433,7 @@ public:
       if (settings.output_magnitude) {
         auto *magnitude_output = reinterpret_cast<float *>(out_ptr);
         set_magnitude_output_kernel<<<1, 1, 0, stream>>>(
-            static_cast<ApplyLensCallerInfo *>(d_caller_info.get()), magnitude_output,
-            ctx.inputs.size() == 2 ? reinterpret_cast<cuFloatComplex *>(ctx.inputs[1].data())
-                                   : nullptr);
+            static_cast<ApplyLensCallerInfo *>(d_caller_info.get()), magnitude_output, lens);
         fft_out = d_fft_output.get();
       }
       CUFFT_CHECK(cufftXtExec(fft_handle.get(), in_ptr, fft_out, CUFFT_FORWARD));
@@ -617,10 +624,18 @@ std::unique_ptr<holoflow::core::ISyncTask> FresnelDiffractionFactory::create_wit
     std::span<const holoflow::core::TDesc> input_descs, const nlohmann::json &jsettings,
     const holoflow::core::SyncCreateCtx &ctx, std::string_view load, std::string_view store) const {
   const bool external_lens = !load.empty();
+  check(input_descs.size() == (external_lens ? 2 : 1), "unexpected number of inputs");
   if (external_lens)
     input_descs = input_descs.first(1);
-  const auto requested = jsettings.get<FresnelDiffractionSettings>();
-  (void)this->infer(input_descs, jsettings);
+  const auto  requested = jsettings.get<FresnelDiffractionSettings>();
+  const auto &idesc     = input_descs[0];
+  const bool  integer_input =
+      idesc.dtype == holoflow::core::DType::U8 || idesc.dtype == holoflow::core::DType::U16;
+  auto infer = external_lens && integer_input
+                   ? this->infer(std::array{holoflow::core::TDesc(
+                                     idesc.shape, holoflow::core::DType::F32, idesc.mem_loc)},
+                                 jsettings)
+                   : this->infer(input_descs, jsettings);
   if (external_lens && requested.use_fused_f16)
     return create_fused_f16_fresnel(input_descs[0], requested, ctx, true, load, store);
   if (requested.use_fused_f16 && supports_fused_f16_fresnel(input_descs[0], requested)) {
@@ -636,9 +651,7 @@ std::unique_ptr<holoflow::core::ISyncTask> FresnelDiffractionFactory::create_wit
   if (input_descs[0].dtype == holoflow::core::DType::F16 ||
       input_descs[0].dtype == holoflow::core::DType::CF16 || requested.reduce_magnitude)
     return std::make_unique<LegacyHalfFresnel>(input_descs[0], requested, ctx);
-  auto        infer    = this->infer(input_descs, jsettings);
-  auto        settings = jsettings.get<FresnelDiffractionSettings>();
-  const auto &idesc    = input_descs[0];
+  const auto &settings = requested;
   const auto &odesc    = infer.output_descs[0];
   const int   rank     = static_cast<int>(idesc.rank());
   auto [ax0, ax1]      = normalize_axes(settings, rank);
@@ -646,8 +659,7 @@ std::unique_ptr<holoflow::core::ISyncTask> FresnelDiffractionFactory::create_wit
   const int H = static_cast<int>(idesc.shape[ax0]);
   const int W = static_cast<int>(idesc.shape[ax1]);
 
-  const bool   is_real       = (idesc.dtype == holoflow::core::DType::F32);
-  const size_t in_elem_size  = is_real ? sizeof(float) : sizeof(cuFloatComplex);
+  const size_t in_elem_size  = holoflow::core::size_of(idesc.dtype);
   const size_t out_elem_size = settings.output_magnitude ? sizeof(float) : sizeof(cuFloatComplex);
 
   auto in_strides_bytes  = get_strides_bytes(idesc);
@@ -692,8 +704,22 @@ std::unique_ptr<holoflow::core::ISyncTask> FresnelDiffractionFactory::create_wit
     offsets.push_back({0, 0});
 
   // -- JIT callback -------------------------------------------------------------------------------
+  std::string_view input_type;
+  switch (idesc.dtype) {
+  case holoflow::core::DType::U8:
+    input_type = "unsigned char";
+    break;
+  case holoflow::core::DType::U16:
+    input_type = "unsigned short";
+    break;
+  case holoflow::core::DType::F32:
+    input_type = "float";
+    break;
+  default:
+    break;
+  }
   bool is_fast = (in_istride == 1 && inembed_h == W);
-  auto lto     = apply_lens_lto(is_fast, is_real, static_cast<unsigned int>(W),
+  auto lto     = apply_lens_lto(is_fast, input_type, static_cast<unsigned int>(W),
                                 static_cast<unsigned long long>(best_group.in_idist),
                                 static_cast<unsigned long long>(in_stride_h),
                                 static_cast<unsigned long long>(in_istride), load, store);

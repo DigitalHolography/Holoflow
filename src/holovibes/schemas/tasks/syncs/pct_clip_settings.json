@@ -17,6 +17,11 @@
       "maximum": 100,
       "description": "Upper percentile (0-100) used to clip values. Must satisfy:\n- max_pct <= 100\n- max_pct > min_pct"
     },
+    "whole_image": {
+      "type": "boolean",
+      "default": false,
+      "description": "Compute linearly interpolated percentiles over the full input instead of the elliptical region of interest."
+    },
     "roi": {
       "type": "object",
       "description": "Elliptical region of interest expressed in normalized coordinates. Must satisfy:\n- 0 <= cx <= 1\n- 0 <= cy <= 1\n- 0 < rx <= 1\n- 0 < ry <= 1",

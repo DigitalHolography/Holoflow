@@ -34,6 +34,11 @@
       "type": "integer",
       "minimum": 1,
       "description": "Optional playback cap in frames per second. When omitted, the holofile is read as fast as possible."
+    },
+    "window_stride": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Step between source window starts in recording frames. Defaults to batch_size."
     }
   },
   "required": [

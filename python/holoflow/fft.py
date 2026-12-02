@@ -18,9 +18,63 @@ from operator import index
 
 from . import _native
 from ._graph import operation
-from ._ops import fftshift as _fftshift
+from ._ops import asarray, copy, fftshift as _fftshift
 
-__all__ = ["fft2", "ifft2", "fftshift", "rfft2", "irfft2"]
+__all__ = ["fft", "ifft", "fftfreq", "fft2", "ifft2", "fftshift", "rfft2", "irfft2"]
+
+
+def fft(a, n=None, axis=-1, norm=None, *, node_id=None):
+    """Apply a one-dimensional Fourier transform to a device tensor."""
+    return _fft(a, n, axis, norm, False, node_id)
+
+
+def ifft(a, n=None, axis=-1, norm=None, *, node_id=None):
+    """Apply an inverse one-dimensional Fourier transform to a device tensor."""
+    return _fft(a, n, axis, norm, True, node_id)
+
+
+def fftfreq(n, d=1.0, *, device=None):
+    """Return signed DFT bin frequencies as a symbolic float32 constant."""
+    n = index(n)
+    if n <= 0 or device not in (None, "device"):
+        raise ValueError("fftfreq needs a positive length and a device result")
+    split = (n + 1) // 2
+    return asarray([k / (n * d) for k in (*range(split), *range(split - n, 0))])
+
+
+def _fft(a, n, axis, norm, inverse, node_id):
+    axis = index(axis)
+    if not -len(a.shape) <= axis < len(a.shape):
+        raise ValueError("FFT axis out of range")
+    axis %= len(a.shape)
+    dtype = _native.DType
+    if a.dtype not in (dtype.float32, dtype.complex64) or (inverse and a.dtype != dtype.complex64):
+        a = a.astype(dtype.complex64 if inverse else dtype.float32)
+    if n is not None:
+        n = index(n)
+        if n <= 0:
+            raise ValueError("FFT length must be positive")
+        if n < a.shape[axis]:
+            slices = [slice(None)] * len(a.shape)
+            slices[axis] = slice(0, n)
+            a = a[tuple(slices)]
+        elif n > a.shape[axis]:
+            from .numpy import pad
+
+            widths = [(0, 0)] * len(a.shape)
+            widths[axis] = (0, n - a.shape[axis])
+            a = pad(a, widths)
+    stride = 8 if a.dtype == dtype.complex64 else 4
+    compact = True
+    for dim, actual in zip(reversed(a.shape), reversed(a.strides)):
+        compact &= actual == stride
+        stride *= dim
+    if not compact:
+        a = copy(a)
+    norm = "backward" if norm is None else norm
+    if norm not in ("backward", "forward", "ortho"):
+        raise ValueError("Invalid FFT norm")
+    return operation("FFT", (a,), {"axis": axis, "norm": norm, "inverse": inverse}, node_id)
 
 
 def fft2(a, *, axes=(-2, -1), norm=None, prefer_fp16=False, node_id=None):

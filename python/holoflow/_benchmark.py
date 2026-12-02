@@ -40,6 +40,7 @@ class BenchmarkReport:
     perfetto_available: bool
     artifacts: Artifacts | None
     results: Any = field(default=None, repr=False, compare=False)
+    latency: dict | None = None
 
     def to_json(self):
         """Return JSON-compatible measurements, without collected arrays."""
@@ -48,7 +49,8 @@ class BenchmarkReport:
 
 
 def benchmark(pipeline, *, args=(), kwargs=None, mode="finite", source_node_id=None,
-              warmup_seconds=2.0, duration_seconds=10.0, log_dir=None, fuse_tasks=True):
+              warmup_seconds=2.0, duration_seconds=10.0, log_dir=None, fuse_tasks=True,
+              latency_node_id=None):
     """Measure input frames/s and trace-to-completion wall time.
 
     Finite mode returns the pipeline's collected results. Looping mode stops after
@@ -158,7 +160,8 @@ def benchmark(pipeline, *, args=(), kwargs=None, mode="finite", source_node_id=N
             mode, source_node_id, count(final), steady_frames, seconds,
             steady_frames / seconds if seconds > 0 else None,
             ended - started, timings, artifacts is not None,
-            _native.perfetto_available(), artifacts, outcome["results"])
+            _native.perfetto_available(), artifacts, outcome["results"],
+            None if latency_node_id is None else run.latency(latency_node_id))
     except BaseException as error:
         primary_error = error
         if artifacts is not None:
