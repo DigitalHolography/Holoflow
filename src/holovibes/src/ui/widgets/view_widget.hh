@@ -27,6 +27,8 @@ class ViewWidget : public QGroupBox {
 
 public:
   explicit ViewWidget(QWidget *parent = nullptr);
+  void set_doppler_mode(bool enabled);
+  void set_lscsi_mode(bool enabled);
 
   // Getters
   QString get_image_type() const;

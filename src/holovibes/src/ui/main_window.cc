@@ -89,10 +89,10 @@ static const std::map<std::string, std::string> camera_type_to_config_key{
     {"Ametek S991 Euresys Coaxlink QSFP+", "s991"},
 };
 
-constexpr int  kLargeSpinMax             = 1024 * 1024;
-constexpr int  kTopBarHeight             = 30;
-constexpr auto kDefaultSamplingFrequency = 37'000.0;
-constexpr auto kKeepCurrentConfigKey     = "preferences/always_keep_current_config";
+constexpr int  kLargeSpinMax                = 1024 * 1024;
+constexpr int  kTopBarHeight                = 30;
+constexpr auto kDefaultSamplingFrequency    = 37'000.0;
+constexpr auto kKeepCurrentConfigKey        = "preferences/always_keep_current_config";
 constexpr auto kAutoProcessedRecordCountKey = "preferences/auto_processed_record_count";
 
 QSpinBox *create_spin_box(QWidget *parent, int minimum, int maximum, int value) {
@@ -408,7 +408,6 @@ private:
   bool            result_valid_       = false;
 };
 
-
 } // namespace
 
 namespace holovibes::ui {
@@ -507,6 +506,19 @@ void MainWindow::setup_main_layout() {
 
   render_widget_ = new ImageRenderingWidget(this);
   view_widget_   = new ViewWidget(this);
+  connect(render_widget_->lscsi_mode_combo(), qOverload<int>(&QComboBox::currentIndexChanged), this,
+          [this](int index) {
+            lscsi_dimensions_ = index == 0 ? 2 : 3;
+            update_processed_recording_frame_count();
+          });
+  connect(view_widget_->z_spin(), qOverload<int>(&QSpinBox::valueChanged),
+          render_widget_->doppler_z_spin(), &QSpinBox::setValue);
+  connect(render_widget_->doppler_z_spin(), qOverload<int>(&QSpinBox::valueChanged),
+          view_widget_->z_spin(), &QSpinBox::setValue);
+  connect(view_widget_->z_width_spin(), qOverload<int>(&QSpinBox::valueChanged),
+          render_widget_->doppler_z_width_spin(), &QSpinBox::setValue);
+  connect(render_widget_->doppler_z_width_spin(), qOverload<int>(&QSpinBox::valueChanged),
+          view_widget_->z_width_spin(), &QSpinBox::setValue);
   import_widget_ = new ImportWidget(this);
   export_widget_ = new ExportWidget(this);
 
@@ -666,7 +678,7 @@ void MainWindow::refresh_visualization_availability() {
       autofocus->is_z5_enabled() || autofocus->is_z6_enabled() || autofocus->is_z7_enabled() ||
       autofocus->is_z8_enabled() || autofocus->is_z9_enabled() || autofocus->is_z10_enabled();
   const bool single_reference_slopes = !autofocus->use_graph_laplacian();
-  const bool registration_enabled    = view_widget_->is_registration_enabled();
+  const bool registration_enabled    = !lscsi_mode_ && view_widget_->is_registration_enabled();
 
   const auto autofocus_message = tr("Enable Auto Focus to generate this visualization.");
   const auto zernike_order_message =
@@ -755,14 +767,14 @@ QString MainWindow::find_eye(QString name) const {
 
 QString MainWindow::recording_file_name(int acquisition_id) const {
   QString name = export_widget_->get_file_name_template();
-  name = find_patient(name);
-  name = find_date(name);
-  name = find_eye(name);
-  name = QFileInfo(name).fileName();
+  name         = find_patient(name);
+  name         = find_date(name);
+  name         = find_eye(name);
+  name         = QFileInfo(name).fileName();
   if (name.isEmpty()) {
     name = "recording";
   }
-  const QString format = export_widget_->get_format();
+  const QString format      = export_widget_->get_format();
   const auto   *format_info = holotask::sinks::ffmpeg_format(format.toStdString());
   const QString extension =
       format_info == nullptr
@@ -928,8 +940,12 @@ void MainWindow::save_persistent_state() {
   settings.setValue("filter_2d", render_widget_->is_filter_2d_enabled());
   settings.setValue("filter_inner", render_widget_->get_filter_inner());
   settings.setValue("filter_outer", render_widget_->get_filter_outer());
-  settings.setValue("space_transform", render_widget_->get_space_transform());
-  settings.setValue("time_transform", render_widget_->get_time_transform());
+  settings.setValue("space_transform", (doppler_mode_ || lscsi_mode_)
+                                           ? saved_space_transform_
+                                           : render_widget_->get_space_transform());
+  settings.setValue("time_transform", (doppler_mode_ || lscsi_mode_)
+                                          ? saved_time_transform_
+                                          : render_widget_->get_time_transform());
   settings.setValue("time_window", render_widget_->get_time_window());
   settings.setValue("lambda_nm", render_widget_->get_lambda());
   settings.setValue("focus_mm", render_widget_->get_focus());
@@ -969,8 +985,11 @@ void MainWindow::save_persistent_state() {
   settings.setValue("range_end", view_widget_->get_range_end());
   settings.setValue("registration", view_widget_->is_registration_enabled());
   settings.setValue("registration_radius", view_widget_->get_registration_radius());
-  settings.setValue("registration_ellipse", view_widget_->is_registration_ellipse_enabled());
-  settings.setValue("reticle", view_widget_->is_reticle_enabled());
+  settings.setValue("registration_ellipse", lscsi_mode_
+                                                ? saved_registration_ellipse_enabled_
+                                                : view_widget_->is_registration_ellipse_enabled());
+  settings.setValue("reticle",
+                    lscsi_mode_ ? saved_reticle_enabled_ : view_widget_->is_reticle_enabled());
   settings.setValue("reticle_radius", view_widget_->get_reticle_radius());
   settings.setValue("xy_processed_flip_x", xy_processed_widget_->flip_x_enabled());
   settings.setValue("xy_processed_flip_y", xy_processed_widget_->flip_y_enabled());
@@ -993,7 +1012,8 @@ void MainWindow::save_persistent_state() {
 
   auto *autofocus = render_widget_->autofocus_widget();
   settings.beginGroup("autofocus");
-  settings.setValue("enabled", autofocus->is_enabled());
+  settings.setValue("enabled", (clinical_mode_ || lscsi_mode_) ? saved_autofocus_enabled_
+                                                               : autofocus->is_enabled());
   settings.setValue("nb_subaps", autofocus->get_nb_subaps());
   settings.setValue("nb_iter", autofocus->get_nb_iter());
   settings.setValue("skip_subapertures_outside_pupil",
@@ -1168,9 +1188,8 @@ void MainWindow::restore_persistent_state() {
       settings.value("reticle", view_widget_->is_reticle_enabled()).toBool());
   view_widget_->reticle_radius()->setValue(
       settings.value("reticle_radius", view_widget_->get_reticle_radius()).toDouble());
-  xy_processed_widget_->set_axis_flips(
-      settings.value("xy_processed_flip_x", false).toBool(),
-      settings.value("xy_processed_flip_y", true).toBool());
+  xy_processed_widget_->set_axis_flips(settings.value("xy_processed_flip_x", false).toBool(),
+                                       settings.value("xy_processed_flip_y", true).toBool());
   view_widget_->set_pct_enabled(settings.value("pct", view_widget_->is_pct_enabled()).toBool());
   view_widget_->set_pct_radius(
       settings.value("pct_radius", view_widget_->get_pct_radius()).toDouble());
@@ -1393,8 +1412,8 @@ void MainWindow::initialize_pipeline_manager() {
       zernike_phase_widget_, zernike_history_widget_);
   pipeline_manager_->set_dump_runtime_failure_graphs(dump_runtime_failure_graphs_);
   QSettings settings;
-  auto spec_preferences = pipeline_manager_->get_graph_spec_dump_preferences();
-  auto compiled_preferences = pipeline_manager_->get_graph_compiled_dump_preferences();
+  auto      spec_preferences     = pipeline_manager_->get_graph_spec_dump_preferences();
+  auto      compiled_preferences = pipeline_manager_->get_graph_compiled_dump_preferences();
   restore_graph_preferences(settings, spec_preferences, compiled_preferences);
   pipeline_manager_->update_graph_spec_dump_preferences(spec_preferences);
   pipeline_manager_->update_graph_compiled_dump_preferences(compiled_preferences);
@@ -1487,14 +1506,14 @@ void MainWindow::connect_import_controls() {
     }
     bool file_selected = false;
     try {
-      auto reader       = holofile::Reader(file.toStdString());
-      const auto header = reader.header();
-      auto frame_count  = header.frame_count;
+      auto       reader      = holofile::Reader(file.toStdString());
+      const auto header      = reader.header();
+      auto       frame_count = header.frame_count;
       {
         QScopedValueRollback<bool> loading(loading_holofile_, true);
         import_widget_->set_file_path(file);
-        log_input_frame_size_once(std::filesystem::path(file.toStdString()),
-                                  header.frame_width, header.frame_height);
+        log_input_frame_size_once(std::filesystem::path(file.toStdString()), header.frame_width,
+                                  header.frame_height);
         import_widget_->set_end_index_range(0, static_cast<int>(frame_count));
         import_widget_->set_end_index(static_cast<int>(frame_count));
         import_widget_->set_start_index(0);
@@ -1562,6 +1581,9 @@ void MainWindow::configure_window() {
   auto *view_menu = menuBar()->addMenu(tr("&View"));
   display_workspace_->populate_view_menu(view_menu);
   view_menu->addSeparator();
+  auto *change_mode_action = view_menu->addAction(tr("Change Mode..."));
+  connect(change_mode_action, &QAction::triggered, this, &MainWindow::change_mode_requested);
+  view_menu->addSeparator();
   auto *debug_menu              = view_menu->addMenu(tr("Debug"));
   auto *graph_visualizer_action = debug_menu->addAction(tr("Open Pipeline Graph..."));
   connect(graph_visualizer_action, &QAction::triggered, this, &MainWindow::show_pipeline_graph);
@@ -1580,6 +1602,67 @@ void MainWindow::configure_window() {
   if (!geometry_restored_) {
     resize(default_size);
   }
+}
+
+void MainWindow::set_mode(const QString &mode) {
+  const bool clinical            = mode == "Doppler Clinical";
+  const bool doppler             = mode == "Doppler" || clinical;
+  const bool lscsi               = mode == "LSCI";
+  const bool had_fixed_transform = doppler_mode_ || lscsi_mode_;
+  if ((doppler || lscsi) && !had_fixed_transform) {
+    saved_space_transform_ = render_widget_->get_space_transform();
+    saved_time_transform_  = render_widget_->get_time_transform();
+  }
+  if (lscsi_mode_) {
+    render_widget_->set_lscsi_mode(false);
+    view_widget_->set_lscsi_mode(false);
+    view_widget_->reticle_check()->setChecked(saved_reticle_enabled_);
+    view_widget_->registration_ellipse_check()->setChecked(saved_registration_ellipse_enabled_);
+  }
+  if (doppler_mode_) {
+    render_widget_->set_doppler_mode(false);
+    view_widget_->set_doppler_mode(false);
+  }
+  if (doppler) {
+    render_widget_->set_space_transform("Fresnel Diffraction");
+    render_widget_->set_time_transform("Global PCA");
+  } else if (!lscsi && had_fixed_transform) {
+    render_widget_->set_space_transform(saved_space_transform_);
+    render_widget_->set_time_transform(saved_time_transform_);
+  }
+  auto *autofocus = render_widget_->autofocus_widget();
+  if (clinical_mode_ || lscsi_mode_) {
+    autofocus->set_enabled(saved_autofocus_enabled_);
+  }
+  if (clinical || lscsi) {
+    saved_autofocus_enabled_ = autofocus->is_enabled();
+    autofocus->set_enabled(clinical);
+  }
+  if (lscsi) {
+    saved_reticle_enabled_              = view_widget_->is_reticle_enabled();
+    saved_registration_ellipse_enabled_ = view_widget_->is_registration_ellipse_enabled();
+    view_widget_->reticle_check()->setChecked(false);
+    view_widget_->registration_ellipse_check()->setChecked(false);
+  }
+  doppler_mode_  = doppler;
+  clinical_mode_ = clinical;
+  lscsi_mode_    = lscsi;
+  view_widget_->setVisible(!doppler && !lscsi);
+  if (lscsi) {
+    view_widget_->set_lscsi_mode(true);
+  } else {
+    view_widget_->set_doppler_mode(doppler);
+  }
+  render_widget_->set_doppler_mode(doppler, clinical);
+  if (lscsi) {
+    render_widget_->set_lscsi_mode(true, lscsi_dimensions_);
+  }
+  autofocus->setVisible(!clinical && !lscsi);
+  setWindowTitle(QString("Holoflow (%1)").arg(mode));
+  update_processed_recording_frame_count();
+  validate_inputs();
+  refresh_visualization_availability();
+  refresh_command_bar();
 }
 
 void MainWindow::check_for_updates() {
@@ -1659,12 +1742,11 @@ void MainWindow::show_preferences() {
 
 void MainWindow::update_processed_recording_frame_count() {
   if (!QSettings().value(kAutoProcessedRecordCountKey, true).toBool() ||
-      import_widget_->is_camera_mode() ||
-      export_widget_->get_image_type() != "Processed Image")
+      import_widget_->is_camera_mode() || export_widget_->get_image_type() != "Processed Image")
     return;
 
-  const int range = import_widget_->get_end_index() - import_widget_->get_start_index();
-  const int stride = render_widget_->get_time_stride();
+  const int range  = import_widget_->get_end_index() - import_widget_->get_start_index();
+  const int stride = lscsi_mode_ && lscsi_dimensions_ == 2 ? 1 : render_widget_->get_time_stride();
   if (range <= 0 || stride <= 0)
     return;
 
@@ -2170,9 +2252,10 @@ void MainWindow::on_raw_record_stopped_failure(const QString &error, std::option
   show_pipeline_error_popup(tr("An error occurred while stopping raw recording:\n%1").arg(error));
 }
 
-void MainWindow::log_input_frame_size_once(const std::filesystem::path &path,
-                                           size_t width, size_t height) {
-  if (path.empty() || path == logged_input_path_) return;
+void MainWindow::log_input_frame_size_once(const std::filesystem::path &path, size_t width,
+                                           size_t height) {
+  if (path.empty() || path == logged_input_path_)
+    return;
   logger()->info("[Input] {}: frame size {} x {} pixels", path.string(), width, height);
   logged_input_path_ = path;
 }
@@ -2193,21 +2276,21 @@ bool MainWindow::validate_inputs() {
   }
 
   pipeline::Settings settings = get_pipeline_settings();
-  export_widget_->set_frame_batch_size(settings.recording_method == pipeline::RecordingMethod::RAW
-                                           ? settings.load_batch
-                                           : 1);
-  const auto context             = build_validation_context(settings);
+  export_widget_->set_frame_batch_size(
+      settings.recording_method == pipeline::RecordingMethod::RAW ? settings.load_batch : 1);
+  const auto context = build_validation_context(settings);
   if (settings.import_source == pipeline::ImportSource::HOLOFILE &&
       context.source_width.has_value() && context.source_height.has_value())
     log_input_frame_size_once(settings.load_path, *context.source_width, *context.source_height);
-  int        max_temporal_frames = std::numeric_limits<int>::max();
+  int max_temporal_frames = std::numeric_limits<int>::max();
   if (settings.import_source == pipeline::ImportSource::HOLOFILE &&
       context.source_frame_count.has_value()) {
     const int selected_end = std::min(settings.load_end, *context.source_frame_count);
     max_temporal_frames    = std::max(selected_end - settings.load_begin, 3);
   }
   render_widget_->set_time_window_max_for_temporal_lscsi(max_temporal_frames);
-  settings.time_window = render_widget_->get_time_window();
+  settings.time_window =
+      lscsi_mode_ && lscsi_dimensions_ == 2 ? 1 : render_widget_->get_time_window();
 
   QSize display_dims(context.source_width.value_or(1), context.source_height.value_or(1));
   if (settings.view_type != pipeline::ViewType::RAW &&
@@ -2668,12 +2751,9 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
   }
   {
     std::map<std::string, TimeMethod> method_from_str{
-        {"None", TimeMethod::NONE},
-        {"Global PCA", TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS},
-        {"RFFT", TimeMethod::RFFT},
-        {"FFT", TimeMethod::FFT},
-        {"LSCI (3D)", TimeMethod::NONE},
-        {"Local PCA", TimeMethod::NONE},
+        {"None", TimeMethod::NONE},      {"Global PCA", TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS},
+        {"RFFT", TimeMethod::RFFT},      {"FFT", TimeMethod::FFT},
+        {"LSCI (3D)", TimeMethod::NONE}, {"Local PCA", TimeMethod::NONE},
     };
     s.time_window       = render_widget_->get_time_window();
     s.time_stride       = render_widget_->get_time_stride();
@@ -2724,16 +2804,20 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
     s.pp_flatfield = view_widget_->is_flatfield_enabled();
     s.pp_flatfield_cutoff_period_m =
         static_cast<float>(view_widget_->get_flatfield_cutoff_period_um() * 1e-6);
-    s.pp_spatial_contrast             = render_widget_->is_spatial_contrast_enabled();
-    s.pp_local_pca = render_widget_->is_local_pca_enabled();
-    s.local_pca_width_x = render_widget_->is_local_pca_rectangular()
-        ? render_widget_->get_local_pca_kernel_width() : render_widget_->get_local_pca_kernel();
-    s.local_pca_width_y = render_widget_->is_local_pca_rectangular()
-        ? render_widget_->get_local_pca_kernel_height() : render_widget_->get_local_pca_kernel();
-    s.local_pca_stride_x = render_widget_->is_local_pca_rectangular()
-        ? render_widget_->get_local_pca_step_width() : render_widget_->get_local_pca_stride();
-    s.local_pca_stride_y = render_widget_->is_local_pca_rectangular()
-        ? render_widget_->get_local_pca_step_height() : render_widget_->get_local_pca_stride();
+    s.pp_spatial_contrast   = render_widget_->is_spatial_contrast_enabled();
+    s.pp_local_pca          = render_widget_->is_local_pca_enabled();
+    s.local_pca_width_x     = render_widget_->is_local_pca_rectangular()
+                                  ? render_widget_->get_local_pca_kernel_width()
+                                  : render_widget_->get_local_pca_kernel();
+    s.local_pca_width_y     = render_widget_->is_local_pca_rectangular()
+                                  ? render_widget_->get_local_pca_kernel_height()
+                                  : render_widget_->get_local_pca_kernel();
+    s.local_pca_stride_x    = render_widget_->is_local_pca_rectangular()
+                                  ? render_widget_->get_local_pca_step_width()
+                                  : render_widget_->get_local_pca_stride();
+    s.local_pca_stride_y    = render_widget_->is_local_pca_rectangular()
+                                  ? render_widget_->get_local_pca_step_height()
+                                  : render_widget_->get_local_pca_stride();
     s.local_pca_rank_factor = static_cast<float>(render_widget_->get_local_pca_rank_factor());
     s.pp_spatial_contrast_window_size = render_widget_->get_spatial_contrast_window_size();
     s.pp_spatial_contrast_dimensions  = render_widget_->get_spatial_contrast_dimensions();
@@ -2818,6 +2902,22 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
     }
 
     s.signal_plot_time_window_seconds = signal_plot_time_window_seconds_;
+  }
+
+  if (lscsi_mode_) {
+    if (lscsi_dimensions_ == 2) {
+      s.time_stride = 1;
+      s.time_window = 1;
+    }
+    s.filter_2d             = false;
+    s.asp_padding_enabled   = false;
+    s.pp_flatfield          = false;
+    s.pp_local_pca          = false;
+    s.pp_convolution        = false;
+    s.pp_convolution_divide = false;
+    s.pp_pctclip            = false;
+    s.pp_registration       = false;
+    s.autofocus_enabled     = false;
   }
 
   return s;
@@ -2927,12 +3027,12 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
       method = "None";
       break;
     }
-    if (s.pp_local_pca) method = "Local PCA";
+    if (s.pp_local_pca)
+      method = "Local PCA";
     render_widget_->set_time_transform(method);
     render_widget_->set_time_window(static_cast<int>(s.time_window));
     render_widget_->set_time_stride(static_cast<int>(s.time_stride));
-    render_widget_->set_local_pca_parameters(s.local_pca_width_x,
-                                             s.local_pca_stride_x,
+    render_widget_->set_local_pca_parameters(s.local_pca_width_x, s.local_pca_stride_x,
                                              s.local_pca_rank_factor);
 
     view_widget_->set_z_origin(static_cast<int>(s.time_z_begin));
@@ -2967,9 +3067,8 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
     render_widget_->set_spatial_contrast_mode(s.pp_spatial_contrast,
                                               s.pp_spatial_contrast_dimensions);
     render_widget_->set_local_pca_mode(s.pp_local_pca);
-    render_widget_->set_local_pca_rectangular(
-        s.local_pca_width_x != s.local_pca_width_y ||
-        s.local_pca_stride_x != s.local_pca_stride_y);
+    render_widget_->set_local_pca_rectangular(s.local_pca_width_x != s.local_pca_width_y ||
+                                              s.local_pca_stride_x != s.local_pca_stride_y);
     render_widget_->set_local_pca_kernel_width(s.local_pca_width_x);
     render_widget_->set_local_pca_kernel_height(s.local_pca_width_y);
     render_widget_->set_local_pca_step_width(s.local_pca_stride_x);
@@ -3025,6 +3124,27 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
   }
 
   configure_unsupported_features();
+  if (doppler_mode_) {
+    saved_space_transform_ = render_widget_->get_space_transform();
+    saved_time_transform_  = render_widget_->get_time_transform();
+    render_widget_->set_space_transform("Fresnel Diffraction");
+    render_widget_->set_time_transform("Global PCA");
+    render_widget_->set_doppler_mode(true, clinical_mode_);
+  }
+  if (clinical_mode_) {
+    auto *autofocus          = render_widget_->autofocus_widget();
+    saved_autofocus_enabled_ = autofocus->is_enabled();
+    autofocus->set_enabled(true);
+    autofocus->hide();
+  } else if (lscsi_mode_) {
+    saved_space_transform_ = render_widget_->get_space_transform();
+    saved_time_transform_  = render_widget_->get_time_transform();
+    render_widget_->set_lscsi_mode(true, lscsi_dimensions_);
+    auto *autofocus          = render_widget_->autofocus_widget();
+    saved_autofocus_enabled_ = autofocus->is_enabled();
+    autofocus->set_enabled(false);
+    autofocus->hide();
+  }
 }
 
 std::string MainWindow::get_selected_camera_config_path() {

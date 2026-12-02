@@ -200,6 +200,11 @@ QWidget#controlsColumn QComboBox {
   color: @TEXT_SETTING@;
 }
 
+QWidget#controlsColumn QComboBox:disabled,
+QWidget#controlsColumn QLabel:disabled {
+  color: @DISABLED@;
+}
+
 QWidget#displayWorkspace {
   background-color: @WINDOW@;
 }

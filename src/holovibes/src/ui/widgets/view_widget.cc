@@ -73,7 +73,7 @@ int    ViewWidget::get_range_start() const { return range_start_spin_->value(); 
 int    ViewWidget::get_range_end() const { return range_end_spin_->value(); }
 bool   ViewWidget::is_registration_enabled() const { return registration_check_->isChecked(); }
 double ViewWidget::get_registration_radius() const { return registration_radius_->value(); }
-bool ViewWidget::is_registration_ellipse_enabled() const {
+bool   ViewWidget::is_registration_ellipse_enabled() const {
   return registration_ellipse_check_->isChecked();
 }
 bool   ViewWidget::is_reticle_enabled() const { return reticle_check_->isChecked(); }
@@ -134,11 +134,33 @@ QSpinBox       *ViewWidget::range_start_spin() { return range_start_spin_; }
 QSpinBox       *ViewWidget::range_end_spin() { return range_end_spin_; }
 QCheckBox      *ViewWidget::registration_check() { return registration_check_; }
 QDoubleSpinBox *ViewWidget::registration_radius() { return registration_radius_; }
-QCheckBox *ViewWidget::registration_ellipse_check() { return registration_ellipse_check_; }
+QCheckBox      *ViewWidget::registration_ellipse_check() { return registration_ellipse_check_; }
 QCheckBox      *ViewWidget::reticle_check() { return reticle_check_; }
 QDoubleSpinBox *ViewWidget::reticle_radius() { return reticle_radius_; }
 QCheckBox      *ViewWidget::pct_check() { return pct_check_; }
 QDoubleSpinBox *ViewWidget::pct_radius() { return pct_radius_; }
+
+void ViewWidget::set_doppler_mode(bool enabled) {
+  auto *layout = qobject_cast<QGridLayout *>(post_processing_group_->layout());
+  for (int i = 0; i < layout->count(); ++i) {
+    int row, column, row_span, column_span;
+    layout->getItemPosition(i, &row, &column, &row_span, &column_span);
+    if (auto *widget = layout->itemAt(i)->widget(); widget && row >= 2) {
+      widget->setVisible(!enabled);
+    }
+  }
+}
+
+void ViewWidget::set_lscsi_mode(bool enabled) {
+  auto *layout = qobject_cast<QGridLayout *>(post_processing_group_->layout());
+  for (int i = 0; i < layout->count(); ++i) {
+    int row, column, row_span, column_span;
+    layout->getItemPosition(i, &row, &column, &row_span, &column_span);
+    if (auto *widget = layout->itemAt(i)->widget(); widget && row >= 1) {
+      widget->setVisible(!enabled);
+    }
+  }
+}
 
 void ViewWidget::setup_ui() {
   auto *layout = new QGridLayout(this);

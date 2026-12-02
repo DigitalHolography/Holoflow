@@ -55,6 +55,10 @@ class MainWindow : public QMainWindow {
 public:
   explicit MainWindow(QWidget *parent = nullptr);
   ~MainWindow() override = default;
+  void set_mode(const QString &mode);
+
+signals:
+  void change_mode_requested();
 
 protected:
   void closeEvent(QCloseEvent *event) override;
@@ -94,11 +98,10 @@ private:
   void on_update_acquisition(size_t id, size_t frame_acquired);
   void on_raw_record_flushing_finished(size_t id);
 
-  bool                        validate_inputs();
-  void                        log_input_frame_size_once(const std::filesystem::path &path,
-                                                        size_t width, size_t height);
-  void                        apply_validation_result(const pipeline::ValidationResult &result);
-  void                        refresh_validation_tooltips(const pipeline::ValidationResult &result);
+  bool validate_inputs();
+  void log_input_frame_size_once(const std::filesystem::path &path, size_t width, size_t height);
+  void apply_validation_result(const pipeline::ValidationResult &result);
+  void refresh_validation_tooltips(const pipeline::ValidationResult &result);
   pipeline::ValidationContext build_validation_context(const pipeline::Settings &settings) const;
   void                        setup_validation_connections();
   void                        setup_update_connections();
@@ -148,24 +151,33 @@ private:
   std::string           get_selected_camera_config_path();
 
   // Current state
-  bool               update_in_progress_              = false;
-  bool               loading_holofile_                = false;
+  bool                  update_in_progress_ = false;
+  bool                  loading_holofile_   = false;
   std::filesystem::path logged_input_path_;
-  bool               pending_import_update_           = false;
-  bool               pipeline_running_                = false;
-  bool               pipeline_paused_                 = false;
-  bool               pause_requested_                 = false;
-  bool               resume_in_progress_              = false;
-  bool               paused_settings_dirty_           = false;
-  bool               export_in_progress_              = false;
-  bool               geometry_restored_               = false;
-  bool               dump_runtime_failure_graphs_     = false;
-  bool               failure_graph_available_         = false;
-  double             last_input_fps_                  = 0.0;
-  double             signal_plot_time_window_seconds_ = 8.0;
-  QString            session_date_;
-  int                next_acquisition_id_ = 1;
-  std::optional<int> pending_recording_acquisition_id_;
+  bool                  pending_import_update_           = false;
+  bool                  pipeline_running_                = false;
+  bool                  pipeline_paused_                 = false;
+  bool                  pause_requested_                 = false;
+  bool                  resume_in_progress_              = false;
+  bool                  paused_settings_dirty_           = false;
+  bool                  export_in_progress_              = false;
+  bool                  geometry_restored_               = false;
+  bool                  dump_runtime_failure_graphs_     = false;
+  bool                  failure_graph_available_         = false;
+  double                last_input_fps_                  = 0.0;
+  double                signal_plot_time_window_seconds_ = 8.0;
+  QString               session_date_;
+  bool                  doppler_mode_                       = false;
+  bool                  clinical_mode_                      = false;
+  bool                  lscsi_mode_                         = false;
+  int                   lscsi_dimensions_                   = 2;
+  bool                  saved_reticle_enabled_              = false;
+  bool                  saved_registration_ellipse_enabled_ = false;
+  bool                  saved_autofocus_enabled_            = false;
+  QString               saved_space_transform_;
+  QString               saved_time_transform_;
+  int                   next_acquisition_id_ = 1;
+  std::optional<int>    pending_recording_acquisition_id_;
 
   // Workers
   pipeline::Manager *pipeline_manager_        = nullptr;

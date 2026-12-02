@@ -13,8 +13,12 @@
 // limitations under the License.
 
 #include <QApplication>
+#include <QTimer>
 #include <cstdlib>
+#include <functional>
+#include <memory>
 #include <string_view>
+#include <utility>
 
 #include "app_utils.hh"
 #include "bug.hh"
@@ -25,6 +29,7 @@
 #include "logger.hh"
 #include "spdlog/common.h"
 #include "ui/main_window.hh"
+#include "ui/mode_selector_dialog.hh"
 #include "ui/theme.hh"
 #include "ui/widgets/quiver_widget.hh"
 
@@ -58,8 +63,24 @@ int main(int argc, char **argv) {
   QApplication app(argc, argv);
   holovibes::ui::apply_dark_clinical_theme(app);
 
-  holovibes::ui::MainWindow main_window;
   app.setWindowIcon(QIcon(":/resources/holovibes/assets/holovibes_logo.png"));
-  main_window.show();
+  auto choose_mode = [](std::function<void(const QString &)> on_selected) -> bool {
+    holovibes::ui::ModeSelectorDialog mode_dialog;
+    mode_dialog.set_mode_selected_handler(std::move(on_selected));
+    mode_dialog.showMaximized();
+    QTimer::singleShot(0, &mode_dialog, &QWidget::showMaximized);
+    return mode_dialog.exec() == QDialog::Accepted;
+  };
+  std::unique_ptr<holovibes::ui::MainWindow> main_window;
+  if (!choose_mode([&](const QString &mode) {
+        main_window = std::make_unique<holovibes::ui::MainWindow>();
+        main_window->set_mode(mode);
+        main_window->show();
+      })) {
+    return EXIT_SUCCESS;
+  }
+  QObject::connect(main_window.get(), &holovibes::ui::MainWindow::change_mode_requested,
+                   main_window.get(),
+                   [&] { choose_mode([&](const QString &mode) { main_window->set_mode(mode); }); });
   return QApplication::exec();
 }
