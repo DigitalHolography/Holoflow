@@ -187,7 +187,6 @@ std::vector<char> compile_source_to_lto(const std::string &source, const std::st
 
 std::vector<char> highpass_callback_lto(int width, int height) {
   const int         filter_width = width / 2 + 1;
-  const float       scale        = 1.0f / static_cast<float>(width * height);
   const std::string arch         = get_compute_arch();
 
   using CacheKey = std::tuple<std::string, int, int>;
@@ -204,8 +203,7 @@ std::vector<char> highpass_callback_lto(int width, int height) {
 
   std::string src = "#define WIDTH " + std::to_string(width) + "ull\n" + "#define HEIGHT " +
                     std::to_string(height) + "ull\n" + "#define FILTER_WIDTH " +
-                    std::to_string(filter_width) + "ull\n" + "#define SCALE " +
-                    std::to_string(scale) + "f\n";
+                    std::to_string(filter_width) + "ull\n";
 
   src += R"(
 #include <cuComplex.h>
@@ -234,7 +232,7 @@ __device__ cuFloatComplex flatfield_highpass_callback(
   const float lowpass =
       expf(-two_pi_squared *
            (info->sigma_x_squared * fx * fx + info->sigma_y_squared * fy * fy));
-  const float gain = (1.0f - lowpass) * SCALE;
+  const float gain = (1.0f - lowpass);
   const auto  val  = reinterpret_cast<cuFloatComplex *>(data)[offset];
 
   return make_cuFloatComplex(val.x * gain, val.y * gain);
