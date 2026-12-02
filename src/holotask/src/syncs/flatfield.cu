@@ -203,7 +203,8 @@ std::vector<char> highpass_callback_lto(int width, int height) {
 
   std::string src = "#define WIDTH " + std::to_string(width) + "ull\n" + "#define HEIGHT " +
                     std::to_string(height) + "ull\n" + "#define FILTER_WIDTH " +
-                    std::to_string(filter_width) + "ull\n";
+                    std::to_string(filter_width) + "ull\n" +
+                    "#define SCALE (1.0f / static_cast<float>(WIDTH * HEIGHT))\n";
 
   src += R"(
 #include <cuComplex.h>
@@ -232,7 +233,7 @@ __device__ cuFloatComplex flatfield_highpass_callback(
   const float lowpass =
       expf(-two_pi_squared *
            (info->sigma_x_squared * fx * fx + info->sigma_y_squared * fy * fy));
-  const float gain = (1.0f - lowpass);
+  const float gain = (1.0f - lowpass) * SCALE;
   const auto  val  = reinterpret_cast<cuFloatComplex *>(data)[offset];
 
   return make_cuFloatComplex(val.x * gain, val.y * gain);
