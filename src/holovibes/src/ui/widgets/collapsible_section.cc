@@ -1,7 +1,20 @@
+// Copyright 2026 Digital Holography Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include "ui/widgets/collapsible_section.hh"
 
 #include <QFormLayout>
-#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QSizePolicy>
 #include <QVBoxLayout>
@@ -10,7 +23,6 @@ namespace holovibes::ui {
 
 CollapsibleSection::CollapsibleSection(const QString &title, QWidget *parent, bool expanded)
     : QGroupBox(parent), title_(title), expanded_(expanded) {
-  setFocusPolicy(Qt::StrongFocus);
   setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
   updateTitle();
 }
@@ -60,14 +72,6 @@ void CollapsibleSection::mousePressEvent(QMouseEvent *event) {
     return;
   }
   QGroupBox::mousePressEvent(event);
-}
-
-void CollapsibleSection::keyPressEvent(QKeyEvent *event) {
-  if (event->key() == Qt::Key_Space || event->key() == Qt::Key_Return) {
-    setExpanded(!expanded_);
-    return;
-  }
-  QGroupBox::keyPressEvent(event);
 }
 
 void CollapsibleSection::updateTitle() {
