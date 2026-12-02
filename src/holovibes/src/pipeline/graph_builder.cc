@@ -1332,8 +1332,10 @@ void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
         average_image_write(image, {path, count, s_.recording_format, false});
       }
     } else {
-      auto result_rec = memcpy(result, {Host});
-      result_rec      = batched_queue(result_rec, {s_.cpu_out_size, 1, 1});
+      auto result_rec = convert_for_output(result);
+      result_rec      = memcpy(result_rec, {Host});
+      result_rec      = planned_batch_queue("processed recording", result_rec, 8,
+                                            s_.queue_sizing_auto ? 4 : 1, 1, 1);
       if (s_.recording_format == "npy") {
         npyfile_write(result_rec, {path, count, true});
       } else if (s_.recording_format == "holo") {
