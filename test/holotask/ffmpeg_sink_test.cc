@@ -536,4 +536,18 @@ TEST(FfmpegSinkTest, ReportsOutputCreationFailureFromWriterThread) {
   });
   ASSERT_NE(failed, events.end());
   EXPECT_NE(failed->data.at("message").get<std::string>().find("failed"), std::string::npos);
+
+  const auto retry_path = test_path("holoflow_ffmpeg_sink_retry.mkv");
+  std::filesystem::remove(retry_path);
+  start_recording(recording, retry_path.string());
+  ASSERT_EQ(task->execute(ctx), holoflow::core::OpResult::Ok);
+  const auto retry_events = pump_until_terminal(*task, ctx, recording);
+  EXPECT_TRUE(std::any_of(retry_events.begin(), retry_events.end(), [](const auto &event) {
+    return event.data.at("type") == "recording_finished";
+  }));
+  EXPECT_FALSE(std::any_of(retry_events.begin(), retry_events.end(), [](const auto &event) {
+    return event.data.at("type") == "recording_failed";
+  }));
+  EXPECT_TRUE(std::filesystem::exists(retry_path));
+  std::filesystem::remove(retry_path);
 }

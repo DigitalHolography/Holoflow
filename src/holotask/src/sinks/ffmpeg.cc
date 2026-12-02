@@ -15,6 +15,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -39,6 +40,14 @@ extern "C" {
 
 namespace holotask::sinks {
 namespace {
+
+constexpr int    kMpeg4MaxFps               = 65535;
+constexpr int    kMaxFrameRateDenominator   = 100000;
+constexpr double kAviMaxFps                 = 1000.0;
+
+const std::map<std::string, double> kMaxFpsByFormat = {
+    {"avi", kAviMaxFps},
+};
 
 std::string ffmpeg_error(const char *operation, int error) {
   char message[AV_ERROR_MAX_STRING_SIZE]{};
@@ -122,26 +131,29 @@ AVRational encoder_frame_rate(const AVCodec *codec, double fps) {
   if (codec->id == AV_CODEC_ID_MPEG4) {
     // The inverse frame rate becomes the time base. MPEG-4 limits its denominator
     // (the frame-rate numerator) to 16 bits, including for fractional frame rates.
-    check(fps <= 65535.0, "MPEG-4 export supports at most 65535 fps; choose another codec "
-                          "(current export fps: " +
-                              std::to_string(fps) + ")");
-    const auto rate = av_d2q(fps, 65535);
+    check(fps <= kMpeg4MaxFps,
+          "MPEG-4 export supports at most " + std::to_string(kMpeg4MaxFps) +
+              " fps; choose another codec (current export fps: " + std::to_string(fps) + ")");
+    const auto rate = av_d2q(fps, kMpeg4MaxFps);
     check(rate.num > 0 && rate.den > 0, "frame rate is too small for MPEG-4 export");
     return rate;
   }
-  return av_d2q(fps, 100000);
+  return av_d2q(fps, kMaxFrameRateDenominator);
 }
 
 void validate_ffmpeg_settings(const FfmpegSettings            &settings,
                               const detail::RecordingGeometry &geometry) {
   check(settings.count > 0, "count must be positive");
   check(std::isfinite(settings.fps) && settings.fps > 0.0, "fps must be finite and positive");
-  // FFmpeg's AVI muxer replaces rates above 1000 fps with 600 fps, which collapses
+  // FFmpeg's AVI muxer replaces rates above its limit with 600 fps, which collapses
   // consecutive packet timestamps. Reject this before opening the recording file.
-  check(settings.format != "avi" || settings.fps <= 1000.0,
-        "AVI export supports at most 1000 fps; increase the time stride or choose another "
-        "output format (current export fps: " +
-            std::to_string(settings.fps) + ")");
+  if (const auto max_fps = kMaxFpsByFormat.find(settings.format);
+      max_fps != kMaxFpsByFormat.end()) {
+    check(settings.fps <= max_fps->second,
+          settings.format + " export supports at most " + std::to_string(max_fps->second) +
+              " fps; increase the time stride or choose another output format (current export "
+              "fps: " + std::to_string(settings.fps) + ")");
+  }
   check(!settings.format.empty(), "format must not be empty");
   check(!settings.codec.empty(), "codec must not be empty");
   check(!settings.resize_to_square || settings.resize_algorithm == "CpuBilinear" ||

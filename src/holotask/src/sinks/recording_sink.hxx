@@ -240,6 +240,8 @@ template <typename W>
   requires WriterConcept<W>
 void Sink<W>::start_writer_thread(holoflow::core::SyncCtx &ctx) {
   writer_done_.store(false, std::memory_order_relaxed);
+  writer_failed_.store(false, std::memory_order_relaxed);
+  writer_error_.clear();
   writer_thread_ = std::jthread([this, &ctx](std::stop_token cancelled) {
     try {
       make_writer();
@@ -284,7 +286,11 @@ void Sink<W>::start_writer_thread(holoflow::core::SyncCtx &ctx) {
       writer_done_.store(true, std::memory_order_release);
     } catch (const std::exception &e) {
       logger()->error("[Sink::start_writer_thread] an error occurred: {}", e.what());
-      emit_failed_event(ctx, e.what());
+      // The writer may own partially initialized resources. Destroy it on the
+      // worker that performed initialization and let poll_writer reset sink state.
+      reset_writer();
+      writer_error_ = e.what();
+      writer_failed_.store(true, std::memory_order_release);
     }
   });
 }
@@ -292,6 +298,17 @@ void Sink<W>::start_writer_thread(holoflow::core::SyncCtx &ctx) {
 template <typename W>
   requires WriterConcept<W>
 void Sink<W>::poll_writer(holoflow::core::SyncCtx &ctx) {
+  if (writer_failed_.load(std::memory_order_acquire)) {
+    writer_thread_.join();
+    const auto error_message = std::move(writer_error_);
+    frames_written_ = 0;
+    start_flush_    = true;
+    reset();
+    remove_recording_file();
+    emit_failed_event(ctx, error_message);
+    return;
+  }
+
   if (writer_done_.load(std::memory_order_acquire)) {
     writer_thread_.join();
     on_flush_finished();
