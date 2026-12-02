@@ -151,10 +151,8 @@ jobs:
 
       - name: Select PR build directory
         shell: pwsh
-        env:
-          HOLOFLOW_PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          $buildDir = & tools/get_windows_pr_build_dir.ps1 -PullRequestNumber $env:HOLOFLOW_PR_NUMBER
+          $buildDir = & tools/get_windows_pr_build_dir.ps1
           $state = if (Test-Path -LiteralPath (Join-Path $buildDir 'CMakeCache.txt')) { 'warm' } else { 'cold' }
           Write-Host "PR build directory ($state) $buildDir"
           "HOLOFLOW_PR_BUILD_DIR=$buildDir" >> $env:GITHUB_ENV
@@ -249,6 +247,17 @@ jobs:
 
       - name: Collect and render coverage
         run: pwsh -NoProfile -File tools/run_coverage.ps1
+
+      - name: Upload coverage test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-test-results-${{ github.sha }}
+          path: |
+            build/coverage/test-results.junit.xml
+            build/msvc-coverage/Testing/Temporary/LastTest.log
+            build/msvc-coverage/test/*/*-Release.gtest.xml
+          retention-days: 30
 
       - name: Stage coverage for GitHub Pages
         uses: actions/upload-artifact@v7
