@@ -77,14 +77,17 @@ target_compile_definitions(${TARGET} PRIVATE
 holoflow_discover_tests(${TARGET}
     LABELS gpu
     TIMEOUT 120
+    BATCH_TIMEOUT 300
     RESOURCE_LOCK holoflow_gpu
     FILTER "-*Performance*"
 )
 
+# Refresh performance discovery when batching changes the registration order.
 holoflow_discover_tests(${TARGET}
     LABELS performance
     TIMEOUT 180
     RESOURCE_LOCK holoflow_gpu
     FILTER "*Performance*"
     PREFIX "performance::"
+    DISCOVERY_MODE PRE_TEST
 )

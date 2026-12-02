@@ -62,6 +62,7 @@ add_definitions(-DFMT_UNICODE=0)
 
 option(ENABLE_IPO "IPO/LTO" ON)
 option(ENABLE_TESTING "Build tests" ON)
+option(HOLOFLOW_BATCH_GPU_TESTS "Run each native GPU test binary in one process" ON)
 option(ENABLE_BENCHMARKS "Build benchmarks" ON)
 option(ENABLE_DOCUMENTATION "Build documentation" ON)
 option(ENABLE_EXAMPLES "Build examples" ON)
@@ -85,9 +86,11 @@ project_options(
 
 find_package(EGrabber)
 find_package(Qt6 REQUIRED COMPONENTS Core Widgets Gui Network OpenGL OpenGLWidgets Graphs Svg SvgWidgets)
-qt_standard_project_setup()
 
 add_subdirectory(external)
+
+# The Qt dependency sets up its own code generation. Apply Qt defaults to our targets.
+qt_standard_project_setup()
 add_subdirectory(src)
 
 if(ENABLE_TESTING)

@@ -17,12 +17,31 @@ include(GoogleTest)
 
 function(holoflow_discover_tests TARGET)
     cmake_parse_arguments(
-        TEST
+        PARSE_ARGV 1 TEST
         ""
-        "TIMEOUT;RESOURCE_LOCK;FILTER;PREFIX"
+        "TIMEOUT;RESOURCE_LOCK;FILTER;PREFIX;BATCH_TIMEOUT;DISCOVERY_MODE"
         "LABELS"
-        ${ARGN}
     )
+
+    if(TEST_BATCH_TIMEOUT AND HOLOFLOW_BATCH_GPU_TESTS AND NOT ENABLE_COVERAGE)
+        set(batch_name "${TEST_PREFIX}${TARGET}")
+        string(MAKE_C_IDENTIFIER "${batch_name}" batch_file)
+        set(batch_arguments "--gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/${batch_file}-$<CONFIG>.gtest.xml")
+        if(TEST_FILTER)
+            list(APPEND batch_arguments "--gtest_filter=${TEST_FILTER}")
+        endif()
+        add_test(NAME "${batch_name}" COMMAND ${TARGET} ${batch_arguments}
+            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+        )
+        set_tests_properties("${batch_name}" PROPERTIES
+            TIMEOUT "${TEST_BATCH_TIMEOUT}"
+            LABELS "${TEST_LABELS}"
+        )
+        if(TEST_RESOURCE_LOCK)
+            set_property(TEST "${batch_name}" PROPERTY RESOURCE_LOCK "${TEST_RESOURCE_LOCK}")
+        endif()
+        return()
+    endif()
 
     if(NOT TEST_TIMEOUT)
         set(TEST_TIMEOUT 60)
@@ -31,6 +50,10 @@ function(holoflow_discover_tests TARGET)
     set(DISCOVERY_ARGUMENTS
         DISCOVERY_TIMEOUT 30
     )
+
+    if(TEST_DISCOVERY_MODE)
+        list(APPEND DISCOVERY_ARGUMENTS DISCOVERY_MODE "${TEST_DISCOVERY_MODE}")
+    endif()
 
     if(TEST_FILTER)
         list(APPEND DISCOVERY_ARGUMENTS TEST_FILTER "${TEST_FILTER}")
