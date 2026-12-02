@@ -37,11 +37,13 @@
 #include "pipeline/validation.hh"
 #include "ui/widgets/export_widget.hh"
 #include "ui/widgets/image_rendering_widget.hh"
-#include "ui/widgets/pipeline_queues_widget.hh"
 #include "ui/widgets/import_widget.hh"
+#include "ui/widgets/pipeline_queues_widget.hh"
 #include "ui/widgets/record_monitor_widget.hh"
 #include "ui/widgets/system_monitor_widget.hh"
 #include "ui/widgets/view_widget.hh"
+
+class QSplitter;
 
 namespace holovibes::ui {
 
@@ -64,9 +66,9 @@ private slots:
   void on_import_start_clicked();
   void on_import_stop_clicked();
   void on_metrics_updated(double input_fps);
-  void on_memory_metrics_updated(qulonglong used_vram, qulonglong total_vram,
-                                 qulonglong used_ram, qulonglong total_ram,
-                                 qulonglong frame_bytes, qulonglong target_frames_per_batch);
+  void on_memory_metrics_updated(qulonglong used_vram, qulonglong total_vram, qulonglong used_ram,
+                                 qulonglong total_ram, qulonglong frame_bytes,
+                                 qulonglong target_frames_per_batch);
   void on_export_record_clicked();
   void on_export_stop_clicked();
   void on_raw_record_started_success();
@@ -99,11 +101,10 @@ private:
   void on_update_acquisition(size_t id, size_t frame_acquired);
   void on_raw_record_flushing_finished(size_t id);
 
-  bool                        validate_inputs();
-  void                        log_input_frame_size_once(const std::filesystem::path &path,
-                                                        size_t width, size_t height);
-  void                        apply_validation_result(const pipeline::ValidationResult &result);
-  void                        refresh_validation_tooltips(const pipeline::ValidationResult &result);
+  bool validate_inputs();
+  void log_input_frame_size_once(const std::filesystem::path &path, size_t width, size_t height);
+  void apply_validation_result(const pipeline::ValidationResult &result);
+  void refresh_validation_tooltips(const pipeline::ValidationResult &result);
   pipeline::ValidationContext build_validation_context(const pipeline::Settings &settings) const;
   void                        setup_validation_connections();
   void                        setup_update_connections();
@@ -153,24 +154,24 @@ private:
   std::string           get_selected_camera_config_path();
 
   // Current state
-  bool               update_in_progress_              = false;
-  bool               loading_holofile_                = false;
+  bool                  update_in_progress_ = false;
+  bool                  loading_holofile_   = false;
   std::filesystem::path logged_input_path_;
-  bool               pending_import_update_           = false;
-  bool               pipeline_running_                = false;
-  bool               pipeline_paused_                 = false;
-  bool               pause_requested_                 = false;
-  bool               resume_in_progress_              = false;
-  bool               paused_settings_dirty_           = false;
-  bool               export_in_progress_              = false;
-  bool               geometry_restored_               = false;
-  bool               dump_runtime_failure_graphs_     = false;
-  bool               failure_graph_available_         = false;
-  double             last_input_fps_                  = 0.0;
-  double             signal_plot_time_window_seconds_ = 8.0;
-  QString            session_date_;
-  int                next_acquisition_id_ = 1;
-  std::optional<int> pending_recording_acquisition_id_;
+  bool                  pending_import_update_           = false;
+  bool                  pipeline_running_                = false;
+  bool                  pipeline_paused_                 = false;
+  bool                  pause_requested_                 = false;
+  bool                  resume_in_progress_              = false;
+  bool                  paused_settings_dirty_           = false;
+  bool                  export_in_progress_              = false;
+  bool                  geometry_restored_               = false;
+  bool                  dump_runtime_failure_graphs_     = false;
+  bool                  failure_graph_available_         = false;
+  double                last_input_fps_                  = 0.0;
+  double                signal_plot_time_window_seconds_ = 8.0;
+  QString               session_date_;
+  int                   next_acquisition_id_ = 1;
+  std::optional<int>    pending_recording_acquisition_id_;
 
   // Workers
   pipeline::Manager *pipeline_manager_        = nullptr;
@@ -203,7 +204,9 @@ private:
   QLabel                 *fps_status_label_           = nullptr;
   QLabel                 *recording_status_label_     = nullptr;
   VisualizationWorkspace *display_workspace_          = nullptr;
+  QSplitter              *controls_splitter_          = nullptr;
   QWidget                *right_sidebar_              = nullptr;
+  bool                    splitter_manually_resized_  = false;
   QToolButton            *update_indicator_           = nullptr;
   UpdateChecker          *update_checker_             = nullptr;
   GraphVisualizerWidget  *graph_visualizer_widget_    = nullptr;
