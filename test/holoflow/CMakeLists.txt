@@ -79,6 +79,7 @@ target_link_libraries(holoflow_runtime_test
 holoflow_discover_tests(holoflow_runtime_test
     LABELS gpu
     TIMEOUT 60
+    BATCH_TIMEOUT 180
     RESOURCE_LOCK holoflow_gpu
 )
 
