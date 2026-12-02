@@ -653,7 +653,7 @@ void GraphBuilder::Impl::build_raw_record(const TDesc &H) {
     }
   } else {
     auto video = memcpy(H, {holotask::syncs::MemcpySettings::Target::Host});
-    ffmpeg_write(video, {path, count, static_cast<double>(s_.pp_fps), s_.recording_format,
+    ffmpeg_write(video, {path, count, s_.input_sampling_frequency_hz, s_.recording_format,
                          s_.recording_codec, true, s_.recording_resize_algorithm});
   }
 }
@@ -726,9 +726,12 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_preprocessing(TDesc H) {
 
   if (H.mem_loc != MemLoc::Device) {
     H = memcpy(H, {Device});
-    H = planned_batch_queue("GPU input", H, 64, s_.queue_sizing_auto ? 16 : 1, s_.time_window,
-                            s_.time_stride);
   }
+
+  // Window GPU-cached input too, and retain enough frames to advance a full stride
+  // without filling the queue's reserved slot before an output becomes available.
+  H = planned_batch_queue("GPU input", H, 64, s_.queue_sizing_auto ? 16 : 1, s_.time_window,
+                            s_.time_stride);
 
   return convert(H, {Target::F32, Strat::Real});
 }
@@ -1343,7 +1346,7 @@ void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
       } else {
         const bool resize_to_square = s_.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION;
         ffmpeg_write(result_rec,
-                     {path, count, static_cast<double>(s_.pp_fps), s_.recording_format,
+                     {path, count, static_cast<double>(s_.input_sampling_frequency_hz / s_.time_stride), s_.recording_format,
                       s_.recording_codec, resize_to_square, s_.recording_resize_algorithm});
       }
     }

@@ -139,6 +139,8 @@ private:
   bool              start_flush_     = true;
   std::jthread      writer_thread_;
   std::atomic<bool> writer_done_{false};
+  std::atomic<bool> writer_failed_{false};
+  std::string       writer_error_;
 };
 
 } // namespace holotask::sinks::detail
