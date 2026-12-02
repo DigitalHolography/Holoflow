@@ -38,9 +38,12 @@
 #include "ui/widgets/export_widget.hh"
 #include "ui/widgets/image_rendering_widget.hh"
 #include "ui/widgets/import_widget.hh"
+#include "ui/widgets/pipeline_queues_widget.hh"
 #include "ui/widgets/record_monitor_widget.hh"
 #include "ui/widgets/system_monitor_widget.hh"
 #include "ui/widgets/view_widget.hh"
+
+class QSplitter;
 
 namespace holovibes::ui {
 
@@ -67,6 +70,9 @@ private slots:
   void on_import_start_clicked();
   void on_import_stop_clicked();
   void on_metrics_updated(double input_fps);
+  void on_memory_metrics_updated(qulonglong used_vram, qulonglong total_vram, qulonglong used_ram,
+                                 qulonglong total_ram, qulonglong frame_bytes,
+                                 qulonglong target_frames_per_batch);
   void on_export_record_clicked();
   void on_export_stop_clicked();
   void on_raw_record_started_success();
@@ -78,6 +84,7 @@ private:
   ImportWidget                *import_widget_;
   ExportWidget                *export_widget_;
   ImageRenderingWidget        *render_widget_;
+  PipelineQueuesWidget        *pipeline_queues_widget_;
   ViewWidget                  *view_widget_;
   SystemMonitorWidget         *monitor_widget_;
   RecordMonitorWidget         *record_widget_;
@@ -124,6 +131,9 @@ private:
   void check_for_updates();
   void show_fft_frequency_tool();
   void show_preferences();
+  void save_settings_file();
+  void load_settings_file();
+  bool load_settings_file_from_path(const QString &path, bool show_error);
   void show_pipeline_graph();
   void open_dot_file();
 
@@ -210,7 +220,9 @@ private:
   QLabel                 *fps_status_label_           = nullptr;
   QLabel                 *recording_status_label_     = nullptr;
   VisualizationWorkspace *display_workspace_          = nullptr;
+  QSplitter              *controls_splitter_          = nullptr;
   QWidget                *right_sidebar_              = nullptr;
+  bool                    splitter_manually_resized_  = false;
   QToolButton            *update_indicator_           = nullptr;
   UpdateChecker          *update_checker_             = nullptr;
   GraphVisualizerWidget  *graph_visualizer_widget_    = nullptr;

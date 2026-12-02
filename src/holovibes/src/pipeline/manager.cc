@@ -19,6 +19,11 @@
 #include <QStandardPaths>
 #include <QThread>
 #include <QTimer>
+#include <cuda_runtime.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 #include <algorithm>
 #include <chrono>
@@ -813,6 +818,16 @@ void Manager::stop_metrics_updates() {
 }
 
 void Manager::poll_metrics() {
+  size_t free_vram = 0, total_vram = 0;
+  if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) {
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = static_cast<DWORD>(sizeof(memory));
+    if (GlobalMemoryStatusEx(&memory))
+      emit memory_metrics_updated(total_vram - free_vram, total_vram,
+                                  memory.ullTotalPhys - memory.ullAvailPhys,
+                                  memory.ullTotalPhys, planned_frame_bytes_,
+                                  effective_batch_frames_);
+  }
   if (!scheduler_ || !scheduler_->is_running()) {
     emit metrics_updated(0.0);
     return;
@@ -824,10 +839,10 @@ void Manager::poll_metrics() {
     return;
   }
 
-  // Calculate FPS based on source execution rate and batch size
+  // Source runs are batches; scale by the active batch to report frames per second.
   HOLOVIBES_CHECK(snapshot.contains("source_0"), "Missing 'source' node metrics");
   double input_fps = snapshot.at("source_0").runs_per_second;
-  input_fps *= s_.load_batch;
+  input_fps *= effective_source_batch_;
 
   emit metrics_updated(input_fps);
 }
@@ -977,6 +992,7 @@ void Manager::build_and_run() {
     ScopedTrace scope("Compile Pipeline");
     auto        replacement = compiler.compile(spec_, std::move(prev_output));
     compiler_output_        = std::move(replacement);
+    effective_source_batch_ = planned_source_batch_;
   }
   if (compiler_output_ && !log_root_.empty()) {
     ScopedTrace dump("Dump Compiled Graph");
@@ -1129,6 +1145,7 @@ void Manager::build_graph_spec(const std::filesystem::path &log_dir) {
   HOLOVIBES_CHECK(settings_dirty_, "Settings are not dirty, no need to rebuild graph spec");
 
   reset_graph_spec();
+  emit auto_plan_updated({}, 0, 0);
   guess_optimizations();
   guess_source_dims();
 
@@ -1141,6 +1158,13 @@ void Manager::build_graph_spec(const std::filesystem::path &log_dir) {
     {
       ScopedTrace scope("Build Graph Nodes");
       spec_ = builder->build();
+      planned_frame_bytes_ = builder->frame_bytes();
+      effective_batch_frames_ = builder->target_frames_per_batch();
+      planned_source_batch_ = std::max<std::size_t>(1, builder->effective_source_batch());
+      QStringList queue_depths;
+      for (const auto &[name, depth] : builder->deduced_queue_depths())
+        queue_depths.push_back(QString::fromStdString(name) + "=" + QString::number(depth));
+      emit auto_plan_updated(queue_depths, builder->target_frames_per_batch(), builder->effective_source_batch());
     }
   } catch (const std::exception &e) {
     std::string diagnostic_status;

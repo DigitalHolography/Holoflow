@@ -66,7 +66,6 @@ QString ImageRenderingWidget::get_image_mode() const { return image_combo_->curr
 int     ImageRenderingWidget::get_lscsi_mode_dimensions() const {
   return lscsi_mode_combo_->currentIndex() == 0 ? 2 : 3;
 }
-int     ImageRenderingWidget::get_batch_size() const { return batch_size_spin_->value(); }
 int     ImageRenderingWidget::get_time_stride() const { return time_stride_spin_->value(); }
 bool    ImageRenderingWidget::is_filter_2d_enabled() const { return filter_2d_check_->isChecked(); }
 int     ImageRenderingWidget::get_filter_inner() const { return filter_2d_inner_spin_->value(); }
@@ -136,7 +135,6 @@ bool ImageRenderingWidget::is_spatial_contrast_display_inverted() const {
   return spatial_contrast_invert_display_->isChecked();
 }
 
-void ImageRenderingWidget::set_batch_size(int value) { batch_size_spin_->setValue(value); }
 void ImageRenderingWidget::set_time_stride(int value) { time_stride_spin_->setValue(value); }
 void ImageRenderingWidget::set_filter_2d_enabled(bool enabled) {
   filter_2d_check_->setChecked(enabled);
@@ -306,7 +304,6 @@ void ImageRenderingWidget::set_spatial_contrast_appearance_locked(bool locked) {
   spatial_contrast_invert_display_->setEnabled(enabled);
 }
 
-void ImageRenderingWidget::mark_batch_size_invalid() { mark_validation_error(batch_size_spin_); }
 void ImageRenderingWidget::mark_time_stride_invalid() { mark_validation_error(time_stride_spin_); }
 void ImageRenderingWidget::mark_filter_2d_invalid() { mark_validation_error(filter_2d_check_); }
 void ImageRenderingWidget::mark_filter_inner_invalid() {
@@ -343,7 +340,6 @@ void ImageRenderingWidget::mark_spatial_contrast_method_invalid() {
 
 QComboBox *ImageRenderingWidget::image_combo() { return image_combo_; }
 QComboBox *ImageRenderingWidget::lscsi_mode_combo() { return lscsi_mode_combo_; }
-QSpinBox  *ImageRenderingWidget::batch_size_spin() { return batch_size_spin_; }
 QSpinBox  *ImageRenderingWidget::time_stride_spin() { return time_stride_spin_; }
 QCheckBox *ImageRenderingWidget::filter_2d_check() { return filter_2d_check_; }
 QSpinBox  *ImageRenderingWidget::filter_2d_inner_spin() { return filter_2d_inner_spin_; }
@@ -361,21 +357,15 @@ QSlider   *ImageRenderingWidget::focus_slider() { return focus_slider_; }
 void ImageRenderingWidget::set_doppler_mode(bool enabled, bool clinical) {
   doppler_mode_                = enabled;
   auto           *layout       = qobject_cast<QGridLayout *>(this->layout());
-  const QSet<int> visible_rows = {layout->indexOf(image_combo_),
-                                  layout->indexOf(batch_size_spin_),
-                                  layout->indexOf(time_stride_spin_),
-                                  layout->indexOf(filter_2d_check_),
-                                  layout->indexOf(space_transform_combo_),
-                                  layout->indexOf(time_transform_combo_),
-                                  layout->indexOf(pca_type_combo_),
-                                  layout->indexOf(time_window_spin_),
-                                  layout->indexOf(focus_spin_),
-                                  layout->indexOf(focus_slider_),
-                                  layout->indexOf(doppler_z_controls_)};
-  QSet<int>       rows;
+  const QSet<int> visible_rows = {
+      layout->indexOf(image_combo_),          layout->indexOf(time_stride_spin_),
+      layout->indexOf(filter_2d_check_),      layout->indexOf(space_transform_combo_),
+      layout->indexOf(time_transform_combo_), layout->indexOf(pca_type_combo_),
+      layout->indexOf(time_window_spin_),     layout->indexOf(focus_spin_),
+      layout->indexOf(focus_slider_),         layout->indexOf(doppler_z_controls_)};
+  QSet<int> rows;
   for (int index : visible_rows) {
-    if (clinical && (index == layout->indexOf(batch_size_spin_) ||
-                     index == layout->indexOf(time_stride_spin_) ||
+    if (clinical && (index == layout->indexOf(time_stride_spin_) ||
                      index == layout->indexOf(time_window_spin_))) {
       continue;
     }
@@ -416,7 +406,6 @@ void ImageRenderingWidget::set_lscsi_mode(bool enabled, int dimensions) {
   }
   auto           *layout        = qobject_cast<QGridLayout *>(this->layout());
   const QSet<int> visible_items = {layout->indexOf(image_combo_),
-                                   layout->indexOf(batch_size_spin_),
                                    layout->indexOf(lscsi_mode_combo_),
                                    layout->indexOf(time_stride_spin_),
                                    layout->indexOf(time_window_spin_),
@@ -488,7 +477,6 @@ void ImageRenderingWidget::setup_ui() {
   };
 
   add_combo_row("Image:", image_combo_, QStringList{"Raw", "Processed"});
-  add_spin_row("Batch Size:", batch_size_spin_, 1, kLargeSpinMax, 32);
   add_spin_row("Time Stride:", time_stride_spin_, 1, kLargeSpinMax, 32);
   lscsi_mode_label_ = new QLabel("LSCI Mode:", this);
   layout->addWidget(lscsi_mode_label_, row, 0);
@@ -707,8 +695,6 @@ void ImageRenderingWidget::connect_signals() {
   // Emit settings_changed for all control changes
   connect(image_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
           [this]() { emit settings_changed(); });
-  connect(batch_size_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
-          &ImageRenderingWidget::settings_changed);
   connect(time_stride_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
           &ImageRenderingWidget::settings_changed);
   connect(filter_2d_check_, &QCheckBox::toggled, this, &ImageRenderingWidget::settings_changed);
@@ -842,7 +828,6 @@ QStringList ImageRenderingWidget::load_available_kernels() {
 }
 
 void ImageRenderingWidget::clear_validation_styles() {
-  clear_validation_error(batch_size_spin_);
   clear_validation_error(time_stride_spin_);
   clear_validation_error(filter_2d_check_);
   clear_validation_error(filter_2d_inner_spin_);

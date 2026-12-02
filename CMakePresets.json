@@ -21,6 +21,25 @@
             "inherits": "base-multi"
         },
         {
+            "name": "msvc-pr",
+            "inherits": "msvc-multi",
+            "binaryDir": "$env{HOLOFLOW_PR_BUILD_DIR}",
+            "condition": {
+                "type": "notEquals",
+                "lhs": "$env{HOLOFLOW_PR_BUILD_DIR}",
+                "rhs": ""
+            },
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release",
+                "FETCHCONTENT_BASE_DIR": "C:/.fc",
+                "HOLOFLOW_FETCHCONTENT_BINARY_BASE_DIR": "$env{HOLOFLOW_PR_BUILD_DIR}/deps",
+                "HOLONP_ORACLE_CACHE_DIR": "${sourceDir}/build/test-fixtures/holonp",
+                "ENABLE_BENCHMARKS": "OFF",
+                "ENABLE_DOCUMENTATION": "OFF",
+                "ENABLE_EXAMPLES": "OFF"
+            }
+        },
+        {
             "name": "msvc-coverage",
             "inherits": "base-multi",
             "cacheVariables": {
@@ -45,6 +64,16 @@
             "name": "build-Release",
             "configurePreset": "msvc-multi",
             "configuration": "Release"
+        },
+        {
+            "name": "build-pr-Release",
+            "inherits": "build-Release",
+            "configurePreset": "msvc-pr",
+            "condition": {
+                "type": "notEquals",
+                "lhs": "$env{HOLOFLOW_PR_BUILD_DIR}",
+                "rhs": ""
+            }
         },
         {
             "name": "build-RelWithDebInfo",
@@ -82,6 +111,19 @@
             },
             "output": {
                 "outputOnFailure": true
+            },
+            "execution": {
+                "jobs": 4
+            }
+        },
+        {
+            "name": "test-pr-Release",
+            "inherits": "test-Release",
+            "configurePreset": "msvc-pr",
+            "condition": {
+                "type": "notEquals",
+                "lhs": "$env{HOLOFLOW_PR_BUILD_DIR}",
+                "rhs": ""
             }
         },
         {

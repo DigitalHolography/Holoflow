@@ -39,7 +39,7 @@ ModeSelectorDialog::ModeSelectorDialog(QWidget *parent) : QDialog(parent) {
   grid->setRowStretch(1, 1);
   grid->setColumnStretch(0, 1);
   grid->setColumnStretch(1, 1);
-  const QString modes[] = {"Doppler", "Doppler Clinical", "LSCI", "Sandbox"};
+  const QString modes[] = {"Doppler", "Doppler Clinical", "LSCI", "Advanced Settings"};
   for (int i = 0; i < 4; ++i) {
     auto *tile   = new QWidget(tiles);
     auto *layout = new QVBoxLayout(tile);
