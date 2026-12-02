@@ -132,7 +132,20 @@ ctest --preset test-Release
 
 `test-fast` contains deterministic host tests. `test-gpu` contains CUDA tests and serializes
 access to the GPU. `test-Release` runs every CTest-registered Release test except tests labelled
-`performance`.
+`performance`. It runs up to four jobs so host tests can run alongside GPU tests.
+
+CTest runs `holoflow_runtime_test`, `holonp_test`, and the regular `holotask_test`
+cases once per executable. GoogleTest reports individual case results in the
+console and writes a per-case XML report under the corresponding build test directory.
+Pass the case name to the executable to rerun it individually.
+
+```powershell
+.\build\msvc-multi\Release\holonp_test.exe --gtest_filter=FFTOracleTest.F32Axis1ForwardNorm
+```
+
+For per-case CTest reporting, configure with
+`cmake --preset msvc-multi -DHOLOFLOW_BATCH_GPU_TESTS=OFF` and rebuild. Coverage
+builds always use per-case discovery.
 
 ### Coverage
 
@@ -216,13 +229,23 @@ Before packaging, make sure these following tools are installed :
 
 ### Command
 
-To generate the installer, run:
+Build the Release configuration, then run the packaging script.
 
 ```powershell
-cmake --build --preset build-Release --target package -j
+cmake --build --preset build-Release -j
+pwsh -NoProfile -File tools/package_windows.ps1
 ```
 
-It will generate the installer inside the `build\msvc-multi\` folder.
+The script generates an uncompressed installer in `build\msvc-multi\` by default.
+PR package checks write their installer to `build\package\`. Tagged GitHub
+releases use zlib compression. You can also build a compressed installer locally.
+
+```powershell
+pwsh -NoProfile -File tools/package_windows.ps1 -Mode release
+```
+
+The script uses a short directory under the Windows user profile and removes it
+after CPack exits. Use `-StagingRoot C:/short-path` to select an existing parent directory.
 
 Each version installs independently under
 `Program Files\Holovibes\<version>` and creates a versioned desktop shortcut.
@@ -302,20 +325,75 @@ pipx install commitizen==4.16.3
 pre-commit install --hook-type pre-commit --hook-type commit-msg
 ```
 
-To prepare a release, first run the manually dispatched Windows Verification
-workflow against `main`. Once it succeeds, create the version commit and tag
-locally. Development versions use an explicit version to preserve the
-`dev.<number>` spelling:
+### Make a release
+
+Windows Verification is an optional manual check on `main`. It builds and tests
+the project, validates the staged runtime, and creates a check-mode installer.
+Pushing the release tag starts the separate publishing workflow.
+[Windows Verification workflow](.github/workflows/verify.yml)
+
+**1. Open a release pull request.** Start with a clean working tree and an
+authenticated GitHub CLI (`gh`). Enter an unused version without the `v`
+prefix, such as `0.2.0-dev.6`, to preserve the `dev.<number>` spelling.
+Commitizen commits the updates to `.cz.yaml`, `VERSION`, and `CHANGELOG.md` and
+creates an annotated tag locally. Push the branch to this repository and keep
+the tag local until the PR merges.
 
 ```powershell
-cz bump 0.2.0-dev.1 --check-consistency
-git push origin main --follow-tags
+$version = Read-Host "Release version"
+$branch = "release/$version"
+git fetch origin main --tags
+if ($LASTEXITCODE -ne 0) { throw "Could not fetch origin/main and release tags." }
+git switch -c $branch origin/main
+if ($LASTEXITCODE -ne 0) { throw "Could not create the release branch." }
+cz bump $version --check-consistency
+if ($LASTEXITCODE -ne 0) { throw "Could not bump the version." }
+git push --no-follow-tags -u origin $branch
+if ($LASTEXITCODE -ne 0) { throw "Could not push the release branch." }
+gh pr create --base main --head $branch --fill
 ```
 
-Only protected `v*` tags publish installers. Internal pull requests run Release
-builds and tests on the persistent self-hosted Windows runner. Pull request
-workflows from forks must never be approved; review their changes first, then
-move trusted commits to a branch in this repository before running Windows CI.
+**2. Merge the PR and publish the tag.** Wait for `PR Gate` to pass and merge
+the PR. In the same PowerShell session, enter the merged PR number. GitHub's
+recorded merge commit identifies the released code for merge, squash, and
+rebase strategies. `git tag --force` moves the unpublished local tag.
+
+```powershell
+$pr = Read-Host "Merged release PR number"
+$sha = gh pr view $pr --json state,mergeCommit --jq 'select(.state == "MERGED") | .mergeCommit.oid'
+if ($LASTEXITCODE -ne 0 -or -not $sha) { throw "Could not find the merged PR commit." }
+$tag = "v$version"
+
+git fetch origin main
+if ($LASTEXITCODE -ne 0) { throw "Could not fetch origin/main." }
+git merge-base --is-ancestor $sha origin/main
+if ($LASTEXITCODE -ne 0) { throw "Release commit is missing from origin/main." }
+$taggedVersion = git show "${sha}:VERSION"
+if ($LASTEXITCODE -ne 0 -or $taggedVersion -cne $version) { throw "VERSION does not match $tag." }
+
+git tag --force --annotate $tag $sha --message $tag
+if ($LASTEXITCODE -ne 0) { throw "Could not create the local release tag." }
+git push --no-follow-tags origin "refs/tags/$tag"
+```
+
+The Release workflow validates the protected `v*` tag, builds and tests the
+tagged commit, and publishes the Windows installer on GitHub. If a tag was
+pushed early and its commit has since landed on `main`, rerun the failed Release
+job using the existing tag. [Release workflow](.github/workflows/release.yml)
+
+### CI and coverage
+
+Internal pull requests run Release builds and tests on the persistent
+self-hosted Windows runner. Pull request workflows from forks must never be
+approved. Review their changes first, then move trusted commits to a branch in
+this repository before running Windows CI.
+
+The runner retains Release build files and dependency objects under
+`C:\.fc\pr-builds`, keyed by repository, PR, workspace, toolchain, and CMake
+inputs. Each run configures again and Ninja rebuilds affected targets. The
+first run for a key builds from scratch. Checkout cleanup gives each run fresh
+NumPy reference fixtures, test artifacts, and an installer staging directory. A
+runner maintainer can remove unused PR build directories between jobs.
 
 Native coverage runs on `main` after merge and is published with the
 documentation. Packaging is additionally checked on pull requests that change
