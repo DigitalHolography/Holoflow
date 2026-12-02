@@ -70,6 +70,7 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
                                            "Correlate1d",
                                            "HoldFirst",
                                            "CorrelationPeak",
+                                           "RegistrationPhaseRamp",
                                            "Sum",
                                            "RFFT2",
                                            "IRFFT2",

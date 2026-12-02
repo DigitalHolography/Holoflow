@@ -361,6 +361,47 @@ private:
   cudaStream_t                    stream_;
   curaii::unique_device_ptr<Peak> peaks_;
 };
+
+__global__ void registration_phase_ramp(const float *shift, const float *fy, const float *fx,
+                                        cuFloatComplex *out, size_t width, size_t count) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= count)
+    return;
+  const float y     = __fmul_rn(shift[0], fy[idx / width]);
+  const float x     = __fmul_rn(shift[1], fx[idx % width]);
+  const float angle = (2.0f * CUDART_PI_F) * __fadd_rn(y, x);
+  float       re, im;
+  sincosf(angle, &im, &re);
+  out[idx] = make_cuFloatComplex(re, im);
+}
+
+class RegistrationPhaseRamp final : public ISyncTask {
+public:
+  RegistrationPhaseRamp(size_t width, size_t count, cudaStream_t stream)
+      : width_(width), count_(count), stream_(stream) {}
+
+  OpResult execute(SyncCtx &ctx) override {
+    enqueue(ctx.inputs, ctx.outputs[0]);
+    return OpResult::Ok;
+  }
+  bool supports_cuda_graph() const noexcept override { return true; }
+  void record_cuda_graph(CudaGraphCtx &ctx) override { enqueue(ctx.inputs, ctx.outputs[0]); }
+
+private:
+  void enqueue(std::span<TView> inputs, TView &output) {
+    constexpr size_t block = 256;
+    const auto       grid  = static_cast<unsigned int>((count_ + block - 1) / block);
+    registration_phase_ramp<<<grid, block, 0, stream_>>>(
+        reinterpret_cast<const float *>(inputs[0].data()),
+        reinterpret_cast<const float *>(inputs[1].data()),
+        reinterpret_cast<const float *>(inputs[2].data()),
+        reinterpret_cast<cuFloatComplex *>(output.data()), width_, count_);
+    CUDA_CHECK(cudaGetLastError());
+  }
+
+  size_t       width_, count_;
+  cudaStream_t stream_;
+};
 } // namespace
 
 holoflow::core::InferResult PadFactory::infer(std::span<const TDesc> inputs,
@@ -497,5 +538,32 @@ std::unique_ptr<ISyncTask> CorrelationPeakFactory::create(std::span<const TDesc>
                                                           const SyncCreateCtx   &ctx) const {
   (void)infer(inputs, settings);
   return std::make_unique<CorrelationPeak>(inputs[0], settings.value("subpixel", true), ctx.stream);
+}
+
+InferResult RegistrationPhaseRampFactory::infer(std::span<const TDesc> inputs,
+                                                const nlohmann::json &) const {
+  check(inputs.size() == 3, "RegistrationPhaseRamp requires a shift and two frequency axes");
+  for (const auto &desc : inputs)
+    check(desc.rank() == 1 && desc.dtype == DType::F32 && desc.mem_loc == MemLoc::Device &&
+              desc.strides[0] == sizeof(float) && desc.num_elements(),
+          "RegistrationPhaseRamp requires nonempty contiguous device float32 vectors");
+  check(inputs[0].shape[0] == 2, "RegistrationPhaseRamp requires a [dy, dx] shift");
+  const auto height = inputs[1].shape[0], width = inputs[2].shape[0];
+  check(height <= std::numeric_limits<size_t>::max() / width / sizeof(cuFloatComplex) &&
+            (height * width - 1) / 256 < std::numeric_limits<int>::max(),
+        "RegistrationPhaseRamp output exceeds CUDA grid or allocation limits");
+  return {{inputs.begin(), inputs.end()},
+          {TDesc({height, width}, DType::CF32, MemLoc::Device)},
+          {},
+          {false, false, false},
+          {false},
+          TaskKind::Sync};
+}
+
+std::unique_ptr<ISyncTask> RegistrationPhaseRampFactory::create(std::span<const TDesc> inputs,
+                                                                const nlohmann::json  &settings,
+                                                                const SyncCreateCtx   &ctx) const {
+  const auto out = infer(inputs, settings).output_descs[0];
+  return std::make_unique<RegistrationPhaseRamp>(out.shape[1], out.num_elements(), ctx.stream);
 }
 } // namespace holonp

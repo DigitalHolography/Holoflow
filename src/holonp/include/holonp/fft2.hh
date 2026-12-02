@@ -46,6 +46,7 @@ struct FFT2Settings {
   FftNorm          norm    = FftNorm::Backward;
   bool             inverse = false;
   std::string      projection;
+  std::string      load;
 
   bool operator==(const FFT2Settings &) const = default;
 };

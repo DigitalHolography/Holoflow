@@ -128,6 +128,9 @@ class ScientificProfiles(unittest.TestCase):
         expected, _ = _run_host(config)
         actual, _ = self.trace(config, fuse_tasks=True)
         self.assert_products_close(actual, expected, tolerance=0.001)
+        unfused = replace(config, graph=replace(config.graph, fuse_tasks=False))
+        separate, _ = self.trace(unfused, fuse_tasks=False)
+        self.assert_products_close(actual, separate, tolerance=0.001)
 
     def test_host_reader_accepts_recording_version_used_by_native_source(self):
         expected = read_recording(self.source)[:2].copy()
@@ -245,11 +248,16 @@ class ScientificProfiles(unittest.TestCase):
         artifacts, = log_dir.iterdir()
         dot = (artifacts / "compilation_success.dot").read_text(encoding="utf-8")
         self.assertEqual(dot.count("cuFFT inverse projection store callback"), 2)
+        for operation in ("center_roi", "conj_product", "phase_multiply", "RegistrationPhaseRamp"):
+            self.assertIn(operation, dot)
         sections = json.loads((artifacts / "section_cuda_graphs.json").read_text(encoding="utf-8"))
         registered, = (section for section in sections
                        if any(task["name"] == "registration_reference" for task in section["tasks"]))
         self.assertEqual(registered["status"], "ready")
         self.assertGreater(registered["launches"], 0)
+        self.assertTrue({"registration_moving_fft", "registration_correlation",
+                         "registration_phase_ramp", "registration_shifted_maps"}.issubset(
+                             {task["name"] for task in registered["tasks"]}))
         with h5py.File(streamed.output.path) as archive:
             self.assertEqual(set(archive), {"moment0", "moment0ff_time_projection"})
             np.testing.assert_allclose(archive["moment0ff_time_projection"][:],

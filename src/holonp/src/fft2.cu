@@ -17,6 +17,7 @@
 #include "utils/tensor_common.hh"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cuComplex.h>
 #include <numeric>
@@ -37,6 +38,8 @@ void to_json(nlohmann::json &j, const FFT2Settings &s) {
   j = nlohmann::json{{"axes", s.axes}, {"norm", s.norm}, {"inverse", s.inverse}};
   if (!s.projection.empty())
     j["projection"] = s.projection;
+  if (!s.load.empty())
+    j["load"] = s.load;
 }
 
 void from_json(const nlohmann::json &j, FFT2Settings &s) {
@@ -50,6 +53,7 @@ void from_json(const nlohmann::json &j, FFT2Settings &s) {
     s.norm = FftNorm::Backward;
   s.inverse    = j.value("inverse", false);
   s.projection = j.value("projection", std::string{});
+  s.load       = j.value("load", std::string{});
 }
 
 // -----------------------------------------------------------------------------
@@ -66,6 +70,20 @@ struct LaunchOffset {
 inline void check(bool cond, const std::string &msg) {
   if (!cond)
     throw std::invalid_argument("FFT2: " + msg);
+}
+
+enum class LoadOp { None, CenterRoi, ConjProduct, PhaseMultiply };
+
+LoadOp load_op(const FFT2Settings &settings) {
+  if (settings.load.empty())
+    return LoadOp::None;
+  if (settings.load == "center_roi")
+    return LoadOp::CenterRoi;
+  if (settings.load == "conj_product")
+    return LoadOp::ConjProduct;
+  if (settings.load == "phase_multiply")
+    return LoadOp::PhaseMultiply;
+  throw std::invalid_argument("FFT2: unknown load operation " + settings.load);
 }
 
 inline float get_norm_scale(FftNorm norm, size_t n_fft) {
@@ -113,13 +131,46 @@ __global__ void scale_kernel(cuFloatComplex *__restrict__ data, size_t n, float 
   }
 }
 
-struct ProjectionOutput {
-  float  scale;
-  float *output;
+struct CallbackBuffers {
+  float        scale;
+  float       *output;
+  const void  *operand;
+  const float *mean;
 };
 
-__global__ void bind_projection_output(ProjectionOutput *info, float *output) {
-  info->output = output;
+__global__ void bind_callback_buffers(CallbackBuffers *info, float *output, const void *operand,
+                                      const float *mean) {
+  info->output  = output;
+  info->operand = operand;
+  info->mean    = mean;
+}
+
+// Shared by the runtime-compiled callback and the separate-kernel fallback.
+#define FFT2_PREPROCESS_BODY                                                                       \
+  if constexpr (op == LoadOp::CenterRoi) {                                                         \
+    const float centered = __fsub_rn(static_cast<const float *>(input)[idx], *mean);               \
+    return make_cuFloatComplex(centered * static_cast<const float *>(operand)[idx], 0.0f);         \
+  } else {                                                                                         \
+    const auto  value  = static_cast<const cuFloatComplex *>(input)[idx];                          \
+    const auto *factor = static_cast<const cuFloatComplex *>(operand);                             \
+    if constexpr (op == LoadOp::ConjProduct)                                                       \
+      return cuCmulf(value, cuConjf(factor[idx]));                                                 \
+    else                                                                                           \
+      return cuCmulf(value, factor[idx % plane]);                                                  \
+  }
+
+template <LoadOp op>
+__device__ cuFloatComplex preprocess(const void *input, size_t idx, const void *operand,
+                                     const float *mean, size_t plane) {
+  FFT2_PREPROCESS_BODY
+}
+
+template <LoadOp op>
+__global__ void preprocess_kernel(const void *input, const void *operand, const float *mean,
+                                  cuFloatComplex *out, size_t n, size_t plane) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n)
+    out[idx] = preprocess<op>(input, idx, operand, mean, plane);
 }
 
 __global__ void project_kernel(const cuFloatComplex *data, float *out, size_t n, float scale,
@@ -135,19 +186,24 @@ __global__ void project_kernel(const cuFloatComplex *data, float *out, size_t n,
 using holoflow::runtime::detail::CachedLto;
 using holoflow::runtime::detail::configure_callback_plan;
 
-CachedLto projection_lto(bool magnitude) {
-  std::string src = magnitude ? "#define FFT_MAGNITUDE\n" : "";
-  src += R"(
+constexpr auto callback_preamble = R"(
 #include <cuComplex.h>
 
-struct ProjectionOutput {
+struct CallbackBuffers {
   float scale;
   float *output;
+  const void *operand;
+  const float *mean;
 };
+)";
 
+CachedLto projection_lto(bool magnitude) {
+  std::string src = magnitude ? "#define FFT_MAGNITUDE\n" : "";
+  src += callback_preamble;
+  src += R"(
 __device__ void store_projection(void *, unsigned long long offset, cuFloatComplex element,
                                  void *caller_info, void *) {
-  const auto *info = static_cast<const ProjectionOutput *>(caller_info);
+  const auto *info = static_cast<const CallbackBuffers *>(caller_info);
   const float re = element.x * info->scale;
 #ifdef FFT_MAGNITUDE
   const float im = element.y * info->scale;
@@ -160,40 +216,76 @@ __device__ void store_projection(void *, unsigned long long offset, cuFloatCompl
   return utils::compile_fft_callback(src, "fft2_store_projection.cu");
 }
 
+CachedLto registration_load_lto(LoadOp op, size_t plane) {
+  auto src = std::string(callback_preamble) + R"(
+enum class LoadOp { None, CenterRoi, ConjProduct, PhaseMultiply };
+
+template <LoadOp op>
+__device__ cuFloatComplex preprocess(const void *input, unsigned long long idx, const void *operand,
+                                     const float *mean, unsigned long long plane) {
+)";
+#define FFT2_STRINGIFY_IMPL(...) #__VA_ARGS__
+#define FFT2_STRINGIFY(...) FFT2_STRINGIFY_IMPL(__VA_ARGS__)
+  src += FFT2_STRINGIFY(FFT2_PREPROCESS_BODY);
+#undef FFT2_STRINGIFY
+#undef FFT2_STRINGIFY_IMPL
+#undef FFT2_PREPROCESS_BODY
+  src += R"(
+}
+
+__device__ cuFloatComplex load_registration(void *input, unsigned long long idx, void *caller_info,
+                                            void *) {
+  const auto *info = static_cast<const CallbackBuffers *>(caller_info);
+)";
+  const char *name = op == LoadOp::CenterRoi     ? "CenterRoi"
+                     : op == LoadOp::ConjProduct ? "ConjProduct"
+                                                 : "PhaseMultiply";
+  src += "return preprocess<LoadOp::" + std::string(name) +
+         ">(input, idx, info->operand, "
+         "info->mean, " +
+         std::to_string(plane) + "ull);\n}\n";
+  return utils::compile_fft_callback(src, "fft2_load_registration.cu");
+}
+
 class FFT2 : public holoflow::core::ISyncTask {
 public:
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
-    enqueue(ctx.inputs[0], ctx.outputs[0]);
+    enqueue(ctx.inputs, ctx.outputs[0]);
     return holoflow::core::OpResult::Ok;
   }
   bool supports_cuda_graph() const noexcept override { return true; }
   void record_cuda_graph(holoflow::core::CudaGraphCtx &ctx) override {
-    enqueue(ctx.inputs[0], ctx.outputs[0]);
+    enqueue(ctx.inputs, ctx.outputs[0]);
   }
 
   FFT2(FFT2Settings settings, holoflow::core::TDesc idesc, curaii::CufftHandle &&plan, size_t n_fft,
        std::vector<LaunchOffset> offsets, cudaStream_t stream,
-       curaii::unique_device_ptr<cuFloatComplex>   scratch,
-       curaii::unique_device_ptr<ProjectionOutput> projection_info, std::vector<char> lto)
+       curaii::unique_device_ptr<cuFloatComplex>  load_scratch,
+       curaii::unique_device_ptr<cuFloatComplex>  projection_scratch,
+       curaii::unique_device_ptr<CallbackBuffers> callback_buffers,
+       std::array<std::vector<char>, 2>           lto)
       : settings_(std::move(settings)), idesc_(std::move(idesc)), plan_(std::move(plan)),
-        n_fft_(n_fft), offsets_(std::move(offsets)), stream_(stream), scratch_(std::move(scratch)),
-        projection_info_(std::move(projection_info)), lto_(std::move(lto)) {}
+        n_fft_(n_fft), offsets_(std::move(offsets)), stream_(stream), load_(load_op(settings_)),
+        load_scratch_(std::move(load_scratch)), projection_scratch_(std::move(projection_scratch)),
+        callback_buffers_(std::move(callback_buffers)), lto_(std::move(lto)) {}
 
   const holoflow::core::TDesc &idesc() const { return idesc_; }
   const FFT2Settings          &settings() const { return settings_; }
   void                         update_stream(cudaStream_t stream);
 
 private:
-  void                      enqueue(holoflow::core::TView &input, holoflow::core::TView &output);
-  FFT2Settings              settings_;
-  holoflow::core::TDesc     idesc_;
-  curaii::CufftHandle       plan_;
-  size_t                    n_fft_;
-  std::vector<LaunchOffset> offsets_;
-  cudaStream_t              stream_;
-  curaii::unique_device_ptr<cuFloatComplex>   scratch_;
-  curaii::unique_device_ptr<ProjectionOutput> projection_info_;
-  std::vector<char>                           lto_;
+  void         enqueue(std::span<holoflow::core::TView> inputs, holoflow::core::TView &output);
+  FFT2Settings settings_;
+  holoflow::core::TDesc                      idesc_;
+  curaii::CufftHandle                        plan_;
+  size_t                                     n_fft_;
+  std::vector<LaunchOffset>                  offsets_;
+  cudaStream_t                               stream_;
+  LoadOp                                     load_;
+  curaii::unique_device_ptr<cuFloatComplex>  load_scratch_;
+  curaii::unique_device_ptr<cuFloatComplex>  projection_scratch_;
+  curaii::unique_device_ptr<CallbackBuffers> callback_buffers_;
+  std::array<std::vector<char>, 2>           lto_;
 };
 
 } // namespace
@@ -209,36 +301,59 @@ void FFT2::update_stream(cudaStream_t stream) {
   }
 }
 
-void FFT2::enqueue(holoflow::core::TView &input, holoflow::core::TView &output) {
-  auto *idata_base = reinterpret_cast<uint8_t *>(input.data());
-  auto *odata_base = reinterpret_cast<uint8_t *>(scratch_ ? static_cast<void *>(scratch_.get())
-                                                          : static_cast<void *>(output.data()));
-  auto *projected  = reinterpret_cast<float *>(output.data());
+void FFT2::enqueue(std::span<holoflow::core::TView> inputs, holoflow::core::TView &output) {
+  auto *idata_base    = reinterpret_cast<uint8_t *>(inputs[0].data());
+  auto *odata_base    = projection_scratch_ ? reinterpret_cast<uint8_t *>(projection_scratch_.get())
+                                            : reinterpret_cast<uint8_t *>(output.data());
+  auto *projected     = reinterpret_cast<float *>(output.data());
+  const void *operand = inputs.size() > 1 ? inputs[1].data() : nullptr;
+  const auto *mean =
+      inputs.size() > 2 ? reinterpret_cast<const float *>(inputs[2].data()) : nullptr;
+  const auto    total = output.desc.num_elements();
+  constexpr int block = 256;
+  const auto    grid  = static_cast<unsigned int>((total + block - 1) / block);
+
+  if (load_scratch_) {
+    auto *prepared = load_scratch_.get();
+    switch (load_) {
+    case LoadOp::CenterRoi:
+      preprocess_kernel<LoadOp::CenterRoi>
+          <<<grid, block, 0, stream_>>>(idata_base, operand, mean, prepared, total, n_fft_);
+      break;
+    case LoadOp::ConjProduct:
+      preprocess_kernel<LoadOp::ConjProduct>
+          <<<grid, block, 0, stream_>>>(idata_base, operand, mean, prepared, total, n_fft_);
+      break;
+    case LoadOp::PhaseMultiply:
+      preprocess_kernel<LoadOp::PhaseMultiply>
+          <<<grid, block, 0, stream_>>>(idata_base, operand, mean, prepared, total, n_fft_);
+      break;
+    case LoadOp::None:
+      break;
+    }
+    idata_base = reinterpret_cast<uint8_t *>(prepared);
+  }
 
   // Loop over outer fragmented memory blocks
   for (const auto &offset : offsets_) {
     auto *in_ptr  = reinterpret_cast<cuFloatComplex *>(idata_base + offset.in_bytes);
     auto *out_ptr = reinterpret_cast<cuFloatComplex *>(odata_base + offset.out_bytes);
-    if (projection_info_)
-      bind_projection_output<<<1, 1, 0, stream_>>>(
-          projection_info_.get(), projected + offset.out_bytes / sizeof(cuFloatComplex));
+    if (callback_buffers_)
+      bind_callback_buffers<<<1, 1, 0, stream_>>>(
+          callback_buffers_.get(),
+          projection_scratch_ ? projected + offset.out_bytes / sizeof(cuFloatComplex) : nullptr,
+          operand, mean);
     CUFFT_CHECK(cufftXtExec(plan_.get(), in_ptr, out_ptr,
                             settings_.inverse ? CUFFT_INVERSE : CUFFT_FORWARD));
   }
 
   // Normalization applies to the entire contiguous output buffer at once
   const float scale = get_norm_scale(settings_.norm, n_fft_, settings_.inverse);
-  if (scratch_ && !projection_info_) {
-    const auto    total = output.desc.num_elements();
-    constexpr int block = 256;
-    const auto    grid  = static_cast<unsigned int>((total + block - 1) / block);
-    project_kernel<<<grid, block, 0, stream_>>>(scratch_.get(), projected, total, scale,
+  if (projection_scratch_ && !callback_buffers_) {
+    project_kernel<<<grid, block, 0, stream_>>>(projection_scratch_.get(), projected, total, scale,
                                                 settings_.projection == "abs");
-  } else if (!scratch_ && scale != 1.0f) {
-    auto        *odata_full = reinterpret_cast<cuFloatComplex *>(odata_base);
-    const size_t total      = output.desc.num_elements();
-    const int    block      = 256;
-    const int    grid       = (int)((total + block - 1) / block);
+  } else if (!projection_scratch_ && scale != 1.0f) {
+    auto *odata_full = reinterpret_cast<cuFloatComplex *>(odata_base);
     scale_kernel<<<grid, block, 0, stream_>>>(odata_full, total, scale);
   }
 
@@ -251,13 +366,44 @@ void FFT2::enqueue(holoflow::core::TView &input, holoflow::core::TView &output) 
 
 holoflow::core::InferResult FFT2Factory::infer(std::span<const holoflow::core::TDesc> input_descs,
                                                const nlohmann::json &jsettings) const {
-  const auto settings = jsettings.get<FFT2Settings>();
-  check(input_descs.size() == 1, "expected 1 input");
+  const auto   settings = jsettings.get<FFT2Settings>();
+  const auto   load     = load_op(settings);
+  const size_t count    = load == LoadOp::None ? 1 : (load == LoadOp::CenterRoi ? 3 : 2);
+  check(input_descs.size() == count, "incorrect input count for load operation");
+  using namespace holoflow::core;
   const auto &idesc = input_descs[0];
 
-  check(idesc.mem_loc == holoflow::core::MemLoc::Device, "device memory only");
-  check(idesc.dtype == holoflow::core::DType::CF32, "input must be CF32");
+  check(idesc.mem_loc == MemLoc::Device, "device memory only");
+  check(idesc.dtype == (load == LoadOp::CenterRoi ? DType::F32 : DType::CF32),
+        "input dtype does not match the transform");
   check(idesc.shape.size() >= 2, "ndim must be >= 2");
+  if (load != LoadOp::None) {
+    for (const auto &desc : input_descs)
+      check(desc.mem_loc == MemLoc::Device && desc.num_elements() &&
+                desc.strides == TDesc(desc.shape, desc.dtype, MemLoc::Device).strides,
+            "fused loads require nonempty contiguous device tensors");
+    const auto &operand = input_descs[1];
+    switch (load) {
+    case LoadOp::CenterRoi:
+      check(!settings.inverse && idesc.rank() == 2 && operand.shape == idesc.shape &&
+                operand.dtype == DType::F32 && input_descs[2].dtype == DType::F32 &&
+                input_descs[2].num_elements() == 1,
+            "center_roi requires a forward transform, a matching F32 ROI, and one F32 mean");
+      break;
+    case LoadOp::ConjProduct:
+      check(settings.inverse && idesc.rank() == 2 && operand.shape == idesc.shape &&
+                operand.dtype == DType::CF32,
+            "conj_product requires an inverse transform and a matching CF32 reference");
+      break;
+    case LoadOp::PhaseMultiply:
+      check(settings.inverse && operand.dtype == DType::CF32 && operand.rank() == 2 &&
+                std::equal(operand.shape.begin(), operand.shape.end(), idesc.shape.end() - 2),
+            "phase_multiply requires an inverse transform and a matching 2-D CF32 ramp");
+      break;
+    case LoadOp::None:
+      break;
+    }
+  }
 
   check(settings.projection.empty() ||
             (settings.inverse && (settings.projection == "abs" || settings.projection == "real")),
@@ -267,10 +413,10 @@ holoflow::core::InferResult FFT2Factory::infer(std::span<const holoflow::core::T
                                                           : holoflow::core::DType::F32,
                               holoflow::core::MemLoc::Device);
 
-  return holoflow::core::InferResult{.input_descs   = {idesc},
+  return holoflow::core::InferResult{.input_descs   = {input_descs.begin(), input_descs.end()},
                                      .output_descs  = {odesc},
                                      .in_place      = {},
-                                     .owned_inputs  = {false},
+                                     .owned_inputs  = std::vector<bool>(count, false),
                                      .owned_outputs = {false},
                                      .kind          = holoflow::core::TaskKind::Sync};
 }
@@ -281,6 +427,7 @@ FFT2Factory::create(std::span<const holoflow::core::TDesc> input_descs,
                     const holoflow::core::SyncCreateCtx   &ctx) const {
 
   const auto   settings  = jsettings.get<FFT2Settings>();
+  const auto   load      = load_op(settings);
   const auto  &idesc     = input_descs[0];
   const int    ndim      = static_cast<int>(idesc.shape.size());
   const size_t elem_size = sizeof(cuFloatComplex);
@@ -289,8 +436,6 @@ FFT2Factory::create(std::span<const holoflow::core::TDesc> input_descs,
   const size_t w           = idesc.shape[ndim - 1];
   const size_t n_fft_elems = h * w;
 
-  auto in_strides_bytes = utils::get_byte_strides(idesc);
-
   // Output is physically dense
   std::vector<size_t> out_strides_bytes(ndim);
   size_t              acc = elem_size;
@@ -298,6 +443,9 @@ FFT2Factory::create(std::span<const holoflow::core::TDesc> input_descs,
     out_strides_bytes[i] = acc;
     acc *= idesc.shape[i];
   }
+  // The centered load supplies complex values to the plan from a real buffer.
+  const auto in_strides_bytes =
+      load == LoadOp::CenterRoi ? out_strides_bytes : utils::get_byte_strides(idesc);
 
   if (in_strides_bytes[ndim - 2] % in_strides_bytes[ndim - 1] != 0) {
     throw std::invalid_argument(
@@ -379,41 +527,57 @@ FFT2Factory::create(std::span<const holoflow::core::TDesc> input_descs,
                                     static_cast<long long>(best_group.size), &work_size,
                                     CUDA_C_32F));
   };
-  CachedLto                                   lto;
-  curaii::unique_device_ptr<ProjectionOutput> projection_info;
-  curaii::unique_device_ptr<cuFloatComplex>   scratch;
-  if (!settings.projection.empty()) {
-    // cuFFT can use the complex destination as temporary storage for a multi-kernel transform.
-    scratch = curaii::make_unique_device_ptr<cuFloatComplex>(idesc.num_elements(), ctx.stream);
+  CachedLto                                  load_lto, store_lto;
+  curaii::unique_device_ptr<CallbackBuffers> callback_buffers;
+  curaii::unique_device_ptr<cuFloatComplex>  load_scratch, projection_scratch;
+  const bool                                 project = !settings.projection.empty();
+  // cuFFT can use the complex destination as temporary storage for a multi-kernel transform.
+  if (project)
+    projection_scratch =
+        curaii::make_unique_device_ptr<cuFloatComplex>(idesc.num_elements(), ctx.stream);
+  if (load != LoadOp::None || project) {
     try {
-      lto             = projection_lto(settings.projection == "abs");
-      projection_info = curaii::make_unique_device_ptr<ProjectionOutput>(1, ctx.stream);
-      const ProjectionOutput info{get_norm_scale(settings.norm, n_fft_elems, settings.inverse),
-                                  nullptr};
-      CUDA_CHECK(cudaMemcpyAsync(projection_info.get(), &info, sizeof(info), cudaMemcpyHostToDevice,
-                                 ctx.stream));
-      configure_callback_plan(plan, ctx.stream, {&lto}, [&] {
-        auto *caller_info = static_cast<void *>(projection_info.get());
-        CUFFT_CHECK(cufftXtSetJITCallback(plan.get(), "store_projection", lto.data(), lto.size(),
-                                          CUFFT_CB_ST_COMPLEX, &caller_info));
+      if (load != LoadOp::None)
+        load_lto = registration_load_lto(load, n_fft_elems);
+      if (project)
+        store_lto = projection_lto(settings.projection == "abs");
+      callback_buffers = curaii::make_unique_device_ptr<CallbackBuffers>(1, ctx.stream);
+      const CallbackBuffers info{get_norm_scale(settings.norm, n_fft_elems, settings.inverse),
+                                 nullptr, nullptr, nullptr};
+      CUDA_CHECK(cudaMemcpyAsync(callback_buffers.get(), &info, sizeof(info),
+                                 cudaMemcpyHostToDevice, ctx.stream));
+      configure_callback_plan(plan, ctx.stream, {&load_lto, &store_lto}, [&] {
+        auto *caller_info = static_cast<void *>(callback_buffers.get());
+        if (load != LoadOp::None)
+          CUFFT_CHECK(cufftXtSetJITCallback(plan.get(), "load_registration", load_lto.data(),
+                                            load_lto.size(), CUFFT_CB_LD_COMPLEX, &caller_info));
+        if (project)
+          CUFFT_CHECK(cufftXtSetJITCallback(plan.get(), "store_projection", store_lto.data(),
+                                            store_lto.size(), CUFFT_CB_ST_COMPLEX, &caller_info));
         make_plan();
       });
     } catch (const std::exception &error) {
-      spdlog::warn("[FFT2] Projection store callback unavailable, using projection kernel: {}",
-                   error.what());
+      spdlog::warn(
+          "[FFT2] Callbacks unavailable (load='{}', projection='{}'), using separate kernels: {}",
+          settings.load, settings.projection, error.what());
       plan = curaii::CufftHandle{};
-      projection_info.reset();
-      lto = CachedLto{};
+      callback_buffers.reset();
+      load_lto  = CachedLto{};
+      store_lto = CachedLto{};
     }
   }
-  if (!projection_info) {
+  if (!callback_buffers) {
+    if (load != LoadOp::None)
+      load_scratch =
+          curaii::make_unique_device_ptr<cuFloatComplex>(idesc.num_elements(), ctx.stream);
     CUFFT_CHECK(cufftSetStream(plan.get(), ctx.stream));
     make_plan();
   }
 
   return std::unique_ptr<holoflow::core::ISyncTask>(
       new FFT2(settings, idesc, std::move(plan), n_fft_elems, std::move(offsets), ctx.stream,
-               std::move(scratch), std::move(projection_info), lto.take()));
+               std::move(load_scratch), std::move(projection_scratch), std::move(callback_buffers),
+               {load_lto.take(), store_lto.take()}));
 }
 
 std::unique_ptr<holoflow::core::ISyncTask>
@@ -423,7 +587,7 @@ FFT2Factory::update(std::unique_ptr<holoflow::core::ISyncTask> old_task,
                     const holoflow::core::SyncCreateCtx       &ctx) const {
 
   auto *old_fft = dynamic_cast<FFT2 *>(old_task.get());
-  if (old_fft != nullptr && input_descs.size() == 1) {
+  if (old_fft != nullptr && !input_descs.empty()) {
 
     const auto  new_settings = jsettings.get<FFT2Settings>();
     const auto &new_idesc    = input_descs[0];

@@ -149,6 +149,8 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
   r->register_sync("Correlate1d", std::make_unique<holonp::Correlate1dFactory>());
   r->register_sync("HoldFirst", std::make_unique<holonp::HoldFirstFactory>());
   r->register_sync("CorrelationPeak", std::make_unique<holonp::CorrelationPeakFactory>());
+  r->register_sync("RegistrationPhaseRamp",
+                   std::make_unique<holonp::RegistrationPhaseRampFactory>());
   r->register_sync("Sum", std::make_unique<holonp::SumFactory>());
   r->register_sync("RFFT2", std::make_unique<holonp::RFFT2Factory>());
   r->register_sync("IRFFT2", std::make_unique<holonp::IRFFT2Factory>());

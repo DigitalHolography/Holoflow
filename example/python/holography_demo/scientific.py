@@ -8,6 +8,7 @@ from math import pi, sqrt
 import holoflow as hf
 import numpy as np
 from holoflow import numpy as hnp
+from holoflow._graph import operation
 from holoflow.scipy.ndimage import gaussian_filter, uniform_filter
 from holoflow.scipy.signal.windows import get_window
 
@@ -131,6 +132,16 @@ def flatfield(image, sigma):
     return hf.where(valid, image / hf.where(valid, background, hf.asarray(1.0)), hf.asarray(0.0))
 
 
+def _registration_fft(load, inputs, node_id, *, projection=None):
+    settings = {"axes": [-2, -1], "norm": "backward", "inverse": projection is not None, "load": load}
+    if projection is not None:
+        settings["projection"] = projection
+        settings["backend"] = "cuFFT inverse projection store callback + load callback"
+    else:
+        settings["backend"] = "cuFFT load callback"
+    return operation("FFT2", inputs, settings, node_id=node_id)
+
+
 def register_maps(maps, reference_key, config):
     settings = config.registration
     image = maps[reference_key]
@@ -142,23 +153,34 @@ def register_maps(maps, reference_key, config):
                    hf.asarray(1.0), hf.asarray(0.0))
     count = hf.sum(hf.sum(roi, axis=0, keepdims=True), axis=1, keepdims=True)
     valid_count = hf.where(hf.greater(count, 1), count, hf.asarray(1.0))
-    if config.graph.fuse_tasks:
+    fused = config.graph.fuse_tasks
+    if fused:
         total = image.reshape((1, height * width), copy=False) @ roi.reshape((height * width, 1), copy=False)
     else:
         total = hf.sum(hf.sum(image * roi, axis=0, keepdims=True), axis=1, keepdims=True)
     mean = total / valid_count
-    moving = hf.fft.fft2((image - mean) * roi)
+    moving = (_registration_fft("center_roi", (image, roi, mean), "registration_moving_fft")
+              if fused else hf.fft.fft2((image - mean) * roi))
     reference = hf.hold_first(moving, node_id="registration_reference")
-    correlation = hf.abs(hf.fft.ifft2(moving * hf.conj(reference)))
+    correlation = (_registration_fft("conj_product", (moving, reference), "registration_correlation",
+                                     projection="abs")
+                   if fused else hf.abs(hf.fft.ifft2(moving * hf.conj(reference))))
     peak = hf.correlation_peak(correlation, subpixel=settings.subpixel)
-    dy, dx = peak[:1], peak[1:]
     fy, fx = (hf.fft.fftfreq(n) for n in (height, width))
-    fx, fy = hf.meshgrid(fx, fy)
-    ramp = hf.exp((dy * fy + dx * fx) * (2j * pi))
+    if fused:
+        ramp = operation("RegistrationPhaseRamp", (peak, fy, fx), {}, node_id="registration_phase_ramp")
+    else:
+        dy, dx = peak[:1], peak[1:]
+        fx, fy = hf.meshgrid(fx, fy)
+        ramp = hf.exp((dy * fy + dx * fx) * (2j * pi))
     packed = hf.concatenate(tuple(image.reshape((1, height, width), copy=False) for image in maps.values()))
-    result = hf.real(hf.fft.ifft2(hf.fft.fft2(packed) * ramp))
+    spectra = hf.fft.fft2(packed)
+    result = (_registration_fft("phase_multiply", (spectra, ramp), "registration_shifted_maps",
+                                projection="real")
+              if fused else hf.real(hf.fft.ifft2(spectra * ramp)))
     outputs = {name: result[i, :, :] for i, name in enumerate(maps)}
     if config.pipeline != "fast":
+        dy, dx = peak[:1], peak[1:]
         outputs["registration"] = hf.concatenate((-1 * dy, -1 * dx))
     return outputs
 

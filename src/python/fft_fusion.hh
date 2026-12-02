@@ -292,7 +292,7 @@ inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &
     if (removed.contains(terminal) || (kind != "Abs" && kind != "Real"))
       continue;
     const auto fft = input(terminal, 0);
-    if (!fft || !single(*fft) || graph[*fft].spec.kind != "FFT2" ||
+    if (!fft || !single(*fft) || in_degree(*fft, graph) != 1 || graph[*fft].spec.kind != "FFT2" ||
         !graph[*fft].spec.settings.value("inverse", false) || desc(*fft).dtype != DType::CF32)
       continue;
     const auto field = input(*fft, 0);
@@ -379,7 +379,7 @@ inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &
     if (role(fft).role != Role::Transform)
       continue;
     const auto &fft_settings = graph[fft].spec.settings;
-    if (fft_settings.value("inverse", false) ||
+    if (fft_settings.value("inverse", false) || in_degree(fft, graph) != 1 ||
         fft_settings.value("norm", std::string("backward")) != "backward" ||
         fft_settings.value("axes", std::vector<int>{}) != std::vector<int>{-2, -1})
       continue;
