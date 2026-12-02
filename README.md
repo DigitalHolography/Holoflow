@@ -148,8 +148,8 @@ Pass the case name to the executable to rerun it individually.
 ```
 
 For per-case CTest reporting, configure with
-`cmake --preset msvc-multi -DHOLOFLOW_BATCH_GPU_TESTS=OFF` and rebuild. Coverage
-builds always use per-case discovery.
+`cmake --preset msvc-multi -DHOLOFLOW_BATCH_GPU_TESTS=OFF` and rebuild. Use the same
+option with `msvc-coverage` for individual CTest entries in a coverage run.
 
 ### Coverage
 
@@ -194,7 +194,9 @@ Generated artifacts are written under `build/coverage`:
 
 - `coverage.cobertura.xml`: source-line coverage grouped by production module
 - `coverage.raw.cobertura.xml`: ungrouped collector output
-- `test-results.junit.xml`: results from the instrumented CTest run
+- `test-results.junit.xml`: results from the instrumented CTest run. Batched GPU cases
+  also have individual results in the GoogleTest XML reports under `build/msvc-coverage/test/`.
+  Both are uploaded with the coverage job's test results.
 - `html/index.html`: interactive HTML report
 
 To print the files with the largest Holoflow gaps:
@@ -392,12 +394,13 @@ self-hosted Windows runner. Pull request workflows from forks must never be
 approved. Review their changes first, then move trusted commits to a branch in
 this repository before running Windows CI.
 
-The runner retains Release build files and dependency objects under
-`C:\.fc\pr-builds`, keyed by repository, PR, workspace, toolchain, and CMake
-inputs. Each run configures again and Ninja rebuilds affected targets. The
-first run for a key builds from scratch. Checkout cleanup gives each run fresh
-NumPy reference fixtures, test artifacts, and an installer staging directory. A
-runner maintainer can remove unused PR build directories between jobs.
+Internal PRs on the same runner share Release build files and dependency
+objects under `C:\.fc\pr-builds`. The cache is keyed by repository, runner,
+workspace, toolchain, and CMake inputs. Each run configures again and Ninja
+rebuilds affected targets. The first run for a key builds from scratch.
+Checkout cleanup gives each run fresh NumPy reference fixtures, test artifacts,
+and an installer staging directory. A runner maintainer can remove unused
+cache directories between jobs.
 
 Native coverage runs on `main` after merge and is published with the
 documentation. Packaging is additionally checked on pull requests that change
