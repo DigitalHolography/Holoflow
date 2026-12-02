@@ -17,6 +17,7 @@ When modifying code:
 - understand the local context first
 - make the smallest reasonable patch
 - keep style consistent with nearby code
+- do not introduce unexplained numeric literals (magic numbers); give meaningful values descriptive names with `constexpr` when appropriate, or represent them through a more suitable domain-specific type, configuration value, or abstraction
 - avoid incidental cleanup unrelated to the task
 - document non-obvious behavior when needed
 

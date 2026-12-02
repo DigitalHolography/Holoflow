@@ -16,6 +16,7 @@ set(TARGET holovibes_test)
 
 set(SOURCES
     graph_builder_failure_test.cc
+    graph_builder_timing_test.cc
     logger_test.cc
     ../../src/holovibes/src/logger.cc
     signal_history_test.cc
@@ -23,7 +24,11 @@ set(SOURCES
     settings_test.cc
     update_checker_test.cc
     ../../src/holovibes/src/pipeline/validation.cc
+    ../../src/holovibes/src/pipeline/settings.cc
+    ../../src/holovibes/src/pipeline/batch_planner.cc
     ../../src/holovibes/src/pipeline/graph_builder_tracer.cc
+    ../../src/holovibes/src/pipeline/graph_builder.cc
+    ../../src/holovibes/src/pipeline/graph_builder_tasks.cc
     ../../src/holovibes/src/settings_loader.cc
     ../../src/holovibes/src/ui/update_checker.cc
     ../../src/holovibes/src/ui/widgets/signal_history.cc
@@ -42,11 +47,26 @@ target_link_libraries(${TARGET}
     project_options
     holoflow
     holotask
+    holonp
     nlohmann_json::nlohmann_json
     GTest::gtest_main
     Qt6::Core
     Qt6::Network
 )
+
+if(TARGET holoflow_ffmpeg)
+    target_link_libraries(${TARGET} PRIVATE holoflow_ffmpeg)
+
+    get_target_property(FFMPEG_RUNTIME_DLLS holoflow_ffmpeg HOLOFLOW_FFMPEG_RUNTIME_DLLS)
+    foreach(FFMPEG_RUNTIME_DLL IN LISTS FFMPEG_RUNTIME_DLLS)
+        add_custom_command(TARGET ${TARGET} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${FFMPEG_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:${TARGET}>"
+            COMMENT "Copying FFmpeg runtime ${FFMPEG_RUNTIME_DLL}"
+        )
+    endforeach()
+endif()
 
 holoflow_discover_tests(${TARGET}
     LABELS fast
