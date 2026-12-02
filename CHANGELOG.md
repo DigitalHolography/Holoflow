@@ -6,6 +6,257 @@ The `v0.1.0-dev.6` through `v0.1.0-dev.8` releases were produced from the former
 `refactor` branch. The current `main` release line diverged after
 `v0.1.0-dev.5`; `v0.2.0-dev.1` establishes the new common release baseline.
 
+## v0.2.0-dev.5 (2026-12-01)
+
+### Feat
+
+- **records**: filename created is now personalizable
+- record queue count is now enabled only when the camera is used and format is holo and record type is Raw
+- **UI**: clean of preferences UI
+- queue update when record is stopped
+- flushing is done on a different thread to prevent pipeline blocking
+- execute and flush_to_disk are now factorized
+- npyfile & holofile sinks now handle disk errors correctly
+- grabbers restart count limitation when buffer data are not validated
+- pixel_pitch is now loaded correctly from holofile & camera + added spin to edit it (holofile pitch are in micrometters
+- doc
+- added pixel_size deduction from camera/holofile
+- **holonp**: expand NumPy node coverage and centralize tensor utilities
+- **holonp**: add analytical NumPy operations
+- **holonp**: add reductions and element-wise math operations
+- **holonp**: fresnel addded
+- **holonp**: asarray with complex added
+- **holonp**: square fixed and tests added
+- numpy square node implem (TODO: add tests)
+- **holonp**: exp added
+- fix grabber dsynchro (TODO fix start pipeline after stop filling frames without poping)
+- fix configure UBs
+- holocam compiles and is integrated in holotask and holovibes
+- replaced old camera nodes with a unified one (TODO implem update methods + update graphbuilder + add pixel_pitch getter on camera interface)
+- added recording on Camera pimpl (TODO fix compiler errors + remove old camera nodes in holotask to make a unique CameraTask)
+- acquisition loop + recording primitives (TODO implem all record related method in camera_pimpl)
+- Grabber abstraction (TODO configuration implems + acquisition_loop and recordSessions)
+- begin camera refacto (TODO bank/grabber discover, grabber abstraction, camera_pimpl with acquisition thread and multi buffer record)
+- implem S991 camera (TODO test it + factorize S711 & S991 code)
+- **local-pca**: less log for more perf
+- **local-pca**: restored in the main-way how the fftshift is done
+- **UI**: xy-processed can be flipped
+- **UI**: new preferences that load the correct nb of frame to record for the whole video
+- **local-pca**: time stride now works
+- **local-pca**: try better batching on tile gathering, covariance, reconstruction, and accumulation
+- **local-pca**: no limit on batching
+- **local-pca**: limitation of local-pca-heev changed
+- **local-pca**: one error management stealing computation power
+- **local-pca**: parallelisation of kernels
+- **pca-local**: pixel size changed
+- **local-pca**: pixel_size fixed
+- **local-pca**: dependencies corrected
+- **local-pca**: cuSolverDX
+- **local-pca**: fftshift added post pca
+- **local-pca**: added pca like holofile + some clean of old pcas
+- **local pca**: adjustment, local PCA is like global PCA but local. Trying to implement local pca lsci now
+- **local-pca**: added local-pca + UI organisation
+- **pca**: clean UI
+- **PCA_lsci**: added lsci pca
+- **contrast**: merge main in here
+- add pipeline start progress bar (estimation is based on frame_record count)
+- node cancellation is now done properly by calling cancel virtual method on each node after a cancel has been requested (when a record is cancelled it deletes the incomplete file correctly)
+- the number of recording queue is now configurable in the export widget
+- fix recording status color & added elapsed time in the recording monitor
+- multi record queue works until all the queue are used after what you cannot start new records
+- implem multi buffer record (TODO connect events using the ids)
+- moved record queues from system monitor to its own widget
+- changed the circular CameraBufferQueue to a queue based on freelist to prevent reader B to slow reader A
+- system monitor now show the writing speed of the record (TODO move the record related widgets to a separated widget)
+- begin refacto (CameraBufferQueue & Grabber | TODO Recorder and Camera)
+- add stop record + camera buffer queue clear on execution cancellation (not tested)
+- changed color and text format of record queue progress bar
+- record queue now show already acquired frames and frames written to disk
+- record queue metrics is now connected to the recording_update event (the ametekS711 uses it the holofile node does not for the moment)
+- don't fail record if there is enough buffers in the buffer queue
+- camera now allocates enough buffer for the record
+- implem record on s711 buffers (not tested yet)
+- added MTGrabber with multithread callback
+- fix camera buffer queue
+- added the ui (not connected to backend yet) + holofile writer flushing method + simple recorder implem (TODO connect UI and recorder + make pipeline use the BufferQueue)
+- added CameraBuffer queue to handle 2 readers (pipeline & record) (not yet used) + fix typo in S711 config file
+- **test**: even more tests
+- **tests**: add edge-case coverage for HolonP and Holoflow core
+- **test**: cmakelist corrected
+- **test**: add compiler and scheduler tests
+- split core tests in different files
+- change holoflow testsuit architecture (TODO split core tests in differentf files + add more tests on compiler/scheduler)
+- **pipeline**: new pref to keep configuration
+- **contrast**: flatfield
+- **contrast**: pct added in the pipeline
+- **contrast**: try to fix the bug with white corners
+- **tasks**: wait for all sections to initialize constant tasks
+- **tasks**: merge result with main
+- **tasks**: empty.cu becomes const
+- **tasks**: add constness and running once the const tasks
+- **holoflow**: deduce constant tasks
+- **resize**: implemented GPU bilinear resize algorithm
+- **export**: image exported in square format to correct size for videos
+- **sinks**: implemented ffmpeg sink and UI logic
+- **npysink**: add npy sync and tests
+- **sinks**: start working on npy format writer
+- **contrast**: double to float32
+- **contrast**: UI displaced in better places, dynamic UI, stride working for contrast and no limitation
+- **contrast**: inverse contrast + strides added
+- **contrast**: time window buttons merged
+- **spatial_contrast**: 1D and 2D added based on time window
+- **spatial_contrast**: new pipeline bidimensional spatial constrast added
+- **graph**: graph_build_failure.dot added
+- **graph**: made it a preference to dump graph on crash
+- **graph**: windows handler added to manage crash. Graph runtime_failure.dot added
+- **graph**: dump graph when it crashes. More work to do
+- **graphs**: add tests for graph crashing
+- **graph**: when app crashes, graph shows at which step in red
+- add native Perfetto lifecycle tracing
+- improve CUDA graph variant planning
+- enable CUDA graphs for aberration correction
+- **runtime**: prune section CUDA graphs and expand diagnostics
+- **runtime**: add section-level CUDA graphs
+- **ui**: add DOT file picker in graph panel + remove view/visualization/pipeline_graph button
+- **ui**: graphs can now be seen with a normal/stairs/block/snake format + reload graph visualizer button
+- **ui**: rounding (relying on preferences) the floating point values from json (found in the graphs)
+- **ui**: new graphvyz visualizer window
+- **ui**: clean removal of old function to dump the compiled graph
+- **ui**: dump compiled graph linked to the preferences
+- **ui**: compiled graph dump preferences are being saved. No real value yet
+- added compiled graph preferences ui
+- Graph spec dump settings are now working
+- **ui**: begin file>preferences dialog box implementation
+
+### Fix
+
+- **graph_builder**: displacement of a long if content into auxiliary function
+- **manager**: stop pipeline after failed update
+- stop pipeline when input source update fails
+- **local_pca_processor**: now local-pca uses aready implemented functions from curaii
+- **main_window**: misleading name session_id_ reused. Now changed for better name : session_date_
+- record widget is also updated when restoring persistent state
+- testsuit
+- begin record queue update fix
+- merged RecordingSink and Sink<W>
+- pipeline stop stops the record correctly
+- source file non existence does not crash the entire program at startup anymore
+- **contrast-pipeline**: preserve small spatial contrast variance with float accumulation
+- record failed event not showing
+- Grabber::start name was wrong
+- graph builder freq weights uses input sampling freq from settings
+- grabber restart on acquisition start and when buffer is not validated
+- remove useless queues on system monitor
+- camera without record + record failure when no space available
+- batch queue slots count computation
+- changed batch sizes to reduce memory usage on s991 (hardcoded for now) + changed frequency to 1e3 (hardcoded for now too)
+- time stride is now used in the first batched queue to skip frames
+- compile without EGrabber
+- compiler prev output was not passed anymore to the compiler + camera buffer queue double clear
+- camera_settings.md name
+- **registration**: stabilize phase correlation and expose full debug matrix
+- **registration**: stabilize registration preview and pipeline updates, still WIP
+- address NumPy nodes review feedback
+- moved buffer_queue open/close operation out of the acquisition thread to prevent the camera task to read frame before buffer queue is opened
+- camera start but frame ids differs
+- compile errors
+- fix parameters
+- S991 implem (geometry cause desynchro of the grabbers)
+- **record**: can record now
+- **contrast-pipeline**: fix for merge, useless check, better start recording and weird if has been made clearer
+- holofile sink update event
+- sinks tests
+- lambda capture this in handle_events of S711 and RecordingSink which is invalid after some updates + fix update_record_path
+- npy file writer & holofile writer nodes have the same behabior
+- clean recording_sink + holofile writer mode now write without freezing & support RecordingSink interface
+- event timers not starting (TODO fix failing test + export settings change not updating pipeline + ffmpeg sink not updating queues on UI + update pipeline must use the progress bar
+- test suit architecture
+- **camera**: it now compiles
+- fix holofile node crashing due to raw record optimization + add minimal record monitor connection
+- release compile errors due to unused variable | acquisition_update_event interval is now 200ms
+- recording buffers are now allocated by the camera and given to the recording session (the buffers are reallocated only when the recording size increases)
+- the case where there is no free record queue when hitting the record button is now handled correctly
+- ui visual bug on the record queues + zombie record thread (multi buffer record works | TODO fix the unavailable queue event that makes new record impossible)
+- compile errors
+- clean camera related code
+- fixed the record never ending (record of 163 840 frames works without any frame dropped and no fps drop)
+- fix some issues (TODO fix record never ending)
+- compiler errors + changed the circular::pop signature
+- Progress bar is now supposed to be rounded
+- camera buffer queue is now unsubscribe B when the acquisition has acquired enough frames
+- moved the recorder & recording session in separate files
+- progress bar is now working as expected (except the square corners) + fix update deadlocks
+- removed mutex from camera buffer queue for a spinlock to reduce thread reschuling
+- removed enable_camera_buffer_record from preferences. The buffer record optimisation is now enabled if available
+- camera upate is reuse old camera more often (when buffers don't need reallocation)
+- buffer announcement is now lot faster
+- removed camera buffer test
+- restruct camera code + removed some useless callbacks for direct calls
+- removed single thread callback for a acquisition loop to detect/handle dropped frame (TODO fix frame dropping while recording)
+- frame height in recording geometry (TODO drop frames when there is no more space + log error if recording)
+- buffer camera record works (TODO remove the preferences option)
+- changing std::atomic<bool>* to std::atomic<bool>& changed the behavior in Camera excution when read_a(*ctx.cancelled) (the camera buffer record option is not working)
+- removed useless atomic_flag on Recorder + Recorder now writes exactly the requested frame count
+- release build: unused generation.
+- removed all diagnostics that where made for callback on demand | the grabbers synchronisation seams to stay around 2us even after records
+- switched from MultiThreadCallback to SingleThreadCallback + rename MTGrabber -> Grabber
+- assertion failure error on the readers in push
+- collecting overwritte
+- compile error (TODO fix assertion crash state == SlotState::Dropped)
+- **s711**: make camera queue cancellation and dropped frames safe
+- **holotask**: MT grabber
+- removed useless UI addition in import_widget + camera now allocates more buffers than needed to prevent frame drop instead of shrinking the allocated buffers
+- Camera now use the CameraBufferQueue (it fixes the grabber desynchronisation but the frame rate dropped)
+- added back the return cancelled
+- pending_a and b are now atomic (bug: all the frame are lost, the pending are never released)
+- added log on acquisition thread start and stop + renamed the function name in log in acquisition loop body
+- added an separate acquisition thread on the S711 to prevent buffer to be filled (TODO discard frames only when buffer is filled with frames > threshold)
+- instrument S711 bank timing and frame loss
+- validate and log S711 buffer pairs
+- **recording**: restart video when recording
+- **holovibes**: use configured load batch size for PCA
+- **holoflow**: restore scheduler NVTX iteration and phase ranges
+- remove code to change implementation
+- defer video resize and pin FFmpeg archive
+- use stable FFmpeg download URL
+- **resize**: only resize processed recordings with Fresnel
+- **export**: remove incompatible codecs in dropdown, ui helper for frame count divisible by batch size
+- allow more time for production coverage instrumentation
+- **holoflow**: queue compilation failure graph dumps asynchronously
+- **graph**: fixed recommendations mentionned in MR/PR
+- delay tensor display clearing during updates
+- preserve CUDA graph reuse across pipeline pauses and updates
+- update flatfield settings without rebuild
+- **autofocus**: correct byte strides for singleton Zernike reshape
+- remove the date from the dump file names
+- **debug**: rename slice.cu to slice.cc bc no CUDA is used in slice.cu
+- **tests**: graphs tests are now passing
+- buffer processed recordings
+- **holovibes**: fix fft toolbox desynchronisation
+- **holovibes**: ui link the sampling frequencies and reduce decimals
+- queue zernike coefficients for display
+- the settings of the compiled graph's edges are now aligned to the left in the dot output
+- moved all the to_dot in the same file (graph_display)
+
+### Refactor
+
+- **pref_UI**: moved all preferences window logic from main_window to a new file
+- **registration**: remove unused output descriptor state and cleaned up code
+- **local-pca**: replace legacy local PCA with Holovibes local PCA
+- move scheduler implementation behind pimpl
+- improve section CUDA graph readability
+- use PIMPL for holofile readers and writers
+
+### Perf
+
+- retain sliding aberration CUDA graphs across distance updates
+- defer compiled graph dumps and Holovibes console logging
+- retain CUDA graph caches and defer console logging
+- defer diagnostic writes and reuse CUDA graph inspection
+- write CUDA graph diagnostics asynchronously
+- reset signal history asynchronously on pipeline updates
+- reuse section CUDA graphs and compatible queue buffers
+
 ## v0.2.0-dev.4 (2026-09-02)
 
 ### Feat

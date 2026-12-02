@@ -33,6 +33,7 @@ set(SOURCES
     shack_hartmann_test.cu
     sliding_average_test.cu
     spatial_contrast_test.cu
+    local_pca_test.cu
     section_cuda_graph_reference_test.cu
     zernike_defocus_z_prop_test.cc
     zernike_phase_test.cu
@@ -77,14 +78,17 @@ target_compile_definitions(${TARGET} PRIVATE
 holoflow_discover_tests(${TARGET}
     LABELS gpu
     TIMEOUT 120
+    BATCH_TIMEOUT 300
     RESOURCE_LOCK holoflow_gpu
     FILTER "-*Performance*"
 )
 
+# Refresh performance discovery when batching changes the registration order.
 holoflow_discover_tests(${TARGET}
     LABELS performance
     TIMEOUT 180
     RESOURCE_LOCK holoflow_gpu
     FILTER "*Performance*"
     PREFIX "performance::"
+    DISCOVERY_MODE PRE_TEST
 )

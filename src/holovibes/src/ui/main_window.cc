@@ -65,6 +65,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <utility>
 
@@ -75,8 +76,10 @@
 #include "logger.hh"
 #include "settings_loader.hh"
 #include "ui/graph_visualizer_widget.hh"
+#include "ui/preferences_dialog.hh"
 #include "ui/update_checker.hh"
 #include "ui/visualization_workspace.hh"
+#include "ui/widgets/collapsible_section.hh"
 #include "ui/widgets/selected_widget_settings_panel.hh"
 #include "ui/widgets/tensor_display_widget.hh"
 #include "ui/widgets/zernike_history_widget.hh"
@@ -89,10 +92,15 @@ static const std::map<std::string, std::string> camera_type_to_config_key{
     {"Ametek S991 Euresys Coaxlink QSFP+", "s991"},
 };
 
-constexpr int  kLargeSpinMax             = 1024 * 1024;
-constexpr int  kTopBarHeight             = 30;
-constexpr auto kDefaultSamplingFrequency = 37'000.0;
-constexpr auto kKeepCurrentConfigKey     = "preferences/always_keep_current_config";
+constexpr int        kLargeSpinMax             = 1024 * 1024;
+constexpr int        kTopBarHeight             = 30;
+constexpr auto       kDefaultSamplingFrequency = 37'000.0;
+constexpr auto       kKeepCurrentConfigKey     = "preferences/always_keep_current_config";
+constexpr auto       kSaveControlsLayoutKey    = "preferences/save_controls_layout_on_exit";
+constexpr std::array kControlsGroupIds{"import",          "export",          "view",
+                                       "post_processing", "image_rendering", "pipeline_queues",
+                                       "auto_focus"};
+constexpr auto       kAutoProcessedRecordCountKey = "preferences/auto_processed_record_count";
 
 QSpinBox *create_spin_box(QWidget *parent, int minimum, int maximum, int value) {
   auto *spin_box = new QSpinBox(parent);
@@ -407,392 +415,12 @@ private:
   bool            result_valid_       = false;
 };
 
-class PreferencesDialog : public QDialog {
-public:
-  using GraphSpecDumpPreferences     = holoflow::core::GraphSpecDumpPreferences;
-  using GraphCompiledDumpPreferences = holoflow::runtime::GraphCompiledDumpPreferences;
-
-  PreferencesDialog(QWidget *parent, holovibes::pipeline::Manager &manager)
-      : QDialog(parent), manager_(manager) {
-    setWindowTitle(tr("Preferences"));
-    setMinimumWidth(400);
-
-    auto *dialog_layout = new QVBoxLayout(this);
-
-    auto *import_group_box        = new QGroupBox(tr("Import"), this);
-    auto *import_form             = new QFormLayout();
-    keep_current_config_checkbox_ = new QCheckBox(tr("Always keep current config"), this);
-    keep_current_config_checkbox_->setChecked(
-        QSettings().value(kKeepCurrentConfigKey, false).toBool());
-    keep_current_config_checkbox_->setToolTip(
-        tr("Keep the current processing settings, including Time Window and Time Stride, when "
-           "opening a new .holo file. When off, load settings saved in the file if available."));
-    import_form->addRow(keep_current_config_checkbox_);
-    import_group_box->setLayout(import_form);
-    dialog_layout->addWidget(import_group_box);
-
-    auto *splitter = new QSplitter(Qt::Horizontal, this);
-
-    // Dump preferences
-    auto *graph_spec_dump_group_box =
-        setup_graph_spec_dump_preferences(manager_.get_graph_spec_dump_preferences());
-    splitter->addWidget(graph_spec_dump_group_box);
-
-    auto *graph_compiled_dump_group_box =
-        setup_graph_compiled_dump_preferences(manager_.get_graph_compiled_dump_preferences());
-    splitter->addWidget(graph_compiled_dump_group_box);
-
-    auto *runtime_failure_group_box = new QGroupBox(tr("Failure Diagnostics"), this);
-    auto *runtime_failure_form      = new QFormLayout();
-    runtime_failure_graph_checkbox_ = new QCheckBox(this);
-    runtime_failure_graph_checkbox_->setChecked(manager_.dump_runtime_failure_graphs());
-    runtime_failure_graph_checkbox_->setToolTip(
-        tr("Save graph_build_failure.dot when a task rejects an input while the pipeline is being "
-           "built, compilation_failure.dot for compiler errors, and runtime_failure.dot for "
-           "runtime errors and Windows exceptions."));
-    runtime_failure_form->addRow(tr("Dump graph on failure"), runtime_failure_graph_checkbox_);
-    runtime_failure_group_box->setLayout(runtime_failure_form);
-    splitter->addWidget(runtime_failure_group_box);
-
-    dialog_layout->addWidget(splitter);
-
-    // Apply / Close
-    auto *button_box = new QDialogButtonBox(QDialogButtonBox::Close, this);
-    apply_button_    = button_box->addButton(tr("Apply"), QDialogButtonBox::ActionRole);
-    apply_button_->setDisabled(true);
-    dialog_layout->addWidget(button_box);
-
-    connect(apply_button_, &QPushButton::clicked, this, [this]() { update_preferences(); });
-    connect(button_box, &QDialogButtonBox::rejected, this, &QDialog::reject);
-    connect_signals();
-  }
-
-private:
-  QGroupBox *
-  setup_graph_spec_dump_preferences(const GraphSpecDumpPreferences &graph_spec_dump_preferences) {
-    auto *group_box  = new QGroupBox(tr("Graph Dump Spec"), this);
-    auto *input_form = new QFormLayout();
-    input_form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
-
-    graph_spec_dump_preferences_widgets_.rankdir_combo_ =
-        create_combo_box(this, QStringList{"LR", "TB"});
-    if (graph_spec_dump_preferences.rankdir == GraphSpecDumpPreferences::Rankdir::TopToBottom) {
-      graph_spec_dump_preferences_widgets_.rankdir_combo_->setCurrentText("TB");
-    }
-
-    input_form->addRow(tr("Graph rankdir"), graph_spec_dump_preferences_widgets_.rankdir_combo_);
-
-    graph_spec_dump_preferences_widgets_.floating_point_precision_spin_ =
-        create_spin_box(this, 0, 17, graph_spec_dump_preferences.floating_point_precision);
-    graph_spec_dump_preferences_widgets_.floating_point_precision_spin_->setToolTip(
-        tr("Number of digits after the decimal point in scientific notation."));
-    input_form->addRow(tr("Floating-point precision"),
-                       graph_spec_dump_preferences_widgets_.floating_point_precision_spin_);
-
-    graph_spec_dump_preferences_widgets_.node_name_checkbox_ = new QCheckBox(this);
-    graph_spec_dump_preferences_widgets_.node_name_checkbox_->setChecked(
-        graph_spec_dump_preferences.dump_node_name);
-    graph_spec_dump_preferences_widgets_.node_name_checkbox_->setToolTip(
-        tr("Include node names in the graph dump."));
-    input_form->addRow(tr("Node names"), graph_spec_dump_preferences_widgets_.node_name_checkbox_);
-
-    graph_spec_dump_preferences_widgets_.node_kind_checkbox_ = new QCheckBox(this);
-    graph_spec_dump_preferences_widgets_.node_kind_checkbox_->setChecked(
-        graph_spec_dump_preferences.dump_node_kind);
-    graph_spec_dump_preferences_widgets_.node_kind_checkbox_->setToolTip(
-        tr("Include node kinds in the graph dump."));
-    input_form->addRow(tr("Node kinds"), graph_spec_dump_preferences_widgets_.node_kind_checkbox_);
-
-    graph_spec_dump_preferences_widgets_.node_settings_checkbox_ = new QCheckBox(this);
-    graph_spec_dump_preferences_widgets_.node_settings_checkbox_->setChecked(
-        graph_spec_dump_preferences.dump_node_settings);
-    graph_spec_dump_preferences_widgets_.node_settings_checkbox_->setToolTip(
-        tr("Include node settings in the graph dump."));
-    input_form->addRow(tr("Node settings"),
-                       graph_spec_dump_preferences_widgets_.node_settings_checkbox_);
-
-    graph_spec_dump_preferences_widgets_.edge_indices_checkbox_ = new QCheckBox(this);
-    graph_spec_dump_preferences_widgets_.edge_indices_checkbox_->setChecked(
-        graph_spec_dump_preferences.dump_edge_indices);
-    graph_spec_dump_preferences_widgets_.edge_indices_checkbox_->setToolTip(
-        tr("Include edge indices in the graph dump."));
-    input_form->addRow(tr("Edge indices"),
-                       graph_spec_dump_preferences_widgets_.edge_indices_checkbox_);
-
-    group_box->setLayout(input_form);
-    return group_box;
-  }
-
-  // TODO add compiled graph preferences args
-  QGroupBox *setup_graph_compiled_dump_preferences(
-      const GraphCompiledDumpPreferences &graph_compiled_dump_preferences) {
-    auto *group_box  = new QGroupBox(tr("Graph Compiled Spec"), this);
-    auto *input_form = new QFormLayout();
-    input_form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
-
-    graph_compiled_dump_preferences_widgets_.rankdir_combo_ =
-        create_combo_box(this, QStringList{"LR", "TB"});
-    if (graph_compiled_dump_preferences.rankdir ==
-        GraphCompiledDumpPreferences::Rankdir::TopToBottom) {
-      graph_compiled_dump_preferences_widgets_.rankdir_combo_->setCurrentText("TB");
-    }
-
-    graph_compiled_dump_preferences_widgets_.rankdir_combo_->setToolTip(
-        tr("Direction used by the normal compiled-graph layout."));
-    input_form->addRow(tr("Rank direction"),
-                       graph_compiled_dump_preferences_widgets_.rankdir_combo_);
-
-    graph_compiled_dump_preferences_widgets_.layout_combo_ =
-        create_combo_box(this, QStringList{tr("Normal"), tr("Stairs"), tr("Block"), tr("Snake")});
-    graph_compiled_dump_preferences_widgets_.layout_combo_->setCurrentIndex(
-        static_cast<int>(graph_compiled_dump_preferences.layout));
-    graph_compiled_dump_preferences_widgets_.layout_combo_->setToolTip(
-        tr("Arrange sections normally, as horizontal stairs, as a left-aligned block, or in "
-           "alternating snake rows."));
-    graph_compiled_dump_preferences_widgets_.rankdir_combo_->setEnabled(
-        graph_compiled_dump_preferences.layout == GraphCompiledDumpPreferences::Layout::Normal);
-    input_form->addRow(tr("Section layout"),
-                       graph_compiled_dump_preferences_widgets_.layout_combo_);
-
-    graph_compiled_dump_preferences_widgets_.floating_point_precision_spin_ =
-        create_spin_box(this, 0, 17, graph_compiled_dump_preferences.floating_point_precision);
-    graph_compiled_dump_preferences_widgets_.floating_point_precision_spin_->setToolTip(
-        tr("Number of digits after the decimal point in scientific notation."));
-    input_form->addRow(tr("Floating-point precision"),
-                       graph_compiled_dump_preferences_widgets_.floating_point_precision_spin_);
-
-    graph_compiled_dump_preferences_widgets_.node_name_checkbox_ = new QCheckBox(this);
-    graph_compiled_dump_preferences_widgets_.node_name_checkbox_->setChecked(
-        graph_compiled_dump_preferences.dump_node_name);
-    graph_compiled_dump_preferences_widgets_.node_name_checkbox_->setToolTip(
-        tr("Include node names in the compiled graph."));
-    input_form->addRow(tr("Node names"),
-                       graph_compiled_dump_preferences_widgets_.node_name_checkbox_);
-
-    graph_compiled_dump_preferences_widgets_.node_kind_checkbox_ = new QCheckBox(this);
-    graph_compiled_dump_preferences_widgets_.node_kind_checkbox_->setChecked(
-        graph_compiled_dump_preferences.dump_node_kind);
-    graph_compiled_dump_preferences_widgets_.node_kind_checkbox_->setToolTip(
-        tr("Include node kinds in the compiled graph."));
-    input_form->addRow(tr("Node kinds"),
-                       graph_compiled_dump_preferences_widgets_.node_kind_checkbox_);
-
-    graph_compiled_dump_preferences_widgets_.node_settings_checkbox_ = new QCheckBox(this);
-    graph_compiled_dump_preferences_widgets_.node_settings_checkbox_->setChecked(
-        graph_compiled_dump_preferences.dump_node_settings);
-    graph_compiled_dump_preferences_widgets_.node_settings_checkbox_->setToolTip(
-        tr("Include node settings in the compiled graph."));
-    input_form->addRow(tr("Node settings"),
-                       graph_compiled_dump_preferences_widgets_.node_settings_checkbox_);
-
-    graph_compiled_dump_preferences_widgets_.node_in_out_tids_ = new QCheckBox(this);
-    graph_compiled_dump_preferences_widgets_.node_in_out_tids_->setChecked(
-        graph_compiled_dump_preferences.dump_node_in_out_tids);
-    graph_compiled_dump_preferences_widgets_.node_in_out_tids_->setToolTip(
-        tr("Include node input and output TIDs in the compiled graph."));
-    input_form->addRow(tr("Node I/O TIDs"),
-                       graph_compiled_dump_preferences_widgets_.node_in_out_tids_);
-
-    graph_compiled_dump_preferences_widgets_.edge_indices_checkbox_ = new QCheckBox(this);
-    graph_compiled_dump_preferences_widgets_.edge_indices_checkbox_->setChecked(
-        graph_compiled_dump_preferences.dump_edge_indices);
-    graph_compiled_dump_preferences_widgets_.edge_indices_checkbox_->setToolTip(
-        tr("Include edge indices in the compiled graph."));
-    input_form->addRow(tr("Edge indices"),
-                       graph_compiled_dump_preferences_widgets_.edge_indices_checkbox_);
-
-    graph_compiled_dump_preferences_widgets_.edge_desc_checkbox_ = new QCheckBox(this);
-    graph_compiled_dump_preferences_widgets_.edge_desc_checkbox_->setChecked(
-        graph_compiled_dump_preferences.dump_edge_descriptions);
-    graph_compiled_dump_preferences_widgets_.edge_desc_checkbox_->setToolTip(
-        tr("Include edge descriptions in the compiled graph."));
-    input_form->addRow(tr("Edge descriptions"),
-                       graph_compiled_dump_preferences_widgets_.edge_desc_checkbox_);
-
-    graph_compiled_dump_preferences_widgets_.section_toggle_checkbox_ = new QCheckBox(this);
-    graph_compiled_dump_preferences_widgets_.section_toggle_checkbox_->setChecked(
-        graph_compiled_dump_preferences.dump_section_info);
-    graph_compiled_dump_preferences_widgets_.section_toggle_checkbox_->setToolTip(
-        tr("Include section information in the compiled graph."));
-    input_form->addRow(tr("Section info"),
-                       graph_compiled_dump_preferences_widgets_.section_toggle_checkbox_);
-
-    graph_compiled_dump_preferences_widgets_.section_stream_addr_checkbox_ = new QCheckBox(this);
-    graph_compiled_dump_preferences_widgets_.section_stream_addr_checkbox_->setChecked(
-        graph_compiled_dump_preferences.dump_section_stream_addr);
-    graph_compiled_dump_preferences_widgets_.section_stream_addr_checkbox_->setToolTip(
-        tr("Include section stream addresses in the compiled graph."));
-    input_form->addRow(tr("Section stream addresses"),
-                       graph_compiled_dump_preferences_widgets_.section_stream_addr_checkbox_);
-
-    graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_ = new QCheckBox(this);
-    graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_->setChecked(
-        graph_compiled_dump_preferences.dump_resource_info);
-    graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_->setToolTip(
-        tr("Include resource information in the compiled graph."));
-    input_form->addRow(tr("Resource info"),
-                       graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_);
-
-    group_box->setLayout(input_form);
-    return group_box;
-  }
-
-  void update_preferences() {
-    // const auto &specs_ = nullptr;
-    // holoflow::core::to_dot(specs_);
-    apply_button_->setEnabled(false);
-    auto graph_spec_dump_preferences = GraphSpecDumpPreferences{
-        .rankdir = graph_spec_dump_preferences_widgets_.rankdir_combo_->currentText() == "LR"
-                       ? GraphSpecDumpPreferences::Rankdir::LeftToRight
-                       : GraphSpecDumpPreferences::Rankdir::TopToBottom,
-
-        .floating_point_precision =
-            graph_spec_dump_preferences_widgets_.floating_point_precision_spin_->value(),
-
-        .dump_node_name = graph_spec_dump_preferences_widgets_.node_name_checkbox_->isChecked(),
-        .dump_node_kind = graph_spec_dump_preferences_widgets_.node_kind_checkbox_->isChecked(),
-        .dump_node_settings =
-            graph_spec_dump_preferences_widgets_.node_settings_checkbox_->isChecked(),
-        .dump_edge_indices =
-            graph_spec_dump_preferences_widgets_.edge_indices_checkbox_->isChecked()};
-
-    auto graph_compiled_dump_preferences = GraphCompiledDumpPreferences{
-        .rankdir = graph_compiled_dump_preferences_widgets_.rankdir_combo_->currentText() == "LR"
-                       ? GraphCompiledDumpPreferences::Rankdir::LeftToRight
-                       : GraphCompiledDumpPreferences::Rankdir::TopToBottom,
-        .layout  = static_cast<GraphCompiledDumpPreferences::Layout>(
-            graph_compiled_dump_preferences_widgets_.layout_combo_->currentIndex()),
-
-        .floating_point_precision =
-            graph_compiled_dump_preferences_widgets_.floating_point_precision_spin_->value(),
-
-        .dump_node_name = graph_compiled_dump_preferences_widgets_.node_name_checkbox_->isChecked(),
-        .dump_node_kind = graph_compiled_dump_preferences_widgets_.node_kind_checkbox_->isChecked(),
-        .dump_node_settings =
-            graph_compiled_dump_preferences_widgets_.node_settings_checkbox_->isChecked(),
-        .dump_node_in_out_tids =
-            graph_compiled_dump_preferences_widgets_.node_in_out_tids_->isChecked(),
-        .dump_edge_indices =
-            graph_compiled_dump_preferences_widgets_.edge_indices_checkbox_->isChecked(),
-        .dump_edge_descriptions =
-            graph_compiled_dump_preferences_widgets_.edge_desc_checkbox_->isChecked(),
-        .dump_section_info =
-            graph_compiled_dump_preferences_widgets_.section_toggle_checkbox_->isChecked(),
-        .dump_section_stream_addr =
-            graph_compiled_dump_preferences_widgets_.section_stream_addr_checkbox_->isChecked(),
-        .dump_resource_info =
-            graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_->isChecked()};
-
-    manager_.update_graph_spec_dump_preferences(graph_spec_dump_preferences);
-    manager_.update_graph_compiled_dump_preferences(graph_compiled_dump_preferences);
-    manager_.set_dump_runtime_failure_graphs(runtime_failure_graph_checkbox_->isChecked());
-    QSettings settings;
-    settings.setValue(kKeepCurrentConfigKey, keep_current_config_checkbox_->isChecked());
-    settings.sync();
-  }
-
-  void connect_signals() {
-    connect(graph_spec_dump_preferences_widgets_.rankdir_combo_,
-            qOverload<int>(&QComboBox::currentIndexChanged), this,
-            [this](int) { apply_button_->setEnabled(true); });
-    connect(graph_spec_dump_preferences_widgets_.floating_point_precision_spin_,
-            qOverload<int>(&QSpinBox::valueChanged), this,
-            [this](int) { apply_button_->setEnabled(true); });
-    connect(graph_spec_dump_preferences_widgets_.node_name_checkbox_, &QCheckBox::toggled, this,
-            [this](bool) { apply_button_->setEnabled(true); });
-    connect(graph_spec_dump_preferences_widgets_.node_kind_checkbox_, &QCheckBox::toggled, this,
-            [this](bool) { apply_button_->setEnabled(true); });
-    connect(graph_spec_dump_preferences_widgets_.node_settings_checkbox_, &QCheckBox::toggled, this,
-            [this](bool) { apply_button_->setEnabled(true); });
-    connect(graph_spec_dump_preferences_widgets_.edge_indices_checkbox_, &QCheckBox::toggled, this,
-            [this](bool) { apply_button_->setEnabled(true); });
-
-    connect(graph_compiled_dump_preferences_widgets_.rankdir_combo_,
-            qOverload<int>(&QComboBox::currentIndexChanged), this,
-            [this](int) { apply_button_->setEnabled(true); });
-    connect(graph_compiled_dump_preferences_widgets_.layout_combo_,
-            qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
-              graph_compiled_dump_preferences_widgets_.rankdir_combo_->setEnabled(
-                  index == static_cast<int>(GraphCompiledDumpPreferences::Layout::Normal));
-              apply_button_->setEnabled(true);
-            });
-    connect(graph_compiled_dump_preferences_widgets_.floating_point_precision_spin_,
-            qOverload<int>(&QSpinBox::valueChanged), this,
-            [this](int) { apply_button_->setEnabled(true); });
-    connect(graph_compiled_dump_preferences_widgets_.node_name_checkbox_, &QCheckBox::toggled, this,
-            [this](bool) { apply_button_->setEnabled(true); });
-    connect(graph_compiled_dump_preferences_widgets_.node_kind_checkbox_, &QCheckBox::toggled, this,
-            [this](bool) { apply_button_->setEnabled(true); });
-    connect(graph_compiled_dump_preferences_widgets_.node_settings_checkbox_, &QCheckBox::toggled,
-            this, [this](bool) { apply_button_->setEnabled(true); });
-    connect(graph_compiled_dump_preferences_widgets_.node_in_out_tids_, &QCheckBox::toggled, this,
-            [this](bool) { apply_button_->setEnabled(true); });
-    connect(graph_compiled_dump_preferences_widgets_.edge_indices_checkbox_, &QCheckBox::toggled,
-            this, [this](bool) { apply_button_->setEnabled(true); });
-    connect(graph_compiled_dump_preferences_widgets_.edge_desc_checkbox_, &QCheckBox::toggled, this,
-            [this](bool) { apply_button_->setEnabled(true); });
-    connect(graph_compiled_dump_preferences_widgets_.section_toggle_checkbox_, &QCheckBox::toggled,
-            this, [this](bool) { apply_button_->setEnabled(true); });
-    connect(graph_compiled_dump_preferences_widgets_.section_stream_addr_checkbox_,
-            &QCheckBox::toggled, this, [this](bool) { apply_button_->setEnabled(true); });
-    connect(graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_,
-            &QCheckBox::toggled, this, [this](bool) { apply_button_->setEnabled(true); });
-    connect(runtime_failure_graph_checkbox_, &QCheckBox::toggled, this,
-            [this](bool) { apply_button_->setEnabled(true); });
-    connect(keep_current_config_checkbox_, &QCheckBox::toggled, this,
-            [this](bool) { apply_button_->setEnabled(true); });
-  }
-
-  holovibes::pipeline::Manager &manager_;
-
-  QPushButton *apply_button_ = nullptr;
-
-  struct GraphSpecDumpPreferencesWidgets {
-    // dump preferences
-    // rankdir: LR | TB
-    QComboBox *rankdir_combo_                 = nullptr;
-    QSpinBox  *floating_point_precision_spin_ = nullptr;
-    // Nodes
-    QCheckBox *node_name_checkbox_     = nullptr;
-    QCheckBox *node_kind_checkbox_     = nullptr;
-    QCheckBox *node_settings_checkbox_ = nullptr;
-    // Edges
-    QCheckBox *edge_indices_checkbox_ = nullptr;
-  };
-  GraphSpecDumpPreferencesWidgets graph_spec_dump_preferences_widgets_;
-
-  struct GraphCompiledDumpPreferencesWidgets {
-    // dump preferences
-    // rankdir: LR | TB
-    QComboBox *rankdir_combo_                 = nullptr;
-    QComboBox *layout_combo_                  = nullptr;
-    QSpinBox  *floating_point_precision_spin_ = nullptr;
-    QCheckBox *node_name_checkbox_            = nullptr;
-    QCheckBox *node_kind_checkbox_            = nullptr;
-    QCheckBox *node_settings_checkbox_        = nullptr;
-    QCheckBox *node_in_out_tids_              = nullptr;
-    // Edges
-    QCheckBox *edge_indices_checkbox_ = nullptr;
-    QCheckBox *edge_desc_checkbox_    = nullptr;
-
-    // Section
-    QCheckBox *section_toggle_checkbox_      = nullptr;
-    QCheckBox *section_stream_addr_checkbox_ = nullptr;
-
-    // Resources
-    QCheckBox *resources_toggle_checkbox_ = nullptr;
-  };
-  GraphCompiledDumpPreferencesWidgets graph_compiled_dump_preferences_widgets_;
-  QCheckBox                          *runtime_failure_graph_checkbox_ = nullptr;
-  QCheckBox                          *keep_current_config_checkbox_   = nullptr;
-};
-
 } // namespace
 
 namespace holovibes::ui {
 
 MainWindow::MainWindow(QWidget *parent)
-    : QMainWindow(parent), session_id_(QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss")) {
+    : QMainWindow(parent), session_date_(QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss")) {
   setup_main_layout();
   initialize_display_widgets();
   restore_persistent_state();
@@ -804,6 +432,14 @@ MainWindow::MainWindow(QWidget *parent)
   connect_export_controls();
   setup_validation_connections();
   setup_update_connections();
+
+  connect(import_widget_, &ImportWidget::settings_changed, this,
+          &MainWindow::update_processed_recording_frame_count);
+  connect(render_widget_, &ImageRenderingWidget::settings_changed, this,
+          &MainWindow::update_processed_recording_frame_count);
+  connect(export_widget_, &ExportWidget::settings_changed, this,
+          &MainWindow::update_processed_recording_frame_count);
+  update_processed_recording_frame_count();
 
   validate_inputs();
   refresh_command_bar();
@@ -843,7 +479,7 @@ void MainWindow::setup_main_layout() {
       "specified.");
 
   auto *session_label  = new QLabel("Session", session_bar);
-  session_value_label_ = new QLabel(session_id_, session_bar);
+  session_value_label_ = new QLabel(session_date_, session_bar);
   session_value_label_->setObjectName("sessionValue");
 
   auto *next_acquisition_label = new QLabel("Next Acquisition", session_bar);
@@ -875,10 +511,11 @@ void MainWindow::setup_main_layout() {
   session_layout->addWidget(update_indicator_);
   main_layout->addWidget(session_bar, 0);
 
-  render_widget_ = new ImageRenderingWidget(this);
-  view_widget_   = new ViewWidget(this);
-  import_widget_ = new ImportWidget(this);
-  export_widget_ = new ExportWidget(this);
+  render_widget_          = new ImageRenderingWidget(this);
+  pipeline_queues_widget_ = new PipelineQueuesWidget(this);
+  view_widget_            = new ViewWidget(this);
+  import_widget_          = new ImportWidget(this);
+  export_widget_          = new ExportWidget(this);
 
   auto *command_bar = new QFrame(central_widget);
   command_bar->setObjectName("commandBar");
@@ -932,13 +569,12 @@ void MainWindow::setup_main_layout() {
     }
   });
 
-  auto *content_row    = new QWidget(central_widget);
-  auto *content_layout = new QHBoxLayout(content_row);
-  content_layout->setContentsMargins(0, 0, 0, 0);
-  content_layout->setSpacing(8);
-  main_layout->addWidget(content_row, 1);
+  auto *content_splitter = new QSplitter(Qt::Horizontal, central_widget);
+  controls_splitter_     = content_splitter;
+  content_splitter->setChildrenCollapsible(false);
+  main_layout->addWidget(content_splitter, 1);
 
-  auto *controls_content = new QWidget(content_row);
+  auto *controls_content = new QWidget();
   controls_content->setObjectName("controlsContent");
   controls_content->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
   auto *controls_layout = new QHBoxLayout(controls_content);
@@ -950,10 +586,22 @@ void MainWindow::setup_main_layout() {
   auto *acquisition_layout = new QVBoxLayout(acquisition_column);
   acquisition_layout->setContentsMargins(0, 0, 0, 0);
   acquisition_layout->setSpacing(12);
-  acquisition_layout->addWidget(import_widget_);
-  acquisition_layout->addWidget(export_widget_);
-  acquisition_layout->addWidget(view_widget_);
-  acquisition_layout->addWidget(view_widget_->post_processing_group());
+  auto *import_group = new CollapsibleSection(tr("Import"), acquisition_column);
+  import_group->setObjectName(QStringLiteral("import"));
+  import_group->setContentWidget(import_widget_);
+  acquisition_layout->addWidget(import_group);
+  auto *export_group = new CollapsibleSection(tr("Export"), acquisition_column);
+  export_group->setObjectName(QStringLiteral("export"));
+  export_group->setContentWidget(export_widget_);
+  acquisition_layout->addWidget(export_group);
+  auto *view_group = new CollapsibleSection(tr("View"), acquisition_column);
+  view_group->setObjectName(QStringLiteral("view"));
+  view_group->setContentWidget(view_widget_);
+  acquisition_layout->addWidget(view_group);
+  auto *post_processing_group = new CollapsibleSection(tr("Post Processing"), acquisition_column);
+  post_processing_group->setObjectName(QStringLiteral("post_processing"));
+  post_processing_group->setContentWidget(view_widget_->post_processing_group());
+  acquisition_layout->addWidget(post_processing_group);
   acquisition_layout->addStretch(1);
 
   auto *processing_column = new QWidget(controls_content);
@@ -961,8 +609,18 @@ void MainWindow::setup_main_layout() {
   auto *processing_layout = new QVBoxLayout(processing_column);
   processing_layout->setContentsMargins(0, 0, 0, 0);
   processing_layout->setSpacing(12);
-  processing_layout->addWidget(render_widget_);
-  processing_layout->addWidget(render_widget_->autofocus_widget());
+  auto *render_group = new CollapsibleSection(tr("Image Rendering"), processing_column);
+  render_group->setObjectName(QStringLiteral("image_rendering"));
+  render_group->setContentWidget(render_widget_);
+  processing_layout->addWidget(render_group);
+  auto *pipeline_queues_group = new CollapsibleSection(tr("Pipeline Queues"), processing_column);
+  pipeline_queues_group->setObjectName(QStringLiteral("pipeline_queues"));
+  pipeline_queues_group->setContentWidget(pipeline_queues_widget_);
+  processing_layout->addWidget(pipeline_queues_group);
+  auto *autofocus_group = new CollapsibleSection(tr("Auto Focus"), processing_column);
+  autofocus_group->setObjectName(QStringLiteral("auto_focus"));
+  autofocus_group->setContentWidget(render_widget_->autofocus_widget());
+  processing_layout->addWidget(autofocus_group);
   processing_layout->addStretch(1);
 
   auto *controls_divider = new QFrame(controls_content);
@@ -974,26 +632,26 @@ void MainWindow::setup_main_layout() {
   controls_layout->addWidget(controls_divider);
   controls_layout->addWidget(processing_column);
 
-  auto *controls_scroll = new QScrollArea(content_row);
+  auto *controls_scroll = new QScrollArea();
   controls_scroll->setObjectName("controlsScrollArea");
   controls_scroll->viewport()->setObjectName("controlsScrollViewport");
   controls_scroll->setWidgetResizable(true);
   controls_scroll->setFrameShape(QFrame::NoFrame);
-  controls_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  controls_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
   controls_scroll->setWidget(controls_content);
   const int controls_width =
       std::max(controls_content->sizeHint().width() +
                    controls_scroll->verticalScrollBar()->sizeHint().width() + 12,
                430);
-  controls_scroll->setFixedWidth(controls_width);
-  controls_scroll->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+  controls_scroll->setMinimumWidth(160);
+  controls_scroll->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
 
-  display_workspace_ = new VisualizationWorkspace(content_row);
+  display_workspace_ = new VisualizationWorkspace();
 
-  right_sidebar_ = new QWidget(content_row);
+  right_sidebar_ = new QWidget();
   right_sidebar_->setObjectName("rightSidebar");
   right_sidebar_->setMinimumWidth(280);
-  right_sidebar_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+  right_sidebar_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
   auto *right_sidebar_layout = new QVBoxLayout(right_sidebar_);
   right_sidebar_layout->setContentsMargins(0, 0, 0, 0);
   right_sidebar_layout->setSpacing(8);
@@ -1012,11 +670,38 @@ void MainWindow::setup_main_layout() {
   right_sidebar_layout->addWidget(selected_widget_settings_panel_, 1);
 
   const int right_sidebar_width = std::max(280, right_sidebar_->sizeHint().width());
-  right_sidebar_->setFixedWidth(right_sidebar_width);
+  content_splitter->addWidget(controls_scroll);
+  content_splitter->addWidget(display_workspace_);
+  content_splitter->addWidget(right_sidebar_);
+  content_splitter->setStretchFactor(0, 0);
+  content_splitter->setStretchFactor(1, 1);
+  content_splitter->setStretchFactor(2, 0);
+  content_splitter->setSizes({controls_width, 1000, right_sidebar_width});
+  connect(content_splitter, &QSplitter::splitterMoved, this,
+          [this](int, int) { splitter_manually_resized_ = true; });
 
-  content_layout->addWidget(controls_scroll, 0);
-  content_layout->addWidget(display_workspace_, 1);
-  content_layout->addWidget(right_sidebar_, 0);
+  auto resize_controls = [=, this]() {
+    QTimer::singleShot(0, this, [=]() {
+      if (splitter_manually_resized_) {
+        return;
+      }
+      auto sizes = content_splitter->sizes();
+      if (sizes.size() != 3) {
+        return;
+      }
+      const int preferred_width = controls_content->sizeHint().width() +
+                                  controls_scroll->verticalScrollBar()->sizeHint().width() + 12;
+      const int width           = std::max(preferred_width, controls_scroll->minimumWidth());
+      sizes[1] += sizes[0] - width;
+      sizes[0] = width;
+      const QSignalBlocker blocker(content_splitter);
+      content_splitter->setSizes(sizes);
+    });
+  };
+  for (auto *group : {import_group, export_group, view_group, post_processing_group, render_group,
+                      pipeline_queues_group, autofocus_group}) {
+    connect(group, &CollapsibleSection::expandedChanged, this, resize_controls);
+  }
 
   connect(patient_line_edit_, &QLineEdit::textChanged, this,
           &MainWindow::update_recording_path_preview);
@@ -1078,6 +763,8 @@ void MainWindow::select_configurable_widget(ZernikeHistoryWidget *widget) {
 void MainWindow::on_selected_visualization_changed(const QString &visualization_id) {
   if (visualization_id == "zernike_a4") {
     selected_widget_settings_panel_->set_selected_widget(zernike_history_widget_);
+  } else if (visualization_id == "xy_processed") {
+    selected_widget_settings_panel_->set_selected_widget(xy_processed_widget_);
   } else if (visualization_id.isEmpty()) {
     selected_widget_settings_panel_->clear_selection();
   } else {
@@ -1102,18 +789,36 @@ QString MainWindow::sanitize_recording_token(const QString &value) const {
   return token;
 }
 
+QString MainWindow::find_patient(QString name) const {
+  return name.replace("{patient}", sanitize_recording_token(patient_line_edit_->text()),
+                      Qt::CaseInsensitive);
+}
+
+QString MainWindow::find_date(QString name) const {
+  return name.replace("{date}", session_date_, Qt::CaseInsensitive);
+}
+
+QString MainWindow::find_eye(QString name) const {
+  return name.replace("{eye}", sanitize_recording_token(eye_side_combo_->currentText()),
+                      Qt::CaseInsensitive);
+}
+
 QString MainWindow::recording_file_name(int acquisition_id) const {
-  const QString patient = sanitize_recording_token(patient_line_edit_->text());
-  const QString eye     = sanitize_recording_token(eye_side_combo_->currentText());
-  const QString format =
-      export_widget_ == nullptr ? QStringLiteral("holo") : export_widget_->get_format();
+  QString name = export_widget_->get_file_name_template();
+  name         = find_patient(name);
+  name         = find_date(name);
+  name         = find_eye(name);
+  name         = QFileInfo(name).fileName();
+  if (name.isEmpty()) {
+    name = "recording";
+  }
+  const QString format      = export_widget_->get_format();
   const auto   *format_info = holotask::sinks::ffmpeg_format(format.toStdString());
   const QString extension =
       format_info == nullptr
           ? QStringLiteral("holo")
           : QString::fromUtf8(format_info->extension.data(), format_info->extension.size());
-  return QString("%1_%2_%3_%4.%5")
-      .arg(patient, eye, session_id_, acquisition_label(acquisition_id), extension);
+  return QString("%1_%2.%3").arg(name, acquisition_label(acquisition_id), extension);
 }
 
 QString MainWindow::acquisition_label(int acquisition_id) const {
@@ -1245,8 +950,20 @@ void MainWindow::save_persistent_state() {
                                       : dump_runtime_failure_graphs_);
   settings.endGroup();
 
+  const bool save_controls_layout = settings.value(kSaveControlsLayoutKey, false).toBool();
   settings.beginGroup("main_window");
   settings.setValue("geometry", saveGeometry());
+  if (save_controls_layout) {
+    settings.beginGroup("controls_layout");
+    settings.setValue("splitter_state", controls_splitter_->saveState());
+    for (const char *id : kControlsGroupIds) {
+      if (auto *group = findChild<CollapsibleSection *>(QString::fromLatin1(id))) {
+        settings.setValue(QStringLiteral("expanded/%1").arg(QLatin1String(id)),
+                          group->isExpanded());
+      }
+    }
+    settings.endGroup();
+  }
   settings.endGroup();
 
   settings.beginGroup("session");
@@ -1268,7 +985,7 @@ void MainWindow::save_persistent_state() {
 
   settings.beginGroup("rendering");
   settings.setValue("image_mode", render_widget_->get_image_mode());
-  settings.setValue("batch_size", render_widget_->get_batch_size());
+  settings.setValue("batch_size", pipeline_queues_widget_->input_batch_size());
   settings.setValue("time_stride", render_widget_->get_time_stride());
   settings.setValue("filter_2d", render_widget_->is_filter_2d_enabled());
   settings.setValue("filter_inner", render_widget_->get_filter_inner());
@@ -1298,6 +1015,14 @@ void MainWindow::save_persistent_state() {
   settings.remove("spatial_contrast_dimensions");
   settings.remove("spatial_contrast_temporal_frames");
   settings.setValue("spatial_contrast_method", render_widget_->get_spatial_contrast_method());
+  settings.setValue("local_pca_kernel", render_widget_->get_local_pca_kernel());
+  settings.setValue("local_pca_stride", render_widget_->get_local_pca_stride());
+  settings.setValue("local_pca_rank_factor", render_widget_->get_local_pca_rank_factor());
+  settings.setValue("local_pca_rectangular", render_widget_->is_local_pca_rectangular());
+  settings.setValue("local_pca_width_x", render_widget_->get_local_pca_kernel_width());
+  settings.setValue("local_pca_width_y", render_widget_->get_local_pca_kernel_height());
+  settings.setValue("local_pca_stride_x", render_widget_->get_local_pca_step_width());
+  settings.setValue("local_pca_stride_y", render_widget_->get_local_pca_step_height());
   settings.setValue("spatial_contrast_display_max",
                     render_widget_->get_spatial_contrast_display_max());
   settings.setValue("spatial_contrast_invert_display",
@@ -1309,6 +1034,8 @@ void MainWindow::save_persistent_state() {
   settings.setValue("registration_ellipse", view_widget_->is_registration_ellipse_enabled());
   settings.setValue("reticle", view_widget_->is_reticle_enabled());
   settings.setValue("reticle_radius", view_widget_->get_reticle_radius());
+  settings.setValue("xy_processed_flip_x", xy_processed_widget_->flip_x_enabled());
+  settings.setValue("xy_processed_flip_y", xy_processed_widget_->flip_y_enabled());
   settings.setValue("pct", view_widget_->is_pct_enabled());
   settings.setValue("pct_radius", view_widget_->get_pct_radius());
   settings.endGroup();
@@ -1320,6 +1047,7 @@ void MainWindow::save_persistent_state() {
   settings.setValue("codec", export_widget_->get_codec());
   settings.setValue("resize_algorithm", export_widget_->get_resize_algorithm());
   settings.setValue("file_path", export_widget_->get_file_path());
+  settings.setValue("file_name_template", export_widget_->get_file_name_template());
   settings.setValue("tag", export_widget_->get_tag());
   settings.setValue("frame_count_enabled", export_widget_->is_frame_count_enabled());
   settings.setValue("frame_count", export_widget_->get_frame_count());
@@ -1365,9 +1093,26 @@ void MainWindow::restore_persistent_state() {
   dump_runtime_failure_graphs_ = settings.value("dump_runtime_failure_graphs", false).toBool();
   settings.endGroup();
 
+  const bool save_controls_layout = settings.value(kSaveControlsLayoutKey, false).toBool();
   settings.beginGroup("main_window");
   if (settings.contains("geometry")) {
     geometry_restored_ = restoreGeometry(settings.value("geometry").toByteArray());
+  }
+  if (save_controls_layout) {
+    settings.beginGroup("controls_layout");
+    const QByteArray splitter_state = settings.value("splitter_state").toByteArray();
+    if (!splitter_state.isEmpty()) {
+      const QSignalBlocker blocker(controls_splitter_);
+      splitter_manually_resized_ = controls_splitter_->restoreState(splitter_state);
+    }
+    for (const char *id : kControlsGroupIds) {
+      if (auto *group = findChild<CollapsibleSection *>(QString::fromLatin1(id))) {
+        const bool expanded =
+            settings.value(QStringLiteral("expanded/%1").arg(QLatin1String(id)), true).toBool();
+        group->setExpanded(expanded);
+      }
+    }
+    settings.endGroup();
   }
   settings.endGroup();
 
@@ -1406,8 +1151,8 @@ void MainWindow::restore_persistent_state() {
 
   settings.beginGroup("rendering");
   restore_combo_text(settings, "image_mode", render_widget_->image_combo());
-  render_widget_->set_batch_size(
-      settings.value("batch_size", render_widget_->get_batch_size()).toInt());
+  pipeline_queues_widget_->set_input_batch_size(
+      settings.value("batch_size", pipeline_queues_widget_->input_batch_size()).toInt());
   render_widget_->set_time_stride(
       settings.value("time_stride", render_widget_->get_time_stride()).toInt());
   render_widget_->set_filter_2d_enabled(
@@ -1417,7 +1162,7 @@ void MainWindow::restore_persistent_state() {
   render_widget_->set_filter_outer(
       settings.value("filter_outer", render_widget_->get_filter_outer()).toInt());
   restore_combo_text(settings, "space_transform", render_widget_->space_transform_combo());
-  restore_combo_text(settings, "time_transform", render_widget_->time_transform_combo());
+  render_widget_->set_time_transform(settings.value("time_transform", "None").toString());
   render_widget_->set_time_window(
       settings.value("time_window", render_widget_->get_time_window()).toInt());
   render_widget_->set_lambda(settings.value("lambda_nm", render_widget_->get_lambda()).toInt());
@@ -1471,6 +1216,17 @@ void MainWindow::restore_persistent_state() {
   render_widget_->set_spatial_contrast_method(
       settings.value("spatial_contrast_method", render_widget_->get_spatial_contrast_method())
           .toString());
+  render_widget_->set_local_pca_parameters(
+      settings.value("local_pca_kernel", settings.value("holovibe_pca_kernel", 32)).toInt(),
+      settings.value("local_pca_stride", settings.value("holovibe_pca_stride", 16)).toInt(),
+      settings.value("local_pca_rank_factor", settings.value("holovibe_pca_rank_factor", 1.0))
+          .toDouble());
+  render_widget_->set_local_pca_rectangular(
+      settings.value("local_pca_rectangular", false).toBool());
+  render_widget_->set_local_pca_kernel_width(settings.value("local_pca_width_x", 5).toInt());
+  render_widget_->set_local_pca_kernel_height(settings.value("local_pca_width_y", 5).toInt());
+  render_widget_->set_local_pca_step_width(settings.value("local_pca_stride_x", 1).toInt());
+  render_widget_->set_local_pca_step_height(settings.value("local_pca_stride_y", 1).toInt());
   render_widget_->spatial_contrast_display_max()->setValue(
       settings
           .value("spatial_contrast_display_max", render_widget_->get_spatial_contrast_display_max())
@@ -1491,6 +1247,8 @@ void MainWindow::restore_persistent_state() {
       settings.value("reticle", view_widget_->is_reticle_enabled()).toBool());
   view_widget_->reticle_radius()->setValue(
       settings.value("reticle_radius", view_widget_->get_reticle_radius()).toDouble());
+  xy_processed_widget_->set_axis_flips(settings.value("xy_processed_flip_x", false).toBool(),
+                                       settings.value("xy_processed_flip_y", true).toBool());
   view_widget_->set_pct_enabled(settings.value("pct", view_widget_->is_pct_enabled()).toBool());
   view_widget_->set_pct_radius(
       settings.value("pct_radius", view_widget_->get_pct_radius()).toDouble());
@@ -1504,12 +1262,17 @@ void MainWindow::restore_persistent_state() {
   restore_combo_text(settings, "resize_algorithm", export_widget_->resize_algorithm_combo());
   export_widget_->set_file_path(
       settings.value("file_path", export_widget_->get_file_path()).toString());
+  export_widget_->set_file_name_template(
+      settings.value("file_name_template", export_widget_->get_file_name_template()).toString());
   restore_combo_text(settings, "tag", export_widget_->tag_combo());
   export_widget_->frames_check()->setChecked(
       settings.value("frame_count_enabled", export_widget_->is_frame_count_enabled()).toBool());
   export_widget_->set_frame_count(
       settings.value("frame_count", export_widget_->get_frame_count()).toInt());
+
+  export_widget_->set_camera_recording_enabled(import_widget_->is_camera_mode());
   settings.endGroup();
+  record_widget_->reset(export_widget_->get_queue_count());
 
   auto *autofocus = render_widget_->autofocus_widget();
   settings.beginGroup("autofocus");
@@ -1728,6 +1491,12 @@ void MainWindow::initialize_pipeline_manager() {
       shack_hartmann_widget_, shack_hartmann_xcorr_widget_, registration_xcorr_widget_,
       zernike_phase_widget_, zernike_history_widget_);
   pipeline_manager_->set_dump_runtime_failure_graphs(dump_runtime_failure_graphs_);
+  QSettings settings;
+  auto      spec_preferences     = pipeline_manager_->get_graph_spec_dump_preferences();
+  auto      compiled_preferences = pipeline_manager_->get_graph_compiled_dump_preferences();
+  restore_graph_preferences(settings, spec_preferences, compiled_preferences);
+  pipeline_manager_->update_graph_spec_dump_preferences(spec_preferences);
+  pipeline_manager_->update_graph_compiled_dump_preferences(compiled_preferences);
   pipeline_manager_thread_ = new QThread(this);
   pipeline_manager_->moveToThread(pipeline_manager_thread_);
   pipeline_manager_thread_->start();
@@ -1766,6 +1535,25 @@ void MainWindow::connect_manager_signals() {
 
   connect(pipeline_manager_, &pipeline::Manager::raw_record_flushing_finished, this,
           &MainWindow::on_raw_record_flushing_finished);
+
+  connect(
+      pipeline_manager_, &pipeline::Manager::auto_plan_updated, this,
+      [this](const QStringList &queues, qulonglong target, qulonglong source) {
+        pipeline_queues_widget_->set_auto_plan(queues, static_cast<int>(target),
+                                               static_cast<int>(source));
+      },
+      Qt::QueuedConnection);
+  connect(pipeline_queues_widget_, &PipelineQueuesWidget::copy_auto_values_requested, this,
+          [this]() {
+            const int batch = pipeline_queues_widget_->apply_auto_values();
+            if (batch > 0) {
+              const QSignalBlocker blocker(pipeline_queues_widget_->input_batch_size_spin());
+              pipeline_queues_widget_->set_input_batch_size(batch);
+            }
+            emit pipeline_queues_widget_->settings_changed();
+          });
+  connect(pipeline_manager_, &pipeline::Manager::memory_metrics_updated, this,
+          &MainWindow::on_memory_metrics_updated, Qt::QueuedConnection);
 
   connect(pipeline_manager_, &pipeline::Manager::metrics_updated, this,
           &MainWindow::on_metrics_updated, Qt::QueuedConnection);
@@ -1808,6 +1596,10 @@ void MainWindow::connect_manager_signals() {
 }
 
 void MainWindow::connect_import_controls() {
+  pipeline_queues_widget_->set_input_batch_available(!import_widget_->is_camera_mode());
+  connect(import_widget_, &ImportWidget::settings_changed, this, [this]() {
+    pipeline_queues_widget_->set_input_batch_available(!import_widget_->is_camera_mode());
+  });
   connect(import_widget_, &ImportWidget::start_clicked, this, &MainWindow::on_import_start_clicked);
   connect(import_widget_, &ImportWidget::stop_clicked, this, &MainWindow::on_import_stop_clicked);
   connect(import_widget_, &ImportWidget::browse_clicked, this, [=]() {
@@ -1817,11 +1609,14 @@ void MainWindow::connect_import_controls() {
     }
     bool file_selected = false;
     try {
-      auto reader      = holofile::Reader(file.toStdString());
-      auto frame_count = reader.header().frame_count;
+      auto       reader      = holofile::Reader(file.toStdString());
+      const auto header      = reader.header();
+      auto       frame_count = header.frame_count;
       {
         QScopedValueRollback<bool> loading(loading_holofile_, true);
         import_widget_->set_file_path(file);
+        log_input_frame_size_once(std::filesystem::path(file.toStdString()), header.frame_width,
+                                  header.frame_height);
         import_widget_->set_end_index_range(0, static_cast<int>(frame_count));
         import_widget_->set_end_index(static_cast<int>(frame_count));
         import_widget_->set_start_index(0);
@@ -1852,6 +1647,8 @@ void MainWindow::connect_import_controls() {
 }
 
 void MainWindow::connect_export_controls() {
+  connect(export_widget_->file_name_template_edit(), &QLineEdit::textChanged, this,
+          &MainWindow::update_recording_path_preview);
 
   connect(export_widget_->format_combo(), qOverload<int>(&QComboBox::currentIndexChanged), this,
           [this](int) { update_recording_path_preview(); });
@@ -1976,8 +1773,26 @@ void MainWindow::show_fft_frequency_tool() {
 }
 
 void MainWindow::show_preferences() {
-  PreferencesDialog dialog(this, *pipeline_manager_);
-  dialog.exec();
+  show_preferences_dialog(this, *pipeline_manager_, [this]() {
+    update_processed_recording_frame_count();
+    update_if_running();
+  });
+}
+
+void MainWindow::update_processed_recording_frame_count() {
+  if (!QSettings().value(kAutoProcessedRecordCountKey, true).toBool() ||
+      import_widget_->is_camera_mode() || export_widget_->get_image_type() != "Processed Image")
+    return;
+
+  const int range  = import_widget_->get_end_index() - import_widget_->get_start_index();
+  const int stride = render_widget_->get_time_stride();
+  if (range <= 0 || stride <= 0)
+    return;
+
+  if (export_widget_->get_frame_count() == range / stride)
+    return;
+  const QSignalBlocker blocker(export_widget_->frames_spin());
+  export_widget_->set_frame_count(range / stride);
 }
 
 std::filesystem::path MainWindow::makeRecordingPath(const QString &userText) {
@@ -2182,6 +1997,22 @@ void MainWindow::reset_pipeline_ui_after_stop() {
   record_widget_->reset(export_widget_->get_queue_count());
 }
 
+void MainWindow::on_memory_metrics_updated(qulonglong used_vram, qulonglong total_vram,
+                                           qulonglong used_ram, qulonglong total_ram,
+                                           qulonglong frame_bytes,
+                                           qulonglong target_frames_per_batch) {
+  constexpr double gib = 1024.0 * 1024 * 1024;
+  monitor_widget_->set_vram_usage(QStringLiteral("%1 / %2 GiB")
+                                      .arg(static_cast<double>(used_vram) / gib, 0, 'f', 2)
+                                      .arg(static_cast<double>(total_vram) / gib, 0, 'f', 2));
+  monitor_widget_->set_ram_usage(QStringLiteral("%1 / %2 GiB")
+                                     .arg(static_cast<double>(used_ram) / gib, 0, 'f', 2)
+                                     .arg(static_cast<double>(total_ram) / gib, 0, 'f', 2));
+  const double batch_bytes =
+      static_cast<double>(frame_bytes) * static_cast<double>(target_frames_per_batch);
+  monitor_widget_->set_batch_info(batch_bytes, target_frames_per_batch);
+}
+
 void MainWindow::on_metrics_updated(double input_fps) {
   if (input_fps < 0.0) {
     input_fps = 0.0;
@@ -2202,8 +2033,7 @@ void MainWindow::on_metrics_updated(double input_fps) {
   monitor_widget_->set_input_throughput_bytes("N/A");
   monitor_widget_->set_cpu_throughput("N/A");
   monitor_widget_->set_gpu_throughput("N/A");
-  monitor_widget_->set_ram_usage("N/A");
-  monitor_widget_->set_vram_usage("N/A");
+
   monitor_widget_->set_dropped_frames("N/A");
   monitor_widget_->set_pipeline_latency("N/A");
   refresh_command_bar();
@@ -2476,10 +2306,19 @@ void MainWindow::on_raw_record_stopped_failure(const QString &error, std::option
   show_pipeline_error_popup(tr("An error occurred while stopping raw recording:\n%1").arg(error));
 }
 
+void MainWindow::log_input_frame_size_once(const std::filesystem::path &path, size_t width,
+                                           size_t height) {
+  if (path.empty() || path == logged_input_path_)
+    return;
+  logger()->info("[Input] {}: frame size {} x {} pixels", path.string(), width, height);
+  logged_input_path_ = path;
+}
+
 bool MainWindow::validate_inputs() {
   import_widget_->clear_validation_styles();
   export_widget_->clear_validation_styles();
   render_widget_->clear_validation_styles();
+  pipeline_queues_widget_->clear_input_batch_validation();
   view_widget_->clear_validation_styles();
   render_widget_->autofocus_widget()->clear_validation_styles();
   configure_unsupported_features();
@@ -2492,11 +2331,13 @@ bool MainWindow::validate_inputs() {
   }
 
   pipeline::Settings settings = get_pipeline_settings();
-  export_widget_->set_frame_batch_size(settings.recording_method == pipeline::RecordingMethod::RAW
-                                           ? settings.load_batch
-                                           : settings.cpu_out_size);
-  const auto context             = build_validation_context(settings);
-  int        max_temporal_frames = std::numeric_limits<int>::max();
+  export_widget_->set_frame_batch_size(
+      settings.recording_method == pipeline::RecordingMethod::RAW ? settings.load_batch : 1);
+  const auto context = build_validation_context(settings);
+  if (settings.import_source == pipeline::ImportSource::HOLOFILE &&
+      context.source_width.has_value() && context.source_height.has_value())
+    log_input_frame_size_once(settings.load_path, *context.source_width, *context.source_height);
+  int max_temporal_frames = std::numeric_limits<int>::max();
   if (settings.import_source == pipeline::ImportSource::HOLOFILE &&
       context.source_frame_count.has_value()) {
     const int selected_end = std::min(settings.load_end, *context.source_frame_count);
@@ -2511,6 +2352,8 @@ bool MainWindow::validate_inputs() {
       settings.asp_padding_enabled) {
     display_dims = QSize(settings.asp_padded_width, settings.asp_padded_height);
   }
+  if (context.source_width.has_value() && context.source_height.has_value())
+    settings.pp_spatial_contrast_window_size = render_widget_->get_spatial_contrast_window_size();
   view_widget_->set_xy_extent(display_dims.width(), display_dims.height());
   const auto result = pipeline::validate_settings(settings, context);
   refresh_validation_tooltips(result);
@@ -2541,7 +2384,7 @@ void MainWindow::apply_validation_result(const pipeline::ValidationResult &resul
         import_widget_->mark_end_index_invalid();
         break;
       case SettingsField::LoadBatch:
-        render_widget_->mark_batch_size_invalid();
+        pipeline_queues_widget_->mark_input_batch_invalid();
         break;
       case SettingsField::Filter2D:
         render_widget_->mark_filter_2d_invalid();
@@ -2625,7 +2468,7 @@ void MainWindow::refresh_validation_tooltips(const pipeline::ValidationResult &r
                    import_widget_->sampling_frequency_spin()},
       FieldBinding{SettingsField::LoadBegin, import_widget_->start_index_spin()},
       FieldBinding{SettingsField::LoadEnd, import_widget_->end_index_spin()},
-      FieldBinding{SettingsField::LoadBatch, render_widget_->batch_size_spin()},
+      FieldBinding{SettingsField::LoadBatch, pipeline_queues_widget_->input_batch_size_spin()},
       FieldBinding{SettingsField::Filter2D, render_widget_->filter_2d_check()},
       FieldBinding{SettingsField::Filter2DInnerRadius, render_widget_->filter_2d_inner_spin()},
       FieldBinding{SettingsField::Filter2DOuterRadius, render_widget_->filter_2d_outer_spin()},
@@ -2719,16 +2562,34 @@ MainWindow::build_validation_context(const pipeline::Settings &settings) const {
 void MainWindow::setup_validation_connections() {
   bool (MainWindow::*cb)() = &MainWindow::validate_inputs;
 
+  connect(render_widget_->time_transform_combo(), qOverload<int>(&QComboBox::activated), this,
+          [this](int) {
+            if (render_widget_->is_local_pca_enabled()) {
+              view_widget_->set_z_origin(0);
+              view_widget_->set_z_width(std::max(1, render_widget_->get_time_window()));
+            }
+          });
+  connect(render_widget_->pca_type_combo(), qOverload<int>(&QComboBox::activated), this,
+          [this](int) {
+            if (render_widget_->is_local_pca_enabled()) {
+              view_widget_->set_z_origin(0);
+              view_widget_->set_z_width(std::max(1, render_widget_->get_time_window()));
+            }
+          });
+
   // Connect to widget signals
   connect(import_widget_, &ImportWidget::settings_changed, this, cb);
   connect(export_widget_, &ExportWidget::settings_changed, this, cb);
   connect(render_widget_, &ImageRenderingWidget::settings_changed, this, cb);
+  connect(pipeline_queues_widget_, &PipelineQueuesWidget::settings_changed, this, cb);
   connect(view_widget_, &ViewWidget::settings_changed, this, cb);
   connect(display_workspace_, &VisualizationWorkspace::visualization_preferences_changed, this, cb);
 
   connect(import_widget_, &ImportWidget::settings_changed, this, &MainWindow::refresh_command_bar);
   connect(export_widget_, &ExportWidget::settings_changed, this, &MainWindow::refresh_command_bar);
   connect(render_widget_, &ImageRenderingWidget::settings_changed, this,
+          &MainWindow::refresh_command_bar);
+  connect(pipeline_queues_widget_, &PipelineQueuesWidget::settings_changed, this,
           &MainWindow::refresh_command_bar);
   connect(view_widget_, &ViewWidget::settings_changed, this, &MainWindow::refresh_command_bar);
   connect(display_workspace_, &VisualizationWorkspace::visualization_preferences_changed, this,
@@ -2739,6 +2600,7 @@ void MainWindow::setup_update_connections() {
   auto cb = [this]() {
     update_if_running();
     monitor_widget_->reset_pipeline_progress_bar();
+    export_widget_->set_camera_recording_enabled(import_widget_->is_camera_mode());
   };
 
   connect(import_widget_, &ImportWidget::settings_changed, this, cb);
@@ -2748,6 +2610,7 @@ void MainWindow::setup_update_connections() {
           [this]() { record_widget_->reset(export_widget_->get_queue_count()); });
 
   connect(render_widget_, &ImageRenderingWidget::settings_changed, this, cb);
+  connect(pipeline_queues_widget_, &PipelineQueuesWidget::settings_changed, this, cb);
   connect(view_widget_, &ViewWidget::settings_changed, this, cb);
   connect(display_workspace_, &VisualizationWorkspace::visualization_preferences_changed, this, cb);
 
@@ -2861,17 +2724,18 @@ QSize MainWindow::processed_display_dims(QSize source_dims) const {
 }
 
 pipeline::Settings MainWindow::get_pipeline_settings() {
+  update_processed_recording_frame_count();
   using namespace holovibes::pipeline;
 
   Settings s;
 
   // Advanced Settings
   {
-    s.cpu_in_size  = 1024; // TODO unused ?
-    s.gpu_in_size  = 16;
-    s.cpu_rec_size = 1024; // TODO unused ?
-    s.cpu_out_size = 4;
-    s.gpu_out_size = 2;
+    s.queue_sizing_auto       = pipeline_queues_widget_->is_queue_sizing_auto();
+    s.max_vram_percent        = pipeline_queues_widget_->max_vram_percent();
+    s.max_ram_percent         = pipeline_queues_widget_->max_ram_percent();
+    s.target_frames_per_batch = pipeline_queues_widget_->target_frames_per_batch();
+    s.manual_queue_depths     = pipeline_queues_widget_->manual_queue_depths();
   }
 
   // Import Settings
@@ -2896,7 +2760,7 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
       s.load_fps_limit = import_widget_->get_fps_limit();
       QString method   = import_widget_->get_load_method();
       s.load_method    = method_from_str.at(method.toStdString());
-      s.load_batch     = render_widget_->get_batch_size();
+      s.load_batch     = pipeline_queues_widget_->input_batch_size();
 
     } else {
       QString source       = import_widget_->get_camera_type();
@@ -2949,11 +2813,9 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
   }
   {
     std::map<std::string, TimeMethod> method_from_str{
-        {"None", TimeMethod::NONE},
-        {"Principal Component Analysis", TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS},
-        {"RFFT", TimeMethod::RFFT},
-        {"FFT", TimeMethod::FFT},
-        {"LSCI (3D)", TimeMethod::NONE},
+        {"None", TimeMethod::NONE},      {"Global PCA", TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS},
+        {"RFFT", TimeMethod::RFFT},      {"FFT", TimeMethod::FFT},
+        {"LSCI (3D)", TimeMethod::NONE}, {"Local PCA", TimeMethod::NONE},
     };
     s.time_window       = render_widget_->get_time_window();
     s.time_stride       = render_widget_->get_time_stride();
@@ -3004,7 +2866,21 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
     s.pp_flatfield = view_widget_->is_flatfield_enabled();
     s.pp_flatfield_cutoff_period_m =
         static_cast<float>(view_widget_->get_flatfield_cutoff_period_um() * 1e-6);
-    s.pp_spatial_contrast             = render_widget_->is_spatial_contrast_enabled();
+    s.pp_spatial_contrast   = render_widget_->is_spatial_contrast_enabled();
+    s.pp_local_pca          = render_widget_->is_local_pca_enabled();
+    s.local_pca_width_x     = render_widget_->is_local_pca_rectangular()
+                                  ? render_widget_->get_local_pca_kernel_width()
+                                  : render_widget_->get_local_pca_kernel();
+    s.local_pca_width_y     = render_widget_->is_local_pca_rectangular()
+                                  ? render_widget_->get_local_pca_kernel_height()
+                                  : render_widget_->get_local_pca_kernel();
+    s.local_pca_stride_x    = render_widget_->is_local_pca_rectangular()
+                                  ? render_widget_->get_local_pca_step_width()
+                                  : render_widget_->get_local_pca_stride();
+    s.local_pca_stride_y    = render_widget_->is_local_pca_rectangular()
+                                  ? render_widget_->get_local_pca_step_height()
+                                  : render_widget_->get_local_pca_stride();
+    s.local_pca_rank_factor = static_cast<float>(render_widget_->get_local_pca_rank_factor());
     s.pp_spatial_contrast_window_size = render_widget_->get_spatial_contrast_window_size();
     s.pp_spatial_contrast_dimensions  = render_widget_->get_spatial_contrast_dimensions();
     s.pp_spatial_contrast_method = render_widget_->get_spatial_contrast_method() == "FFT" ? 1 : 0;
@@ -3103,7 +2979,10 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
 
   // --- Advanced Settings ---
   {
-    // (none exposed in UI)
+    pipeline_queues_widget_->set_queue_sizing_auto(s.queue_sizing_auto);
+    pipeline_queues_widget_->set_planner_settings(s.max_vram_percent, s.max_ram_percent,
+                                                  s.target_frames_per_batch);
+    pipeline_queues_widget_->set_manual_queue_depths(s.manual_queue_depths);
   }
 
   // --- Import Settings ---
@@ -3170,7 +3049,7 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
       method = "None";
       break;
     }
-    render_widget_->set_batch_size(s.load_batch);
+    pipeline_queues_widget_->set_input_batch_size(s.load_batch);
     render_widget_->set_space_transform(method);
     render_widget_->set_lambda(s.spacial_lambda * 1e9); // nm
     render_widget_->set_focus(s.spacial_z * 1e3);       // mm
@@ -3188,7 +3067,7 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
     QString method;
     switch (s.time_method) {
     case TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS:
-      method = "Principal Component Analysis";
+      method = "Global PCA";
       break;
     case TimeMethod::RFFT:
       method = "RFFT";
@@ -3200,9 +3079,13 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
       method = "None";
       break;
     }
+    if (s.pp_local_pca)
+      method = "Local PCA";
     render_widget_->set_time_transform(method);
     render_widget_->set_time_window(static_cast<int>(s.time_window));
     render_widget_->set_time_stride(static_cast<int>(s.time_stride));
+    render_widget_->set_local_pca_parameters(s.local_pca_width_x, s.local_pca_stride_x,
+                                             s.local_pca_rank_factor);
 
     view_widget_->set_z_origin(static_cast<int>(s.time_z_begin));
     view_widget_->set_z_width(static_cast<int>(s.time_z_end - s.time_z_begin));
@@ -3235,6 +3118,13 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
     view_widget_->set_flatfield_cutoff_period_um(s.pp_flatfield_cutoff_period_m * 1e6);
     render_widget_->set_spatial_contrast_mode(s.pp_spatial_contrast,
                                               s.pp_spatial_contrast_dimensions);
+    render_widget_->set_local_pca_mode(s.pp_local_pca);
+    render_widget_->set_local_pca_rectangular(s.local_pca_width_x != s.local_pca_width_y ||
+                                              s.local_pca_stride_x != s.local_pca_stride_y);
+    render_widget_->set_local_pca_kernel_width(s.local_pca_width_x);
+    render_widget_->set_local_pca_kernel_height(s.local_pca_width_y);
+    render_widget_->set_local_pca_step_width(s.local_pca_stride_x);
+    render_widget_->set_local_pca_step_height(s.local_pca_stride_y);
     render_widget_->set_spatial_contrast_window_size(s.pp_spatial_contrast_window_size);
     render_widget_->set_spatial_contrast_method(s.pp_spatial_contrast_method == 1 ? "FFT"
                                                                                   : "Kernel");
