@@ -48,7 +48,8 @@ jobs:
                   cmake/*|external/*|resources/*|\
                   src/holovibes/src/resources.qrc|\
                   VERSION|LICENSE|README.md|\
-                  tools/validate_windows_package.ps1|\
+                  tools/package_windows.ps1|\
+                  tools/get_windows_pr_build_dir.ps1|tools/validate_windows_package.ps1|\
                   .github/workflows/testing.yml|\
                   .github/workflows/verify.yml|\
                   .github/workflows/release.yml)
@@ -148,31 +149,49 @@ jobs:
           python --version
           python -c "import numpy; print(numpy.__version__)"
 
+      - name: Select PR build directory
+        shell: pwsh
+        env:
+          HOLOFLOW_PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          $buildDir = & tools/get_windows_pr_build_dir.ps1 -PullRequestNumber $env:HOLOFLOW_PR_NUMBER
+          $state = if (Test-Path -LiteralPath (Join-Path $buildDir 'CMakeCache.txt')) { 'warm' } else { 'cold' }
+          Write-Host "PR build directory ($state) $buildDir"
+          "HOLOFLOW_PR_BUILD_DIR=$buildDir" >> $env:GITHUB_ENV
+
       - name: Configure
-        run: >
-          cmake --preset msvc-multi
-          -DFETCHCONTENT_BASE_DIR=C:/.fc
-          -DENABLE_BENCHMARKS=OFF
-          -DENABLE_DOCUMENTATION=OFF
-          -DENABLE_EXAMPLES=OFF
+        run: cmake --preset msvc-pr
 
       - name: Build
-        run: cmake --build --preset build-Release -j
+        run: cmake --build --preset build-pr-Release -j
 
       - name: Test
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force build/test-results | Out-Null
-          ctest --preset test-Release --output-junit build/test-results/release.junit.xml
+          $results = Join-Path $env:GITHUB_WORKSPACE 'build/test-results'
+          $reports = @(
+              (Join-Path $env:HOLOFLOW_PR_BUILD_DIR 'Testing/Temporary/LastTest.log')
+              (Join-Path $env:HOLOFLOW_PR_BUILD_DIR 'Testing/Temporary/LastTestsFailed.log')
+              (Join-Path $env:HOLOFLOW_PR_BUILD_DIR 'test/*/*-Release.gtest.xml')
+          )
+          New-Item -ItemType Directory -Force $results | Out-Null
+          Get-ChildItem -Path $reports -File -ErrorAction SilentlyContinue | ForEach-Object {
+              Remove-Item -LiteralPath $_.FullName
+          }
+          try {
+              ctest --preset test-pr-Release --output-junit (Join-Path $results 'release.junit.xml')
+              $testExit = $LASTEXITCODE
+          } finally {
+              Get-ChildItem -Path $reports -File -ErrorAction SilentlyContinue | Copy-Item -Destination $results
+          }
+          exit $testExit
 
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: release-test-results-${{ github.sha }}
-          path: |
-            build/test-results
-            build/msvc-multi/Testing/Temporary
+          path: build/test-results
           retention-days: 30
 
       - name: Stage install
@@ -180,8 +199,10 @@ jobs:
         shell: pwsh
         run: |
           $stage = Join-Path $env:GITHUB_WORKSPACE "build/stage"
-          cmake --install build/msvc-multi --config Release --prefix $stage --component binaries
-          cmake --install build/msvc-multi --config Release --prefix $stage --component dependencies
+          foreach ($component in 'binaries', 'dependencies') {
+              cmake --install $env:HOLOFLOW_PR_BUILD_DIR --config Release --prefix $stage --component $component
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Validate staged runtime
         if: needs.classify.outputs.package == 'true'
@@ -191,7 +212,10 @@ jobs:
 
       - name: Package
         if: needs.classify.outputs.package == 'true'
-        run: cmake --build --preset build-Release --target package -j
+        run: >-
+          pwsh -NoProfile -File tools/package_windows.ps1
+          -BuildDirectory $env:HOLOFLOW_PR_BUILD_DIR
+          -OutputDirectory "$env:GITHUB_WORKSPACE/build/package"
 
   coverage:
     name: Windows Native Coverage
