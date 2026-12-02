@@ -1,17 +1,11 @@
-param(
-    [Parameter(Mandatory = $true)]
-    [ValidatePattern('^[1-9][0-9]*$')]
-    [string]$PullRequestNumber
-)
-
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_REPOSITORY_ID -notmatch '^[1-9][0-9]*$') {
     throw 'GITHUB_REPOSITORY_ID must be a positive numeric repository ID.'
 }
 $workspace = (Resolve-Path -LiteralPath $env:GITHUB_WORKSPACE).Path
 
-# CMake records absolute source and tool paths in each build tree.
-$identity = @($workspace)
+# Share a build across PRs on the same runner. CMake records absolute source and tool paths.
+$identity = @($env:RUNNER_NAME, $workspace)
 foreach ($name in 'CC', 'CXX', 'CFLAGS', 'CXXFLAGS', 'CUDAFLAGS', 'LDFLAGS',
                  'CUDACXX', 'CUDAHOSTCXX', 'CUDA_PATH', 'CMAKE_TOOLCHAIN_FILE',
                  'VCToolsInstallDir', 'WindowsSdkDir', 'WindowsSDKVersion', 'INCLUDE', 'LIB',
@@ -37,4 +31,4 @@ foreach ($path in $buildInputs | Sort-Object -Unique) {
 
 $identityBytes = [Text.Encoding]::UTF8.GetBytes(($identity -join "`n"))
 $key = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($identityBytes))
-"C:/.fc/pr-builds/$env:GITHUB_REPOSITORY_ID/$PullRequestNumber/$($key.Substring(0, 16).ToLowerInvariant())"
+"C:/.fc/pr-builds/$env:GITHUB_REPOSITORY_ID/shared/$($key.Substring(0, 16).ToLowerInvariant())"
