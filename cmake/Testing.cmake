@@ -23,7 +23,7 @@ function(holoflow_discover_tests TARGET)
         "LABELS"
     )
 
-    if(TEST_BATCH_TIMEOUT AND HOLOFLOW_BATCH_GPU_TESTS AND NOT ENABLE_COVERAGE)
+    if(TEST_BATCH_TIMEOUT AND HOLOFLOW_BATCH_GPU_TESTS)
         set(batch_name "${TEST_PREFIX}${TARGET}")
         string(MAKE_C_IDENTIFIER "${batch_name}" batch_file)
         set(batch_arguments "--gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/${batch_file}-$<CONFIG>.gtest.xml")
