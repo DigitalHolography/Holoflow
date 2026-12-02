@@ -167,14 +167,20 @@ void ExportWidget::setup_ui() {
   layout->addWidget(file_name_template_edit_, row, 1);
   ++row;
 
+  auto *path_layout = new QHBoxLayout();
+  path_layout->setContentsMargins(0, 0, 0, 0);
+  path_layout->setSpacing(6);
+
   file_line_edit_ = new QLineEdit(content_container_);
   file_line_edit_->setText("holovibes\\capture");
   file_line_edit_->setReadOnly(true);
-  layout->addWidget(file_line_edit_, row, 0);
+  path_layout->addWidget(file_line_edit_, 1);
 
   browse_button_ = new QPushButton("...", content_container_);
   browse_button_->setFixedWidth(30);
-  layout->addWidget(browse_button_, row, 1);
+  path_layout->addWidget(browse_button_);
+
+  layout->addLayout(path_layout, row, 0, 1, 2);
   ++row;
 
   layout->addWidget(new QLabel("Tag", content_container_), row, 0);
@@ -185,8 +191,8 @@ void ExportWidget::setup_ui() {
   frames_check_ = new QCheckBox("Nb. of frames", content_container_);
   frames_check_->setChecked(true);
   layout->addWidget(frames_check_, row, 0);
-  auto *frame_controls  = new QHBoxLayout();
-  frames_spin_          = create_spin_box(content_container_, 0, std::numeric_limits<int>::max(), 2048);
+  auto *frame_controls = new QHBoxLayout();
+  frames_spin_ = create_spin_box(content_container_, 0, std::numeric_limits<int>::max(), 2048);
   frames_lower_button_  = new QPushButton("−", content_container_);
   frames_higher_button_ = new QPushButton("+", content_container_);
   frames_lower_button_->setFixedWidth(28);
