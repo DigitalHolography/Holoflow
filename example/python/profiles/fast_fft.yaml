@@ -1,6 +1,7 @@
 pipeline: fast
 input:
   path: null
+  start_frame: 0
   end_frame: null
   batch_size: 32
   load_kind: cpu_cached
@@ -13,6 +14,12 @@ output:
   path: fast_fft.h5
   format: hdf5
   products: [moment0, moment1, moment2, moment0ff]
+  time_projections:
+    moment0ff: [h5, png]
+registration:
+  enabled: true
+queues:
+  output_images: 34 # 35 slots align with the five 256-frame input slots.
 graph:
   enabled: true
   open_browser: true

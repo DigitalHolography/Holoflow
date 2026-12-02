@@ -1,3 +1,17 @@
+// Copyright 2026 Digital Holography Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include "curaii/cuda.hh"
 #include "holonp/clip.hh"
 #include "holonp/math_unary.hh"
@@ -84,22 +98,29 @@ public:
   Task(Op o, holoflow::core::TDesc d, cudaStream_t s, float l, float h)
       : o_(o), d_(std::move(d)), s_(s), l_(l), h_(h) {}
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &c) override {
-    auto n = d_.num_elements();
-    int  b = 256, g = (int)((n + b - 1) / b);
-    if (d_.dtype == holoflow::core::DType::CF32 && o_ == Op::Sqrt) {
-      complex_sqrt_kernel<<<g, b, 0, s_>>>((const cuFloatComplex *)c.inputs[0].data(),
-                                           (cuFloatComplex *)c.outputs[0].data(), n);
-    } else if (d_.dtype == holoflow::core::DType::CF32) {
-      kernel<<<g, b, 0, s_>>>((cuFloatComplex *)c.inputs[0].data(), (float *)c.outputs[0].data(), n,
-                              o_, l_, h_);
-    } else
-      kernel<<<g, b, 0, s_>>>((float *)c.inputs[0].data(), (float *)c.outputs[0].data(), n, o_, l_,
-                              h_);
-    CUDA_CHECK(cudaGetLastError());
+    enqueue(c.inputs[0], c.outputs[0]);
     return holoflow::core::OpResult::Ok;
+  }
+  bool supports_cuda_graph() const noexcept override { return true; }
+  void record_cuda_graph(holoflow::core::CudaGraphCtx &ctx) override {
+    enqueue(ctx.inputs[0], ctx.outputs[0]);
   }
 
 private:
+  void enqueue(holoflow::core::TView &input, holoflow::core::TView &output) {
+    auto n = d_.num_elements();
+    int  b = 256, g = (int)((n + b - 1) / b);
+    if (d_.dtype == holoflow::core::DType::CF32 && o_ == Op::Sqrt) {
+      complex_sqrt_kernel<<<g, b, 0, s_>>>((const cuFloatComplex *)input.data(),
+                                           (cuFloatComplex *)output.data(), n);
+    } else if (d_.dtype == holoflow::core::DType::CF32) {
+      kernel<<<g, b, 0, s_>>>((cuFloatComplex *)input.data(), (float *)output.data(), n, o_, l_,
+                              h_);
+    } else
+      kernel<<<g, b, 0, s_>>>((float *)input.data(), (float *)output.data(), n, o_, l_, h_);
+    CUDA_CHECK(cudaGetLastError());
+  }
+
   Op                    o_;
   holoflow::core::TDesc d_;
   cudaStream_t          s_;

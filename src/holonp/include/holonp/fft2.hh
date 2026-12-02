@@ -16,6 +16,7 @@
 
 #include <nlohmann/json.hpp>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "holoflow/core/tasks.hh"
@@ -44,6 +45,7 @@ struct FFT2Settings {
   std::vector<int> axes;
   FftNorm          norm    = FftNorm::Backward;
   bool             inverse = false;
+  std::string      projection;
 
   bool operator==(const FFT2Settings &) const = default;
 };

@@ -13,12 +13,14 @@
 // limitations under the License.
 
 #include "holonp/fft2.hh"
+#include "utils/fft_callback.hh"
 #include "utils/tensor_common.hh"
 
 #include <algorithm>
 #include <cmath>
 #include <cuComplex.h>
 #include <numeric>
+#include <spdlog/spdlog.h>
 #include <stdexcept>
 #include <vector>
 
@@ -33,6 +35,8 @@ namespace holonp {
 
 void to_json(nlohmann::json &j, const FFT2Settings &s) {
   j = nlohmann::json{{"axes", s.axes}, {"norm", s.norm}, {"inverse", s.inverse}};
+  if (!s.projection.empty())
+    j["projection"] = s.projection;
 }
 
 void from_json(const nlohmann::json &j, FFT2Settings &s) {
@@ -44,7 +48,8 @@ void from_json(const nlohmann::json &j, FFT2Settings &s) {
     j.at("norm").get_to(s.norm);
   else
     s.norm = FftNorm::Backward;
-  s.inverse = j.value("inverse", false);
+  s.inverse    = j.value("inverse", false);
+  s.projection = j.value("projection", std::string{});
 }
 
 // -----------------------------------------------------------------------------
@@ -108,26 +113,87 @@ __global__ void scale_kernel(cuFloatComplex *__restrict__ data, size_t n, float 
   }
 }
 
+struct ProjectionOutput {
+  float  scale;
+  float *output;
+};
+
+__global__ void bind_projection_output(ProjectionOutput *info, float *output) {
+  info->output = output;
+}
+
+__global__ void project_kernel(const cuFloatComplex *data, float *out, size_t n, float scale,
+                               bool magnitude) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) {
+    const float re = data[idx].x * scale;
+    const float im = data[idx].y * scale;
+    out[idx]       = magnitude ? sqrtf(re * re + im * im) : re;
+  }
+}
+
+using holoflow::runtime::detail::CachedLto;
+using holoflow::runtime::detail::configure_callback_plan;
+
+CachedLto projection_lto(bool magnitude) {
+  std::string src = magnitude ? "#define FFT_MAGNITUDE\n" : "";
+  src += R"(
+#include <cuComplex.h>
+
+struct ProjectionOutput {
+  float scale;
+  float *output;
+};
+
+__device__ void store_projection(void *, unsigned long long offset, cuFloatComplex element,
+                                 void *caller_info, void *) {
+  const auto *info = static_cast<const ProjectionOutput *>(caller_info);
+  const float re = element.x * info->scale;
+#ifdef FFT_MAGNITUDE
+  const float im = element.y * info->scale;
+  info->output[offset] = sqrtf(re * re + im * im);
+#else
+  info->output[offset] = re;
+#endif
+}
+)";
+  return utils::compile_fft_callback(src, "fft2_store_projection.cu");
+}
+
 class FFT2 : public holoflow::core::ISyncTask {
 public:
-  holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override;
+  holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
+    enqueue(ctx.inputs[0], ctx.outputs[0]);
+    return holoflow::core::OpResult::Ok;
+  }
+  bool supports_cuda_graph() const noexcept override { return true; }
+  void record_cuda_graph(holoflow::core::CudaGraphCtx &ctx) override {
+    enqueue(ctx.inputs[0], ctx.outputs[0]);
+  }
 
   FFT2(FFT2Settings settings, holoflow::core::TDesc idesc, curaii::CufftHandle &&plan, size_t n_fft,
-       std::vector<LaunchOffset> offsets, cudaStream_t stream)
+       std::vector<LaunchOffset> offsets, cudaStream_t stream,
+       curaii::unique_device_ptr<cuFloatComplex>   scratch,
+       curaii::unique_device_ptr<ProjectionOutput> projection_info, std::vector<char> lto)
       : settings_(std::move(settings)), idesc_(std::move(idesc)), plan_(std::move(plan)),
-        n_fft_(n_fft), offsets_(std::move(offsets)), stream_(stream) {}
+        n_fft_(n_fft), offsets_(std::move(offsets)), stream_(stream), scratch_(std::move(scratch)),
+        projection_info_(std::move(projection_info)), lto_(std::move(lto)) {}
 
   const holoflow::core::TDesc &idesc() const { return idesc_; }
   const FFT2Settings          &settings() const { return settings_; }
   void                         update_stream(cudaStream_t stream);
 
 private:
+  void                      enqueue(holoflow::core::TView &input, holoflow::core::TView &output);
   FFT2Settings              settings_;
   holoflow::core::TDesc     idesc_;
   curaii::CufftHandle       plan_;
   size_t                    n_fft_;
   std::vector<LaunchOffset> offsets_;
   cudaStream_t              stream_;
+  curaii::unique_device_ptr<cuFloatComplex>   scratch_;
+  curaii::unique_device_ptr<ProjectionOutput> projection_info_;
+  std::vector<char>                           lto_;
 };
 
 } // namespace
@@ -143,30 +209,40 @@ void FFT2::update_stream(cudaStream_t stream) {
   }
 }
 
-holoflow::core::OpResult FFT2::execute(holoflow::core::SyncCtx &ctx) {
-  auto *idata_base = reinterpret_cast<uint8_t *>(ctx.inputs[0].data());
-  auto *odata_base = reinterpret_cast<uint8_t *>(ctx.outputs[0].data());
+void FFT2::enqueue(holoflow::core::TView &input, holoflow::core::TView &output) {
+  auto *idata_base = reinterpret_cast<uint8_t *>(input.data());
+  auto *odata_base = reinterpret_cast<uint8_t *>(scratch_ ? static_cast<void *>(scratch_.get())
+                                                          : static_cast<void *>(output.data()));
+  auto *projected  = reinterpret_cast<float *>(output.data());
 
   // Loop over outer fragmented memory blocks
   for (const auto &offset : offsets_) {
     auto *in_ptr  = reinterpret_cast<cuFloatComplex *>(idata_base + offset.in_bytes);
     auto *out_ptr = reinterpret_cast<cuFloatComplex *>(odata_base + offset.out_bytes);
+    if (projection_info_)
+      bind_projection_output<<<1, 1, 0, stream_>>>(
+          projection_info_.get(), projected + offset.out_bytes / sizeof(cuFloatComplex));
     CUFFT_CHECK(cufftXtExec(plan_.get(), in_ptr, out_ptr,
                             settings_.inverse ? CUFFT_INVERSE : CUFFT_FORWARD));
   }
 
   // Normalization applies to the entire contiguous output buffer at once
   const float scale = get_norm_scale(settings_.norm, n_fft_, settings_.inverse);
-  if (scale != 1.0f) {
+  if (scratch_ && !projection_info_) {
+    const auto    total = output.desc.num_elements();
+    constexpr int block = 256;
+    const auto    grid  = static_cast<unsigned int>((total + block - 1) / block);
+    project_kernel<<<grid, block, 0, stream_>>>(scratch_.get(), projected, total, scale,
+                                                settings_.projection == "abs");
+  } else if (!scratch_ && scale != 1.0f) {
     auto        *odata_full = reinterpret_cast<cuFloatComplex *>(odata_base);
-    const size_t total      = ctx.outputs[0].desc.num_elements();
+    const size_t total      = output.desc.num_elements();
     const int    block      = 256;
     const int    grid       = (int)((total + block - 1) / block);
     scale_kernel<<<grid, block, 0, stream_>>>(odata_full, total, scale);
   }
 
   CUDA_CHECK(cudaGetLastError());
-  return holoflow::core::OpResult::Ok;
 }
 
 // -----------------------------------------------------------------------------
@@ -183,7 +259,12 @@ holoflow::core::InferResult FFT2Factory::infer(std::span<const holoflow::core::T
   check(idesc.dtype == holoflow::core::DType::CF32, "input must be CF32");
   check(idesc.shape.size() >= 2, "ndim must be >= 2");
 
-  holoflow::core::TDesc odesc(idesc.shape, holoflow::core::DType::CF32,
+  check(settings.projection.empty() ||
+            (settings.inverse && (settings.projection == "abs" || settings.projection == "real")),
+        "projection requires an inverse FFT and either abs or real");
+  holoflow::core::TDesc odesc(idesc.shape,
+                              settings.projection.empty() ? holoflow::core::DType::CF32
+                                                          : holoflow::core::DType::F32,
                               holoflow::core::MemLoc::Device);
 
   return holoflow::core::InferResult{.input_descs   = {idesc},
@@ -286,19 +367,53 @@ FFT2Factory::create(std::span<const holoflow::core::TDesc> input_descs,
 
   // 5. Create Plan
   curaii::CufftHandle plan;
-  CUFFT_CHECK(cufftSetStream(plan.get(), ctx.stream));
-  size_t work_size = 0;
+  size_t              work_size = 0;
 
   long long n[2]       = {static_cast<long long>(h), static_cast<long long>(w)};
   long long inembed[2] = {0, inembed_h};
   long long onembed[2] = {static_cast<long long>(h), static_cast<long long>(w)};
 
-  CUFFT_CHECK(cufftXtMakePlanMany(plan.get(), 2, n, inembed, istride, best_group.idist_elem,
-                                  CUDA_C_32F, onembed, 1, best_group.odist_elem, CUDA_C_32F,
-                                  static_cast<long long>(best_group.size), &work_size, CUDA_C_32F));
+  const auto make_plan = [&] {
+    CUFFT_CHECK(cufftXtMakePlanMany(plan.get(), 2, n, inembed, istride, best_group.idist_elem,
+                                    CUDA_C_32F, onembed, 1, best_group.odist_elem, CUDA_C_32F,
+                                    static_cast<long long>(best_group.size), &work_size,
+                                    CUDA_C_32F));
+  };
+  CachedLto                                   lto;
+  curaii::unique_device_ptr<ProjectionOutput> projection_info;
+  curaii::unique_device_ptr<cuFloatComplex>   scratch;
+  if (!settings.projection.empty()) {
+    // cuFFT can use the complex destination as temporary storage for a multi-kernel transform.
+    scratch = curaii::make_unique_device_ptr<cuFloatComplex>(idesc.num_elements(), ctx.stream);
+    try {
+      lto             = projection_lto(settings.projection == "abs");
+      projection_info = curaii::make_unique_device_ptr<ProjectionOutput>(1, ctx.stream);
+      const ProjectionOutput info{get_norm_scale(settings.norm, n_fft_elems, settings.inverse),
+                                  nullptr};
+      CUDA_CHECK(cudaMemcpyAsync(projection_info.get(), &info, sizeof(info), cudaMemcpyHostToDevice,
+                                 ctx.stream));
+      configure_callback_plan(plan, ctx.stream, {&lto}, [&] {
+        auto *caller_info = static_cast<void *>(projection_info.get());
+        CUFFT_CHECK(cufftXtSetJITCallback(plan.get(), "store_projection", lto.data(), lto.size(),
+                                          CUFFT_CB_ST_COMPLEX, &caller_info));
+        make_plan();
+      });
+    } catch (const std::exception &error) {
+      spdlog::warn("[FFT2] Projection store callback unavailable, using projection kernel: {}",
+                   error.what());
+      plan = curaii::CufftHandle{};
+      projection_info.reset();
+      lto = CachedLto{};
+    }
+  }
+  if (!projection_info) {
+    CUFFT_CHECK(cufftSetStream(plan.get(), ctx.stream));
+    make_plan();
+  }
 
   return std::unique_ptr<holoflow::core::ISyncTask>(
-      new FFT2(settings, idesc, std::move(plan), n_fft_elems, std::move(offsets), ctx.stream));
+      new FFT2(settings, idesc, std::move(plan), n_fft_elems, std::move(offsets), ctx.stream,
+               std::move(scratch), std::move(projection_info), lto.take()));
 }
 
 std::unique_ptr<holoflow::core::ISyncTask>

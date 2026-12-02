@@ -79,12 +79,31 @@ lower_spatial_flatfield_tasks(const runtime::GraphPlan &graph, const core::Regis
         registry.get_sync(node.kind).infer(args, node.settings).output_descs.front().shape !=
             original.shape)
       continue;
+    std::vector<Port> operands{*image, *background};
+    const auto       &correlation = graph[background->first].spec;
+    if (background->second == 0 && correlation.kind == "Correlate1d" &&
+        !correlation.settings.value("positive_divide", false) &&
+        out_degree(background->first, graph) == 2 && args[0].shape == original.shape &&
+        args[0].strides == original.strides) {
+      const auto filtered = input(background->first, 0);
+      const auto weights  = input(background->first, 1);
+      if (filtered && weights) {
+        auto absorbed = node.settings.at("absorbed");
+        absorbed.insert(absorbed.begin(), correlation.name);
+        node.kind                        = correlation.kind;
+        node.settings                    = correlation.settings;
+        node.settings["positive_divide"] = true;
+        node.settings["absorbed"]        = std::move(absorbed);
+        operands                         = {*filtered, *weights, *image};
+        removed.insert(background->first);
+      }
+    }
     removed.insert({valid->first, safe->first, quotient->first});
     for (const auto literal : {*zero, *one}) {
       if (exclusive(literal, "AsArray"))
         removed.insert(literal.first);
     }
-    replacements.emplace(terminal, Replacement{std::move(node), {*image, *background}});
+    replacements.emplace(terminal, Replacement{std::move(node), std::move(operands)});
   }
 
   struct Pass {

@@ -14,8 +14,10 @@
 
 #pragma once
 
+#include <array>
 #include <nlohmann/json.hpp>
 #include <span>
+#include <vector>
 
 #include "holoflow/core/tasks.hh"
 
@@ -40,10 +42,11 @@ void from_json(const nlohmann::json &j, FftNorm &norm);
 // -------------------------------------------------------------------------------------------------
 
 struct FFTSettings {
-  int     axis    = -1;
-  FftNorm norm    = FftNorm::Backward;
-  bool    inverse = false;
-  bool    power   = false;
+  int                                axis    = -1;
+  FftNorm                            norm    = FftNorm::Backward;
+  bool                               inverse = false;
+  bool                               power   = false;
+  std::vector<std::array<size_t, 2>> power_bands;
 
   bool operator==(const FFTSettings &) const = default;
 };

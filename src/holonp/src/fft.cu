@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "holonp/fft.hh"
+#include "utils/fft_callback.hh"
 #include "utils/tensor_common.hh"
 
 #include <cmath>
@@ -40,6 +41,8 @@ void to_json(nlohmann::json &j, const FFTSettings &s) {
   };
   if (s.power)
     j["power"] = true;
+  if (!s.power_bands.empty())
+    j["power_bands"] = s.power_bands;
 }
 
 void from_json(const nlohmann::json &j, FFTSettings &s) {
@@ -55,8 +58,9 @@ void from_json(const nlohmann::json &j, FFTSettings &s) {
     s.norm = FftNorm::Backward;
   }
 
-  s.inverse = j.value("inverse", false);
-  s.power   = j.value("power", false);
+  s.inverse     = j.value("inverse", false);
+  s.power       = j.value("power", false);
+  s.power_bands = j.value("power_bands", decltype(s.power_bands){});
 }
 
 namespace {
@@ -92,51 +96,34 @@ inline float norm_scale(FftNorm norm, size_t n_fft, bool inverse) {
 }
 
 struct FFTStoreCallbackInfo {
-  float  scale        = 1.0f;
-  float *power_output = nullptr;
+  float      scale        = 1.0f;
+  float     *power_output = nullptr;
+  const int *bin_map      = nullptr;
 };
 
 __global__ void set_power_output(FFTStoreCallbackInfo *info, float *output) {
   info->power_output = output;
 }
 
-__global__ void fft_power_kernel(const cuFloatComplex *input, float *output, size_t count) {
+__global__ void fft_power_kernel(const cuFloatComplex *input, float *output, size_t count,
+                                 const int *bin_map, size_t plane) {
   const auto i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < count) {
+    size_t dst = i;
+    if (bin_map) {
+      const auto bin = bin_map[i / plane];
+      if (bin < 0)
+        return;
+      dst = static_cast<size_t>(bin) * plane + i % plane;
+    }
     const auto value     = input[i];
     const auto magnitude = sqrtf(value.x * value.x + value.y * value.y);
-    output[i]            = magnitude * magnitude;
+    output[dst]          = magnitude * magnitude;
   }
-}
-
-std::string get_compute_arch() {
-  int device{};
-  CUDA_CHECK(cudaGetDevice(&device));
-  cudaDeviceProp prop{};
-  CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
-  return "compute_" + std::to_string(prop.major) + std::to_string(prop.minor);
-}
-
-std::vector<std::string> get_nvrtc_args() {
-  auto cuda_path = std::getenv("CUDA_PATH");
-  check(cuda_path != nullptr, "CUDA_PATH environment variable not set");
-
-  return {
-      "-I" + std::string{cuda_path} + "/include",
-      "-arch=" + get_compute_arch(),
-      "--std=c++20",
-      "--relocatable-device-code=true",
-      "-default-device",
-      "-dlto",
-  };
 }
 
 using holoflow::runtime::detail::CachedLto;
 using holoflow::runtime::detail::configure_callback_plan;
-
-CachedLto compile_source_to_lto(const std::string &source, const std::string &name) {
-  return CachedLto(source, name, get_nvrtc_args());
-}
 
 CachedLto load_real_as_complex_lto() {
   std::string src = R"(
@@ -148,7 +135,7 @@ __device__ cuFloatComplex load_real_as_complex_callback(
 }
 )";
 
-  return compile_source_to_lto(src, "load_real_as_complex_callback.cu");
+  return utils::compile_fft_callback(src, "load_real_as_complex_callback.cu");
 }
 
 CachedLto store_scaled_complex_lto() {
@@ -168,22 +155,32 @@ __device__ void store_scaled_complex_callback(
 }
 )";
 
-  return compile_source_to_lto(src, "store_scaled_complex_callback.cu");
+  return utils::compile_fft_callback(src, "store_scaled_complex_callback.cu");
 }
 
-CachedLto store_power_lto() {
-  const std::string src = R"(
+CachedLto store_power_lto(size_t packed_plane) {
+  std::string src =
+      packed_plane ? "#define FFT_PACKED_PLANE " + std::to_string(packed_plane) + "u\n" : "";
+  src += R"(
 #include <cuComplex.h>
 
 struct FFTStoreCallbackInfo {
   float scale;
   float *power_output;
+  const int *bin_map;
 };
 
 __device__ void store_power_callback(
     void *dataOut, unsigned long long offset, cuFloatComplex element, void *callerInfo,
     void *sharedPtr) {
   auto *info = (FFTStoreCallbackInfo *)callerInfo;
+#ifdef FFT_PACKED_PLANE
+  const auto i = static_cast<unsigned int>(offset);
+  const auto bin = info->bin_map[i / FFT_PACKED_PLANE];
+  if (bin < 0)
+    return;
+  offset = static_cast<unsigned int>(bin) * FFT_PACKED_PLANE + i % FFT_PACKED_PLANE;
+#endif
   const float re = element.x * info->scale;
   const float im = element.y * info->scale;
   const float magnitude = sqrtf(re * re + im * im);
@@ -191,7 +188,7 @@ __device__ void store_power_callback(
 }
 )";
 
-  return compile_source_to_lto(src, "store_power_callback.cu");
+  return utils::compile_fft_callback(src, "store_power_callback.cu");
 }
 
 class FFT : public holoflow::core::ISyncTask {
@@ -200,12 +197,13 @@ public:
       size_t exec_count, size_t exec_stride, holoflow::core::DType input_dtype, cudaStream_t stream,
       std::vector<char> load_lto, std::vector<char> store_lto,
       DevPtr<FFTStoreCallbackInfo> d_store_info, DevPtr<cuFloatComplex> power_scratch,
-      bool power_callback)
+      DevPtr<int> bin_map, bool power_callback)
       : settings_(std::move(settings)), idesc_(std::move(idesc)), plan_(std::move(plan)),
         n_fft_(n_fft), exec_count_(exec_count), exec_stride_(exec_stride),
         input_dtype_(input_dtype), stream_(stream), load_lto_(std::move(load_lto)),
         store_lto_(std::move(store_lto)), d_store_info_(std::move(d_store_info)),
-        power_scratch_(std::move(power_scratch)), power_callback_(power_callback) {}
+        power_scratch_(std::move(power_scratch)), bin_map_(std::move(bin_map)),
+        power_callback_(power_callback) {}
 
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override;
   bool                     supports_cuda_graph() const noexcept override { return true; }
@@ -236,6 +234,7 @@ private:
   std::vector<char>            store_lto_;
   DevPtr<FFTStoreCallbackInfo> d_store_info_;
   DevPtr<cuFloatComplex>       power_scratch_;
+  DevPtr<int>                  bin_map_;
   bool                         power_callback_;
 };
 
@@ -270,7 +269,8 @@ void FFT::enqueue(holoflow::core::TView &input, holoflow::core::TView &output) {
     constexpr int block = 256;
     const auto    count = idesc_.num_elements();
     const auto    grid  = static_cast<unsigned int>((count + block - 1) / block);
-    fft_power_kernel<<<grid, block, 0, stream_>>>(power_scratch_.get(), out_f, count);
+    fft_power_kernel<<<grid, block, 0, stream_>>>(power_scratch_.get(), out_f, count,
+                                                  bin_map_.get(), count / n_fft_);
   }
 
   CUDA_CHECK(cudaGetLastError());
@@ -300,8 +300,24 @@ holoflow::core::InferResult FFTFactory::infer(std::span<const holoflow::core::TD
   const auto total = utils::product_shape(idesc.shape);
   check(total > 0, "input tensor has zero elements");
 
+  auto shape = idesc.shape;
+  if (!settings.power_bands.empty()) {
+    check(settings.power && !settings.inverse && axis == 0 &&
+              total <= std::numeric_limits<unsigned int>::max() &&
+              shape[0] <= static_cast<size_t>(std::numeric_limits<int>::max()),
+          "packed power requires a forward FFT over axis zero with 32-bit offsets");
+    const auto length   = shape[0];
+    size_t     previous = 0;
+    shape[0]            = 0;
+    for (const auto &[begin, end] : settings.power_bands) {
+      check(previous <= begin && begin < end && end <= length,
+            "packed power bands must be sorted, disjoint, and within the FFT length");
+      shape[0] += end - begin;
+      previous = end;
+    }
+  }
   holoflow::core::TDesc odesc(
-      idesc.shape, settings.power ? holoflow::core::DType::F32 : holoflow::core::DType::CF32,
+      std::move(shape), settings.power ? holoflow::core::DType::F32 : holoflow::core::DType::CF32,
       holoflow::core::MemLoc::Device);
 
   return holoflow::core::InferResult{
@@ -385,11 +401,23 @@ FFTFactory::create(std::span<const holoflow::core::TDesc> input_descs,
 
   CachedLto                    store_lto;
   DevPtr<FFTStoreCallbackInfo> d_store_info;
-  const float                  scale = norm_scale(settings.norm, n_fft, settings.inverse);
+  DevPtr<int>                  bin_map;
+  if (!settings.power_bands.empty()) {
+    std::vector<int> mapping(n_fft, -1);
+    int              next = 0;
+    for (const auto &[begin, end] : settings.power_bands)
+      for (size_t bin = begin; bin < end; ++bin)
+        mapping[bin] = next++;
+    bin_map = curaii::make_unique_device_ptr<int>(n_fft, ctx.stream);
+    CUDA_CHECK(cudaMemcpyAsync(bin_map.get(), mapping.data(), n_fft * sizeof(int),
+                               cudaMemcpyHostToDevice, ctx.stream));
+  }
+  const float scale = norm_scale(settings.norm, n_fft, settings.inverse);
   if (scale != 1.0f || settings.power) {
     d_store_info = curaii::make_unique_device_ptr<FFTStoreCallbackInfo>(1, ctx.stream);
     FFTStoreCallbackInfo info{
-        .scale = scale,
+        .scale   = scale,
+        .bin_map = bin_map.get(),
     };
     CUDA_CHECK(cudaMemcpyAsync(d_store_info.get(), &info, sizeof(info), cudaMemcpyHostToDevice,
                                ctx.stream));
@@ -398,7 +426,8 @@ FFTFactory::create(std::span<const holoflow::core::TDesc> input_descs,
   const auto configure = [&](bool power_callback) {
     const bool use_store = scale != 1.0f || power_callback;
     if (use_store)
-      store_lto = power_callback ? store_power_lto() : store_scaled_complex_lto();
+      store_lto =
+          power_callback ? store_power_lto(bin_map ? inner : 0) : store_scaled_complex_lto();
     configure_callback_plan(plan, ctx.stream, {&load_lto, &store_lto}, [&] {
       if (idesc.dtype == holoflow::core::DType::F32) {
         CUFFT_CHECK(cufftXtSetJITCallback(plan.get(), "load_real_as_complex_callback",
@@ -441,7 +470,7 @@ FFTFactory::create(std::span<const holoflow::core::TDesc> input_descs,
   return std::unique_ptr<holoflow::core::ISyncTask>(
       new FFT(settings, idesc, std::move(plan), n_fft, exec_count, exec_stride, idesc.dtype,
               ctx.stream, load_lto.take(), store_lto.take(), std::move(d_store_info),
-              std::move(power_scratch), power_callback));
+              std::move(power_scratch), std::move(bin_map), power_callback));
 }
 
 std::unique_ptr<holoflow::core::ISyncTask>

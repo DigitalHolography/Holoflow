@@ -76,35 +76,45 @@ public:
         d_out_shape_(std::move(d_out_shape)), d_a_strides_(std::move(d_a_strides)),
         d_b_strides_(std::move(d_b_strides)), input_descs_(std::move(input_descs)) {}
 
-  holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override;
+  holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
+    enqueue(ctx.inputs[0], ctx.inputs[1], ctx.outputs[0]);
+    return holoflow::core::OpResult::Ok;
+  }
+  bool supports_cuda_graph() const noexcept override { return true; }
+  void record_cuda_graph(holoflow::core::CudaGraphCtx &ctx) override {
+    enqueue(ctx.inputs[0], ctx.inputs[1], ctx.outputs[0]);
+  }
 
   const std::vector<holoflow::core::TDesc> &input_descs() const { return input_descs_; }
   void                                      update_stream(cudaStream_t stream) { stream_ = stream; }
 
 private:
-  cudaStream_t                       stream_;
-  holoflow::core::DType              dtype_;
-  size_t                             total_out_;
-  size_t                             ndim_;
-  DevPtr<size_t>                     d_out_shape_;
-  DevPtr<size_t>                     d_a_strides_;
-  DevPtr<size_t>                     d_b_strides_;
+  void                  enqueue(holoflow::core::TView &left, holoflow::core::TView &right,
+                                holoflow::core::TView &output);
+  cudaStream_t          stream_;
+  holoflow::core::DType dtype_;
+  size_t                total_out_;
+  size_t                ndim_;
+  DevPtr<size_t>        d_out_shape_;
+  DevPtr<size_t>        d_a_strides_;
+  DevPtr<size_t>        d_b_strides_;
   std::vector<holoflow::core::TDesc> input_descs_;
 };
 
 } // namespace
 
-holoflow::core::OpResult Add::execute(holoflow::core::SyncCtx &ctx) {
+void Add::enqueue(holoflow::core::TView &left, holoflow::core::TView &right,
+                  holoflow::core::TView &output) {
   if (total_out_ == 0)
-    return holoflow::core::OpResult::Ok;
+    return;
 
   int block = 256;
   int grid  = static_cast<int>((total_out_ + block - 1) / block);
 
 #define LAUNCH_TYPE(T)                                                                             \
   add_kernel<T><<<grid, block, 0, stream_>>>(                                                      \
-      (T *)ctx.inputs[0].data(), (T *)ctx.inputs[1].data(), (T *)ctx.outputs[0].data(),            \
-      total_out_, ndim_, d_out_shape_.get(), d_a_strides_.get(), d_b_strides_.get())
+      (T *)left.data(), (T *)right.data(), (T *)output.data(), total_out_, ndim_,                  \
+      d_out_shape_.get(), d_a_strides_.get(), d_b_strides_.get())
 
   switch (dtype_) {
   case holoflow::core::DType::F32:
@@ -122,7 +132,7 @@ holoflow::core::OpResult Add::execute(holoflow::core::SyncCtx &ctx) {
   default:
     std::abort();
   }
-  return holoflow::core::OpResult::Ok;
+  CUDA_CHECK(cudaGetLastError());
 }
 
 // -------------------------------------------------------------------------------------------------

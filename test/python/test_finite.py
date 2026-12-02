@@ -180,6 +180,41 @@ class FiniteTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "last two axes"):
             hf.trace(lambda: hf.fft.fft2(self.source(), axes=(0, 1)))
 
+    def test_fftfreq_constructs_signed_bins(self):
+        axes = ((1, 0.25), (2, 0.8), (7, -0.75), (320, 1.0), (512, 1.0))
+
+        def pipeline():
+            source = self.source(end_frame=8).to("device").astype(hf.float32)
+            zero = hf.mean(source) * 0.0
+            return tuple(hf.sinks.numpy(hf.fft.fftfreq(n, d) + zero) for n, d in axes)
+
+        nodes = hf.trace(pipeline).to_json()["nodes"].values()
+        self.assertNotIn("ArrayLiteral", {node["type"] for node in nodes})
+        for actual, (n, d) in zip(self.collect(pipeline), axes, strict=True):
+            np.testing.assert_array_equal(actual, np.fft.fftfreq(n, d).astype(np.float32))
+
+    def test_fft_store_fusions_for_packed_bands_and_inverse_projections(self):
+        def pipeline():
+            field = self.source().to("device").astype(hf.float32) * (1 + 0.5j)
+            power = hf.square(hf.abs(hf.fft.fft(field, axis=0, norm="ortho")))
+            packed = hf.concatenate((power[0:2, :, :], power[5:8, :, :]))
+            magnitude = hf.abs(hf.fft.ifft2(field))
+            real = hf.real(hf.fft.ifft2(field, norm="ortho"))
+            return tuple(hf.sinks.numpy(x) for x in (packed, magnitude, real))
+
+        values = []
+        graph = hf.trace(pipeline)
+        for enabled in (False, True):
+            with graph.compile(Path(self.directory.name) / "fft_store",
+                               capture=False, fuse_tasks=enabled) as run:
+                run.start()
+                values.append(run.result())
+                dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+                self.assertEqual("power_bands" in dot, enabled)
+                self.assertEqual(dot.count("cuFFT inverse projection store callback"), 2 if enabled else 0)
+        for reference, actual in zip(*values, strict=True):
+            np.testing.assert_allclose(actual, reference, rtol=2e-6, atol=1e-5)
+
     def test_fft_power_store_with_batched_offsets_and_shared_spectrum(self):
         def pipeline():
             x = self.source().to("device").astype(hf.float32)

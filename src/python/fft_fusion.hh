@@ -11,6 +11,7 @@
 #include "native_logging.hh"
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <map>
 #include <set>
 
@@ -191,6 +192,62 @@ inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &
     replacements.emplace(terminal, Replacement{field, lens, std::move(node)});
   };
   const auto desc = [&](Vertex v) -> const core::TDesc & { return graph[v].infer.output_descs[0]; };
+  struct PackedBands {
+    Vertex                             terminal;
+    std::vector<std::array<size_t, 2>> bands;
+    std::vector<Vertex>                slices;
+  };
+  const auto match_packed_bands = [&](Vertex square) -> std::optional<PackedBands> {
+    const auto count = out_degree(square, graph);
+    if (!count || desc(square).num_elements() > std::numeric_limits<unsigned int>::max() ||
+        desc(square).shape[0] > static_cast<size_t>(std::numeric_limits<int>::max()))
+      return {};
+    std::optional<Vertex>              join;
+    std::vector<std::array<size_t, 2>> bands(count);
+    std::vector<Vertex>                slices;
+    for (auto edge : boost::make_iterator_range(out_edges(square, graph))) {
+      const auto slice = target(edge, graph);
+      if (graph[slice].spec.kind != "Slice" || !single(slice))
+        return {};
+      const auto &indices = graph[slice].spec.settings.at("slices");
+      if (indices.size() != desc(square).rank() || !indices[0].is_object())
+        return {};
+      if (!std::ranges::all_of(indices.begin() + 1, indices.end(), [](const auto &tail) {
+            return tail.is_object() && tail.value("start", nlohmann::json()).is_null() &&
+                   tail.value("stop", nlohmann::json()).is_null() && tail.value("step", 1) == 1;
+          }))
+        return {};
+      const auto &index = indices[0];
+      if (!index.value("start", nlohmann::json()).is_number_integer() ||
+          !index.value("stop", nlohmann::json()).is_number_integer() || index.value("step", 1) != 1)
+        return {};
+      const auto begin = index.at("start").get<int64_t>();
+      const auto end   = index.at("stop").get<int64_t>();
+      if (begin < 0 || end <= begin || static_cast<size_t>(end) > desc(square).shape[0])
+        return {};
+      const auto next   = *out_edges(slice, graph).first;
+      const auto concat = target(next, graph);
+      if ((join && *join != concat) || graph[concat].spec.kind != "Concatenate" ||
+          graph[concat].spec.settings.value("axis", nlohmann::json(0)) != 0 ||
+          in_degree(concat, graph) != count)
+        return {};
+      join                              = concat;
+      bands.at(graph[next].spec.in_idx) = {static_cast<size_t>(begin), static_cast<size_t>(end)};
+      slices.push_back(slice);
+    }
+    size_t previous = 0, packed_length = 0;
+    for (const auto &[begin, end] : bands) {
+      if (begin < previous || end <= begin)
+        return {};
+      previous = end;
+      packed_length += end - begin;
+    }
+    auto shape = desc(square).shape;
+    shape[0]   = packed_length;
+    if (!compact(desc(*join)) || desc(*join).dtype != DType::F32 || desc(*join).shape != shape)
+      return {};
+    return PackedBands{*join, std::move(bands), std::move(slices)};
+  };
   for (auto square : boost::make_iterator_range(vertices(graph))) {
     if (graph[square].spec.kind != "Square")
       continue;
@@ -205,15 +262,51 @@ inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &
         desc(square).dtype != DType::F32 || desc(square).shape != desc(*field).shape)
       continue;
 
-    auto node                 = graph[square].spec;
+    const auto &settings      = graph[*fft].spec.settings;
+    const auto  packed        = settings.value("axis", -1) == 0 && !settings.value("inverse", false)
+                                    ? match_packed_bands(square)
+                                    : std::nullopt;
+    const auto  terminal      = packed ? packed->terminal : square;
+    auto        node          = graph[terminal].spec;
     node.kind                 = "FFT";
-    node.settings             = graph[*fft].spec.settings;
+    node.settings             = settings;
     node.settings["power"]    = true;
-    node.settings["absorbed"] = {graph[*fft].spec.name, graph[*abs].spec.name, node.name};
+    node.settings["absorbed"] = {graph[*fft].spec.name, graph[*abs].spec.name,
+                                 graph[square].spec.name};
     node.settings["backend"]  = "cuFFT power store callback";
     removed.insert(*fft);
     removed.insert(*abs);
-    replacements.emplace(square, Replacement{*field, {}, std::move(node)});
+    if (packed) {
+      node.settings["power_bands"] = packed->bands;
+      removed.insert(square);
+      for (auto slice : packed->slices) {
+        node.settings["absorbed"].push_back(graph[slice].spec.name);
+        removed.insert(slice);
+      }
+      node.settings["absorbed"].push_back(node.name);
+    }
+    replacements.emplace(terminal, Replacement{*field, {}, std::move(node)});
+  }
+  for (auto terminal : boost::make_iterator_range(vertices(graph))) {
+    const auto &kind = graph[terminal].spec.kind;
+    if (removed.contains(terminal) || (kind != "Abs" && kind != "Real"))
+      continue;
+    const auto fft = input(terminal, 0);
+    if (!fft || !single(*fft) || graph[*fft].spec.kind != "FFT2" ||
+        !graph[*fft].spec.settings.value("inverse", false) || desc(*fft).dtype != DType::CF32)
+      continue;
+    const auto field = input(*fft, 0);
+    if (!field || !compact(desc(*field)) || !compact(desc(terminal)) ||
+        desc(terminal).dtype != DType::F32 || desc(terminal).shape != desc(*field).shape)
+      continue;
+    auto node                   = graph[terminal].spec;
+    node.kind                   = "FFT2";
+    node.settings               = graph[*fft].spec.settings;
+    node.settings["projection"] = kind == "Abs" ? "abs" : "real";
+    node.settings["absorbed"]   = {graph[*fft].spec.name, node.name};
+    node.settings["backend"]    = "cuFFT inverse projection store callback";
+    removed.insert(*fft);
+    replacements.emplace(terminal, Replacement{*field, {}, std::move(node)});
   }
   const auto match_tiles = [&](Vertex pack, Vertex fft, Vertex abs) {
     if (graph[pack].spec.kind != "Reshape" ||

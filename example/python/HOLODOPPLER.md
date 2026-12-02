@@ -45,11 +45,17 @@ output:
   format: hdf5
   products: [moment0, moment1, moment2, moment0ff]
   compression: 0
+  time_projections:
+    moment0ff: [h5, png]
 ```
 
 Install HDF5 support with `uv sync --inexact --group examples --group hdf5`. Use `format: numpy` and a `.npz` destination for a NumPy archive. HDF5 stores a dataset per product and file attributes for the profile, resolved configuration, and output cadence. Existing destinations are protected. The headless benchmark omits viewer collection and export.
 
-Finite, uncompressed CUDA Fast exports compile one graph for the full selected frame range and stream its output to HDF5 in bounded batches when registration, wavefront correction, viewing, and graph diagnostics are disabled. A device queue sized by `queues.output_images` holds complete product groups before the device-to-host copy. The transfer and HDF5 writer can make progress while the GPU processes later groups. `input.load_kind: live` reads the recording as the graph needs it and fits a one-pass export. Use cached input for repeated compute benchmarks.
+`output.time_projections` averages rendered groups over the selected range. Set `registration.enabled: true` to align the groups before averaging. The example saves the numerical mean as `moment0ff_time_projection` in the archive and a grayscale preview as `output_moment0ff_time_projection.png` next to it.
+
+Finite, uncompressed CUDA Fast exports compile one graph for the full selected frame range and stream its output to HDF5 in bounded batches, including fixed-reference translation registration. The direct export path applies when wavefront correction and viewing are disabled. A device queue sized by `queues.output_images` holds complete product groups before the device-to-host copy. The transfer and HDF5 writer can make progress while the GPU processes later groups. `input.load_kind: live` reads the recording as the graph needs it and fits a one-pass export. Use cached input for repeated compute benchmarks.
+
+The fused Fast FFT path packs selected frequency bands in the cuFFT power store callback. It uses a dot product for the registration mean, writes real or magnitude output directly from the registration inverse FFTs, and applies the guarded flat-field divide in the second Gaussian pass. Band packing and the registration dot product can change floating-point summation order. Use `--no-fusion` to compare with the full-spectrum reduction and the separate operations.
 
 ```
 uv run --group examples --group hdf5 hf-demo example/python/holography_doppler.yaml --input D:\recording.holo

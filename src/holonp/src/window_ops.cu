@@ -134,8 +134,9 @@ struct CorrelationLayout {
   float   cval;
 };
 
+template <bool Normalize>
 __global__ void correlate(const float *input, float *output, size_t count, const float *weights,
-                          CorrelationLayout layout) {
+                          CorrelationLayout layout, const float *numerator) {
   const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (index >= count)
     return;
@@ -152,7 +153,10 @@ __global__ void correlate(const float *input, float *output, size_t count, const
       result = fmaf(weights[i], pos < 0 ? layout.cval : input[base + pos * layout.inner], result);
     }
   }
-  output[index] = result;
+  if constexpr (Normalize)
+    output[index] = result > 0.0f ? numerator[index] / result : 0.0f;
+  else
+    output[index] = result;
 }
 
 class Correlate1d final : public ISyncTask {
@@ -177,9 +181,14 @@ private:
     const auto  count = output.desc.num_elements();
     const auto *weights =
         weights_ ? weights_.get() : reinterpret_cast<const float *>(inputs[1].data());
-    correlate<<<static_cast<unsigned>((count - 1) / 256 + 1), 256, 0, stream_>>>(
-        reinterpret_cast<const float *>(inputs[0].data()), reinterpret_cast<float *>(output.data()),
-        count, weights, layout_);
+    const auto *input  = reinterpret_cast<const float *>(inputs[0].data());
+    auto       *result = reinterpret_cast<float *>(output.data());
+    const auto  grid   = static_cast<unsigned>((count - 1) / 256 + 1);
+    if (inputs.size() == 3)
+      correlate<true><<<grid, 256, 0, stream_>>>(input, result, count, weights, layout_,
+                                                 reinterpret_cast<const float *>(inputs[2].data()));
+    else
+      correlate<false><<<grid, 256, 0, stream_>>>(input, result, count, weights, layout_, nullptr);
     CUDA_CHECK(cudaGetLastError());
   }
   CorrelationLayout                layout_;
@@ -195,7 +204,7 @@ CorrelationLayout correlation_layout(std::span<const TDesc> inputs,
   if (axis < 0)
     axis += rank;
   size_t weight_count;
-  if (inputs.size() == 2) {
+  if (inputs.size() >= 2) {
     const auto &weights = inputs[1];
     check(!settings.contains("weights"),
           "Specify correlation weights as one tensor or a settings array");
@@ -425,14 +434,21 @@ SlidingWindowViewFactory::create(std::span<const TDesc> inputs, const nlohmann::
 
 InferResult Correlate1dFactory::infer(std::span<const TDesc> inputs,
                                       const nlohmann::json  &settings) const {
-  check(inputs.size() == 1 || inputs.size() == 2,
-        "Correlate1d requires an input and optional weight tensor");
+  const bool normalize = settings.value("positive_divide", false);
+  check(normalize ? inputs.size() == 3 : (inputs.size() == 1 || inputs.size() == 2),
+        "Correlate1d requires an input, optional weight tensor, and numerator for normalization");
   const auto &x = inputs[0];
   const TDesc compact(x.shape, DType::F32, MemLoc::Device);
   check(x.dtype == compact.dtype && x.mem_loc == compact.mem_loc && x.strides == compact.strides &&
             x.num_elements() && (x.num_elements() - 1) / 256 < std::numeric_limits<int>::max(),
         "Correlate1d requires a nonempty contiguous device float32 array");
   (void)correlation_layout(inputs, settings);
+  if (normalize) {
+    const auto &numerator = inputs[2];
+    check(numerator.shape == compact.shape && numerator.dtype == compact.dtype &&
+              numerator.mem_loc == compact.mem_loc && numerator.strides == compact.strides,
+          "Correlate1d numerator must match the contiguous float32 output");
+  }
   return {{inputs.begin(), inputs.end()},          {compact}, {},
           std::vector<bool>(inputs.size(), false), {false},   TaskKind::Sync};
 }

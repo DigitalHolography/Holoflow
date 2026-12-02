@@ -82,25 +82,33 @@ public:
   explicit Abs(AbsSettings settings, cudaStream_t stream)
       : settings_(std::move(settings)), stream_(stream) {}
 
-  holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override;
+  holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
+    enqueue(ctx.inputs[0], ctx.outputs[0]);
+    return holoflow::core::OpResult::Ok;
+  }
+  bool supports_cuda_graph() const noexcept override { return true; }
+  void record_cuda_graph(holoflow::core::CudaGraphCtx &ctx) override {
+    enqueue(ctx.inputs[0], ctx.outputs[0]);
+  }
 
   void update_stream(cudaStream_t stream) { stream_ = stream; }
 
 private:
+  void         enqueue(holoflow::core::TView &input, holoflow::core::TView &output);
   AbsSettings  settings_;
   cudaStream_t stream_;
 };
 
 } // namespace
 
-holoflow::core::OpResult Abs::execute(holoflow::core::SyncCtx &ctx) {
-  auto       *idata = ctx.inputs[0].data();
-  auto       *odata = ctx.outputs[0].data();
-  const auto &idesc = ctx.inputs[0].desc;
+void Abs::enqueue(holoflow::core::TView &input, holoflow::core::TView &output) {
+  auto       *idata = input.data();
+  auto       *odata = output.data();
+  const auto &idesc = input.desc;
 
   const auto n = static_cast<std::int64_t>(idesc.num_elements());
   if (n == 0) {
-    return holoflow::core::OpResult::Ok;
+    return;
   }
 
   constexpr int block = 256;
@@ -137,7 +145,6 @@ holoflow::core::OpResult Abs::execute(holoflow::core::SyncCtx &ctx) {
   }
 
   CUDA_CHECK(cudaGetLastError());
-  return holoflow::core::OpResult::Ok;
 }
 
 // -------------------------------------------------------------------------------------------------

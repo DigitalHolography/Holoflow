@@ -15,6 +15,7 @@
 """Scientific profile configuration, traced numerical paths, and exports."""
 
 from dataclasses import FrozenInstanceError, replace
+import json
 from pathlib import Path
 from struct import pack
 from tempfile import TemporaryDirectory
@@ -90,7 +91,8 @@ class ScientificProfiles(unittest.TestCase):
             fused = run.result()
             dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
             self.assertIn("cuFFT power store callback", dot)
-            self.assertIn(r'\"positive_only\": true', dot)
+            self.assertIn(r'\"power_bands\"', dot)
+            self.assertIn(r'\"positive_divide\": true', dot)
         self.assert_products_close(plain, expected)
         self.assert_products_close(fused, plain)
         self.assertEqual(latency["matched_outputs"], 2)
@@ -121,6 +123,8 @@ class ScientificProfiles(unittest.TestCase):
 
     def test_fast_registration_reuses_first_completed_group(self):
         config = self.config("fast", input={"end_frame": 16}, registration={"enabled": True})
+        nodes = hf.trace(scientific_pipeline, config).to_json()["nodes"].values()
+        self.assertNotIn("ArrayLiteral", {node["type"] for node in nodes})
         expected, _ = _run_host(config)
         actual, _ = self.trace(config, fuse_tasks=True)
         self.assert_products_close(actual, expected, tolerance=0.001)
@@ -160,7 +164,9 @@ class ScientificProfiles(unittest.TestCase):
         except ImportError:
             self.skipTest("HDF5 export requires h5py")
         config = self.config("fast", input={"start_frame": 1},
-                             output={"products": ["moment0", "moment2"]})
+                             output={"products": ["moment0", "moment2"],
+                                     "time_projections": {"moment2": ["h5"]},
+                                     "path": "streamed.h5"})
         expected, _ = self.trace(config, fuse_tasks=True)
         path = self.directory / "streamed.h5"
         output = replace(config.output, path=path, collect=False)
@@ -194,9 +200,12 @@ class ScientificProfiles(unittest.TestCase):
             self.assertEqual(arrays.attrs["first_frame"], 1)
             self.assertEqual(arrays.attrs["output_frame_stride"], 8)
             self.assertIsNone(arrays["moment0"].compression)
-            self.assert_products_close({name: array[:] for name, array in arrays.items()}, expected)
+            self.assert_products_close({name: arrays[name][:] for name in output.products}, expected)
+            np.testing.assert_allclose(arrays["moment2_time_projection"][:],
+                                       expected["moment2"].mean(axis=0, dtype=np.float64),
+                                       rtol=2e-6)
         path = self.directory / "staged.npz"
-        run_profile(replace(config, output=replace(output, path=path, format="numpy")))
+        run_profile(replace(config, output=replace(output, path=path, format="numpy", time_projections=())))
         with np.load(path) as arrays:
             self.assert_products_close(dict(arrays), expected)
 
@@ -206,6 +215,46 @@ class ScientificProfiles(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "write failed"):
                 run_profile(replace(config, output=replace(output, path=path)))
         self.assertFalse(path.exists())
+
+    def test_registered_time_projection_without_exporting_its_frames(self):
+        try:
+            import h5py
+        except ImportError:
+            self.skipTest("HDF5 export requires h5py")
+        from matplotlib.image import imread
+
+        config = self.config("fast", registration={"enabled": True}, queues={"output_images": 2},
+                             output={"path": "registered.h5", "products": ["moment0"],
+                                     "time_projections": {"moment0ff": ["h5", "png"]}})
+        expected, _ = self.trace(replace(config, output=replace(config.output, products=())),
+                                 fuse_tasks=True)
+        collected = run_profile(config)
+        self.assertEqual(set(collected), {"moment0"})
+        with h5py.File(config.output.path) as archive:
+            self.assertEqual(set(archive), {"moment0", "moment0ff_time_projection"})
+            np.testing.assert_allclose(archive["moment0ff_time_projection"][:],
+                                       expected["moment0ff"].mean(axis=0, dtype=np.float64),
+                                       rtol=2e-6)
+        png = self.directory / "registered_moment0ff_time_projection.png"
+        self.assertEqual(imread(png).shape[:2], (17, 19))
+
+        log_dir = self.directory / "registered-graphs"
+        streamed = replace(config, graph=replace(config.graph, enabled=True, open_browser=False, log_dir=log_dir),
+                           output=replace(config.output, path=self.directory / "registered-stream.h5", collect=False))
+        self.assertIsNone(run_profile(streamed))
+        artifacts, = log_dir.iterdir()
+        dot = (artifacts / "compilation_success.dot").read_text(encoding="utf-8")
+        self.assertEqual(dot.count("cuFFT inverse projection store callback"), 2)
+        sections = json.loads((artifacts / "section_cuda_graphs.json").read_text(encoding="utf-8"))
+        registered, = (section for section in sections
+                       if any(task["name"] == "registration_reference" for task in section["tasks"]))
+        self.assertEqual(registered["status"], "ready")
+        self.assertGreater(registered["launches"], 0)
+        with h5py.File(streamed.output.path) as archive:
+            self.assertEqual(set(archive), {"moment0", "moment0ff_time_projection"})
+            np.testing.assert_allclose(archive["moment0ff_time_projection"][:],
+                                       expected["moment0ff"].mean(axis=0, dtype=np.float64),
+                                       rtol=2e-6)
 
     def test_remaining_profiles_emit_scientific_products(self):
         for profile, sections, key in (

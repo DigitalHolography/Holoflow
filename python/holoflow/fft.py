@@ -18,7 +18,7 @@ from operator import index
 
 from . import _native
 from ._graph import operation
-from ._ops import asarray, copy, fftshift as _fftshift
+from ._ops import arange, concatenate, copy, fftshift as _fftshift
 
 __all__ = ["fft", "ifft", "fftfreq", "fft2", "ifft2", "fftshift", "rfft2", "irfft2"]
 
@@ -38,8 +38,15 @@ def fftfreq(n, d=1.0, *, device=None):
     n = index(n)
     if n <= 0 or device not in (None, "device"):
         raise ValueError("fftfreq needs a positive length and a device result")
+    spacing = 1.0 / float(n * d)
+    step = spacing or 1.0
     split = (n + 1) // 2
-    return asarray([k / (n * d) for k in (*range(split), *range(split - n, 0))])
+    # End halfway between bins to keep the counts stable for fractional steps.
+    frequencies = arange(0.0 * step, (split - 0.5) * step, step)
+    if split < n:
+        negative = arange((split - n) * step, -0.5 * step, step)
+        frequencies = concatenate((frequencies, negative))
+    return frequencies if spacing else frequencies * spacing
 
 
 def _fft(a, n, axis, norm, inverse, node_id):

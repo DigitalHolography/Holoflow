@@ -101,20 +101,27 @@ def spectral_power(field, welch):
     return spectral / (len(starts) * energy)
 
 
-def weighted_moments(power, sampling_hz, mask):
+def weighted_moments(power, sampling_hz, mask, *, compact=False):
     time, height, width = power.shape
-    bins = hf.arange(0, time)
+    bands = tuple((int(begin), int(end))
+                  for begin, end in np.flatnonzero(np.diff(mask, prepend=False, append=False)).reshape(-1, 2))
+    if compact and bands and not mask.all():
+        power = hf.concatenate(tuple(power[begin:end, :, :] for begin, end in bands))
+        bins = hf.concatenate(tuple(hf.arange(begin, end) for begin, end in bands))
+        selected = bins * 0.0 + 1.0
+    else:
+        bins = hf.arange(0, time)
+        zero, one = hf.asarray(0.0), hf.asarray(1.0)
+        selected = bins * 0.0
+        for begin, end in bands:
+            above_begin = hf.where(hf.greater(bins, begin - 1), one, zero)
+            selected = selected + hf.where(hf.greater(bins, end - 1), zero, above_begin)
     signed_bins = hf.where(hf.greater(bins, (time - 1) // 2), bins - time, bins)
     frequencies = signed_bins * (1.0 / (time * (1.0 / sampling_hz)))
-    zero, one = hf.asarray(0.0), hf.asarray(1.0)
-    selected = bins * 0.0
-    # Each pair of transitions marks one disjoint half-open interval.
-    for begin, end in np.flatnonzero(np.diff(mask, prepend=False, append=False)).reshape(-1, 2):
-        above_begin = hf.where(hf.greater(bins, begin - 1), one, zero)
-        selected = selected + hf.where(hf.greater(bins, end - 1), zero, above_begin)
-    weights = hf.concatenate(tuple(row.reshape((1, time), copy=False)
+    packed_bins = power.shape[0]
+    weights = hf.concatenate(tuple(row.reshape((1, packed_bins), copy=False)
                                    for row in (selected, frequencies * selected, hf.square(frequencies) * selected)))
-    return (weights @ power.reshape((time, height * width), copy=False)).reshape(
+    return (weights @ power.reshape((packed_bins, height * width), copy=False)).reshape(
         (3, height, width), copy=False)
 
 
@@ -135,7 +142,10 @@ def register_maps(maps, reference_key, config):
                    hf.asarray(1.0), hf.asarray(0.0))
     count = hf.sum(hf.sum(roi, axis=0, keepdims=True), axis=1, keepdims=True)
     valid_count = hf.where(hf.greater(count, 1), count, hf.asarray(1.0))
-    total = hf.sum(hf.sum(image * roi, axis=0, keepdims=True), axis=1, keepdims=True)
+    if config.graph.fuse_tasks:
+        total = image.reshape((1, height * width), copy=False) @ roi.reshape((height * width, 1), copy=False)
+    else:
+        total = hf.sum(hf.sum(image * roi, axis=0, keepdims=True), axis=1, keepdims=True)
     mean = total / valid_count
     moving = hf.fft.fft2((image - mean) * roi)
     reference = hf.hold_first(moving, node_id="registration_reference")
@@ -195,7 +205,8 @@ def _spectral_products(frames, config, phase):
     mask = (fast_mask(power.shape[0], config.time.frequency_ranges) if fast else
             frequency_mask(power.shape[0], rate, config.time.band_hz))
     extras = {} if fast else {"spectrum_line": hf.mean(hf.mean(power, axis=1), axis=1)}
-    return weighted_moments(power, rate, mask), ("moment0", "moment1", "moment2"), extras
+    return weighted_moments(power, rate, mask, compact=fast and config.graph.fuse_tasks), (
+        "moment0", "moment1", "moment2"), extras
 
 
 def can_trace(config):
@@ -228,7 +239,8 @@ def can_trace(config):
 
         return (space.method in ("none", "fresnel") and not config.spatial_filter.enabled and
                 config.svd == SvdConfig() and config.doppler == DopplerConfig() and not config.time.bands_hz and
-                set(config.output.products) <= {"moment0", "moment1", "moment2", "moment0ff", "spectrum_line"})
+                (set(config.output.products) | dict(config.output.time_projections).keys())
+                <= {"moment0", "moment1", "moment2", "moment0ff", "spectrum_line"})
     return False
 
 
@@ -282,10 +294,16 @@ def scientific_pipeline(config, staging=None, *, stream_output=None):
             maps = register_maps(maps, flat, config)
         maps.update(extras)
     selected = config.output.products or tuple(maps)
-    if missing := set(selected) - maps.keys():
+    exported = selected
+    if staging is not None or stream_output is not None:
+        exported = tuple(dict.fromkeys((*selected, *dict(config.output.time_projections))))
+    if missing := set(exported) - maps.keys():
         raise ValueError(f"Unknown output products: {', '.join(sorted(missing))}")
     image = maps[next(iter(maps))]
     image = image.reshape((1, *image.shape), copy=False)
+    if config.pipeline != "lsci":
+        # The metrics queue owns one image per slot. Detach it from the packed maps.
+        image = hf.copy(image, node_id="scientific_output_frame")
     image = hf.batch_queue(image, queues.output_images, 1, 1, node_id="scientific_output")
     image = hf.throughput(image, interval_ms=interval, node_id="output_fps")
     image = hf.latency_end(image, source_node_id="ingress", node_id="latency", interval_ms=interval,
@@ -293,17 +311,17 @@ def scientific_pipeline(config, staging=None, *, stream_output=None):
                            config.output_stride)
     hf.sinks.void(image, node_id="measured_output")
     if stream_output is not None:
-        stream_output({name: maps[name] for name in selected})
+        stream_output({name: maps[name] for name in exported})
         return None
     collect = config.output.collect or config.viewer.enabled
     results = {}
-    for name in selected:
+    for name in exported:
         image = maps[name].reshape((1, *maps[name].shape), copy=False)
         if image.offset and (staging is not None or collect):
             image = hf.copy(image)
         if staging is not None:
             hf.sinks.npy(image, staging / f"{name}.npy", length=config.output_count, node_id=f"export_{name}")
-        if collect:
+        if collect and name in selected:
             results[name] = hf.sinks.numpy(image, length=config.output_count, node_id=f"collect_{name}")
         elif staging is None:
             hf.sinks.void(image, node_id=f"consume_{name}")

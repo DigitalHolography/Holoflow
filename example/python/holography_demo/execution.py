@@ -103,22 +103,26 @@ def _run_host(config, staging=None, *, benchmark=False):
 
     collection = {} if config.output.collect or config.viewer.enabled else None
     products = config.output.products
+    projections = dict(config.output.time_projections) if staging is not None else {}
     processor = ProfileProcessor(config, read)
     files = {}
     seen = set()
     try:
         for index, maps in process_cycle(processor):
             seen.update(maps)
+            if staging is not None:
+                _write_sample(staging, files, {name: image for name, image in maps.items()
+                                               if not products or name in products or name in projections},
+                              index, config.output_count)
             maps = {name: image for name, image in maps.items() if not products or name in products}
             if collection is not None:
                 for name, image in maps.items():
                     if name not in collection:
                         collection[name] = np.empty((config.output_count, *image.shape), dtype=image.dtype)
                     collection[name][index] = image
-            if staging is not None:
-                _write_sample(staging, files, maps, index, config.output_count)
         static = processor.finish(config.output_count)
         _validate_products(products, seen | static.keys())
+        _validate_products(projections, seen)
         static = {name: image for name, image in static.items() if not products or name in products}
         if staging is not None:
             for name, image in static.items():
@@ -181,12 +185,27 @@ def _hdf5_metadata(archive, config):
         archive.attrs["output_fps"] = config.input.sampling_hz / config.output_stride
 
 
+def _projection_png(archive_path, name):
+    return archive_path.with_name(f"{archive_path.stem}_{name}_time_projection.png")
+
+
+def _write_projection(archive, temporary, name, formats, average):
+    if "h5" in formats:
+        archive.create_dataset(f"{name}_time_projection", data=average)
+    if "png" in formats:
+        from matplotlib.image import imsave
+
+        if average.ndim != 2 or np.iscomplexobj(average):
+            raise ValueError(f"PNG time projection requires a real 2D image: {name}")
+        imsave(_projection_png(temporary, name), average, cmap="gray")
+
+
 def _can_stream_hdf5(config, backend):
     source, output = config.input, config.output
     return (backend == "cuda" and config.pipeline == "fast" and source.mode == "finite"
             and source.duration_seconds is None and source.max_fps is None
             and config.output_stride == config.group_span
-            and not config.registration.enabled and config.aberration.mode == "none"
+            and config.aberration.mode == "none"
             and not (config.viewer.enabled or output.collect)
             and output.format == "hdf5" and output.compression == 0)
 
@@ -196,6 +215,9 @@ def _stream_hdf5(config, temporary):
 
     names = ()
     sink = "hdf5_outputs"
+    products = config.output.products
+    projections = dict(config.output.time_projections)
+    totals = {}
 
     def connect_stream(maps):
         nonlocal names
@@ -224,11 +246,18 @@ def _stream_hdf5(config, temporary):
                     raise RuntimeError("HDF5 stream emitted more output groups than expected")
                 for index, name in enumerate(names):
                     array = batch[:, index]
-                    if first == 0:
-                        chunk_frames = max(1, 1024**2 // array[0].nbytes)
-                        archive.create_dataset(name, (config.output_count, *array.shape[1:]), dtype=array.dtype,
-                                               chunks=(min(chunk_frames, config.output_count), *array.shape[1:]))
-                    archive[name][first:end] = array
+                    if not products or name in products:
+                        if first == 0:
+                            chunk_frames = max(1, 1024**2 // array[0].nbytes)
+                            archive.create_dataset(name, (config.output_count, *array.shape[1:]), dtype=array.dtype,
+                                                   chunks=(min(chunk_frames, config.output_count), *array.shape[1:]))
+                        archive[name][first:end] = array
+                    if name in projections:
+                        total = array.sum(axis=0, dtype=np.float64)
+                        if name in totals:
+                            totals[name] += total
+                        else:
+                            totals[name] = total
                 first = end
                 print(f"Wrote {first:,}/{config.output_count:,} output groups", flush=True)
             if finished:
@@ -236,6 +265,8 @@ def _stream_hdf5(config, temporary):
         run.wait()
         if first != config.output_count:
             raise RuntimeError("HDF5 stream ended before all output groups were written")
+        for name, formats in projections.items():
+            _write_projection(archive, temporary, name, formats, totals[name] / first)
     if run.artifacts is not None:
         show_graph_report(run.artifacts.compiled_dot, config.graph.open_browser)
         show_graph_report(run.artifacts.descriptor_dot, config.graph.open_browser, descriptor=True)
@@ -245,6 +276,12 @@ def _commit_export(temporary, destination):
     if destination.exists():
         raise FileExistsError(f"Output already exists: {destination}")
     temporary.rename(destination)
+
+
+def _commit_time_projections(temporary, config):
+    for name, formats in config.output.time_projections:
+        if "png" in formats:
+            _commit_export(_projection_png(temporary, name), _projection_png(config.output.path, name))
 
 
 def _publish(config, staging):
@@ -260,6 +297,8 @@ def _publish(config, staging):
     else:
         import h5py
 
+        projections = dict(config.output.time_projections)
+        products = config.output.products
         with h5py.File(temporary, "w") as archive:
             _hdf5_metadata(archive, config)
             level = config.output.compression
@@ -267,16 +306,22 @@ def _publish(config, staging):
             for path in inputs:
                 array = np.load(path, mmap_mode="r", allow_pickle=False)
                 try:
-                    dataset = archive.create_dataset(path.stem, shape=array.shape, dtype=array.dtype, **options)
-                    per_slice = max(1, array[0].nbytes) if array.ndim and len(array) else 1
-                    batch = max(1, (8 * 1024**2) // per_slice)
-                    if array.ndim:
-                        for offset in range(0, len(array), batch):
-                            dataset[offset:offset + batch] = array[offset:offset + batch]
-                    else:
-                        dataset[()] = array
+                    if not products or path.stem in products:
+                        dataset = archive.create_dataset(path.stem, shape=array.shape, dtype=array.dtype, **options)
+                        per_slice = max(1, array[0].nbytes) if array.ndim and len(array) else 1
+                        batch = max(1, (8 * 1024**2) // per_slice)
+                        if array.ndim:
+                            for offset in range(0, len(array), batch):
+                                dataset[offset:offset + batch] = array[offset:offset + batch]
+                        else:
+                            dataset[()] = array
+                    if path.stem in projections:
+                        dtype = np.complex128 if np.iscomplexobj(array) else np.float64
+                        _write_projection(archive, temporary, path.stem, projections[path.stem],
+                                          array.mean(axis=0, dtype=dtype))
                 finally:
                     array._mmap.close()
+    _commit_time_projections(temporary, config)
     _commit_export(temporary, destination)
 
 
@@ -299,6 +344,9 @@ def run_profile(config, *, benchmark=False):
         if (path := config.output.path) is not None:
             if path.exists():
                 raise FileExistsError(f"Output already exists: {path}")
+            for name, formats in config.output.time_projections:
+                if "png" in formats and (projection := _projection_png(path, name)).exists():
+                    raise FileExistsError(f"Output already exists: {projection}")
             if config.output.format == "hdf5":
                 try:
                     import h5py
@@ -313,6 +361,7 @@ def run_profile(config, *, benchmark=False):
                     _stream_hdf5(config, temporary)
                 except KeyboardInterrupt:
                     raise RuntimeError("Run cancelled") from None
+                _commit_time_projections(temporary, config)
                 _commit_export(temporary, path)
                 print(f"Exported {path} in {perf_counter() - started:.3f} s")
                 return None

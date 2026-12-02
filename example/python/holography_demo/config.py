@@ -204,6 +204,7 @@ class OutputConfig(_Section):
     products: tuple[str, ...] = ()
     compression: int = 0
     collect: bool = False
+    time_projections: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -657,6 +658,20 @@ def _load_profile(settings, profile, directory, preview, width_svd):
     _check(isinstance(output["products"], (list, tuple)) and all(isinstance(p, str) and p for p in output["products"]),
            "output.products must contain product names")
     output["products"] = tuple(output["products"])
+    projections = output["time_projections"]
+    _check(isinstance(projections, dict) or projections == (),
+           "output.time_projections must map product names to format lists")
+    if projections:
+        _check(output["format"] == "hdf5" and output["path"],
+               "output.time_projections requires an HDF5 output path")
+        for name, formats in projections.items():
+            _check(isinstance(name, str) and name and name not in (".", "..") and
+                   not any(c in name for c in "/\\:") and isinstance(formats, (list, tuple)) and
+                   formats and all(fmt in ("h5", "png") for fmt in formats),
+                   "output.time_projections expects product names and nonempty lists of h5 or png")
+        output["time_projections"] = tuple((name, tuple(formats)) for name, formats in projections.items())
+    else:
+        output["time_projections"] = ()
     if output["path"] is not None:
         _check(isinstance(output["path"], str) and output["path"].strip(), "Invalid output.path")
         output["path"] = (directory / output["path"]).resolve()
