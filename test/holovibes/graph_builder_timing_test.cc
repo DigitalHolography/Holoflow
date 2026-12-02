@@ -111,9 +111,8 @@ TEST(GraphBuilderTimingTest, MatchesProcessingStrideAndExportRateForEveryLoadMet
       settings.spacial_pixel_size = 20e-6f;
       settings.spacial_z          = 0.1f;
       settings.pp_accumulation    = 1;
-      settings.gpu_in_size        = 8; // Smaller than the stride: must still permit progress.
-      settings.gpu_out_size       = 8;
-      settings.cpu_out_size       = 8;
+      settings.manual_queue_depths[static_cast<std::size_t>(ManualQueueIndex::GpuInput)] =
+          8; // Smaller than the stride: must still permit progress.
       settings.input_sampling_frequency_hz = 32000.0;
       settings.recording_method            = RecordingMethod::PROCESSED;
       settings.recording_format            = "matroska";
@@ -130,7 +129,7 @@ TEST(GraphBuilderTimingTest, MatchesProcessingStrideAndExportRateForEveryLoadMet
           found_window = true;
           EXPECT_EQ(node.settings.at("output_size"), 32);
           EXPECT_EQ(node.settings.at("output_stride"), stride);
-          EXPECT_GE(node.settings.at("target_capacity").get<int>(), stride);
+          EXPECT_EQ(node.settings.at("target_capacity"), 8);
         }
         if (node.kind == "FfmpegWriter") {
           found_recording = true;

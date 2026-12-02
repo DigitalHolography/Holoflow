@@ -43,9 +43,9 @@ namespace {
 
 constexpr int    kMpeg4MaxFps               = 65535;
 constexpr int    kMaxFrameRateDenominator   = 100000;
-constexpr double kAviMaxFps                 = 1000.0;
+constexpr int    kAviMaxFps                  = 1000;
 
-const std::map<std::string, double> kMaxFpsByFormat = {
+const std::map<std::string, int> kMaxFpsByFormat = {
     {"avi", kAviMaxFps},
 };
 

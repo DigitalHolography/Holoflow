@@ -691,7 +691,8 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_preprocessing(TDesc H) {
 
   if (H.mem_loc != MemLoc::Device) {
     H = memcpy(H, {Device});
-  
+  }
+
   // Window GPU-cached input too, and retain enough frames to advance a full stride
   // without filling the queue's reserved slot before an output becomes available.
   H = planned_batch_queue("GPU input", H, 64, s_.queue_sizing_auto ? 16 : 1, s_.time_window,
