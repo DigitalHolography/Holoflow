@@ -21,6 +21,16 @@ if(ENABLE_FETCHCONTENT)
         CACHE PATH
         "Persistent storage for FetchContent"
     )
+    set(
+        HOLOFLOW_FETCHCONTENT_BINARY_BASE_DIR
+        ""
+        CACHE PATH
+        "Separate directory for FetchContent build outputs"
+    )
+    set(fetchcontent_binary_base_dir "${FETCHCONTENT_BASE_DIR}")
+    if(HOLOFLOW_FETCHCONTENT_BINARY_BASE_DIR)
+        set(fetchcontent_binary_base_dir "${HOLOFLOW_FETCHCONTENT_BINARY_BASE_DIR}")
+    endif()
 
     include(FetchContent)
 
@@ -34,7 +44,7 @@ if(ENABLE_FETCHCONTENT)
             GIT_TAG        ${TAG}
             GIT_SHALLOW    ON
             SOURCE_DIR     "${FETCHCONTENT_BASE_DIR}/${NAME}-src"
-            BINARY_DIR     "${FETCHCONTENT_BASE_DIR}/${NAME}-build"
+            BINARY_DIR     "${fetchcontent_binary_base_dir}/${NAME}-build"
             SUBBUILD_DIR   "${FETCHCONTENT_BASE_DIR}/${NAME}-subbuild"
         )
     endmacro()
@@ -45,7 +55,7 @@ if(ENABLE_FETCHCONTENT)
             URL         ${URL}
             URL_HASH    ${HASH}
             SOURCE_DIR  "${FETCHCONTENT_BASE_DIR}/${NAME}-src"
-            BINARY_DIR  "${FETCHCONTENT_BASE_DIR}/${NAME}-build"
+            BINARY_DIR  "${fetchcontent_binary_base_dir}/${NAME}-build"
             SUBBUILD_DIR "${FETCHCONTENT_BASE_DIR}/${NAME}-subbuild"
             DOWNLOAD_EXTRACT_TIMESTAMP TRUE
         )
@@ -125,6 +135,10 @@ if(ENABLE_FETCHCONTENT)
         FetchContent_MakeAvailable(googletest)
     endif()
 
+    # Holoflow links Boost.Graph. Boost configures its transitive dependencies as needed.
+    if(NOT DEFINED BOOST_INCLUDE_LIBRARIES)
+        set(BOOST_INCLUDE_LIBRARIES graph)
+    endif()
     declare_persistent_dependency(boost "https://github.com/boostorg/boost.git" "boost-1.89.0")
     FetchContent_MakeAvailable(boost)
 

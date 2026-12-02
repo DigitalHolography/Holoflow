@@ -39,6 +39,7 @@ jobs:
       - name: Configure
         run: >
           cmake --preset msvc-multi
+          -DCMAKE_CONFIGURATION_TYPES=Release
           -DFETCHCONTENT_BASE_DIR=C:/.fc
           -DENABLE_BENCHMARKS=OFF
           -DENABLE_DOCUMENTATION=OFF
@@ -63,7 +64,7 @@ jobs:
           -StageDirectory build/stage
 
       - name: Package
-        run: cmake --build --preset build-Release --target package -j
+        run: pwsh -NoProfile -File tools/package_windows.ps1 -Mode release
 
       - name: Publish GitHub Release
         shell: pwsh
