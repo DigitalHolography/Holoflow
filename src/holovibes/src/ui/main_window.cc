@@ -49,6 +49,7 @@
 #include <QSizePolicy>
 #include <QSlider>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QStandardPaths>
 #include <QStringList>
 #include <QStyle>
@@ -58,13 +59,13 @@
 #include <QVBoxLayout>
 #include <QtConcurrent>
 #include <algorithm>
-#include <numeric>
 #include <array>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <utility>
 
@@ -78,6 +79,7 @@
 #include "ui/preferences_dialog.hh"
 #include "ui/update_checker.hh"
 #include "ui/visualization_workspace.hh"
+#include "ui/widgets/collapsible_section.hh"
 #include "ui/widgets/selected_widget_settings_panel.hh"
 #include "ui/widgets/tensor_display_widget.hh"
 #include "ui/widgets/zernike_history_widget.hh"
@@ -90,11 +92,15 @@ static const std::map<std::string, std::string> camera_type_to_config_key{
     {"Ametek S991 Euresys Coaxlink QSFP+", "s991"},
 };
 
-constexpr int  kLargeSpinMax             = 1024 * 1024;
-constexpr int  kTopBarHeight             = 30;
-constexpr auto kDefaultSamplingFrequency = 37'000.0;
-constexpr auto kKeepCurrentConfigKey     = "preferences/always_keep_current_config";
-constexpr auto kAutoProcessedRecordCountKey = "preferences/auto_processed_record_count";
+constexpr int        kLargeSpinMax             = 1024 * 1024;
+constexpr int        kTopBarHeight             = 30;
+constexpr auto       kDefaultSamplingFrequency = 37'000.0;
+constexpr auto       kKeepCurrentConfigKey     = "preferences/always_keep_current_config";
+constexpr auto       kSaveControlsLayoutKey    = "preferences/save_controls_layout_on_exit";
+constexpr std::array kControlsGroupIds{"import",          "export",          "view",
+                                       "post_processing", "image_rendering", "pipeline_queues",
+                                       "auto_focus"};
+constexpr auto       kAutoProcessedRecordCountKey = "preferences/auto_processed_record_count";
 
 QSpinBox *create_spin_box(QWidget *parent, int minimum, int maximum, int value) {
   auto *spin_box = new QSpinBox(parent);
@@ -409,7 +415,6 @@ private:
   bool            result_valid_       = false;
 };
 
-
 } // namespace
 
 namespace holovibes::ui {
@@ -564,13 +569,12 @@ void MainWindow::setup_main_layout() {
     }
   });
 
-  auto *content_row    = new QWidget(central_widget);
-  auto *content_layout = new QHBoxLayout(content_row);
-  content_layout->setContentsMargins(0, 0, 0, 0);
-  content_layout->setSpacing(8);
-  main_layout->addWidget(content_row, 1);
+  auto *content_splitter = new QSplitter(Qt::Horizontal, central_widget);
+  controls_splitter_     = content_splitter;
+  content_splitter->setChildrenCollapsible(false);
+  main_layout->addWidget(content_splitter, 1);
 
-  auto *controls_content = new QWidget(content_row);
+  auto *controls_content = new QWidget();
   controls_content->setObjectName("controlsContent");
   controls_content->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
   auto *controls_layout = new QHBoxLayout(controls_content);
@@ -582,10 +586,22 @@ void MainWindow::setup_main_layout() {
   auto *acquisition_layout = new QVBoxLayout(acquisition_column);
   acquisition_layout->setContentsMargins(0, 0, 0, 0);
   acquisition_layout->setSpacing(12);
-  acquisition_layout->addWidget(import_widget_);
-  acquisition_layout->addWidget(export_widget_);
-  acquisition_layout->addWidget(view_widget_);
-  acquisition_layout->addWidget(view_widget_->post_processing_group());
+  auto *import_group = new CollapsibleSection(tr("Import"), acquisition_column);
+  import_group->setObjectName(QStringLiteral("import"));
+  import_group->setContentWidget(import_widget_);
+  acquisition_layout->addWidget(import_group);
+  auto *export_group = new CollapsibleSection(tr("Export"), acquisition_column);
+  export_group->setObjectName(QStringLiteral("export"));
+  export_group->setContentWidget(export_widget_);
+  acquisition_layout->addWidget(export_group);
+  auto *view_group = new CollapsibleSection(tr("View"), acquisition_column);
+  view_group->setObjectName(QStringLiteral("view"));
+  view_group->setContentWidget(view_widget_);
+  acquisition_layout->addWidget(view_group);
+  auto *post_processing_group = new CollapsibleSection(tr("Post Processing"), acquisition_column);
+  post_processing_group->setObjectName(QStringLiteral("post_processing"));
+  post_processing_group->setContentWidget(view_widget_->post_processing_group());
+  acquisition_layout->addWidget(post_processing_group);
   acquisition_layout->addStretch(1);
 
   auto *processing_column = new QWidget(controls_content);
@@ -593,9 +609,18 @@ void MainWindow::setup_main_layout() {
   auto *processing_layout = new QVBoxLayout(processing_column);
   processing_layout->setContentsMargins(0, 0, 0, 0);
   processing_layout->setSpacing(12);
-  processing_layout->addWidget(render_widget_);
-  processing_layout->addWidget(pipeline_queues_widget_);
-  processing_layout->addWidget(render_widget_->autofocus_widget());
+  auto *render_group = new CollapsibleSection(tr("Image Rendering"), processing_column);
+  render_group->setObjectName(QStringLiteral("image_rendering"));
+  render_group->setContentWidget(render_widget_);
+  processing_layout->addWidget(render_group);
+  auto *pipeline_queues_group = new CollapsibleSection(tr("Pipeline Queues"), processing_column);
+  pipeline_queues_group->setObjectName(QStringLiteral("pipeline_queues"));
+  pipeline_queues_group->setContentWidget(pipeline_queues_widget_);
+  processing_layout->addWidget(pipeline_queues_group);
+  auto *autofocus_group = new CollapsibleSection(tr("Auto Focus"), processing_column);
+  autofocus_group->setObjectName(QStringLiteral("auto_focus"));
+  autofocus_group->setContentWidget(render_widget_->autofocus_widget());
+  processing_layout->addWidget(autofocus_group);
   processing_layout->addStretch(1);
 
   auto *controls_divider = new QFrame(controls_content);
@@ -607,26 +632,26 @@ void MainWindow::setup_main_layout() {
   controls_layout->addWidget(controls_divider);
   controls_layout->addWidget(processing_column);
 
-  auto *controls_scroll = new QScrollArea(content_row);
+  auto *controls_scroll = new QScrollArea();
   controls_scroll->setObjectName("controlsScrollArea");
   controls_scroll->viewport()->setObjectName("controlsScrollViewport");
   controls_scroll->setWidgetResizable(true);
   controls_scroll->setFrameShape(QFrame::NoFrame);
-  controls_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  controls_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
   controls_scroll->setWidget(controls_content);
   const int controls_width =
       std::max(controls_content->sizeHint().width() +
                    controls_scroll->verticalScrollBar()->sizeHint().width() + 12,
                430);
-  controls_scroll->setFixedWidth(controls_width);
-  controls_scroll->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+  controls_scroll->setMinimumWidth(160);
+  controls_scroll->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
 
-  display_workspace_ = new VisualizationWorkspace(content_row);
+  display_workspace_ = new VisualizationWorkspace();
 
-  right_sidebar_ = new QWidget(content_row);
+  right_sidebar_ = new QWidget();
   right_sidebar_->setObjectName("rightSidebar");
   right_sidebar_->setMinimumWidth(280);
-  right_sidebar_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+  right_sidebar_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
   auto *right_sidebar_layout = new QVBoxLayout(right_sidebar_);
   right_sidebar_layout->setContentsMargins(0, 0, 0, 0);
   right_sidebar_layout->setSpacing(8);
@@ -645,11 +670,38 @@ void MainWindow::setup_main_layout() {
   right_sidebar_layout->addWidget(selected_widget_settings_panel_, 1);
 
   const int right_sidebar_width = std::max(280, right_sidebar_->sizeHint().width());
-  right_sidebar_->setFixedWidth(right_sidebar_width);
+  content_splitter->addWidget(controls_scroll);
+  content_splitter->addWidget(display_workspace_);
+  content_splitter->addWidget(right_sidebar_);
+  content_splitter->setStretchFactor(0, 0);
+  content_splitter->setStretchFactor(1, 1);
+  content_splitter->setStretchFactor(2, 0);
+  content_splitter->setSizes({controls_width, 1000, right_sidebar_width});
+  connect(content_splitter, &QSplitter::splitterMoved, this,
+          [this](int, int) { splitter_manually_resized_ = true; });
 
-  content_layout->addWidget(controls_scroll, 0);
-  content_layout->addWidget(display_workspace_, 1);
-  content_layout->addWidget(right_sidebar_, 0);
+  auto resize_controls = [=, this]() {
+    QTimer::singleShot(0, this, [=]() {
+      if (splitter_manually_resized_) {
+        return;
+      }
+      auto sizes = content_splitter->sizes();
+      if (sizes.size() != 3) {
+        return;
+      }
+      const int preferred_width = controls_content->sizeHint().width() +
+                                  controls_scroll->verticalScrollBar()->sizeHint().width() + 12;
+      const int width           = std::max(preferred_width, controls_scroll->minimumWidth());
+      sizes[1] += sizes[0] - width;
+      sizes[0] = width;
+      const QSignalBlocker blocker(content_splitter);
+      content_splitter->setSizes(sizes);
+    });
+  };
+  for (auto *group : {import_group, export_group, view_group, post_processing_group, render_group,
+                      pipeline_queues_group, autofocus_group}) {
+    connect(group, &CollapsibleSection::expandedChanged, this, resize_controls);
+  }
 
   connect(patient_line_edit_, &QLineEdit::textChanged, this,
           &MainWindow::update_recording_path_preview);
@@ -758,14 +810,14 @@ QString MainWindow::find_eye(QString name) const {
 
 QString MainWindow::recording_file_name(int acquisition_id) const {
   QString name = export_widget_->get_file_name_template();
-  name = find_patient(name);
-  name = find_date(name);
-  name = find_eye(name);
-  name = QFileInfo(name).fileName();
+  name         = find_patient(name);
+  name         = find_date(name);
+  name         = find_eye(name);
+  name         = QFileInfo(name).fileName();
   if (name.isEmpty()) {
     name = "recording";
   }
-  const QString format = export_widget_->get_format();
+  const QString format      = export_widget_->get_format();
   const auto   *format_info = holotask::sinks::ffmpeg_format(format.toStdString());
   const QString extension =
       format_info == nullptr
@@ -903,8 +955,20 @@ void MainWindow::save_persistent_state() {
                                       : dump_runtime_failure_graphs_);
   settings.endGroup();
 
+  const bool save_controls_layout = settings.value(kSaveControlsLayoutKey, false).toBool();
   settings.beginGroup("main_window");
   settings.setValue("geometry", saveGeometry());
+  if (save_controls_layout) {
+    settings.beginGroup("controls_layout");
+    settings.setValue("splitter_state", controls_splitter_->saveState());
+    for (const char *id : kControlsGroupIds) {
+      if (auto *group = findChild<CollapsibleSection *>(QString::fromLatin1(id))) {
+        settings.setValue(QStringLiteral("expanded/%1").arg(QLatin1String(id)),
+                          group->isExpanded());
+      }
+    }
+    settings.endGroup();
+  }
   settings.endGroup();
 
   settings.beginGroup("session");
@@ -1034,9 +1098,26 @@ void MainWindow::restore_persistent_state() {
   dump_runtime_failure_graphs_ = settings.value("dump_runtime_failure_graphs", false).toBool();
   settings.endGroup();
 
+  const bool save_controls_layout = settings.value(kSaveControlsLayoutKey, false).toBool();
   settings.beginGroup("main_window");
   if (settings.contains("geometry")) {
     geometry_restored_ = restoreGeometry(settings.value("geometry").toByteArray());
+  }
+  if (save_controls_layout) {
+    settings.beginGroup("controls_layout");
+    const QByteArray splitter_state = settings.value("splitter_state").toByteArray();
+    if (!splitter_state.isEmpty()) {
+      const QSignalBlocker blocker(controls_splitter_);
+      splitter_manually_resized_ = controls_splitter_->restoreState(splitter_state);
+    }
+    for (const char *id : kControlsGroupIds) {
+      if (auto *group = findChild<CollapsibleSection *>(QString::fromLatin1(id))) {
+        const bool expanded =
+            settings.value(QStringLiteral("expanded/%1").arg(QLatin1String(id)), true).toBool();
+        group->setExpanded(expanded);
+      }
+    }
+    settings.endGroup();
   }
   settings.endGroup();
 
@@ -1171,9 +1252,8 @@ void MainWindow::restore_persistent_state() {
       settings.value("reticle", view_widget_->is_reticle_enabled()).toBool());
   view_widget_->reticle_radius()->setValue(
       settings.value("reticle_radius", view_widget_->get_reticle_radius()).toDouble());
-  xy_processed_widget_->set_axis_flips(
-      settings.value("xy_processed_flip_x", false).toBool(),
-      settings.value("xy_processed_flip_y", true).toBool());
+  xy_processed_widget_->set_axis_flips(settings.value("xy_processed_flip_x", false).toBool(),
+                                       settings.value("xy_processed_flip_y", true).toBool());
   view_widget_->set_pct_enabled(settings.value("pct", view_widget_->is_pct_enabled()).toBool());
   view_widget_->set_pct_radius(
       settings.value("pct_radius", view_widget_->get_pct_radius()).toDouble());
@@ -1396,8 +1476,8 @@ void MainWindow::initialize_pipeline_manager() {
       zernike_phase_widget_, zernike_history_widget_);
   pipeline_manager_->set_dump_runtime_failure_graphs(dump_runtime_failure_graphs_);
   QSettings settings;
-  auto spec_preferences = pipeline_manager_->get_graph_spec_dump_preferences();
-  auto compiled_preferences = pipeline_manager_->get_graph_compiled_dump_preferences();
+  auto      spec_preferences     = pipeline_manager_->get_graph_spec_dump_preferences();
+  auto      compiled_preferences = pipeline_manager_->get_graph_compiled_dump_preferences();
   restore_graph_preferences(settings, spec_preferences, compiled_preferences);
   pipeline_manager_->update_graph_spec_dump_preferences(spec_preferences);
   pipeline_manager_->update_graph_compiled_dump_preferences(compiled_preferences);
@@ -1440,19 +1520,22 @@ void MainWindow::connect_manager_signals() {
   connect(pipeline_manager_, &pipeline::Manager::raw_record_flushing_finished, this,
           &MainWindow::on_raw_record_flushing_finished);
 
-  connect(pipeline_manager_, &pipeline::Manager::auto_plan_updated, this,
-          [this](const QStringList &queues, qulonglong target, qulonglong source) {
-            pipeline_queues_widget_->set_auto_plan(
-                queues, static_cast<int>(target), static_cast<int>(source));
-          }, Qt::QueuedConnection);
-  connect(pipeline_queues_widget_, &PipelineQueuesWidget::copy_auto_values_requested, this, [this]() {
-    const int batch = pipeline_queues_widget_->apply_auto_values();
-    if (batch > 0) {
-      const QSignalBlocker blocker(pipeline_queues_widget_->input_batch_size_spin());
-      pipeline_queues_widget_->set_input_batch_size(batch);
-    }
-    emit pipeline_queues_widget_->settings_changed();
-  });
+  connect(
+      pipeline_manager_, &pipeline::Manager::auto_plan_updated, this,
+      [this](const QStringList &queues, qulonglong target, qulonglong source) {
+        pipeline_queues_widget_->set_auto_plan(queues, static_cast<int>(target),
+                                               static_cast<int>(source));
+      },
+      Qt::QueuedConnection);
+  connect(pipeline_queues_widget_, &PipelineQueuesWidget::copy_auto_values_requested, this,
+          [this]() {
+            const int batch = pipeline_queues_widget_->apply_auto_values();
+            if (batch > 0) {
+              const QSignalBlocker blocker(pipeline_queues_widget_->input_batch_size_spin());
+              pipeline_queues_widget_->set_input_batch_size(batch);
+            }
+            emit pipeline_queues_widget_->settings_changed();
+          });
   connect(pipeline_manager_, &pipeline::Manager::memory_metrics_updated, this,
           &MainWindow::on_memory_metrics_updated, Qt::QueuedConnection);
 
@@ -1510,14 +1593,14 @@ void MainWindow::connect_import_controls() {
     }
     bool file_selected = false;
     try {
-      auto reader       = holofile::Reader(file.toStdString());
-      const auto header = reader.header();
-      auto frame_count  = header.frame_count;
+      auto       reader      = holofile::Reader(file.toStdString());
+      const auto header      = reader.header();
+      auto       frame_count = header.frame_count;
       {
         QScopedValueRollback<bool> loading(loading_holofile_, true);
         import_widget_->set_file_path(file);
-        log_input_frame_size_once(std::filesystem::path(file.toStdString()),
-                                  header.frame_width, header.frame_height);
+        log_input_frame_size_once(std::filesystem::path(file.toStdString()), header.frame_width,
+                                  header.frame_height);
         import_widget_->set_end_index_range(0, static_cast<int>(frame_count));
         import_widget_->set_end_index(static_cast<int>(frame_count));
         import_widget_->set_start_index(0);
@@ -1682,11 +1765,10 @@ void MainWindow::show_preferences() {
 
 void MainWindow::update_processed_recording_frame_count() {
   if (!QSettings().value(kAutoProcessedRecordCountKey, true).toBool() ||
-      import_widget_->is_camera_mode() ||
-      export_widget_->get_image_type() != "Processed Image")
+      import_widget_->is_camera_mode() || export_widget_->get_image_type() != "Processed Image")
     return;
 
-  const int range = import_widget_->get_end_index() - import_widget_->get_start_index();
+  const int range  = import_widget_->get_end_index() - import_widget_->get_start_index();
   const int stride = render_widget_->get_time_stride();
   if (range <= 0 || stride <= 0)
     return;
@@ -1900,20 +1982,18 @@ void MainWindow::reset_pipeline_ui_after_stop() {
 }
 
 void MainWindow::on_memory_metrics_updated(qulonglong used_vram, qulonglong total_vram,
-                                          qulonglong used_ram, qulonglong total_ram,
-                                          qulonglong frame_bytes,
-                                          qulonglong target_frames_per_batch) {
+                                           qulonglong used_ram, qulonglong total_ram,
+                                           qulonglong frame_bytes,
+                                           qulonglong target_frames_per_batch) {
   constexpr double gib = 1024.0 * 1024 * 1024;
-  monitor_widget_->set_vram_usage(
-      QStringLiteral("%1 / %2 GiB")
-          .arg(static_cast<double>(used_vram) / gib, 0, 'f', 2)
-          .arg(static_cast<double>(total_vram) / gib, 0, 'f', 2));
-  monitor_widget_->set_ram_usage(
-      QStringLiteral("%1 / %2 GiB")
-          .arg(static_cast<double>(used_ram) / gib, 0, 'f', 2)
-          .arg(static_cast<double>(total_ram) / gib, 0, 'f', 2));
-  const double batch_bytes = static_cast<double>(frame_bytes) *
-                             static_cast<double>(target_frames_per_batch);
+  monitor_widget_->set_vram_usage(QStringLiteral("%1 / %2 GiB")
+                                      .arg(static_cast<double>(used_vram) / gib, 0, 'f', 2)
+                                      .arg(static_cast<double>(total_vram) / gib, 0, 'f', 2));
+  monitor_widget_->set_ram_usage(QStringLiteral("%1 / %2 GiB")
+                                     .arg(static_cast<double>(used_ram) / gib, 0, 'f', 2)
+                                     .arg(static_cast<double>(total_ram) / gib, 0, 'f', 2));
+  const double batch_bytes =
+      static_cast<double>(frame_bytes) * static_cast<double>(target_frames_per_batch);
   monitor_widget_->set_batch_info(batch_bytes, target_frames_per_batch);
 }
 
@@ -2210,9 +2290,10 @@ void MainWindow::on_raw_record_stopped_failure(const QString &error, std::option
   show_pipeline_error_popup(tr("An error occurred while stopping raw recording:\n%1").arg(error));
 }
 
-void MainWindow::log_input_frame_size_once(const std::filesystem::path &path,
-                                           size_t width, size_t height) {
-  if (path.empty() || path == logged_input_path_) return;
+void MainWindow::log_input_frame_size_once(const std::filesystem::path &path, size_t width,
+                                           size_t height) {
+  if (path.empty() || path == logged_input_path_)
+    return;
   logger()->info("[Input] {}: frame size {} x {} pixels", path.string(), width, height);
   logged_input_path_ = path;
 }
@@ -2234,14 +2315,13 @@ bool MainWindow::validate_inputs() {
   }
 
   pipeline::Settings settings = get_pipeline_settings();
-  export_widget_->set_frame_batch_size(settings.recording_method == pipeline::RecordingMethod::RAW
-                                           ? settings.load_batch
-                                           : 1);
-  const auto context             = build_validation_context(settings);
+  export_widget_->set_frame_batch_size(
+      settings.recording_method == pipeline::RecordingMethod::RAW ? settings.load_batch : 1);
+  const auto context = build_validation_context(settings);
   if (settings.import_source == pipeline::ImportSource::HOLOFILE &&
       context.source_width.has_value() && context.source_height.has_value())
     log_input_frame_size_once(settings.load_path, *context.source_width, *context.source_height);
-  int        max_temporal_frames = std::numeric_limits<int>::max();
+  int max_temporal_frames = std::numeric_limits<int>::max();
   if (settings.import_source == pipeline::ImportSource::HOLOFILE &&
       context.source_frame_count.has_value()) {
     const int selected_end = std::min(settings.load_end, *context.source_frame_count);
@@ -2631,11 +2711,11 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
 
   // Advanced Settings
   {
-    s.queue_sizing_auto = pipeline_queues_widget_->is_queue_sizing_auto();
-    s.max_vram_percent = pipeline_queues_widget_->max_vram_percent();
-    s.max_ram_percent = pipeline_queues_widget_->max_ram_percent();
+    s.queue_sizing_auto       = pipeline_queues_widget_->is_queue_sizing_auto();
+    s.max_vram_percent        = pipeline_queues_widget_->max_vram_percent();
+    s.max_ram_percent         = pipeline_queues_widget_->max_ram_percent();
     s.target_frames_per_batch = pipeline_queues_widget_->target_frames_per_batch();
-    s.manual_queue_depths = pipeline_queues_widget_->manual_queue_depths();
+    s.manual_queue_depths     = pipeline_queues_widget_->manual_queue_depths();
   }
 
   // Import Settings
@@ -2713,12 +2793,9 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
   }
   {
     std::map<std::string, TimeMethod> method_from_str{
-        {"None", TimeMethod::NONE},
-        {"Global PCA", TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS},
-        {"RFFT", TimeMethod::RFFT},
-        {"FFT", TimeMethod::FFT},
-        {"LSCI (3D)", TimeMethod::NONE},
-        {"Local PCA", TimeMethod::NONE},
+        {"None", TimeMethod::NONE},      {"Global PCA", TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS},
+        {"RFFT", TimeMethod::RFFT},      {"FFT", TimeMethod::FFT},
+        {"LSCI (3D)", TimeMethod::NONE}, {"Local PCA", TimeMethod::NONE},
     };
     s.time_window       = render_widget_->get_time_window();
     s.time_stride       = render_widget_->get_time_stride();
@@ -2769,16 +2846,20 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
     s.pp_flatfield = view_widget_->is_flatfield_enabled();
     s.pp_flatfield_cutoff_period_m =
         static_cast<float>(view_widget_->get_flatfield_cutoff_period_um() * 1e-6);
-    s.pp_spatial_contrast             = render_widget_->is_spatial_contrast_enabled();
-    s.pp_local_pca = render_widget_->is_local_pca_enabled();
-    s.local_pca_width_x = render_widget_->is_local_pca_rectangular()
-        ? render_widget_->get_local_pca_kernel_width() : render_widget_->get_local_pca_kernel();
-    s.local_pca_width_y = render_widget_->is_local_pca_rectangular()
-        ? render_widget_->get_local_pca_kernel_height() : render_widget_->get_local_pca_kernel();
-    s.local_pca_stride_x = render_widget_->is_local_pca_rectangular()
-        ? render_widget_->get_local_pca_step_width() : render_widget_->get_local_pca_stride();
-    s.local_pca_stride_y = render_widget_->is_local_pca_rectangular()
-        ? render_widget_->get_local_pca_step_height() : render_widget_->get_local_pca_stride();
+    s.pp_spatial_contrast   = render_widget_->is_spatial_contrast_enabled();
+    s.pp_local_pca          = render_widget_->is_local_pca_enabled();
+    s.local_pca_width_x     = render_widget_->is_local_pca_rectangular()
+                                  ? render_widget_->get_local_pca_kernel_width()
+                                  : render_widget_->get_local_pca_kernel();
+    s.local_pca_width_y     = render_widget_->is_local_pca_rectangular()
+                                  ? render_widget_->get_local_pca_kernel_height()
+                                  : render_widget_->get_local_pca_kernel();
+    s.local_pca_stride_x    = render_widget_->is_local_pca_rectangular()
+                                  ? render_widget_->get_local_pca_step_width()
+                                  : render_widget_->get_local_pca_stride();
+    s.local_pca_stride_y    = render_widget_->is_local_pca_rectangular()
+                                  ? render_widget_->get_local_pca_step_height()
+                                  : render_widget_->get_local_pca_stride();
     s.local_pca_rank_factor = static_cast<float>(render_widget_->get_local_pca_rank_factor());
     s.pp_spatial_contrast_window_size = render_widget_->get_spatial_contrast_window_size();
     s.pp_spatial_contrast_dimensions  = render_widget_->get_spatial_contrast_dimensions();
@@ -2975,12 +3056,12 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
       method = "None";
       break;
     }
-    if (s.pp_local_pca) method = "Local PCA";
+    if (s.pp_local_pca)
+      method = "Local PCA";
     render_widget_->set_time_transform(method);
     render_widget_->set_time_window(static_cast<int>(s.time_window));
     render_widget_->set_time_stride(static_cast<int>(s.time_stride));
-    render_widget_->set_local_pca_parameters(s.local_pca_width_x,
-                                             s.local_pca_stride_x,
+    render_widget_->set_local_pca_parameters(s.local_pca_width_x, s.local_pca_stride_x,
                                              s.local_pca_rank_factor);
 
     view_widget_->set_z_origin(static_cast<int>(s.time_z_begin));
@@ -3015,9 +3096,8 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
     render_widget_->set_spatial_contrast_mode(s.pp_spatial_contrast,
                                               s.pp_spatial_contrast_dimensions);
     render_widget_->set_local_pca_mode(s.pp_local_pca);
-    render_widget_->set_local_pca_rectangular(
-        s.local_pca_width_x != s.local_pca_width_y ||
-        s.local_pca_stride_x != s.local_pca_stride_y);
+    render_widget_->set_local_pca_rectangular(s.local_pca_width_x != s.local_pca_width_y ||
+                                              s.local_pca_stride_x != s.local_pca_stride_y);
     render_widget_->set_local_pca_kernel_width(s.local_pca_width_x);
     render_widget_->set_local_pca_kernel_height(s.local_pca_width_y);
     render_widget_->set_local_pca_step_width(s.local_pca_stride_x);
