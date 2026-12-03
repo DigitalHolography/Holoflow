@@ -105,6 +105,11 @@ constexpr std::array kControlsGroupIds{"import",          "export",          "vi
 constexpr auto       kAutoProcessedRecordCountKey = "preferences/auto_processed_record_count";
 constexpr auto       kLastSettingsFileKey         = "settings/last_file";
 
+QString settings_directory() {
+  return QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation))
+      .filePath(QCoreApplication::applicationVersion() + QStringLiteral("/saved_settings"));
+}
+
 QSpinBox *create_spin_box(QWidget *parent, int minimum, int maximum, int value) {
   auto *spin_box = new QSpinBox(parent);
   spin_box->setRange(minimum, maximum);
@@ -427,6 +432,9 @@ MainWindow::MainWindow(QWidget *parent)
   setup_main_layout();
   initialize_display_widgets();
   restore_persistent_state();
+  current_mode_ = QStringLiteral("__defaults");
+  save_persistent_state(true);
+  current_mode_.clear();
   configure_unsupported_features();
   initialize_pipeline_manager();
 
@@ -962,30 +970,36 @@ void MainWindow::refresh_command_bar() {
   }
 }
 
-void MainWindow::save_persistent_state() {
+void MainWindow::save_persistent_state(bool mode_only) {
   QSettings settings;
 
-  settings.beginGroup("preferences");
-  settings.setValue("dump_runtime_failure_graphs",
-                    pipeline_manager_ ? pipeline_manager_->dump_runtime_failure_graphs()
-                                      : dump_runtime_failure_graphs_);
-  settings.endGroup();
+  if (!mode_only) {
+    settings.beginGroup("preferences");
+    settings.setValue("dump_runtime_failure_graphs",
+                      pipeline_manager_ ? pipeline_manager_->dump_runtime_failure_graphs()
+                                        : dump_runtime_failure_graphs_);
+    settings.endGroup();
 
-  const bool save_controls_layout = settings.value(kSaveControlsLayoutKey, false).toBool();
-  settings.beginGroup("main_window");
-  settings.setValue("geometry", saveGeometry());
-  if (save_controls_layout) {
-    settings.beginGroup("controls_layout");
-    settings.setValue("splitter_state", controls_splitter_->saveState());
-    for (const char *id : kControlsGroupIds) {
-      if (auto *group = findChild<CollapsibleSection *>(QString::fromLatin1(id))) {
-        settings.setValue(QStringLiteral("expanded/%1").arg(QLatin1String(id)),
-                          group->isExpanded());
+    const bool save_controls_layout = settings.value(kSaveControlsLayoutKey, false).toBool();
+    settings.beginGroup("main_window");
+    settings.setValue("geometry", saveGeometry());
+    if (save_controls_layout) {
+      settings.beginGroup("controls_layout");
+      settings.setValue("splitter_state", controls_splitter_->saveState());
+      for (const char *id : kControlsGroupIds) {
+        if (auto *group = findChild<CollapsibleSection *>(QString::fromLatin1(id))) {
+          settings.setValue(QStringLiteral("expanded/%1").arg(QLatin1String(id)),
+                            group->isExpanded());
+        }
       }
+      settings.endGroup();
     }
     settings.endGroup();
   }
-  settings.endGroup();
+  if (current_mode_.isEmpty())
+    return;
+  settings.beginGroup("modes");
+  settings.beginGroup(current_mode_);
 
   settings.beginGroup("session");
   settings.setValue("patient", patient_line_edit_->text());
@@ -1115,41 +1129,14 @@ void MainWindow::save_persistent_state() {
   settings.endGroup();
 
   display_workspace_->save_persistent_state(settings);
+  settings.endGroup();
+  settings.endGroup();
 
   settings.sync();
 }
 
-void MainWindow::restore_persistent_state() {
-  QSettings settings;
-
-  settings.beginGroup("preferences");
-  dump_runtime_failure_graphs_ = settings.value("dump_runtime_failure_graphs", false).toBool();
-  settings.endGroup();
-
-  const bool save_controls_layout = settings.value(kSaveControlsLayoutKey, false).toBool();
-  settings.beginGroup("main_window");
-  if (settings.contains("geometry")) {
-    geometry_restored_ = restoreGeometry(settings.value("geometry").toByteArray());
-  }
-  if (save_controls_layout) {
-    settings.beginGroup("controls_layout");
-    const QByteArray splitter_state = settings.value("splitter_state").toByteArray();
-    if (!splitter_state.isEmpty()) {
-      const QSignalBlocker blocker(controls_splitter_);
-      splitter_manually_resized_ = controls_splitter_->restoreState(splitter_state);
-    }
-    for (const char *id : kControlsGroupIds) {
-      if (auto *group = findChild<CollapsibleSection *>(QString::fromLatin1(id))) {
-        const bool expanded =
-            settings.value(QStringLiteral("expanded/%1").arg(QLatin1String(id)), true).toBool();
-        group->setExpanded(expanded);
-      }
-    }
-    settings.endGroup();
-  }
-  settings.endGroup();
-
-  display_workspace_->restore_persistent_state(settings);
+void MainWindow::restore_persistent_state(bool mode_only) {
+  QSettings           settings;
   std::optional<bool> legacy_raw_view;
   std::optional<bool> legacy_raw_spectrum;
   std::optional<bool> legacy_processed_spectrum;
@@ -1158,6 +1145,40 @@ void MainWindow::restore_persistent_state() {
   std::optional<bool> legacy_zernike_phase;
   std::optional<bool> legacy_shack_hartmann;
   std::optional<bool> legacy_shack_hartmann_xcorr;
+
+  if (!mode_only) {
+    settings.beginGroup("preferences");
+    dump_runtime_failure_graphs_ = settings.value("dump_runtime_failure_graphs", false).toBool();
+    settings.endGroup();
+
+    const bool save_controls_layout = settings.value(kSaveControlsLayoutKey, false).toBool();
+    settings.beginGroup("main_window");
+    if (settings.contains("geometry")) {
+      geometry_restored_ = restoreGeometry(settings.value("geometry").toByteArray());
+    }
+    if (save_controls_layout) {
+      settings.beginGroup("controls_layout");
+      const QByteArray splitter_state = settings.value("splitter_state").toByteArray();
+      if (!splitter_state.isEmpty()) {
+        const QSignalBlocker blocker(controls_splitter_);
+        splitter_manually_resized_ = controls_splitter_->restoreState(splitter_state);
+      }
+      for (const char *id : kControlsGroupIds) {
+        if (auto *group = findChild<CollapsibleSection *>(QString::fromLatin1(id))) {
+          const bool expanded =
+              settings.value(QStringLiteral("expanded/%1").arg(QLatin1String(id)), true).toBool();
+          group->setExpanded(expanded);
+        }
+      }
+      settings.endGroup();
+    }
+    settings.endGroup();
+  }
+  if (current_mode_.isEmpty())
+    return;
+  settings.beginGroup("modes");
+  settings.beginGroup(current_mode_);
+  display_workspace_->restore_persistent_state(settings);
 
   settings.beginGroup("session");
   patient_line_edit_->setText(settings.value("patient", patient_line_edit_->text()).toString());
@@ -1381,6 +1402,8 @@ void MainWindow::restore_persistent_state() {
       zernike_history_widget_->display_settings().time_window_seconds;
   settings.endGroup();
 
+  settings.endGroup();
+  settings.endGroup();
   const auto migrate_legacy_view_preference = [this, &settings](const QString      &id,
                                                                 std::optional<bool> legacy_value) {
     if (!legacy_value.has_value()) {
@@ -1744,6 +1767,9 @@ void MainWindow::configure_window() {
 }
 
 void MainWindow::set_mode(const QString &mode) {
+  if (!current_mode_.isEmpty()) {
+    save_persistent_state(true);
+  }
   const bool clinical            = mode == "Doppler Clinical";
   const bool doppler             = mode == "Doppler" || clinical;
   const bool lscsi               = mode == "LSCI";
@@ -1803,6 +1829,33 @@ void MainWindow::set_mode(const QString &mode) {
     render_widget_->set_lscsi_mode(true, lscsi_dimensions_);
   }
   autofocus->setVisible(!clinical && !lscsi);
+  current_mode_ = (doppler ? QStringLiteral("Doppler") : mode);
+  QSettings settings;
+  settings.beginGroup(QStringLiteral("modes/%1").arg(current_mode_));
+  const bool has_saved_profile = !settings.allKeys().isEmpty();
+  settings.endGroup();
+  if (!has_saved_profile) {
+    settings.beginGroup(QStringLiteral("modes/__defaults"));
+    const QStringList       keys = settings.allKeys();
+    QMap<QString, QVariant> defaults;
+    for (const QString &key : keys) {
+      defaults.insert(key, settings.value(key));
+    }
+    settings.endGroup();
+    settings.beginGroup(QStringLiteral("modes/%1").arg(current_mode_));
+    for (auto it = defaults.cbegin(); it != defaults.cend(); ++it) {
+      settings.setValue(it.key(), it.value());
+    }
+    settings.endGroup();
+  }
+  restore_persistent_state(true);
+  // Restoring a saved profile can replace the fixed Doppler transforms.
+  if (doppler) {
+    render_widget_->set_space_transform(QStringLiteral("Fresnel Diffraction"));
+    render_widget_->set_time_transform(QStringLiteral("Global PCA"));
+  }
+  if (clinical)
+    pipeline_queues_widget_->set_queue_sizing_auto(true);
   setWindowTitle(QString("Holoflow (%1)").arg(mode));
   update_processed_recording_frame_count();
   validate_inputs();
@@ -1879,9 +1932,13 @@ void MainWindow::show_fft_frequency_tool() {
 }
 
 void MainWindow::save_settings_file() {
+  const QString directory = settings_directory();
+  QDir().mkpath(directory);
+  const QString last_name =
+      QFileInfo(QSettings().value(kLastSettingsFileKey).toString()).fileName();
   QString path = QFileDialog::getSaveFileName(
       this, tr("Save Settings File"),
-      QSettings().value(kLastSettingsFileKey, QStringLiteral("settings.json")).toString(),
+      QDir(directory).filePath(last_name.isEmpty() ? QStringLiteral("settings.json") : last_name),
       tr("JSON settings (*.json)"));
   if (path.isEmpty()) {
     return;
@@ -1966,9 +2023,10 @@ bool MainWindow::load_settings_file_from_path(const QString &path, bool show_err
 }
 
 void MainWindow::load_settings_file() {
-  const QString path = QFileDialog::getOpenFileName(
-      this, tr("Load Settings File"), QSettings().value(kLastSettingsFileKey).toString(),
-      tr("JSON settings (*.json)"));
+  const QString directory = settings_directory();
+  QDir().mkpath(directory);
+  const QString path = QFileDialog::getOpenFileName(this, tr("Load Settings File"), directory,
+                                                    tr("JSON settings (*.json)"));
   if (!path.isEmpty()) {
     load_settings_file_from_path(path, true);
   }
@@ -2362,7 +2420,7 @@ void MainWindow::on_import_start_clicked() {
     return;
   }
 
-  if (!validate_inputs()) {
+  if (!validate_inputs(true)) {
     return;
   }
 
@@ -2516,7 +2574,7 @@ void MainWindow::log_input_frame_size_once(const std::filesystem::path &path, si
   logged_input_path_ = path;
 }
 
-bool MainWindow::validate_inputs() {
+bool MainWindow::validate_inputs(bool show_source_error) {
   import_widget_->clear_validation_styles();
   export_widget_->clear_validation_styles();
   render_widget_->clear_validation_styles();
@@ -2527,8 +2585,12 @@ bool MainWindow::validate_inputs() {
 
   if (!import_widget_->is_source_valid()) {
     auto fp = import_widget_->get_file_path();
-    logger()->error("[MainWindow::validate_inputs] source path is not valid: {}", fp.toStdString());
-    show_pipeline_error_popup(tr("Invalid source file path:\n%1").arg(fp));
+    import_widget_->mark_file_invalid();
+    if (show_source_error) {
+      logger()->error("[MainWindow::validate_inputs] source path is not valid: {}",
+                      fp.toStdString());
+      show_pipeline_error_popup(tr("Invalid source file path:\n%1").arg(fp));
+    }
     return false;
   }
 
@@ -2759,7 +2821,7 @@ MainWindow::build_validation_context(const pipeline::Settings &settings) const {
 }
 
 void MainWindow::setup_validation_connections() {
-  bool (MainWindow::*cb)() = &MainWindow::validate_inputs;
+  auto cb = [this]() { validate_inputs(); };
 
   connect(render_widget_->time_transform_combo(), qOverload<int>(&QComboBox::activated), this,
           [this](int) {

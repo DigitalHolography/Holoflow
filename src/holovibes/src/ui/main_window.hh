@@ -105,7 +105,7 @@ private:
   void on_update_acquisition(size_t id, size_t frame_acquired);
   void on_raw_record_flushing_finished(size_t id);
 
-  bool validate_inputs();
+  bool validate_inputs(bool show_source_error = false);
   void log_input_frame_size_once(const std::filesystem::path &path, size_t width, size_t height);
   void apply_validation_result(const pipeline::ValidationResult &result);
   void refresh_validation_tooltips(const pipeline::ValidationResult &result);
@@ -142,8 +142,8 @@ private:
   void    on_selected_visualization_changed(const QString &visualization_id);
   void    reset_pipeline_ui_after_stop();
   void    configure_unsupported_features();
-  void    save_persistent_state();
-  void    restore_persistent_state();
+  void    save_persistent_state(bool mode_only = false);
+  void    restore_persistent_state(bool mode_only = false);
   QString sanitize_recording_token(const QString &value) const;
   QString find_patient(QString name) const;
   QString find_date(QString name) const;
@@ -177,6 +177,7 @@ private:
   double                last_input_fps_                  = 0.0;
   double                signal_plot_time_window_seconds_ = 8.0;
   QString               session_date_;
+  QString               current_mode_;
   bool                  doppler_mode_                       = false;
   bool                  clinical_mode_                      = false;
   bool                  lscsi_mode_                         = false;
