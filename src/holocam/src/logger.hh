@@ -33,4 +33,4 @@ inline bool log_due(std::chrono::steady_clock::time_point &last_log,
   last_log = now;
   return true;
 }
-} // namespace holotask
+} // namespace holocam

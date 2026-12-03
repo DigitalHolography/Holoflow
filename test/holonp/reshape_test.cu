@@ -37,7 +37,6 @@ using holoflow::core::MemLoc;
 using holoflow::core::TaskKind;
 using holoflow::core::TDesc;
 
-
 static TDesc device_desc(std::vector<size_t> shape, DType dtype) {
   return TDesc(std::move(shape), dtype, MemLoc::Device);
 }
@@ -53,8 +52,8 @@ static nlohmann::json reshape_settings(std::vector<int64_t> shape) {
 }
 
 static void expect_near_reference(const std::vector<std::byte> &actual,
-                               const std::vector<std::byte> &expected, DType dtype,
-                               float rtol = 1e-5f) {
+                                  const std::vector<std::byte> &expected, DType dtype,
+                                  float rtol = 1e-5f) {
   ASSERT_EQ(actual.size(), expected.size());
   const size_t n = actual.size() / holoflow::core::size_of(dtype);
   if (dtype == DType::U8) {
@@ -119,11 +118,11 @@ TEST_F(ReshapeReferenceTest, CopyModeMatchesReference) {
   const auto run    = holonp_test::run_sync_factory(factory, {&in, 1}, {&ibytes, 1}, j);
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "reshape";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {in};
-  oi.input_bytes    = {ibytes};
-  oi.settings       = j;
+  oi.op                = "reshape";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {in};
+  oi.input_bytes       = {ibytes};
+  oi.settings          = j;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_near_reference(run.output_bytes[0], reference.output_bytes[0], DType::F32);
 }
@@ -141,11 +140,11 @@ TEST_F(ReshapeUpdateTest, ReusesReshapeTaskOnSameConfig) {
   const auto run    = holonp_test::run_sync_factory_update(factory, {&in, 1}, {&ibytes, 1}, j);
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "reshape";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {in};
-  oi.input_bytes    = {ibytes};
-  oi.settings       = j;
+  oi.op                = "reshape";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {in};
+  oi.input_bytes       = {ibytes};
+  oi.settings          = j;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_near_reference(run.output_bytes[0], reference.output_bytes[0], DType::F32);
 }
@@ -184,11 +183,11 @@ TEST_F(ReshapeUpdateTest, RecreatesOnWrongTaskType) {
   CUDA_CHECK(cudaStreamSynchronize(stream.get()));
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "reshape";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {in};
-  oi.input_bytes    = {ibytes};
-  oi.settings       = j;
+  oi.op                = "reshape";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {in};
+  oi.input_bytes       = {ibytes};
+  oi.settings          = j;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_near_reference(out_buf.download(), reference.output_bytes[0], DType::F32);
 }

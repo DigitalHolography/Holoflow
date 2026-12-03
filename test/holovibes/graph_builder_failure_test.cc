@@ -29,7 +29,7 @@ public:
   explicit TensorFactory(holoflow::core::TDesc output) : output_(std::move(output)) {}
 
   holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc> inputs,
-                                   const nlohmann::json &) const override {
+                                    const nlohmann::json &) const override {
     using namespace holoflow::core;
     return {.input_descs   = std::vector<TDesc>(inputs.begin(), inputs.end()),
             .output_descs  = {output_},
@@ -51,8 +51,8 @@ private:
 
 class TestGraphBuilder : public GraphBuilderTracer {
 public:
-  using GraphBuilderTracer::GraphBuilderTracer;
   using GraphBuilderTracer::failure_graph_dot;
+  using GraphBuilderTracer::GraphBuilderTracer;
 
   void build() {
     const auto source = make_source_sync_node("coefficients", "Coefficients", "Coefficients",
@@ -73,8 +73,8 @@ TEST(GraphBuilderFailureTest, ShowsRejectedTensorAtTheFailedNode) {
   using holoflow::core::TDesc;
   registry.register_sync("Coefficients",
                          std::make_unique<TensorFactory>(TDesc({1}, DType::F32, MemLoc::Host)));
-  registry.register_sync("Reshape", std::make_unique<TensorFactory>(
-                                        TDesc({1, 1}, DType::F32, MemLoc::Host, {4, 1})));
+  registry.register_sync(
+      "Reshape", std::make_unique<TensorFactory>(TDesc({1, 1}, DType::F32, MemLoc::Host, {4, 1})));
   registry.register_async("BatchQueue", std::make_unique<holotask::asyncs::BatchQueueFactory>());
 
   TestGraphBuilder builder(registry);

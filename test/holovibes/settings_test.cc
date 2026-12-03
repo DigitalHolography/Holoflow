@@ -14,6 +14,9 @@
 
 #include <gtest/gtest.h>
 
+#include <QFile>
+#include <QTemporaryDir>
+
 #include <algorithm>
 #include <limits>
 #include <string_view>
@@ -58,6 +61,23 @@ TEST(SignalPlotSettingsTest, LegacyJsonRoundTripPreservesValues) {
   EXPECT_TRUE(restored.autofocus_use_graph_laplacian);
 }
 
+TEST(ExportSettingsTest, CheckingTheRecordingPathPreservesExistingFiles) {
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  QFile file(directory.filePath("capture.png"));
+  ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+  ASSERT_EQ(file.write("previous capture"), 16);
+  file.close();
+
+  EXPECT_TRUE(validate_recording_path(file.filesystemFileName()).has_value());
+  ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+  EXPECT_EQ(file.readAll(), "previous capture");
+
+  const auto unused = directory.filePath("available.png").toStdWString();
+  EXPECT_FALSE(validate_recording_path(unused).has_value());
+  EXPECT_FALSE(std::filesystem::exists(unused));
+}
+
 TEST(ExportSettingsTest, MotionCompensationRoundTripPreservesValue) {
   Settings settings{};
   settings.recording_motion_compensation = true;
@@ -69,10 +89,10 @@ TEST(ExportSettingsTest, MotionCompensationRoundTripPreservesValue) {
 
 TEST(ExportSettingsTest, MotionCompensationRejectsNonImageFormat) {
   Settings settings{};
-  settings.recording_method               = RecordingMethod::RAW;
-  settings.recording_path                 = "capture.mp4";
-  settings.recording_count                = 1;
-  settings.recording_format               = "mp4";
+  settings.recording_method              = RecordingMethod::RAW;
+  settings.recording_path                = "capture.mp4";
+  settings.recording_count               = 1;
+  settings.recording_format              = "mp4";
   settings.recording_motion_compensation = true;
 
   const auto result = validate_settings(settings, {});
@@ -172,20 +192,20 @@ TEST(SignalPlotSettingsTest, DerivesSampleTimeFromFrequencyStride) {
 
 TEST(LocalPcaSettingsTest, AllowsOverlappingTimeWindows) {
   Settings settings{};
-  settings.view_type = ViewType::PROCESSED;
+  settings.view_type    = ViewType::PROCESSED;
   settings.pp_local_pca = true;
-  settings.time_window = 32;
-  settings.time_stride = 8;
+  settings.time_window  = 32;
+  settings.time_stride  = 8;
   settings.time_z_begin = 0;
-  settings.time_z_end = 32;
+  settings.time_z_end   = 32;
 
   EXPECT_FALSE(has_issue(validate_settings(settings, {}), "time_stride_not_multiple"));
 
   settings.time_window = 1;
-  settings.time_z_end = 1;
+  settings.time_z_end  = 1;
   EXPECT_TRUE(has_issue(validate_settings(settings, {}), "local_pca_invalid"));
   settings.time_window = 32;
-  settings.time_z_end = 32;
+  settings.time_z_end  = 32;
 
   settings.pp_local_pca = false;
   EXPECT_TRUE(has_issue(validate_settings(settings, {}), "time_stride_not_multiple"));
@@ -194,16 +214,26 @@ TEST(LocalPcaSettingsTest, AllowsOverlappingTimeWindows) {
 TEST(RecordingSettingsTest, ProcessedCountDoesNotNeedToMatchQueueCapacity) {
   Settings settings{};
   settings.recording_method = RecordingMethod::PROCESSED;
-  settings.recording_path = "recording.holo";
-  settings.recording_count = 7;
-  settings.manual_queue_depths[static_cast<std::size_t>(
-      ManualQueueIndex::ProcessedRecording)] = 32;
+  settings.recording_path   = "recording.holo";
+  settings.recording_count  = 7;
+  settings.manual_queue_depths[static_cast<std::size_t>(ManualQueueIndex::ProcessedRecording)] = 32;
 
   EXPECT_FALSE(has_issue(validate_settings(settings, {}), "recording_count_batch_mismatch"));
 
   settings.recording_method = RecordingMethod::RAW;
-  settings.load_batch = 8;
+  settings.load_batch       = 8;
   EXPECT_TRUE(has_issue(validate_settings(settings, {}), "recording_count_batch_mismatch"));
+}
+
+TEST(RecordingSettingsTest, SingleRawImageCanUsePartOfASourceBatch) {
+  Settings settings{};
+  settings.recording_method = RecordingMethod::RAW;
+  settings.recording_count = 1;
+  settings.load_batch = 32;
+  for (const auto *format : {"png", "jpg"}) {
+    settings.recording_format = format;
+    EXPECT_FALSE(has_issue(validate_settings(settings, {}), "recording_count_batch_mismatch"));
+  }
 }
 
 TEST(SlidingAverageSettingsTest, RejectsMultipleAutofocusIterationsForNonUnitWindow) {
@@ -230,38 +260,38 @@ TEST(SlidingAverageSettingsTest, RejectsMultipleAutofocusIterationsForNonUnitWin
 
 TEST(LocalPcaSettingsTest, ValidatesKernelAndComponentRange) {
   Settings settings{};
-  settings.view_type = ViewType::PROCESSED;
+  settings.view_type    = ViewType::PROCESSED;
   settings.pp_local_pca = true;
-  settings.time_window = 16;
+  settings.time_window  = 16;
   settings.time_z_begin = 0;
-  settings.time_z_end = 15;
+  settings.time_z_end   = 15;
   EXPECT_FALSE(has_issue(validate_settings(settings, {}), "local_pca_invalid"));
 
   settings.time_z_end = 17;
   EXPECT_TRUE(has_issue(validate_settings(settings, {}), "local_pca_invalid"));
-  settings.time_z_end = 15;
+  settings.time_z_end         = 15;
   settings.local_pca_stride_x = settings.local_pca_width_x + 1;
   EXPECT_TRUE(has_issue(validate_settings(settings, {}), "local_pca_invalid"));
 }
 
 TEST(LocalPcaSettingsTest, JsonRoundTripPreservesComplexMode) {
   Settings settings{};
-  settings.pp_local_pca = true;
-  settings.local_pca_width_x = 24;
+  settings.pp_local_pca          = true;
+  settings.local_pca_width_x     = 24;
   settings.local_pca_rank_factor = 0.7f;
-  const auto restored = old_json_to_settings(settings_to_old_json(settings), Settings{});
+  const auto restored            = old_json_to_settings(settings_to_old_json(settings), Settings{});
   EXPECT_TRUE(restored.pp_local_pca);
   EXPECT_EQ(restored.local_pca_width_x, 24);
   EXPECT_FLOAT_EQ(restored.local_pca_rank_factor, 0.7f);
 }
 
 TEST(LocalPcaSettingsTest, LegacyJsonSelectsFormerHolovibeMode) {
-  auto json = settings_to_old_json(Settings{});
-  auto &contrast = json["compute_settings"]["view"]["spatial_contrast"];
-  contrast["local_pca_enabled"] = true;
+  auto  json                             = settings_to_old_json(Settings{});
+  auto &contrast                         = json["compute_settings"]["view"]["spatial_contrast"];
+  contrast["local_pca_enabled"]          = true;
   contrast["holovibe_local_pca_enabled"] = true;
-  contrast["holovibe_pca_width_x"] = 24;
-  contrast["holovibe_pca_rank_factor"] = 0.7f;
+  contrast["holovibe_pca_width_x"]       = 24;
+  contrast["holovibe_pca_rank_factor"]   = 0.7f;
   contrast.erase("local_pca_width_x");
   contrast.erase("local_pca_rank_factor");
   auto restored = old_json_to_settings(json, Settings{});
@@ -270,7 +300,7 @@ TEST(LocalPcaSettingsTest, LegacyJsonSelectsFormerHolovibeMode) {
   EXPECT_FLOAT_EQ(restored.local_pca_rank_factor, 0.7f);
 
   contrast["holovibe_local_pca_enabled"] = false;
-  restored = old_json_to_settings(json, Settings{});
+  restored                               = old_json_to_settings(json, Settings{});
   EXPECT_FALSE(restored.pp_local_pca);
 }
 

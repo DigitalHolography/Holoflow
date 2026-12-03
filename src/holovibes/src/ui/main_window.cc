@@ -721,6 +721,7 @@ void MainWindow::refresh_visualization_availability() {
       autofocus->is_z5_enabled() || autofocus->is_z6_enabled() || autofocus->is_z7_enabled() ||
       autofocus->is_z8_enabled() || autofocus->is_z9_enabled() || autofocus->is_z10_enabled();
   const bool single_reference_slopes = !autofocus->use_graph_laplacian();
+  const bool registration_enabled    = view_widget_->is_registration_enabled();
 
   const auto autofocus_message = tr("Enable Auto Focus to generate this visualization.");
   const auto zernike_order_message =
@@ -742,6 +743,10 @@ void MainWindow::refresh_visualization_availability() {
       {"shack_hartmann_xcorr",
        {autofocus_enabled && single_reference_slopes,
         autofocus_enabled ? xcorr_message : autofocus_message}},
+      {"registration_xcorr",
+       {registration_enabled, registration_enabled
+                                  ? QString{}
+                                  : tr("Enable Registration to generate this visualization.")}},
       {"xy_raw", {true, {}}},
       {"raw_spectrum", {false, spectrum_message}},
       {"processed_spectrum", {false, spectrum_message}},
@@ -842,6 +847,8 @@ void MainWindow::update_recording_path_preview() {
     directory = QDir::currentPath();
   }
 
+  while (QFileInfo::exists(QDir(directory).filePath(recording_file_name(next_acquisition_id_))))
+    ++next_acquisition_id_;
   export_widget_->set_file_path(
       QDir(directory).filePath(recording_file_name(next_acquisition_id_)));
   update_acquisition_label();
@@ -1389,6 +1396,9 @@ void MainWindow::initialize_display_widgets() {
   display_workspace_->register_visualization({"shack_hartmann_xcorr", "Shack Hartmann XCorr",
                                               shack_hartmann_xcorr_widget_, "shack_hartmann",
                                               DockPlacement::Right, false});
+  display_workspace_->register_visualization({"registration_xcorr", "Registration XCorr",
+                                              registration_xcorr_widget_, "xy_processed",
+                                              DockPlacement::Tab, false});
 
   // Optional current displays use the same registry and visibility model. They default to tabs so
   // enabling one does not disturb the requested five-display hierarchy.
@@ -2114,7 +2124,8 @@ void MainWindow::on_update_record(size_t id, size_t frame_recorded, size_t writi
 }
 
 void MainWindow::on_update_acquisition(size_t id, size_t frame_acquired) {
-  record_widget_->update_record_queue_acquired(id, static_cast<int>(frame_acquired));
+  const auto progress = std::min<size_t>(frame_acquired, std::numeric_limits<int>::max());
+  record_widget_->update_record_queue_acquired(id, static_cast<int>(progress));
 }
 
 void MainWindow::on_raw_record_flushing_finished(size_t id) {
@@ -2553,7 +2564,8 @@ MainWindow::build_validation_context(const pipeline::Settings &settings) const {
   }
 
   if (settings.recording_method != pipeline::RecordingMethod::NONE) {
-    context.recording_path_error = pipeline::validate_recording_path(settings.recording_path);
+    if (!std::filesystem::exists(settings.recording_path))
+      context.recording_path_error = pipeline::validate_recording_path(settings.recording_path);
   }
 
   return context;

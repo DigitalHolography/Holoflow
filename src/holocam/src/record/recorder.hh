@@ -182,7 +182,7 @@ private:
 };
 
 struct RecordingContext {
-  std::atomic<bool>   recording                   = false;
+  std::atomic<bool> recording = false;
 
   RecordSettings                settings;
   std::vector<RecordingSession> sessions;

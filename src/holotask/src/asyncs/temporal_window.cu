@@ -39,8 +39,8 @@ void to_json(nlohmann::json &j, const TemporalWindowSettings &s) {
 }
 
 void from_json(const nlohmann::json &j, TemporalWindowSettings &s) {
-  s.window_size = j.value("window_size", size_t{3});
-  s.stride_size = j.value("stride_size", size_t{1});
+  s.window_size         = j.value("window_size", size_t{3});
+  s.stride_size         = j.value("stride_size", size_t{1});
   s.source_cycle_frames = j.value("source_cycle_frames", size_t{0});
 }
 
@@ -71,7 +71,7 @@ public:
       throw std::logic_error("TemporalWindow::release_output: no active output");
 
     storage_access().owned_output_storage(0).ptr = nullptr;
-    size_t stride_frames = settings_.stride_size;
+    size_t stride_frames                         = settings_.stride_size;
     if (settings_.source_cycle_frames != 0) {
       const size_t next_offset =
           (window_start_offset_ + stride_frames % settings_.source_cycle_frames) %
@@ -86,7 +86,7 @@ public:
     }
 
     const size_t buffered_frames = writer_size();
-    const size_t advance_frames = std::min(stride_frames, buffered_frames);
+    const size_t advance_frames  = std::min(stride_frames, buffered_frames);
     read_count_.fetch_add(advance_frames, std::memory_order_release);
     pending_skip_ += stride_frames - advance_frames;
     pop_active_ = false;
@@ -116,7 +116,7 @@ public:
       return holoflow::core::OpResult::NotReady;
 
     const size_t write_count = write_count_.load(std::memory_order_relaxed);
-    auto       *destination = frame_buffer_.get() + (write_count % capacity_) * frame_bytes_;
+    auto        *destination = frame_buffer_.get() + (write_count % capacity_) * frame_bytes_;
     CUDA_CHECK(cudaMemcpyAsync(destination, ctx.inputs[0].data(), frame_bytes_,
                                cudaMemcpyDeviceToDevice, producer_stream_));
     // The upstream owner may release and reuse its output as soon as this push returns.
@@ -131,10 +131,10 @@ public:
     if (pop_active_)
       throw std::logic_error("TemporalWindow::try_pop: prior output was not released");
 
-    const size_t first_frame = read_count_.load(std::memory_order_relaxed);
-    const size_t first_index = first_frame % capacity_;
+    const size_t first_frame  = read_count_.load(std::memory_order_relaxed);
+    const size_t first_index  = first_frame % capacity_;
     const size_t first_frames = std::min(settings_.window_size, capacity_ - first_index);
-    const size_t first_bytes = first_frames * frame_bytes_;
+    const size_t first_bytes  = first_frames * frame_bytes_;
     CUDA_CHECK(cudaMemcpyAsync(window_buffer_.get(),
                                frame_buffer_.get() + first_index * frame_bytes_, first_bytes,
                                cudaMemcpyDeviceToDevice, consumer_stream_));
@@ -145,8 +145,8 @@ public:
                                  consumer_stream_));
     }
 
-    auto &storage = storage_access().owned_output_storage(0);
-    storage.ptr   = window_buffer_.get();
+    auto &storage  = storage_access().owned_output_storage(0);
+    storage.ptr    = window_buffer_.get();
     ctx.outputs[0] = holoflow::core::TView{.desc = output_desc_, .storage = &storage};
     pop_active_    = true;
     return holoflow::core::OpResult::Ok;
@@ -161,9 +161,9 @@ public:
     std::scoped_lock state_lock(state_mutex_);
     write_count_.store(0, std::memory_order_relaxed);
     read_count_.store(0, std::memory_order_relaxed);
-    pending_skip_ = 0;
-    window_start_offset_ = 0;
-    pop_active_ = false;
+    pending_skip_                                = 0;
+    window_start_offset_                         = 0;
+    pop_active_                                  = false;
     storage_access().owned_output_storage(0).ptr = nullptr;
   }
 
@@ -177,18 +177,18 @@ private:
     return written - read;
   }
 
-  TemporalWindowSettings  settings_;
-  holoflow::core::TDesc   input_desc_;
-  holoflow::core::TDesc   output_desc_;
-  cudaStream_t            producer_stream_;
-  cudaStream_t            consumer_stream_;
-  size_t                  capacity_;
-  size_t                  frame_bytes_;
-  DevPtr<std::byte>       frame_buffer_;
-  DevPtr<std::byte>       window_buffer_;
-  std::mutex              state_mutex_;
-  size_t                  pending_skip_ = 0;
-  size_t                  window_start_offset_ = 0;
+  TemporalWindowSettings settings_;
+  holoflow::core::TDesc  input_desc_;
+  holoflow::core::TDesc  output_desc_;
+  cudaStream_t           producer_stream_;
+  cudaStream_t           consumer_stream_;
+  size_t                 capacity_;
+  size_t                 frame_bytes_;
+  DevPtr<std::byte>      frame_buffer_;
+  DevPtr<std::byte>      window_buffer_;
+  std::mutex             state_mutex_;
+  size_t                 pending_skip_        = 0;
+  size_t                 window_start_offset_ = 0;
   alignas(std::hardware_destructive_interference_size) std::atomic<size_t> write_count_{0};
   alignas(std::hardware_destructive_interference_size) std::atomic<size_t> read_count_{0};
   bool pop_active_ = false;
@@ -220,7 +220,7 @@ TemporalWindowFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
   if (input.shape[1] == 0 || input.shape[2] == 0)
     throw std::invalid_argument("TemporalWindow image dimensions must be positive");
 
-  auto output = input;
+  auto output     = input;
   output.shape[0] = settings.window_size;
   if (settings.window_size > std::numeric_limits<size_t>::max() - 2)
     throw std::overflow_error("TemporalWindow capacity overflows");
@@ -231,12 +231,12 @@ TemporalWindowFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
     throw std::overflow_error("TemporalWindow buffer size overflows");
 
   return holoflow::core::InferResult{
-      .input_descs   = {input},
-      .output_descs  = {output},
-      .in_place      = {},
-      .owned_inputs  = {false},
-      .owned_outputs = {true},
-      .kind          = holoflow::core::TaskKind::Async,
+      .input_descs                  = {input},
+      .output_descs                 = {output},
+      .in_place                     = {},
+      .owned_inputs                 = {false},
+      .owned_outputs                = {true},
+      .kind                         = holoflow::core::TaskKind::Async,
       .synchronizes_producer_stream = true,
       .owned_output_pointer_counts  = {1},
   };
@@ -245,18 +245,17 @@ TemporalWindowFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
 std::unique_ptr<holoflow::core::IAsyncTask>
 TemporalWindowFactory::create(std::span<const holoflow::core::TDesc> input_descs,
                               const nlohmann::json                  &jsettings,
-                              const holoflow::core::AsyncCreateCtx   &ctx) const {
-  const auto result   = infer(input_descs, jsettings);
-  const auto settings = jsettings.get<TemporalWindowSettings>();
-  const auto frame_bytes = input_descs[0].num_bytes();
-  const auto capacity    = settings.window_size + 2;
+                              const holoflow::core::AsyncCreateCtx  &ctx) const {
+  const auto result       = infer(input_descs, jsettings);
+  const auto settings     = jsettings.get<TemporalWindowSettings>();
+  const auto frame_bytes  = input_descs[0].num_bytes();
+  const auto capacity     = settings.window_size + 2;
   auto       frame_buffer = curaii::make_unique_device_ptr<std::byte>(capacity * frame_bytes);
-  auto       window_buffer = curaii::make_unique_device_ptr<std::byte>(
-      settings.window_size * frame_bytes);
-  return std::make_unique<TemporalWindow>(settings, input_descs[0], result.output_descs[0],
-                                          ctx.producer_stream, ctx.consumer_stream, capacity,
-                                          frame_bytes, std::move(frame_buffer),
-                                          std::move(window_buffer));
+  auto       window_buffer =
+      curaii::make_unique_device_ptr<std::byte>(settings.window_size * frame_bytes);
+  return std::make_unique<TemporalWindow>(
+      settings, input_descs[0], result.output_descs[0], ctx.producer_stream, ctx.consumer_stream,
+      capacity, frame_bytes, std::move(frame_buffer), std::move(window_buffer));
 }
 
 std::unique_ptr<holoflow::core::IAsyncTask>
@@ -266,8 +265,8 @@ TemporalWindowFactory::update(std::unique_ptr<holoflow::core::IAsyncTask> old_ta
                               const holoflow::core::AsyncCreateCtx       &ctx) const {
   holoflow::core::ExecutionUpdateGuard update_guard(ctx.execution_invalidation);
   (void)infer(input_descs, jsettings);
-  auto *old_window = dynamic_cast<TemporalWindow *>(old_task.get());
-  const auto settings = jsettings.get<TemporalWindowSettings>();
+  auto      *old_window = dynamic_cast<TemporalWindow *>(old_task.get());
+  const auto settings   = jsettings.get<TemporalWindowSettings>();
   if (old_window != nullptr && settings == old_window->settings() &&
       input_descs[0].shape == old_window->input_desc().shape &&
       input_descs[0].strides == old_window->input_desc().strides &&

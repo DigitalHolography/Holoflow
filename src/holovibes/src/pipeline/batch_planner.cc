@@ -42,16 +42,16 @@ BatchPlanner::BatchPlanner(BatchFrameSpec frame, int target_frames_per_batch, do
 }
 
 std::size_t BatchPlanner::source_batch_frames(std::size_t maximum_frames,
-                                             std::size_t temporal_stride) const noexcept {
+                                              std::size_t temporal_stride) const noexcept {
   if (!automatic_ || frame_.bytes == 0)
     return 1;
   // Bound automatic source-read memory independently of downstream temporal windows. The
   // reader still cannot consume more frames than the selected input range; batching here does
   // not alter the temporal-window scheduling performed downstream.
-  const auto byte_bound = std::max<std::size_t>(
-      1, kMaximumAutomaticSourceBatchBytes / frame_.bytes);
+  const auto byte_bound =
+      std::max<std::size_t>(1, kMaximumAutomaticSourceBatchBytes / frame_.bytes);
   std::size_t frames = std::max<std::size_t>(1, std::min(byte_bound, maximum_frames));
-  temporal_stride = std::max<std::size_t>(1, temporal_stride);
+  temporal_stride    = std::max<std::size_t>(1, temporal_stride);
   if (frames >= temporal_stride)
     frames -= frames % temporal_stride;
   return std::max<std::size_t>(1, frames);

@@ -62,8 +62,8 @@ public:
 
   holoflow::core::GraphSpec build();
 
-  [[nodiscard]] std::string failure_graph_dot(
-      const holoflow::core::GraphSpecDumpPreferences &prefs) const {
+  [[nodiscard]] std::string
+  failure_graph_dot(const holoflow::core::GraphSpecDumpPreferences &prefs) const {
     return GraphBuilderTracer::failure_graph_dot(prefs);
   }
   [[nodiscard]] size_t frame_bytes() const noexcept { return frame_bytes_; }
@@ -109,7 +109,8 @@ private:
   TDesc build_acquisition();
   TDesc short_time_fresnel_diffraction(const TDesc &field, size_t win_w, size_t win_h, size_t stride_x, size_t stride_y, float lam, float dx, float dy, float z_prop, PhaseReference phase_ref, bool skip_phase_shift = true);
   void build_raw_record(const TDesc &H);
-  std::vector<TDesc> motion_compensated_export(const TDesc &X);
+  void build_average_image_record(const TDesc &frames, tasks::sinks::AverageImageSettings settings);
+  std::vector<TDesc> motion_compensated_export(const TDesc &frames);
   bool build_raw_view(const TDesc &H);
   void build_local_pca_view(const TDesc &H);
   TDesc build_preprocessing(TDesc H);
@@ -124,11 +125,12 @@ private:
   TDesc build_zernike_correction(const TDesc &FH, const TDesc &slopes, const ShackHartmannGeometry &geometry, bool is_last_pass, AberrationCorrectionState &state);
   void build_zernike_outputs(const AberrationCorrectionState &state, const ShackHartmannGeometry &geometry);
   TDesc build_spatial_propagation(const TDesc &FH);
+  TDesc fresnel_diffraction_numpy(const TDesc &FH);
   TDesc build_spatial_filter(const TDesc &FH_z);
   TDesc build_spatial_contrast_input(TDesc H);
   void build_spatial_contrast_view(const TDesc &frames);
   void build_xy_view(const TDesc &FH_z);
-  void build_xy_output(TDesc result, size_t discard_first, bool fixed_contrast_range = false);
+  void build_xy_output(TDesc result, size_t discard_first, bool fixed_contrast_range = false, const TDesc *unregistered = nullptr);
   void build_3d_cuts(const TDesc &FH_z);
   TDesc build_freq_weights();
   // clang-format on
@@ -240,8 +242,8 @@ GraphBuilder &GraphBuilder::operator=(GraphBuilder &&) noexcept = default;
 
 holoflow::core::GraphSpec GraphBuilder::build() { return impl_->build(); }
 
-std::string GraphBuilder::failure_graph_dot(
-    const holoflow::core::GraphSpecDumpPreferences &prefs) const {
+std::string
+GraphBuilder::failure_graph_dot(const holoflow::core::GraphSpecDumpPreferences &prefs) const {
   return impl_->failure_graph_dot(prefs);
 }
 
@@ -392,11 +394,10 @@ void GraphBuilder::Impl::finish_queue_plan() {
     size_t       maximum     = entry.ceiling;
     if (s_.queue_sizing_auto && entry.name == "GPU input")
       maximum = std::min(maximum, planner_->target_frames_per_batch());
-    const size_t request_depth = !s_.queue_sizing_auto             ? entry.depth
-                                 : entry.name == "sliding average" ? 16
-                                 : s_.queue_sizing_auto && entry.name == "GPU input"
-                                     ? maximum
-                                     : entry.depth;
+    const size_t request_depth = !s_.queue_sizing_auto                               ? entry.depth
+                                 : entry.name == "sliding average"                   ? 16
+                                 : s_.queue_sizing_auto && entry.name == "GPU input" ? maximum
+                                                                                     : entry.depth;
     requests.push_back(BatchQueueRequest{
         entry.name, entry.device, entry.bytes_per_slot, request_depth, entry.floor, maximum, 1,
         entry.sliding_average ? 0 : entry.extra_bytes, share_index, entry.adjustable,
@@ -557,10 +558,10 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_acquisition() {
     int source_batch = s_.load_batch;
     if (s_.queue_sizing_auto) {
       holofile::Reader reader(s_.load_path.string());
-      const auto      &header = reader.header();
-      const size_t bytes_per_frame = static_cast<size_t>(header.frame_width) *
-                                     static_cast<size_t>(header.frame_height) *
-                                     static_cast<size_t>(header.bits_per_pixel) / 8;
+      const auto      &header          = reader.header();
+      const size_t     bytes_per_frame = static_cast<size_t>(header.frame_width) *
+                                         static_cast<size_t>(header.frame_height) *
+                                         static_cast<size_t>(header.bits_per_pixel) / 8;
       // Incomplete header specs cannot support a meaningful byte-based deduction: preserve the
       // existing configured read size rather than unexpectedly replacing it with one.
       if (header.frame_width > 0 && header.frame_height > 0 && header.bits_per_pixel > 0 &&
@@ -574,11 +575,9 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_acquisition() {
         const size_t selected_frames = s_.load_end > s_.load_begin
                                            ? static_cast<size_t>(s_.load_end - s_.load_begin)
                                            : kMaximumQueueDepth;
-        const size_t temporal_stride = s_.time_stride > 0
-                                           ? static_cast<size_t>(s_.time_stride)
-                                           : 1;
-        source_batch = static_cast<int>(
-            source_planner.source_batch_frames(selected_frames, temporal_stride));
+        const size_t temporal_stride = s_.time_stride > 0 ? static_cast<size_t>(s_.time_stride) : 1;
+        source_batch =
+            static_cast<int>(source_planner.source_batch_frames(selected_frames, temporal_stride));
       }
     }
     effective_source_batch_ = static_cast<size_t>(source_batch);
@@ -622,14 +621,36 @@ GraphBuilder::Impl::motion_compensated_export(const TDesc &X) {
     }
     return convert(single_frames, {Target::F32, Strategy::Real});
   }();
-  return registration_for_export(float_frames,
-                                 {.radius = s_.recording_motion_compensation_radius,
-                                  .max_shift_fraction = 0.45f});
+  constexpr float kExportMaxShiftFraction = 0.45f;
+  return registration_for_export(float_frames, {.radius = s_.recording_motion_compensation_radius,
+                                                .max_shift_fraction = kExportMaxShiftFraction});
+}
+
+void GraphBuilder::Impl::build_average_image_record(const TDesc                       &frames,
+                                                    tasks::sinks::AverageImageSettings settings) {
+  using MemLoc = holoflow::core::MemLoc;
+  using Target = holotask::syncs::MemcpySettings::Target;
+  if (s_.recording_motion_compensation) {
+    const auto device_frames = memcpy(frames, {Target::Device});
+    auto registered = motion_compensated_export(device_frames);
+    if (s_.recording_method == RecordingMethod::PROCESSED && s_.pp_pctclip) {
+      using Clip = holotask::syncs::PctClipSettings;
+      registered[0] = pct_clip(registered[0], {s_.pp_pctclip_lower, s_.pp_pctclip_upper,
+          Clip::Ellipse{0.5f, 0.5f, s_.pp_pctclip_radius, s_.pp_pctclip_radius, 0.0f}});
+    }
+    const std::array inputs{memcpy(registered.at(0), {Target::Host}),
+                            memcpy(registered.at(1), {Target::Host})};
+    average_image_write(inputs, settings);
+  } else {
+    const auto image = frames.mem_loc == MemLoc::Host ? frames : memcpy(frames, {Target::Host});
+    average_image_write(std::span{&image, 1}, settings);
+  }
 }
 
 void GraphBuilder::Impl::build_raw_record(const TDesc &H) {
   if (s_.can_use_camera_record())
     return;
+
   auto path  = s_.recording_path.string();
   auto count = s_.recording_count;
   if (s_.recording_format == "npy") {
@@ -637,20 +658,12 @@ void GraphBuilder::Impl::build_raw_record(const TDesc &H) {
   } else if (s_.recording_format == "holo") {
     holofile_write(H, {path, count, settings_to_old_json(s_), true});
   } else if (s_.recording_format == "png" || s_.recording_format == "jpg") {
-    auto motion_input = s_.recording_motion_compensation
-                            ? memcpy(H, {holotask::syncs::MemcpySettings::Target::Device})
-                            : H;
-    if (s_.recording_motion_compensation) {
-      auto registered = motion_compensated_export(motion_input);
-      auto image      = memcpy(registered[0], {holotask::syncs::MemcpySettings::Target::Host});
-      auto valid      = memcpy(registered[1], {holotask::syncs::MemcpySettings::Target::Host});
-      average_image_write(
-          image, valid, {path, count, s_.recording_format, H.dtype == holoflow::core::DType::U16});
-    } else {
-      auto image = memcpy(H, {holotask::syncs::MemcpySettings::Target::Host});
-      average_image_write(
-          image, {path, count, s_.recording_format, H.dtype == holoflow::core::DType::U16});
-    }
+    using ImageSettings = tasks::sinks::AverageImageSettings;
+    build_average_image_record(H, {.path              = path,
+                                   .count             = count,
+                                   .format            = s_.recording_format,
+                                   .output_16bit      = H.dtype == holoflow::core::DType::U16,
+                                   .intensity_mapping = ImageSettings::IntensityMapping::Raw});
   } else {
     auto video = memcpy(H, {holotask::syncs::MemcpySettings::Target::Host});
     ffmpeg_write(video, {path, count, s_.input_sampling_frequency_hz, s_.recording_format,
@@ -731,7 +744,7 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_preprocessing(TDesc H) {
   // Window GPU-cached input too, and retain enough frames to advance a full stride
   // without filling the queue's reserved slot before an output becomes available.
   H = planned_batch_queue("GPU input", H, 64, s_.queue_sizing_auto ? 16 : 1, s_.time_window,
-                            s_.time_stride);
+                          s_.time_stride);
 
   return convert(H, {Target::F32, Strat::Real});
 }
@@ -1098,6 +1111,9 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_spatial_propagation(const TD
   using Filter  = holotask::syncs::AngularSpectrumSettings::Filter;
 
   if (s_.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION) {
+    if (s_.fresnel_use_numpy) {
+      return fresnel_diffraction_numpy(FH);
+    }
     return fresnel_diffraction(FH, {.lambda           = s_.spacial_lambda,
                                     .dx               = s_.spacial_pixel_size,
                                     .dy               = s_.spacial_pixel_size,
@@ -1133,6 +1149,52 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_spatial_propagation(const TD
   }
 
   HOLOVIBES_UNREACHABLE();
+}
+
+GraphBuilder::Impl::TDesc GraphBuilder::Impl::fresnel_diffraction_numpy(const TDesc &FH) {
+  if (FH.shape.size() < 2) {
+    throw std::invalid_argument("NumPy Fresnel diffraction requires at least two dimensions");
+  }
+  if (s_.spacial_lambda <= 0.0f || s_.spacial_z == 0.0f || s_.spacial_pixel_size <= 0.0f) {
+    throw std::invalid_argument("NumPy Fresnel diffraction requires valid optical parameters");
+  }
+
+  const size_t height   = FH.shape[FH.shape.size() - 2];
+  const size_t width    = FH.shape[FH.shape.size() - 1];
+  const size_t size     = std::max(height, width);
+  const auto   offset_x = static_cast<double>((size - width) / 2);
+  const auto   offset_y = static_cast<double>((size - height) / 2);
+  const auto   half     = static_cast<double>(size) / 2.0;
+  const auto   dx       = static_cast<double>(s_.spacial_pixel_size);
+
+  const auto coordinate = [&](size_t extent, double offset) {
+    const double start = (offset - half) * dx;
+    const double stop  = start + (static_cast<double>(extent) - 0.5) * dx;
+    return arange({.start  = start,
+                   .stop   = stop,
+                   .step   = dx,
+                   .dtype  = holoflow::core::DType::F32,
+                   .device = holoflow::core::MemLoc::Device});
+  };
+
+  const auto                 x = coordinate(width, offset_x);
+  const auto                 y = coordinate(height, offset_y);
+  const std::array<TDesc, 2> axes{x, y};
+  const auto                 grids = meshgrid(axes, {.indexing = holonp::MeshgridIndexing::XY});
+  const auto                 radius_squared = add(square(grids[0], {}), square(grids[1], {}), {});
+
+  const auto phase_scale =
+      asarray({.value  = static_cast<double>(std::numbers::pi_v<float>) /
+                         (static_cast<double>(s_.spacial_lambda) * s_.spacial_z),
+               .dtype  = holoflow::core::DType::F32,
+               .device = holoflow::core::MemLoc::Device});
+  const auto imaginary = asarray({.value  = 0.0,
+                                  .imag   = 1.0,
+                                  .dtype  = holoflow::core::DType::CF32,
+                                  .device = holoflow::core::MemLoc::Device});
+  const auto lens = exp(multiply(multiply(radius_squared, phase_scale, {}), imaginary, {}), {});
+  const auto propagated = fft2(multiply(FH, lens, {}), {});
+  return abs(propagated, {});
 }
 
 GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_spatial_filter(const TDesc &FH_z) {
@@ -1178,9 +1240,8 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_spatial_contrast_input(TDesc
   if (H.mem_loc != MemLoc::Device) {
     H = memcpy(H, {Device});
   }
-    
-  H = planned_batch_queue("spatial contrast GPU input", H, 64,
-                          s_.queue_sizing_auto ? 16 : 1, 1, 1);
+
+  H = planned_batch_queue("spatial contrast GPU input", H, 64, s_.queue_sizing_auto ? 16 : 1, 1, 1);
   return ascontiguousarray(H, {});
 }
 
@@ -1251,8 +1312,7 @@ void GraphBuilder::Impl::build_xy_view(const TDesc &FH_z) {
   // Average the small temporal batch before registration and preview accumulation.
   result = mean(result, {{0}, false}); // [1, H, W]
 
-  TDesc motion_result;
-
+  const auto unregistered = result;
   if (s_.pp_registration) {
     using Target        = holotask::syncs::ConversionSettings::Target;
     using Strat         = holotask::syncs::ConversionSettings::Strategy;
@@ -1265,11 +1325,11 @@ void GraphBuilder::Impl::build_xy_view(const TDesc &FH_z) {
   }
 
   auto discard_first = s_.autofocus_enabled ? static_cast<size_t>(s_.pp_accumulation - 1) : 0;
-  build_xy_output(result, discard_first);
+  build_xy_output(result, discard_first, false, &unregistered);
 }
 
 void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
-                                         bool fixed_contrast_range) {
+                                         bool fixed_contrast_range, const TDesc *unregistered) {
   using Target                 = holotask::syncs::ConversionSettings::Target;
   using Strat                  = holotask::syncs::ConversionSettings::Strategy;
   using SlidingAverageSettings = holotask::asyncs::SlidingAverageSettings;
@@ -1282,8 +1342,8 @@ void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
     throw std::invalid_argument{"pp_accumulation must be positive"};
   }
 
-  TDesc motion_result = result;
-
+  // Export registration owns its reference and operates on individual processed frames.
+  const auto   export_input  = unregistered ? *unregistered : result;
   auto         window_size   = static_cast<size_t>(s_.pp_accumulation);
   const size_t result_bytes  = result.num_bytes() / static_cast<size_t>(result.shape.at(0));
   const size_t sliding_floor = 8;
@@ -1299,7 +1359,7 @@ void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
       {"sliding average", true, target_capacity, target_capacity + window_size, result_bytes,
        result_bytes, (target_capacity + window_size + 1) * result_bytes, sliding_floor, 32, 1, 1,
        window_size, true, s_.queue_sizing_auto, kSlidingTargetBytes, result.producer->vertex});
-  
+
   if (s_.pp_convolution) {
     throw std::logic_error{"Convolution is currently not supported"};
   }
@@ -1325,15 +1385,15 @@ void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
     auto path  = s_.recording_path.string();
     auto count = s_.recording_count;
     if (s_.recording_format == "png" || s_.recording_format == "jpg") {
-      if (s_.recording_motion_compensation) {
-        auto registered = motion_compensated_export(motion_result);
-        auto image      = memcpy(registered[0], {Host});
-        auto valid      = memcpy(registered[1], {Host});
-        average_image_write(image, valid, {path, count, s_.recording_format, false});
-      } else {
-        auto image = memcpy(result, {Host});
-        average_image_write(image, {path, count, s_.recording_format, false});
+      using ImageSettings = tasks::sinks::AverageImageSettings;
+      ImageSettings image_settings{.path = path, .count = count, .format = s_.recording_format};
+      if (fixed_contrast_range) {
+        image_settings.intensity_mapping = ImageSettings::IntensityMapping::FixedRange;
+        image_settings.range_max         = s_.pp_spatial_contrast_display_max;
+        image_settings.invert            = s_.pp_spatial_contrast_invert_display;
       }
+      build_average_image_record(s_.recording_motion_compensation ? export_input : result,
+                                 image_settings);
     } else {
       auto result_rec = convert_for_output(result);
       result_rec      = memcpy(result_rec, {Host});
@@ -1345,9 +1405,9 @@ void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
         holofile_write(result_rec, {path, count, settings_to_old_json(s_), true});
       } else {
         const bool resize_to_square = s_.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION;
-        ffmpeg_write(result_rec,
-                     {path, count, static_cast<double>(s_.input_sampling_frequency_hz / s_.time_stride), s_.recording_format,
-                      s_.recording_codec, resize_to_square, s_.recording_resize_algorithm});
+        ffmpeg_write(result_rec, {path, count, s_.input_sampling_frequency_hz / s_.time_stride,
+                                  s_.recording_format, s_.recording_codec, resize_to_square,
+                                  s_.recording_resize_algorithm});
       }
     }
   }

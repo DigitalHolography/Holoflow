@@ -62,7 +62,7 @@ inline void notify_bug(std::string_view file, std::size_t line) noexcept {
     spdlog::critical(ANSI_RED "THIS IS A BUG!\nPlease report it to [{}] at [{}].\n" fmt            \
                               "\n(File: {}, Line: {})" ANSI_RESET,                                 \
                      DH_ORG, DH_CONTACT, ##__VA_ARGS__, __FILE__, __LINE__);                       \
-    holoflow::runtime::detail::notify_bug(__FILE__, __LINE__);                                    \
+    holoflow::runtime::detail::notify_bug(__FILE__, __LINE__);                                     \
     std::abort();                                                                                  \
   } while (0)
 

@@ -52,8 +52,8 @@ public:
   [[nodiscard]] std::vector<std::pair<std::string, std::size_t>> deduced_queue_depths() const;
 
   /// Return the partial graph when a task rejects its input during graph construction.
-  [[nodiscard]] std::string failure_graph_dot(
-      const holoflow::core::GraphSpecDumpPreferences &prefs) const;
+  [[nodiscard]] std::string
+  failure_graph_dot(const holoflow::core::GraphSpecDumpPreferences &prefs) const;
 
 private:
   class Impl;

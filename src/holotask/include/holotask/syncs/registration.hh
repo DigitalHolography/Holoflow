@@ -56,4 +56,20 @@ public:
          const holoflow::core::SyncCreateCtx &ctx) const override;
 };
 
+// The recording task emits a registered image and a scalar U8 validity flag.
+class ExportRegistrationFactory : public holoflow::core::ISyncTaskFactory {
+public:
+  holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc> input_descs,
+                                    const nlohmann::json &jsettings) const override;
+
+  std::unique_ptr<holoflow::core::ISyncTask>
+  create(std::span<const holoflow::core::TDesc> input_descs, const nlohmann::json &jsettings,
+         const holoflow::core::SyncCreateCtx &ctx) const override;
+
+  std::unique_ptr<holoflow::core::ISyncTask>
+  update(std::unique_ptr<holoflow::core::ISyncTask> old_task,
+         std::span<const holoflow::core::TDesc> input_descs, const nlohmann::json &jsettings,
+         const holoflow::core::SyncCreateCtx &ctx) const override;
+};
+
 } // namespace holotask::syncs

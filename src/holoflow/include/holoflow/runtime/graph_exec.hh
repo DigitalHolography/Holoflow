@@ -43,9 +43,8 @@ struct NodeMetrics {
 class Scheduler {
 public:
   /// Called once before a fatal runtime abort, while the compiled graph is still available.
-  using FailureCallback =
-      std::function<void(std::string_view thread_name, std::string_view node_name,
-                         std::string_view error_message)>;
+  using FailureCallback = std::function<void(
+      std::string_view thread_name, std::string_view node_name, std::string_view error_message)>;
 
   Scheduler(const GraphPlan &graph, const std::vector<Section> &sections, ExecResouces &res,
             std::chrono::milliseconds metrics_interval = std::chrono::milliseconds{1000});

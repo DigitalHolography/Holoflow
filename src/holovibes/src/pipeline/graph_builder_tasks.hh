@@ -166,9 +166,7 @@ protected:
   void  holofile_write(const TDesc &X, holotask::sinks::HolofileSettings s);
   void  npyfile_write(const TDesc &X, holotask::sinks::NpyfileSettings s);
   void  ffmpeg_write(const TDesc &X, holotask::sinks::FfmpegSettings s);
-  void  average_image_write(const TDesc &X, tasks::sinks::AverageImageSettings s);
-  void  average_image_write(const TDesc &X, const TDesc &Valid,
-                            tasks::sinks::AverageImageSettings s);
+  void  average_image_write(std::span<const TDesc> inputs, tasks::sinks::AverageImageSettings settings);
   TDesc camera(holotask::sources::CameraSettings s);
   TDesc convolution(const TDesc &X, holotask::syncs::ConvolutionSettings s);
   TDesc correct_phase(const TDesc &X, const TDesc &PhaseMask,

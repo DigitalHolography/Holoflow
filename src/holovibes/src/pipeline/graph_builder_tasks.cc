@@ -175,16 +175,16 @@ GraphBuilderTasks::registration_for_export(const TDesc &X,
   // The generic tracer appends a unique suffix to node names, which would make those events
   // address a non-existent node (and leave the registration task permanently inactive).
   HOLOVIBES_CHECK(X.producer.has_value());
-  HOLOVIBES_CHECK(reg_.is_sync_registered("Registration"));
+  HOLOVIBES_CHECK(reg_.is_sync_registered("ExportRegistration"));
 
   constexpr std::string_view node_name = "registration";
   holoflow::core::NodeSpec node_spec{
-      .name = std::string{node_name}, .kind = "Registration", .settings = nlohmann::json(s),
+      .name = std::string{node_name}, .kind = "ExportRegistration", .settings = nlohmann::json(s),
       .debug = true};
   auto v = boost::add_vertex(node_spec, g_);
   boost::add_edge(X.producer->vertex, v, {X.producer->out_idx, 0}, g_);
 
-  const auto &factory = reg_.get_sync("Registration");
+  const auto &factory = reg_.get_sync("ExportRegistration");
   const auto core_inputs = to_core_descs(std::span{&X, 1});
   const auto infer = factory.infer(core_inputs, nlohmann::json(s));
   return wrap_infer_outputs(node_name, v, infer);
@@ -209,6 +209,62 @@ GraphBuilderTasks::TDesc GraphBuilderTasks::multiply(const TDesc &A, const TDesc
   return std::move(
       make_nary_sync_node("multiply", "Multiply", "Multiply", std::span<const TDesc>{inputs}, s)
           .at(0));
+}
+
+GraphBuilderTasks::TDesc GraphBuilderTasks::diff(const TDesc &X, holonp::DiffSettings s) {
+  return std::move(make_unary_sync_node("diff", "Diff", "Diff", X, s).at(0));
+}
+
+std::vector<GraphBuilderTasks::TDesc> GraphBuilderTasks::gradient(const TDesc             &X,
+                                                                  holonp::GradientSettings s) {
+  return make_unary_sync_node("gradient", "Gradient", "Gradient", X, s);
+}
+
+std::vector<GraphBuilderTasks::TDesc> GraphBuilderTasks::svd(const TDesc        &X,
+                                                             holonp::SVDSettings s) {
+  return make_unary_sync_node("svd", "SVD", "SVD", X, s);
+}
+
+GraphBuilderTasks::TDesc GraphBuilderTasks::pinv(const TDesc &X, holonp::PinvSettings s) {
+  return std::move(make_unary_sync_node("pinv", "Pinv", "Pinv", X, s).at(0));
+}
+
+std::vector<GraphBuilderTasks::TDesc> GraphBuilderTasks::lstsq(const TDesc &A, const TDesc &B,
+                                                               holonp::LstsqSettings s) {
+  std::array<TDesc, 2> inputs{A, B};
+  return make_nary_sync_node("lstsq", "Lstsq", "Lstsq", std::span<const TDesc>{inputs}, s);
+}
+
+GraphBuilderTasks::TDesc GraphBuilderTasks::convolve(const TDesc &A, const TDesc &B,
+                                                     holonp::ConvolveSettings s) {
+  std::array<TDesc, 2> inputs{A, B};
+  return std::move(
+      make_nary_sync_node("convolve", "Convolve", "Convolve", std::span<const TDesc>{inputs}, s)
+          .at(0));
+}
+
+GraphBuilderTasks::TDesc GraphBuilderTasks::correlate(const TDesc &A, const TDesc &B,
+                                                      holonp::CorrelateSettings s) {
+  std::array<TDesc, 2> inputs{A, B};
+  return std::move(
+      make_nary_sync_node("correlate", "Correlate", "Correlate", std::span<const TDesc>{inputs}, s)
+          .at(0));
+}
+
+GraphBuilderTasks::TDesc GraphBuilderTasks::matmul(const TDesc &A, const TDesc &B,
+                                                   holonp::MatmulSettings s) {
+  std::array<TDesc, 2> inputs{A, B};
+  return std::move(
+      make_nary_sync_node("matmul", "Matmul", "Matmul", std::span<const TDesc>{inputs}, s).at(0));
+}
+
+GraphBuilderTasks::TDesc GraphBuilderTasks::norm(const TDesc &X, holonp::NormSettings s) {
+  return std::move(make_unary_sync_node("norm", "Norm", "Norm", X, s).at(0));
+}
+
+std::vector<GraphBuilderTasks::TDesc> GraphBuilderTasks::meshgrid(std::span<const TDesc>   Xs,
+                                                                  holonp::MeshgridSettings s) {
+  return make_nary_sync_node("meshgrid", "Meshgrid", "Meshgrid", Xs, s);
 }
 
 GraphBuilderTasks::TDesc
@@ -329,36 +385,19 @@ void GraphBuilderTasks::ffmpeg_write(const TDesc &X, holotask::sinks::FfmpegSett
   (void)factory.infer(inputs, nlohmann::json(s));
 }
 
-void GraphBuilderTasks::average_image_write(const TDesc &X, tasks::sinks::AverageImageSettings s) {
-  constexpr auto node_name = "record";
+void GraphBuilderTasks::average_image_write(std::span<const TDesc> inputs,
+                                            tasks::sinks::AverageImageSettings settings) {
   constexpr auto node_kind = "AverageImageWriter";
-  HOLOVIBES_CHECK(X.producer.has_value());
   HOLOVIBES_CHECK(reg_.is_sync_registered(node_kind));
-  holoflow::core::NodeSpec node_spec{
-      .name = node_name, .kind = node_kind, .settings = nlohmann::json(s), .debug = false};
-  auto v = boost::add_vertex(node_spec, g_);
-  boost::add_edge(X.producer->vertex, v, {X.producer->out_idx, 0}, g_);
-  const auto &factory = reg_.get_sync(node_kind);
-  const auto  inputs  = to_core_descs(std::span{&X, 1});
-  (void)factory.infer(inputs, nlohmann::json(s));
-}
-
-void GraphBuilderTasks::average_image_write(const TDesc &X, const TDesc &Valid,
-                                            tasks::sinks::AverageImageSettings s) {
-  constexpr auto node_name = "record";
-  constexpr auto node_kind = "AverageImageWriter";
-  HOLOVIBES_CHECK(X.producer.has_value());
-  HOLOVIBES_CHECK(Valid.producer.has_value());
-  HOLOVIBES_CHECK(reg_.is_sync_registered(node_kind));
-  holoflow::core::NodeSpec node_spec{
-      .name = node_name, .kind = node_kind, .settings = nlohmann::json(s), .debug = false};
-  auto v = boost::add_vertex(node_spec, g_);
-  boost::add_edge(X.producer->vertex, v, {X.producer->out_idx, 0}, g_);
-  boost::add_edge(Valid.producer->vertex, v, {Valid.producer->out_idx, 1}, g_);
-  const auto                &factory = reg_.get_sync(node_kind);
-  const std::array<TDesc, 2> inputs{X, Valid};
-  const auto                 core_inputs = to_core_descs(inputs);
-  (void)factory.infer(core_inputs, nlohmann::json(s));
+  const holoflow::core::NodeSpec spec{
+      .name = "record", .kind = node_kind, .settings = nlohmann::json(settings), .debug = false};
+  const auto v = boost::add_vertex(spec, g_);
+  for (size_t port = 0; port < inputs.size(); ++port) {
+    const auto &producer = inputs[port].producer.value();
+    boost::add_edge(producer.vertex, v, {producer.out_idx, static_cast<int>(port)}, g_);
+  }
+  const auto core_inputs = to_core_descs(inputs);
+  (void)infer_node(v, inputs, [&] { return reg_.get_sync(node_kind).infer(core_inputs, spec.settings); });
 }
 
 } // namespace holovibes::pipeline

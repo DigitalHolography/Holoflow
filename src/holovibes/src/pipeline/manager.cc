@@ -118,6 +118,7 @@
 #include "holotask/syncs/filter2d.hh"
 #include "holotask/syncs/flatfield.hh"
 #include "holotask/syncs/fresnel_diffraction.hh"
+#include "holotask/syncs/local_pca.hh"
 #include "holotask/syncs/mean_abs.hh"
 #include "holotask/syncs/memcpy.hh"
 #include "holotask/syncs/normalize.hh"
@@ -128,7 +129,6 @@
 #include "holotask/syncs/shack_hartmann_slopes.hh"
 #include "holotask/syncs/short_time_fresnel_diffraction.hh"
 #include "holotask/syncs/spatial_contrast.hh"
-#include "holotask/syncs/local_pca.hh"
 #include "holotask/syncs/unfold2d.hh"
 #include "holotask/syncs/wrap2pi.hh"
 #include "holotask/syncs/zernike_defocus_z_prop.hh"
@@ -295,6 +295,7 @@ void Manager::register_components() {
   reg_sync<syncs::SpatialContrastFactory>(registry_, "SpatialContrast");
   reg_sync<syncs::LocalPcaFactory>(registry_, "LocalPca");
   reg_sync<syncs::RegistrationFactory>(registry_, "Registration");
+  reg_sync<syncs::ExportRegistrationFactory>(registry_, "ExportRegistration");
   reg_sync<syncs::ResizeFactory>(registry_, "Resize");
   reg_sync<syncs::ShortTimeFresnelDiffractionFactory>(registry_, "ShortTimeFresnelDiffraction");
   reg_sync<syncs::Unfold2DFactory>(registry_, "Unfold2D");
@@ -842,9 +843,8 @@ void Manager::poll_metrics() {
     memory.dwLength = static_cast<DWORD>(sizeof(memory));
     if (GlobalMemoryStatusEx(&memory))
       emit memory_metrics_updated(total_vram - free_vram, total_vram,
-                                  memory.ullTotalPhys - memory.ullAvailPhys,
-                                  memory.ullTotalPhys, planned_frame_bytes_,
-                                  effective_batch_frames_);
+                                  memory.ullTotalPhys - memory.ullAvailPhys, memory.ullTotalPhys,
+                                  planned_frame_bytes_, effective_batch_frames_);
   }
   if (!scheduler_ || !scheduler_->is_running()) {
     emit metrics_updated(0.0);
@@ -895,7 +895,7 @@ void Manager::poll_events() {
       size_t elapsed_time   = event->data.value("elapsed_time", 0);
       emit   update_record(id, frame_recorded, writing_speed, elapsed_time);
     } else if (type == "acquisition_update") {
-      size_t frame_acquired = event->data.value("frame_acquired", 0);
+      size_t frame_acquired = event->data.value("frame_acquired", size_t{0});
       size_t id             = event->data.value("id", 0); // assume that the id exists and is valid
       emit   update_acquisition(id, frame_acquired);
     } else if (type == "record_flushing_finished") {
@@ -933,7 +933,8 @@ void Manager::poll_events() {
         }
       }
 
-      logger()->error("[Manager::poll_events] Recording {} at {} failed: {}", id, path_str, message);
+      logger()->error("[Manager::poll_events] Recording {} at {} failed: {}", id, path_str,
+                      message);
 
       if (s_.recording_motion_compensation &&
           !scheduler_->ui_try_send("registration", nlohmann::json{{"type", "stop_recording"}})) {
@@ -1184,14 +1185,15 @@ void Manager::build_graph_spec(const std::filesystem::path &log_dir) {
     }
     {
       ScopedTrace scope("Build Graph Nodes");
-      spec_ = builder->build();
-      planned_frame_bytes_ = builder->frame_bytes();
+      spec_                   = builder->build();
+      planned_frame_bytes_    = builder->frame_bytes();
       effective_batch_frames_ = builder->target_frames_per_batch();
-      planned_source_batch_ = std::max<std::size_t>(1, builder->effective_source_batch());
+      planned_source_batch_   = std::max<std::size_t>(1, builder->effective_source_batch());
       QStringList queue_depths;
       for (const auto &[name, depth] : builder->deduced_queue_depths())
         queue_depths.push_back(QString::fromStdString(name) + "=" + QString::number(depth));
-      emit auto_plan_updated(queue_depths, builder->target_frames_per_batch(), builder->effective_source_batch());
+      emit auto_plan_updated(queue_depths, builder->target_frames_per_batch(),
+                             builder->effective_source_batch());
     }
   } catch (const std::exception &e) {
     std::string diagnostic_status;

@@ -97,30 +97,30 @@ private:
   GLuint reticle_prog_      = 0;
   GLint  reticle_color_loc_ = -1;
 
-  GLuint colormap_tex_ = 0;
-  GLint  tex_loc_      = -1;
-  GLint  cmap_tex_loc_ = -1;
-  GLint  use_cmap_loc_ = -1;
-  GLint  vmin_loc_     = -1;
-  GLint  vmax_loc_     = -1;
+  GLuint colormap_tex_       = 0;
+  GLint  tex_loc_            = -1;
+  GLint  cmap_tex_loc_       = -1;
+  GLint  use_cmap_loc_       = -1;
+  GLint  vmin_loc_           = -1;
+  GLint  vmax_loc_           = -1;
   GLint  invert_display_loc_ = -1;
-  GLint  flip_x_loc_ = -1;
-  GLint  flip_y_loc_ = -1;
+  GLint  flip_x_loc_         = -1;
+  GLint  flip_y_loc_         = -1;
 
   int  img_w_ = 0, img_h_ = 0;
   bool texture_storage_allocated_ = false;
 
-  bool   reticle_enabled_ = false;
-  double reticle_radius_  = 1.0;
+  bool   reticle_enabled_              = false;
+  double reticle_radius_               = 1.0;
   bool   registration_ellipse_enabled_ = false;
   double registration_ellipse_radius_  = 1.0;
 
-  Colormap cmap_ = Colormap::Grayscale;
-  float    vmin_ = 0.0f;
-  float    vmax_ = 1.0f;
+  Colormap cmap_             = Colormap::Grayscale;
+  float    vmin_             = 0.0f;
+  float    vmax_             = 1.0f;
   bool     display_inverted_ = false;
-  bool     flip_x_ = false;
-  bool     flip_y_ = false;
+  bool     flip_x_           = false;
+  bool     flip_y_           = false;
 
   // Track current dtype to reallocate texture format if it changes
   holoflow::core::DType current_dtype_ = holoflow::core::DType::U8;

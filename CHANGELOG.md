@@ -6,6 +6,54 @@ The `v0.1.0-dev.6` through `v0.1.0-dev.8` releases were produced from the former
 `refactor` branch. The current `main` release line diverged after
 `v0.1.0-dev.5`; `v0.2.0-dev.1` establishes the new common release baseline.
 
+## v0.2.0-dev.7 (2026-12-03)
+
+### Fix
+
+- **import_widget**: file crash on startup + clang-format + license
+
+## v0.2.0-dev.6 (2026-12-02)
+
+### Feat
+
+- **ui**: main into feat/collapse + clang
+- **ui**: licenses added and clang
+- **ui**: preferences pannel changed for left label, right interactible policy + no background for collapsible items
+- **UI**: save layout preferences and inclusion of a policy layout in the preferences
+- **main_window**: the world collapses ! (all left panels are collapsible) + the processing window is now resizable with mouse
+- hide useless param and removed batch size from monitor
+- fix some UI stuff
+- changed queue plan parameters + moved it to a separate file
+- better queue size targeting based on available VRAM and frame size
+- deduce batched queue size automatically (toggle)
+
+### Fix
+
+- resolve Holovibes build and AVI rate test failures
+- merge request
+- input batching size is now well deduced from frame sizes
+- UI + moved input batching to pipeline_queues widget
+- system monitor batch size visual cropping of the value
+- fps calculation was wrong when in auto planning
+- filename typo + better UI
+- reworked the batching strategy
+- **export_widget**: file line edit is now larger to make its content readable
+- cudafftXtExec don't apply normalisation, the problem came from the scaling to string conversion
+- **flatfield**: removed scaling after inverse fft since cuda function already normalize the result
+- handle recording writer failures and validate export frame rates
+- deploy FFmpeg DLLs for Holovibes tests
+- link pipeline settings in holovibes tests
+- avoid duplicate GPU input queue in PCA pipeline
+- honor time stride for CPU and GPU processing
+- handle fractional MPEG-4 export frame rates
+- validate AVI frame rates and consolidate MJPEG setup + fix error message
+- configure MJPEG format and quality
+- **export**: changed video export frame rate to input_sampling_frequency_hz/time_stride
+
+### Refactor
+
+- **ui**: collapsible class in new files
+
 ## v0.2.0-dev.5 (2026-12-01)
 
 ### Feat

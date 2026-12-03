@@ -1,8 +1,21 @@
+// Copyright 2025 Digital Holography Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <chrono>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -195,7 +208,7 @@ TEST(NpyfileSinkTest, RemovesIncompleteFileAfterStopRecording) {
 
 TEST(NpyfileSinkTest, ReportsFailedFileCreation) {
   const auto directory = std::filesystem::temp_directory_path() / "holoflow_missing_npy_dir";
-  const auto path = directory / "recording.npy";
+  const auto path      = directory / "recording.npy";
   std::filesystem::remove_all(directory);
   holotask::sinks::NpyfileFactory factory;
   const std::vector<TDesc>        input_descs{desc()};
@@ -210,9 +223,9 @@ TEST(NpyfileSinkTest, ReportsFailedFileCreation) {
   ASSERT_TRUE(
       router.ui_try_send("npy", {{"type", "start_recording"}, {"record_path", path.string()}}));
   router.tick();
-  using Clock = std::chrono::steady_clock;
-  constexpr auto timeout = std::chrono::seconds(10);
-  const auto start = Clock::now();
+  using Clock                                  = std::chrono::steady_clock;
+  constexpr auto                       timeout = std::chrono::seconds(10);
+  const auto                           start   = Clock::now();
   std::optional<holoflow_event::Event> failure;
   while (Clock::now() - start < timeout && !failure) {
     ASSERT_EQ(task->execute(ctx), holoflow::core::OpResult::Ok);

@@ -26,8 +26,8 @@
 
 #include <cmath>
 
-#include "ui/widgets/validation_style.hh"
 #include "ui/widgets/tensor_display_widget.hh"
+#include "ui/widgets/validation_style.hh"
 #include "ui/widgets/zernike_history_widget.hh"
 
 namespace holovibes::ui {
@@ -59,7 +59,8 @@ public:
 
   void set_target(TensorDisplayWidget *target) {
     target_ = target;
-    if (target_.isNull()) return;
+    if (target_.isNull())
+      return;
     const QSignalBlocker x_blocker(flip_x_button_);
     const QSignalBlocker y_blocker(flip_y_button_);
     flip_x_button_->setChecked(target_->flip_x_enabled());
@@ -68,8 +69,8 @@ public:
 
 private:
   QPointer<TensorDisplayWidget> target_;
-  QPushButton *flip_x_button_ = nullptr;
-  QPushButton *flip_y_button_ = nullptr;
+  QPushButton                  *flip_x_button_ = nullptr;
+  QPushButton                  *flip_y_button_ = nullptr;
 };
 
 class ZernikeHistorySettingsWidget : public QWidget {
@@ -322,7 +323,8 @@ void SelectedWidgetSettingsPanel::set_selected_widget(TensorDisplayWidget *widge
     xy_processed_page_->set_target(widget);
     return;
   }
-  if (destroyed_connection_) disconnect(destroyed_connection_);
+  if (destroyed_connection_)
+    disconnect(destroyed_connection_);
   selected_widget_ = widget;
   if (selected_widget_.isNull()) {
     clear_selection();

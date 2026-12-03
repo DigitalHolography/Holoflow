@@ -39,13 +39,13 @@ public:
   void clear_selection();
 
 private:
-  QStackedWidget                *pages_                = nullptr;
-  QWidget                       *empty_page_           = nullptr;
-  QLabel                        *empty_placeholder_    = nullptr;
-  ZernikeHistorySettingsWidget  *zernike_history_page_ = nullptr;
-  XYProcessedSettingsWidget     *xy_processed_page_ = nullptr;
-  QPointer<QWidget>              selected_widget_;
-  QMetaObject::Connection        destroyed_connection_;
+  QStackedWidget               *pages_                = nullptr;
+  QWidget                      *empty_page_           = nullptr;
+  QLabel                       *empty_placeholder_    = nullptr;
+  ZernikeHistorySettingsWidget *zernike_history_page_ = nullptr;
+  XYProcessedSettingsWidget    *xy_processed_page_    = nullptr;
+  QPointer<QWidget>             selected_widget_;
+  QMetaObject::Connection       destroyed_connection_;
 };
 
 } // namespace holovibes::ui

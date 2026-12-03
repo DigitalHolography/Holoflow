@@ -87,12 +87,12 @@ inline constexpr std::size_t kManualQueueDepthCount =
 
 struct Settings {
   // Advanced
-  bool queue_sizing_auto = false;
-  int max_vram_percent = 90;
-  int max_ram_percent = 75;
-  int target_frames_per_batch = 0; // 0 selects the frame-size-derived default.
+  bool queue_sizing_auto       = false;
+  int  max_vram_percent        = 90;
+  int  max_ram_percent         = 75;
+  int  target_frames_per_batch = 0; // 0 selects the frame-size-derived default.
   std::array<int, kManualQueueDepthCount> manual_queue_depths{};
-  int time_accumulation;
+  int                                     time_accumulation;
 
   // Import
   ImportSource          import_source;
@@ -153,16 +153,16 @@ struct Settings {
   bool        pp_flatfield;
   float       pp_flatfield_cutoff_period_m;
   bool        pp_spatial_contrast;
-  bool        pp_local_pca = false;
-  int         local_pca_width_x = 32;
-  int         local_pca_width_y = 32;
-  int         local_pca_stride_x = 16;
-  int         local_pca_stride_y = 16;
+  bool        pp_local_pca          = false;
+  int         local_pca_width_x     = 32;
+  int         local_pca_width_y     = 32;
+  int         local_pca_stride_x    = 16;
+  int         local_pca_stride_y    = 16;
   float       local_pca_rank_factor = 1.f;
   int         pp_spatial_contrast_window_size;
-  int         pp_spatial_contrast_dimensions = 2;
-  int         pp_spatial_contrast_method = 0;
-  float       pp_spatial_contrast_display_max = 0.75f;
+  int         pp_spatial_contrast_dimensions     = 2;
+  int         pp_spatial_contrast_method         = 0;
+  float       pp_spatial_contrast_display_max    = 0.75f;
   bool        pp_spatial_contrast_invert_display = false;
   int         pp_accumulation;
   bool        pp_convolution;

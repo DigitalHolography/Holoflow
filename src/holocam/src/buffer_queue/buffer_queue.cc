@@ -61,7 +61,7 @@ CameraBufferQueue::~CameraBufferQueue() {
 }
 
 void CameraBufferQueue::clear() {
-  auto s = size();
+  auto                  s = size();
   const std::lock_guard lock(mutex_);
   if (s > 0) {
     size_t count{0};
@@ -72,8 +72,7 @@ void CameraBufferQueue::clear() {
         ++count;
       }
     logger()->info("[CameraBufferQueue::clear] {} buffer requeued", count);
-  }
-  else
+  } else
     logger()->info("[CameraBufferQueue::clear] queue has already been cleared");
 
   ready_queue_a_.clear();

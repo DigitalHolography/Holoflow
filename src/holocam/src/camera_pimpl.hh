@@ -109,9 +109,9 @@ private:
   std::atomic<bool> recording_{false};
 
   std::optional<RecordingContext> recording_context_{std::nullopt};
-  HostPtr<std::byte>              recording_buffers_         = nullptr;
-  size_t                          old_recording_buffers_size_    = 0;
-  RecordingSession               *current_recording_session_ = nullptr;
+  HostPtr<std::byte>              recording_buffers_          = nullptr;
+  size_t                          old_recording_buffers_size_ = 0;
+  RecordingSession               *current_recording_session_  = nullptr;
 };
 
 } // namespace holocam

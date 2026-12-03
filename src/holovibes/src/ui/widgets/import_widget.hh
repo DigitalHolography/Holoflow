@@ -120,7 +120,6 @@ private:
   QComboBox *camera_combo_;
   QComboBox *camera_config_combo_;
 
-
   // Control buttons
   QPushButton *start_button_;
   QPushButton *stop_button_;

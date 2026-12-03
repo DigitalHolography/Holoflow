@@ -56,6 +56,6 @@ private:
   size_t         size_ = 0;
 };
 
-} // namespace holotask::sources
+} // namespace holocam
 
 #include "circular_queue.hxx"

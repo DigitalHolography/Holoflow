@@ -93,23 +93,22 @@ private:
 };
 
 GraphSpec production_graph() {
-  GraphSpec graph;
-  const auto arange = add_vertex(
-      NodeSpec{"arange", "Arange",
-               nlohmann::json(holonp::ArangeSettings{
-                   .start = 1.0,
-                   .stop = 5.0,
-                   .step = 1.0,
-                   .dtype = DType::CF32,
-                   .device = MemLoc::Device,
-               })},
-      graph);
+  GraphSpec  graph;
+  const auto arange  = add_vertex(NodeSpec{"arange", "Arange",
+                                           nlohmann::json(holonp::ArangeSettings{
+                                               .start  = 1.0,
+                                               .stop   = 5.0,
+                                               .step   = 1.0,
+                                               .dtype  = DType::CF32,
+                                               .device = MemLoc::Device,
+                                           })},
+                                  graph);
   const auto reshape = add_vertex(
-      NodeSpec{"reshape", "Reshape", nlohmann::json(holonp::ReshapeSettings{
-                                             .shape = {2, 2}, .copy = std::nullopt})},
+      NodeSpec{"reshape", "Reshape",
+               nlohmann::json(holonp::ReshapeSettings{.shape = {2, 2}, .copy = std::nullopt})},
       graph);
-  const auto fft2 = add_vertex(NodeSpec{"fft2", "FFT2", nlohmann::json(holonp::FFT2Settings{})},
-                               graph);
+  const auto fft2 =
+      add_vertex(NodeSpec{"fft2", "FFT2", nlohmann::json(holonp::FFT2Settings{})}, graph);
   const auto shift = add_vertex(
       NodeSpec{"shift", "FFTShiftNp", nlohmann::json(holonp::FFTShiftSettings{})}, graph);
   const auto mean_abs = add_vertex(
@@ -129,7 +128,7 @@ GraphSpec production_graph() {
 } // namespace
 
 TEST(ProductionPipelineTest, ExecutesArangeReshapeFftShiftAndMeanAbsEndToEnd) {
-  auto state = std::make_shared<PipelineState>();
+  auto                     state = std::make_shared<PipelineState>();
   holoflow::core::Registry registry;
   registry.register_sync("Arange", std::make_unique<holonp::ArangeFactory>());
   registry.register_sync("Reshape", std::make_unique<holonp::ReshapeFactory>());

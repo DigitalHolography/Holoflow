@@ -66,8 +66,8 @@ protected:
   [[nodiscard]] static std::vector<holoflow::core::TDesc> to_core_descs(std::span<const TDesc> src);
 
   // Available after a task factory rejects a tensor while the graph is still being built.
-  [[nodiscard]] std::string failure_graph_dot(
-      const holoflow::core::GraphSpecDumpPreferences &prefs) const;
+  [[nodiscard]] std::string
+  failure_graph_dot(const holoflow::core::GraphSpecDumpPreferences &prefs) const;
 
   template <typename InferFn>
   auto infer_node(V vertex, std::span<const TDesc> inputs, InferFn &&infer);

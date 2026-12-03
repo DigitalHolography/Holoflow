@@ -84,13 +84,12 @@ TEST(CompiledGraphDisplayTest, HighlightsRuntimeFailureNodeAndContext) {
       .out_tids = {},
   };
 
-  const auto source_v = add_vertex(source, output.graph);
+  const auto source_v  = add_vertex(source, output.graph);
   const auto failing_v = add_vertex(failing_node, output.graph);
   add_edge(source_v, failing_v,
            holoflow::runtime::EdgePlan{
                {0, 0},
-               holoflow::core::TDesc({4}, holoflow::core::DType::F32,
-                                     holoflow::core::MemLoc::Host),
+               holoflow::core::TDesc({4}, holoflow::core::DType::F32, holoflow::core::MemLoc::Host),
                0,
            },
            output.graph);
@@ -110,9 +109,9 @@ TEST(CompiledGraphDisplayTest, HighlightsRuntimeFailureNodeAndContext) {
 
 TEST(CompiledGraphDisplayTest, UsesExplicitCompilationFailureKind) {
   holoflow::runtime::CompilerOutput output;
-  const auto dot = holoflow::runtime::to_dot(
-      output, {}, "compilation_failure", {}, "Unexpected validation error",
-      holoflow::runtime::GraphFailureKind::Compilation);
+  const auto dot = holoflow::runtime::to_dot(output, {}, "compilation_failure", {},
+                                             "Unexpected validation error",
+                                             holoflow::runtime::GraphFailureKind::Compilation);
 
   EXPECT_NE(dot.find("COMPILATION FAILURE"), std::string::npos);
   EXPECT_NE(dot.find("Unexpected validation error"), std::string::npos);

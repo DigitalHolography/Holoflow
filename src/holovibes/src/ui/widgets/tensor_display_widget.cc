@@ -183,14 +183,14 @@ void TensorDisplayWidget::initializeGL() {
   sp->link();
   prog_ = sp->programId();
 
-  tex_loc_      = glGetUniformLocation(prog_, "tex");
-  cmap_tex_loc_ = glGetUniformLocation(prog_, "colormap_tex");
-  use_cmap_loc_ = glGetUniformLocation(prog_, "use_colormap");
-  vmin_loc_     = glGetUniformLocation(prog_, "vmin");
-  vmax_loc_     = glGetUniformLocation(prog_, "vmax");
+  tex_loc_            = glGetUniformLocation(prog_, "tex");
+  cmap_tex_loc_       = glGetUniformLocation(prog_, "colormap_tex");
+  use_cmap_loc_       = glGetUniformLocation(prog_, "use_colormap");
+  vmin_loc_           = glGetUniformLocation(prog_, "vmin");
+  vmax_loc_           = glGetUniformLocation(prog_, "vmax");
   invert_display_loc_ = glGetUniformLocation(prog_, "invert_display");
-  flip_x_loc_ = glGetUniformLocation(prog_, "flip_x");
-  flip_y_loc_ = glGetUniformLocation(prog_, "flip_y");
+  flip_x_loc_         = glGetUniformLocation(prog_, "flip_x");
+  flip_y_loc_         = glGetUniformLocation(prog_, "flip_y");
 
   glGenTextures(1, &tex_);
   glBindTexture(GL_TEXTURE_2D, tex_);
@@ -445,8 +445,8 @@ void TensorDisplayWidget::drawRegistrationEllipse() {
   // The registration mask is defined in image coordinates with semi-axes proportional to the
   // image width and height. In normalized OpenGL coordinates this is a circle; the image viewport
   // then renders it as a horizontal ellipse for a 512x320 image and as a circle for 512x512.
-  const double radius_x = registration_ellipse_radius_;
-  const double radius_y = registration_ellipse_radius_;
+  const double       radius_x = registration_ellipse_radius_;
+  const double       radius_y = registration_ellipse_radius_;
   std::vector<float> vertices;
   vertices.reserve(static_cast<size_t>(segments + 1) * 2);
 

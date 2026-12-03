@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -130,13 +131,20 @@ double mse(std::span<const float> lhs, std::span<const float> rhs) {
 
 class RegistrationHarness {
 public:
-  RegistrationHarness(size_t height, size_t width)
+  RegistrationHarness(size_t height, size_t width, bool live = false)
       : desc_({1, height, width}, DType::F32, MemLoc::Device),
-        valid_desc_({1}, DType::U8, MemLoc::Device), input_(desc_), output_(desc_),
-        validity_(valid_desc_), handles_(router_.bind_node("registration")) {
+        aux_desc_(live ? desc_ : TDesc({1}, DType::U8, MemLoc::Device)), input_(desc_),
+        output_(desc_), auxiliary_(aux_desc_), handles_(router_.bind_node("registration")) {
     const holotask::syncs::RegistrationSettings settings{.radius = 1.0f};
     const std::array                            input_descs{desc_};
-    task_ = factory_.create(input_descs, settings, {.stream = stream_.get()});
+    holotask::syncs::RegistrationFactory        live_factory;
+    holotask::syncs::ExportRegistrationFactory  export_factory;
+    const holoflow::core::ISyncTaskFactory     &factory =
+        live ? static_cast<const holoflow::core::ISyncTaskFactory &>(live_factory) : export_factory;
+    const auto inferred = factory.infer(input_descs, settings);
+    EXPECT_EQ(inferred.output_descs.at(1).shape, aux_desc_.shape);
+    EXPECT_EQ(inferred.output_descs.at(1).dtype, aux_desc_.dtype);
+    task_ = factory.create(input_descs, settings, {.stream = stream_.get()});
     task_->bind_logger(spdlog::default_logger());
   }
 
@@ -153,7 +161,7 @@ public:
   std::vector<float> execute(const std::vector<float> &frame) {
     input_.upload(as_bytes(frame));
     std::array              inputs{input_.view()};
-    std::array              outputs{output_.view(), validity_.view()};
+    std::array              outputs{output_.view(), auxiliary_.view()};
     std::atomic<bool>       cancelled{false};
     holoflow::core::SyncCtx ctx{inputs, outputs, &cancelled, nullptr, &handles_.in};
     EXPECT_EQ(task_->execute(ctx), OpResult::Ok);
@@ -161,21 +169,22 @@ public:
     return from_bytes(output_.download());
   }
 
+  std::vector<float> correlation() const { return from_bytes(auxiliary_.download()); }
+
   bool valid() const {
-    const auto bytes = validity_.download();
+    const auto bytes = auxiliary_.download();
     return bytes[0] != std::byte{0};
   }
 
 private:
   TDesc                                      desc_;
-  TDesc                                      valid_desc_;
+  TDesc                                      aux_desc_;
   curaii::CudaStream                         stream_;
   holonp_test::TensorTestBuffer              input_;
   holonp_test::TensorTestBuffer              output_;
-  holonp_test::TensorTestBuffer              validity_;
+  holonp_test::TensorTestBuffer              auxiliary_;
   holoflow_event::Router                     router_;
   holoflow_event::Router::NodeHandles        handles_;
-  holotask::syncs::RegistrationFactory       factory_;
   std::unique_ptr<holoflow::core::ISyncTask> task_;
 };
 
@@ -228,6 +237,72 @@ TEST(RegistrationTest, ImprovesCombinedTranslationAndRotation) {
     EXPECT_TRUE(registration.valid()) << "angle=" << angle;
     EXPECT_LT(mse(aligned, reference), 0.35 * mse(moved, reference)) << "angle=" << angle;
   }
+}
+
+TEST(RegistrationTest, AlignsRotationWithLargeTranslation) {
+  constexpr size_t    height    = 384;
+  constexpr size_t    width     = 384;
+  const auto          reference = make_reference(height, width);
+  const auto          moved = rigid_transform_bilinear(reference, height, width, 5.0f, 64.0f, 0.0f);
+  RegistrationHarness registration(height, width);
+  registration.start_recording();
+  (void)registration.execute(reference);
+  const auto aligned = registration.execute(moved);
+  EXPECT_TRUE(registration.valid());
+  EXPECT_LT(mse(aligned, reference), 0.35 * mse(moved, reference));
+}
+
+TEST(RegistrationTest, AlignsRotationOnElongatedImages) {
+  for (const auto [height, width] : std::array{std::pair{128u, 384u}, std::pair{384u, 128u}}) {
+    const auto reference = make_reference(height, width);
+    const auto moved     = rigid_transform_bilinear(reference, height, width, -4.0f, 0.0f, 0.0f);
+    RegistrationHarness registration(height, width);
+    registration.start_recording();
+    (void)registration.execute(reference);
+    const auto aligned = registration.execute(moved);
+    EXPECT_TRUE(registration.valid());
+    EXPECT_LT(mse(aligned, reference), 0.35 * mse(moved, reference));
+  }
+}
+
+TEST(RegistrationTest, WaitsForUsableRecordingReference) {
+  constexpr size_t    height    = 80;
+  constexpr size_t    width     = 96;
+  const auto          reference = make_reference(height, width);
+  RegistrationHarness registration(height, width);
+  registration.start_recording();
+  for (const float level : {0.0f, 123.45f}) {
+    (void)registration.execute(std::vector<float>(reference.size(), level));
+    EXPECT_FALSE(registration.valid());
+  }
+  auto non_finite    = reference;
+  non_finite.front() = std::numeric_limits<float>::quiet_NaN();
+  (void)registration.execute(non_finite);
+  EXPECT_FALSE(registration.valid());
+
+  EXPECT_EQ(registration.execute(reference), reference);
+  EXPECT_TRUE(registration.valid());
+  const auto moved = translate_bilinear(reference, height, width, 8.0f, -4.0f);
+  EXPECT_LT(mse(registration.execute(moved), reference), 0.1);
+  EXPECT_TRUE(registration.valid());
+}
+
+TEST(RegistrationTest, LivePreviewAlignsAndPublishesRawCorrelationWithoutRecording) {
+  constexpr size_t    height    = 80;
+  constexpr size_t    width     = 96;
+  const auto          reference = make_reference(height, width);
+  const auto          moved     = translate_bilinear(reference, height, width, 8.0f, -4.0f);
+  RegistrationHarness registration(height, width, true);
+  (void)registration.execute(reference);
+  std::vector<float> aligned;
+  for (int i = 0; i < 6; ++i)
+    aligned = registration.execute(moved);
+  EXPECT_LT(mse(aligned, reference), 0.1);
+  const auto correlation = registration.correlation();
+  EXPECT_TRUE(std::all_of(correlation.begin(), correlation.end(),
+                          [](float sample) { return std::isfinite(sample); }));
+  EXPECT_EQ(std::max_element(correlation.begin(), correlation.end()) - correlation.begin(),
+            (height - 4) * width + 8);
 }
 
 TEST(RegistrationTest, ResetsReferenceForEachRecording) {

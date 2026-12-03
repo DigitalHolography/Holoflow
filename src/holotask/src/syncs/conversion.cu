@@ -589,12 +589,12 @@ private:
       return;
     }
     if (cfg == Cfg{DType::F32, Target::U8, Strategy::FixedRange}) {
-      auto *idata = reinterpret_cast<const float *>(in.data());
-      auto *odata = reinterpret_cast<uint8_t *>(out.data());
+      auto *idata     = reinterpret_cast<const float *>(in.data());
+      auto *odata     = reinterpret_cast<uint8_t *>(out.data());
       float max_value = settings_.max_value;
       bool  invert    = settings_.invert;
-      set_single_graph_params(reinterpret_cast<const void *>(f32_u8_fixed_range_kernel),
-                              num_blocks, addresses, idata, odata, size, max_value, invert);
+      set_single_graph_params(reinterpret_cast<const void *>(f32_u8_fixed_range_kernel), num_blocks,
+                              addresses, idata, odata, size, max_value, invert);
       return;
     }
     if (cfg == Cfg{DType::CF32, Target::F32, Strategy::Modulus}) {

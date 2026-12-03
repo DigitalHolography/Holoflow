@@ -94,11 +94,8 @@ void from_json(const nlohmann::json &j, MemLoc &loc) {
 
 void to_json(nlohmann::json &j, const TDesc &desc) {
   j = nlohmann::json{
-      {"shape", desc.shape},
-      {"dtype", desc.dtype},
-      {"mem_loc", desc.mem_loc},
-      {"strides", desc.strides},
-      {"offset", desc.offset},
+      {"shape", desc.shape},     {"dtype", desc.dtype},   {"mem_loc", desc.mem_loc},
+      {"strides", desc.strides}, {"offset", desc.offset},
   };
 }
 

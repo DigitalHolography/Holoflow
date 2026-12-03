@@ -301,8 +301,8 @@ void Sink<W>::poll_writer(holoflow::core::SyncCtx &ctx) {
   if (writer_failed_.load(std::memory_order_acquire)) {
     writer_thread_.join();
     const auto error_message = std::move(writer_error_);
-    frames_written_ = 0;
-    start_flush_    = true;
+    frames_written_          = 0;
+    start_flush_             = true;
     reset();
     remove_recording_file();
     emit_failed_event(ctx, error_message);

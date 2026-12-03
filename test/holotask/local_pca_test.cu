@@ -1,9 +1,9 @@
 // Copyright 2026 Digital Holography Foundation
 // Licensed under the Apache License, Version 2.0 (the "License");
 
-#include <gtest/gtest.h>
 #include <cmath>
 #include <cstring>
+#include <gtest/gtest.h>
 #include <vector>
 
 #include "holotask/syncs/local_pca.hh"
@@ -22,11 +22,10 @@ TEST(LocalPcaTest, RankFactorZeroCopiesComplexFramesAndOneRemovesRankOneSignal) 
   std::vector<std::byte> bytes(input.size() * sizeof(float2));
   std::memcpy(bytes.data(), input.data(), bytes.size());
   holotask::syncs::LocalPcaFactory factory;
-  const std::vector<TDesc> desc{TDesc({2, 2, 2}, DType::CF32, MemLoc::Device)};
+  const std::vector<TDesc>         desc{TDesc({2, 2, 2}, DType::CF32, MemLoc::Device)};
   for (float factor : {0.f, 1.f}) {
     const holotask::syncs::LocalPcaSettings settings{
-        .width_x = 2, .width_y = 2, .stride_x = 1, .stride_y = 1,
-        .rank_factor = factor};
+        .width_x = 2, .width_y = 2, .stride_x = 1, .stride_y = 1, .rank_factor = factor};
     const auto result = holonp_test::run_sync_factory(
         factory, desc, std::vector<std::vector<std::byte>>{bytes}, settings);
     ASSERT_EQ(result.output_bytes[0].size(), bytes.size());
@@ -40,7 +39,7 @@ TEST(LocalPcaTest, RankFactorZeroCopiesComplexFramesAndOneRemovesRankOneSignal) 
 }
 
 TEST(LocalPcaTest, RemovesRankOneSignalAcrossTilesAtThirtyTwoFrames) {
-  constexpr int frames = 32, width = 10, height = 8;
+  constexpr int       frames = 32, width = 10, height = 8;
   std::vector<float2> input(frames * width * height);
   for (int t = 0; t < frames; ++t)
     for (int p = 0; p < width * height; ++p)
@@ -50,11 +49,10 @@ TEST(LocalPcaTest, RemovesRankOneSignalAcrossTilesAtThirtyTwoFrames) {
   std::memcpy(bytes.data(), input.data(), bytes.size());
   holotask::syncs::LocalPcaFactory factory;
   const std::vector<TDesc> desc{TDesc({frames, height, width}, DType::CF32, MemLoc::Device)};
-  const auto result = holonp_test::run_sync_factory(
+  const auto               result = holonp_test::run_sync_factory(
       factory, desc, std::vector<std::vector<std::byte>>{bytes},
       holotask::syncs::LocalPcaSettings{
-          .width_x = 2, .width_y = 2, .stride_x = 2, .stride_y = 2,
-          .rank_factor = 1.f});
+          .width_x = 2, .width_y = 2, .stride_x = 2, .stride_y = 2, .rank_factor = 1.f});
   std::vector<float2> output(input.size());
   ASSERT_EQ(result.output_bytes[0].size(), bytes.size());
   std::memcpy(output.data(), result.output_bytes[0].data(), bytes.size());
@@ -65,26 +63,28 @@ TEST(LocalPcaTest, RemovesRankOneSignalAcrossTilesAtThirtyTwoFrames) {
 }
 
 TEST(LocalPcaTest, BatchedTilesMatchIndependentTiles) {
-  constexpr int frames = 3, width = 4, height = 4, tile_side = 2;
+  constexpr int       frames = 3, width = 4, height = 4, tile_side = 2;
   std::vector<float2> input(frames * width * height);
   for (int t = 0; t < frames; ++t)
     for (int y = 0; y < height; ++y)
       for (int x = 0; x < width; ++x) {
         const int pixel = y * width + x;
-        input[t * width * height + pixel] = make_float2(
-            static_cast<float>(1 + x + t * (y + 1) + t * t * (x + 2)),
-            static_cast<float>(y - x * t + t * t * (y + 1)));
+        input[t * width * height + pixel] =
+            make_float2(static_cast<float>(1 + x + t * (y + 1) + t * t * (x + 2)),
+                        static_cast<float>(y - x * t + t * t * (y + 1)));
       }
   const auto as_bytes = [](const std::vector<float2> &values) {
     std::vector<std::byte> bytes(values.size() * sizeof(float2));
     std::memcpy(bytes.data(), values.data(), bytes.size());
     return bytes;
   };
-  holotask::syncs::LocalPcaFactory factory;
-  const holotask::syncs::LocalPcaSettings settings{
-      .width_x = tile_side, .width_y = tile_side,
-      .stride_x = tile_side, .stride_y = tile_side, .rank_factor = 0.7f};
-  const auto batched = holonp_test::run_sync_factory(
+  holotask::syncs::LocalPcaFactory        factory;
+  const holotask::syncs::LocalPcaSettings settings{.width_x     = tile_side,
+                                                   .width_y     = tile_side,
+                                                   .stride_x    = tile_side,
+                                                   .stride_y    = tile_side,
+                                                   .rank_factor = 0.7f};
+  const auto                              batched = holonp_test::run_sync_factory(
       factory, std::vector<TDesc>{TDesc({frames, height, width}, DType::CF32, MemLoc::Device)},
       std::vector<std::vector<std::byte>>{as_bytes(input)}, settings);
   ASSERT_EQ(batched.output_bytes[0].size(), input.size() * sizeof(float2));
@@ -106,9 +106,11 @@ TEST(LocalPcaTest, BatchedTilesMatchIndependentTiles) {
           for (int x = 0; x < tile_side; ++x) {
             const size_t src = t * tile_side * tile_side + y * tile_side + x;
             const size_t dst = t * width * height + (tile_y + y) * width + tile_x + x;
-            float2 actual{}, expected{};
-            std::memcpy(&actual, batched.output_bytes[0].data() + dst * sizeof(float2), sizeof(float2));
-            std::memcpy(&expected, independent.output_bytes[0].data() + src * sizeof(float2), sizeof(float2));
+            float2       actual{}, expected{};
+            std::memcpy(&actual, batched.output_bytes[0].data() + dst * sizeof(float2),
+                        sizeof(float2));
+            std::memcpy(&expected, independent.output_bytes[0].data() + src * sizeof(float2),
+                        sizeof(float2));
             EXPECT_NEAR(actual.x, expected.x, 1e-3f);
             EXPECT_NEAR(actual.y, expected.y, 1e-3f);
           }

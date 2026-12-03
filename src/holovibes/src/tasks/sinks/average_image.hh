@@ -13,10 +13,15 @@
 namespace holovibes::tasks::sinks {
 
 struct AverageImageSettings {
-  std::string path;
-  int         count;
-  std::string format;
-  bool        output_16bit = false;
+  enum class IntensityMapping { Legacy, Raw, FixedRange };
+
+  std::string      path;
+  int              count;
+  std::string      format;
+  bool             output_16bit      = false;
+  IntensityMapping intensity_mapping = IntensityMapping::Legacy;
+  double           range_max         = 1.0;
+  bool             invert            = false;
 
   bool operator==(const AverageImageSettings &) const = default;
 };
