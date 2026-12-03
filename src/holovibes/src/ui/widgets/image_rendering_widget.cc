@@ -365,8 +365,7 @@ void ImageRenderingWidget::set_doppler_mode(bool enabled, bool clinical) {
       layout->indexOf(focus_slider_),         layout->indexOf(doppler_z_controls_)};
   QSet<int> rows;
   for (int index : visible_rows) {
-    if (clinical && (index == layout->indexOf(time_stride_spin_) ||
-                     index == layout->indexOf(time_window_spin_))) {
+    if (clinical && index != layout->indexOf(image_combo_)) {
       continue;
     }
     int row, column, row_span, column_span;
@@ -380,8 +379,8 @@ void ImageRenderingWidget::set_doppler_mode(bool enabled, bool clinical) {
       widget->setVisible(!enabled || rows.contains(row));
     }
   }
-  doppler_z_label_->setVisible(enabled);
-  doppler_z_controls_->setVisible(enabled);
+  doppler_z_label_->setVisible(enabled && !clinical);
+  doppler_z_controls_->setVisible(enabled && !clinical);
   if (!enabled) {
     update_asp_padding_visibility();
     update_spatial_contrast_controls();

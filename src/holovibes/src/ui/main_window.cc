@@ -15,6 +15,7 @@
 #include "ui/main_window.hh"
 
 #include <QAction>
+#include <QBoxLayout>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -25,6 +26,7 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QDoubleSpinBox>
+#include <QEvent>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfoList>
@@ -41,6 +43,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QResizeEvent>
 #include <QSaveFile>
 #include <QScopedValueRollback>
 #include <QScrollArea>
@@ -87,6 +90,31 @@
 #include "ui/widgets/zernike_history_widget.hh"
 
 namespace {
+
+// Stack the complete processing column below acquisition when the splitter narrows controls.
+class ControlsColumnResizer final : public QObject {
+public:
+  ControlsColumnResizer(QBoxLayout *layout, QWidget *divider, QObject *parent)
+      : QObject(parent), layout_(layout), divider_(divider) {}
+
+protected:
+  bool eventFilter(QObject *watched, QEvent *event) override {
+    if (event->type() == QEvent::Resize) {
+      const int  width     = static_cast<QResizeEvent *>(event)->size().width();
+      const bool stacked   = width < (layout_->direction() == QBoxLayout::TopToBottom ? 700 : 680);
+      const auto direction = stacked ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight;
+      if (layout_->direction() != direction) {
+        layout_->setDirection(direction);
+      }
+      divider_->setVisible(!stacked);
+    }
+    return QObject::eventFilter(watched, event);
+  }
+
+private:
+  QBoxLayout *layout_;
+  QWidget    *divider_;
+};
 
 static const std::map<std::string, std::string> camera_type_to_config_key{
     {"Ametek S710 Euresys Coaxlink Octo", "s710"},
@@ -600,10 +628,11 @@ void MainWindow::setup_main_layout() {
 
   auto *controls_content = new QWidget();
   controls_content->setObjectName("controlsContent");
-  controls_content->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+  controls_content->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
   auto *controls_layout = new QHBoxLayout(controls_content);
   controls_layout->setContentsMargins(0, 0, 0, 0);
   controls_layout->setSpacing(12);
+  controls_layout->setSizeConstraint(QLayout::SetNoConstraint);
 
   auto *acquisition_column = new QWidget(controls_content);
   acquisition_column->setObjectName("controlsColumn");
@@ -663,11 +692,13 @@ void MainWindow::setup_main_layout() {
   controls_scroll->setFrameShape(QFrame::NoFrame);
   controls_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
   controls_scroll->setWidget(controls_content);
+  controls_scroll->viewport()->installEventFilter(
+      new ControlsColumnResizer(controls_layout, controls_divider, controls_scroll));
   const int controls_width =
       std::max(controls_content->sizeHint().width() +
                    controls_scroll->verticalScrollBar()->sizeHint().width() + 12,
-               430);
-  controls_scroll->setMinimumWidth(160);
+               700);
+  controls_scroll->setMinimumWidth(280);
   controls_scroll->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
 
   display_workspace_ = new VisualizationWorkspace();
@@ -704,27 +735,10 @@ void MainWindow::setup_main_layout() {
   connect(content_splitter, &QSplitter::splitterMoved, this,
           [this](int, int) { splitter_manually_resized_ = true; });
 
-  auto resize_controls = [=, this]() {
-    QTimer::singleShot(0, this, [=]() {
-      if (splitter_manually_resized_) {
-        return;
-      }
-      auto sizes = content_splitter->sizes();
-      if (sizes.size() != 3) {
-        return;
-      }
-      const int preferred_width = controls_content->sizeHint().width() +
-                                  controls_scroll->verticalScrollBar()->sizeHint().width() + 12;
-      const int width           = std::max(preferred_width, controls_scroll->minimumWidth());
-      sizes[1] += sizes[0] - width;
-      sizes[0] = width;
-      const QSignalBlocker blocker(content_splitter);
-      content_splitter->setSizes(sizes);
-    });
-  };
   for (auto *group : {import_group, export_group, view_group, post_processing_group, render_group,
                       pipeline_queues_group, autofocus_group}) {
-    connect(group, &CollapsibleSection::expandedChanged, this, resize_controls);
+    connect(group, &CollapsibleSection::expandedChanged, controls_content,
+            [controls_content]() { controls_content->updateGeometry(); });
   }
 
   connect(patient_line_edit_, &QLineEdit::textChanged, this,
@@ -1767,10 +1781,14 @@ void MainWindow::configure_window() {
 }
 
 void MainWindow::set_mode(const QString &mode) {
+  const bool clinical     = mode == "Doppler Clinical";
+  const bool was_clinical = clinical_mode_;
+  if (clinical_mode_ && !clinical) {
+    export_widget_->setChecked(saved_export_enabled_);
+  }
   if (!current_mode_.isEmpty()) {
     save_persistent_state(true);
   }
-  const bool clinical            = mode == "Doppler Clinical";
   const bool doppler             = mode == "Doppler" || clinical;
   const bool lscsi               = mode == "LSCI";
   const bool had_fixed_transform = doppler_mode_ || lscsi_mode_;
@@ -1818,6 +1836,14 @@ void MainWindow::set_mode(const QString &mode) {
   if (auto *queues_group = findChild<CollapsibleSection *>(QStringLiteral("pipeline_queues"))) {
     queues_group->setVisible(!clinical);
   }
+  if (auto *group = findChild<CollapsibleSection *>(QStringLiteral("view"))) {
+    group->setVisible(!clinical);
+  }
+  for (const char *id : {"post_processing", "auto_focus"}) {
+    if (auto *group = findChild<CollapsibleSection *>(QString::fromLatin1(id))) {
+      group->setVisible(!clinical);
+    }
+  }
   view_widget_->setVisible(!doppler && !lscsi);
   if (lscsi) {
     view_widget_->set_lscsi_mode(true);
@@ -1849,10 +1875,15 @@ void MainWindow::set_mode(const QString &mode) {
     settings.endGroup();
   }
   restore_persistent_state(true);
+  if (clinical && !was_clinical) {
+    saved_export_enabled_ = export_widget_->isChecked();
+  }
+  export_widget_->set_clinical_mode(clinical);
   // Restoring a saved profile can replace the fixed Doppler transforms.
   if (doppler) {
     render_widget_->set_space_transform(QStringLiteral("Fresnel Diffraction"));
     render_widget_->set_time_transform(QStringLiteral("Global PCA"));
+    render_widget_->set_doppler_mode(true, clinical);
   }
   if (clinical)
     pipeline_queues_widget_->set_queue_sizing_auto(true);
@@ -3450,6 +3481,9 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
   }
 
   configure_unsupported_features();
+  if (clinical_mode_) {
+    export_widget_->set_clinical_mode(true);
+  }
   if (doppler_mode_) {
     saved_space_transform_ = render_widget_->get_space_transform();
     saved_time_transform_  = render_widget_->get_time_transform();

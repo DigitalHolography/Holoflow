@@ -185,6 +185,7 @@ private:
   bool                  saved_reticle_enabled_              = false;
   bool                  saved_registration_ellipse_enabled_ = false;
   bool                  saved_autofocus_enabled_            = false;
+  bool                  saved_export_enabled_               = false;
   QString               saved_space_transform_;
   QString               saved_time_transform_;
   int                   next_acquisition_id_ = 1;

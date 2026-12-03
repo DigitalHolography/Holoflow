@@ -87,6 +87,40 @@ void ExportWidget::setChecked(bool checked) {
   set_export_controls_enabled(checked);
 }
 
+void ExportWidget::set_clinical_mode(bool enabled) {
+  if (enabled) {
+    setChecked(true);
+    const int holo_index = format_combo_->findData(QStringLiteral("holo"));
+    if (holo_index >= 0) {
+      format_combo_->setCurrentIndex(holo_index);
+    }
+  }
+
+  enable_check_->setVisible(!enabled);
+  auto *layout = qobject_cast<QGridLayout *>(content_container_->layout());
+  int   file_name_row, column, row_span, column_span;
+  layout->getItemPosition(layout->indexOf(file_name_template_edit_), &file_name_row, &column,
+                          &row_span, &column_span);
+  int tag_row;
+  layout->getItemPosition(layout->indexOf(tag_combo_), &tag_row, &column, &row_span, &column_span);
+  for (int i = 0; i < layout->count(); ++i) {
+    int row;
+    layout->getItemPosition(i, &row, &column, &row_span, &column_span);
+    const bool visible = !enabled || row == file_name_row || row == path_row_ || row == tag_row ||
+                         row == buttons_row_;
+    if (auto *widget = layout->itemAt(i)->widget()) {
+      widget->setVisible(visible);
+    } else if (auto *child_layout = layout->itemAt(i)->layout()) {
+      for (int j = 0; j < child_layout->count(); ++j) {
+        if (auto *widget = child_layout->itemAt(j)->widget()) {
+          widget->setVisible(visible);
+        }
+      }
+    }
+  }
+  stop_fan_button_->setVisible(!enabled);
+}
+
 void ExportWidget::set_record_enabled(bool enabled) { record_button_->setEnabled(enabled); }
 void ExportWidget::set_stop_enabled(bool enabled) { stop_button_->setEnabled(enabled); }
 
@@ -180,6 +214,7 @@ void ExportWidget::setup_ui() {
   browse_button_->setFixedWidth(30);
   path_layout->addWidget(browse_button_);
 
+  path_row_ = row;
   layout->addLayout(path_layout, row, 0, 1, 2);
   ++row;
 
@@ -220,6 +255,7 @@ void ExportWidget::setup_ui() {
   button_layout->addWidget(record_button_);
   button_layout->addWidget(stop_button_);
   button_layout->addWidget(stop_fan_button_);
+  buttons_row_ = row;
   layout->addLayout(button_layout, row, 0, 1, 2);
   ++row;
 
