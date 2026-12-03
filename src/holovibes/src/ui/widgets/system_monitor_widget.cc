@@ -14,12 +14,12 @@
 
 #include "ui/widgets/system_monitor_widget.hh"
 
+#include <QFrame>
+#include <QGridLayout>
 #include <QLabel>
 #include <QScrollArea>
-#include <QFrame>
 #include <QVBoxLayout>
 #include <QWidget>
-#include <QGridLayout>
 #include <algorithm>
 
 namespace holovibes::ui {
@@ -50,8 +50,8 @@ void SystemMonitorWidget::set_batch_info(double batch_bytes, qulonglong frames_p
     return;
   }
 
-  constexpr const char *units[] = {"B", "KiB", "MiB", "GiB"};
-  int unit_index = 0;
+  constexpr const char *units[]    = {"B", "KiB", "MiB", "GiB"};
+  int                   unit_index = 0;
   while (batch_bytes >= 1024.0 && unit_index < 3) {
     batch_bytes /= 1024.0;
     ++unit_index;
@@ -60,7 +60,7 @@ void SystemMonitorWidget::set_batch_info(double batch_bytes, qulonglong frames_p
                                  .arg(frames_per_batch)
                                  .arg(batch_bytes, 0, 'f', 2)
                                  .arg(QString::fromLatin1(units[unit_index])));
-   batch_info_value_->setMinimumWidth(batch_info_value_->sizeHint().width());
+  batch_info_value_->setMinimumWidth(batch_info_value_->sizeHint().width());
 }
 void SystemMonitorWidget::set_dropped_frames(const QString &text) {
   dropped_frames_value_->setText(text);
@@ -77,7 +77,7 @@ void SystemMonitorWidget::setup_ui() {
   scroll_area->setFrameShape(QFrame::NoFrame);
   scroll_area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
   auto *content = new QWidget(scroll_area);
-  auto *layout = new QVBoxLayout(content);
+  auto *layout  = new QVBoxLayout(content);
   layout->setContentsMargins(2, 2, 2, 2);
   layout->setSpacing(8);
 

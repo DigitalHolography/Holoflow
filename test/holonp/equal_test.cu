@@ -36,7 +36,6 @@ using holoflow::core::MemLoc;
 using holoflow::core::TaskKind;
 using holoflow::core::TDesc;
 
-
 static TDesc device_desc(std::vector<size_t> shape, DType dtype) {
   return TDesc(std::move(shape), dtype, MemLoc::Device);
 }
@@ -94,10 +93,10 @@ TEST_F(EqualReferenceTest, F32Broadcast) {
   const auto run = holonp_test::run_sync_factory(factory, std::vector<TDesc>{a, b}, data,
                                                  nlohmann::json::object());
   holonp_test::ReferenceInput oi;
-  oi.op             = "equal";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {a, b};
-  oi.input_bytes    = data;
+  oi.op                = "equal";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {a, b};
+  oi.input_bytes       = data;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_eq_u8(run.output_bytes[0], reference.output_bytes[0]);
 }
@@ -112,10 +111,10 @@ TEST_F(EqualReferenceTest, U16SameShape) {
   const auto run = holonp_test::run_sync_factory(factory, std::vector<TDesc>{a, b}, data,
                                                  nlohmann::json::object());
   holonp_test::ReferenceInput oi;
-  oi.op             = "equal";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {a, b};
-  oi.input_bytes    = data;
+  oi.op                = "equal";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {a, b};
+  oi.input_bytes       = data;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_eq_u8(run.output_bytes[0], reference.output_bytes[0]);
 }
@@ -135,10 +134,10 @@ TEST_F(EqualUpdateTest, ReusesEqualTask) {
   const auto run = holonp_test::run_sync_factory_update(factory, std::vector<TDesc>{a, b}, data,
                                                         nlohmann::json::object());
   holonp_test::ReferenceInput oi;
-  oi.op             = "equal";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {a, b};
-  oi.input_bytes    = data;
+  oi.op                = "equal";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {a, b};
+  oi.input_bytes       = data;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_eq_u8(run.output_bytes[0], reference.output_bytes[0]);
 }
@@ -181,10 +180,10 @@ TEST_F(EqualUpdateTest, RecreatesOnWrongTaskType) {
   CUDA_CHECK(cudaStreamSynchronize(stream.get()));
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "equal";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {a, b};
-  oi.input_bytes    = {ba, bb};
+  oi.op                = "equal";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {a, b};
+  oi.input_bytes       = {ba, bb};
   const auto reference = holonp_test::invoke_reference(oi);
   expect_eq_u8(out_buf.download(), reference.output_bytes[0]);
 }

@@ -208,12 +208,11 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
               {SettingsField::SignalPlotTimeWindow});
   }
 
-  const bool temporal_lscsi =
-      requires_processed_pipeline(settings) && settings.pp_spatial_contrast &&
-      settings.pp_spatial_contrast_dimensions == 3;
-  if (!temporal_lscsi && !settings.pp_local_pca &&
-      settings.time_window > 0 && settings.time_stride > 0 &&
-      (settings.time_stride % settings.time_window != 0)) {
+  const bool temporal_lscsi = requires_processed_pipeline(settings) &&
+                              settings.pp_spatial_contrast &&
+                              settings.pp_spatial_contrast_dimensions == 3;
+  if (!temporal_lscsi && !settings.pp_local_pca && settings.time_window > 0 &&
+      settings.time_stride > 0 && (settings.time_stride % settings.time_window != 0)) {
     add_issue(result, ValidationSeverity::Error, "time_stride_not_multiple",
               "Time stride must be a multiple of the time window.",
               {SettingsField::TimeWindow, SettingsField::TimeStride});
@@ -254,8 +253,7 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
     }
 
     if (!settings.pp_spatial_contrast) {
-      if (!settings.pp_local_pca &&
-          settings.time_method == TimeMethod::NONE) {
+      if (!settings.pp_local_pca && settings.time_method == TimeMethod::NONE) {
         add_issue(result, ValidationSeverity::Error, "time_method_unsupported",
                   "A time transform must be selected for processed view mode.",
                   {SettingsField::TimeMethod});
@@ -290,10 +288,9 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
           const int width_padding  = settings.asp_padded_width - *context.source_width;
           const int height_padding = settings.asp_padded_height - *context.source_height;
           if (width_padding < 0 || height_padding < 0) {
-            add_issue(
-                result, ValidationSeverity::Error, "asp_padding_smaller_than_source",
-                "Angular Spectrum padded resolution must be at least the source resolution.",
-                {SettingsField::AspPadding});
+            add_issue(result, ValidationSeverity::Error, "asp_padding_smaller_than_source",
+                      "Angular Spectrum padded resolution must be at least the source resolution.",
+                      {SettingsField::AspPadding});
           } else if (width_padding % 2 != 0 || height_padding % 2 != 0) {
             add_issue(result, ValidationSeverity::Error, "asp_padding_not_even",
                       "Angular Spectrum must add an even number of pixels on each axis.",
@@ -309,12 +306,12 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
          settings.local_pca_stride_y < 1 ||
          settings.local_pca_stride_x > settings.local_pca_width_x ||
          settings.local_pca_stride_y > settings.local_pca_width_y ||
-         !std::isfinite(settings.local_pca_rank_factor) ||
-         settings.local_pca_rank_factor < 0.f ||
+         !std::isfinite(settings.local_pca_rank_factor) || settings.local_pca_rank_factor < 0.f ||
          settings.time_z_begin < 0 || settings.time_z_begin >= settings.time_z_end ||
          settings.time_z_end > settings.time_window)) {
       add_issue(result, ValidationSeverity::Error, "local_pca_invalid",
-                "Local PCA needs at least two frames, positive kernel and step dimensions, and a nonnegative rank factor.",
+                "Local PCA needs at least two frames, positive kernel and step dimensions, and a "
+                "nonnegative rank factor.",
                 {SettingsField::TimeWindow});
     }
 
@@ -330,10 +327,9 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
                 {SettingsField::PpFlatfieldCutoffPeriod});
     }
 
-    if (settings.pp_spatial_contrast &&
-        (settings.pp_spatial_contrast_window_size < 3 ||
-         settings.pp_spatial_contrast_window_size > 255 ||
-         settings.pp_spatial_contrast_window_size % 2 == 0)) {
+    if (settings.pp_spatial_contrast && (settings.pp_spatial_contrast_window_size < 3 ||
+                                         settings.pp_spatial_contrast_window_size > 255 ||
+                                         settings.pp_spatial_contrast_window_size % 2 == 0)) {
       add_issue(result, ValidationSeverity::Error, "pp_spatial_contrast_window_size_invalid",
                 "Spatial contrast window size must be odd and within the selected method's range.",
                 {SettingsField::PpSpatialContrastWindowSize});
@@ -349,20 +345,19 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
     if (settings.pp_spatial_contrast && settings.pp_spatial_contrast_dimensions == 3 &&
         settings.time_window < 3) {
       add_issue(result, ValidationSeverity::Error, "spatial_contrast_time_window_invalid",
-                "Temporal contrast needs at least 3 frames.",
-                {SettingsField::TimeWindow});
+                "Temporal contrast needs at least 3 frames.", {SettingsField::TimeWindow});
     }
 
     if (settings.pp_spatial_contrast && settings.pp_spatial_contrast_dimensions == 3 &&
-        context.source_frame_count.has_value() && settings.import_source == ImportSource::HOLOFILE) {
-      const int selected_end = std::min(settings.load_end, *context.source_frame_count);
+        context.source_frame_count.has_value() &&
+        settings.import_source == ImportSource::HOLOFILE) {
+      const int selected_end    = std::min(settings.load_end, *context.source_frame_count);
       const int selected_frames = std::max(selected_end - settings.load_begin, 0);
-      const int cycle_frames = settings.load_batch > 0
-                                   ? selected_frames / settings.load_batch * settings.load_batch
-                                   : selected_frames;
+      const int cycle_frames    = settings.load_batch > 0
+                                      ? selected_frames / settings.load_batch * settings.load_batch
+                                      : selected_frames;
       if (cycle_frames < settings.time_window) {
-        add_issue(result, ValidationSeverity::Error,
-                  "spatial_contrast_time_window_insufficient",
+        add_issue(result, ValidationSeverity::Error, "spatial_contrast_time_window_insufficient",
                   std::format("The selected holofile range provides {} frames per replay; "
                               "temporal LSCI needs at least {}.",
                               cycle_frames, settings.time_window),

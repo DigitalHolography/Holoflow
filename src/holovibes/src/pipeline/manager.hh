@@ -105,7 +105,7 @@ public:
   /// @brief Emits Graphviz DOT for the current compiled pipeline graph.
   void request_compiled_graph_visualization();
 
-  void update_recording_path(const std::string& new_path);
+  void update_recording_path(const std::string &new_path);
 
 signals:
   // Lifecycle signals
@@ -120,7 +120,8 @@ signals:
 
   // Metric signals
   void metrics_updated(double input_fps);
-  void auto_plan_updated(const QStringList &queue_depths, qulonglong planner_target, qulonglong source_batch);
+  void auto_plan_updated(const QStringList &queue_depths, qulonglong planner_target,
+                         qulonglong source_batch);
   void memory_metrics_updated(qulonglong used_vram, qulonglong total_vram, qulonglong used_ram,
                               qulonglong total_ram, qulonglong frame_bytes,
                               qulonglong target_frames_per_batch);
@@ -176,35 +177,35 @@ private:
   void dump_windows_crash_graph(unsigned long exception_code) noexcept;
 #endif
 
-  const std::string& get_record_node_name();
+  const std::string &get_record_node_name();
 
   // --- UI Elements ---
-  ui::AutoFocusWidget      *autofocus_widget_;
-  ui::TensorDisplayWidget  *xy_processed_widget_;
-  ui::TensorDisplayWidget  *xz_processed_widget_;
-  ui::TensorDisplayWidget  *yz_processed_widget_;
-  ui::TensorDisplayWidget  *xy_raw_widget_;
-  ui::TensorDisplayWidget  *raw_spectrum_widget_;
-  ui::TensorDisplayWidget  *processed_spectrum_widget_;
-  ui::TensorDisplayWidget  *shack_hartmann_widget_;
-  ui::TensorDisplayWidget  *shack_hartmann_xcorr_widget_;
-  ui::TensorDisplayWidget  *registration_xcorr_widget_;
-  ui::TensorDisplayWidget  *zernike_phase_widget_;
-  ui::ZernikeHistoryWidget *zernike_history_widget_;
+  ui::AutoFocusWidget                                 *autofocus_widget_;
+  ui::TensorDisplayWidget                             *xy_processed_widget_;
+  ui::TensorDisplayWidget                             *xz_processed_widget_;
+  ui::TensorDisplayWidget                             *yz_processed_widget_;
+  ui::TensorDisplayWidget                             *xy_raw_widget_;
+  ui::TensorDisplayWidget                             *raw_spectrum_widget_;
+  ui::TensorDisplayWidget                             *processed_spectrum_widget_;
+  ui::TensorDisplayWidget                             *shack_hartmann_widget_;
+  ui::TensorDisplayWidget                             *shack_hartmann_xcorr_widget_;
+  ui::TensorDisplayWidget                             *registration_xcorr_widget_;
+  ui::TensorDisplayWidget                             *zernike_phase_widget_;
+  ui::ZernikeHistoryWidget                            *zernike_history_widget_;
   std::shared_ptr<ui::SignalHistoryDispatcherProvider> history_dispatchers_;
 
   // --- State & Configuration ---
-  Settings s_;
-  std::size_t planned_frame_bytes_ = 0;
+  Settings    s_;
+  std::size_t planned_frame_bytes_    = 0;
   std::size_t effective_batch_frames_ = 0;
   std::size_t effective_source_batch_ = 1;
-  std::size_t planned_source_batch_ = 1;
-  int      src_width_  = 0;
-  int      src_height_ = 0;
+  std::size_t planned_source_batch_   = 1;
+  int         src_width_              = 0;
+  int         src_height_             = 0;
 
   GraphSpecDumpPreferences     graph_spec_dump_prefs_     = {};
   GraphCompiledDumpPreferences graph_compiled_dump_prefs_ = {};
-  std::filesystem::path         log_root_;
+  std::filesystem::path        log_root_;
 
   /// @brief Enables the main branch's pipeline debug dumps and compiler tracing.
   bool dump_debug_graphs_ = true;

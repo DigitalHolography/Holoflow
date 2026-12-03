@@ -404,13 +404,15 @@ static void write_compiled_edges(std::ostringstream &ss, const runtime::GraphPla
     bool reverse_edge = false;
     if (uses_snake_layout(prefs)) {
       for (size_t section_idx = 0; section_idx < sections.size(); ++section_idx) {
-        const auto &section = sections[section_idx];
-        const bool contains_source = g[u].infer.kind == core::TaskKind::Async
-            ? contains_vertex(section.async_cons, u)
-            : contains_vertex(section.const_sync_topo, u) || contains_vertex(section.sync_topo, u);
-        const bool contains_target = g[v].infer.kind == core::TaskKind::Async
-            ? contains_vertex(section.async_prod, v)
-            : contains_vertex(section.const_sync_topo, v) || contains_vertex(section.sync_topo, v);
+        const auto &section         = sections[section_idx];
+        const bool  contains_source = g[u].infer.kind == core::TaskKind::Async
+                                          ? contains_vertex(section.async_cons, u)
+                                          : contains_vertex(section.const_sync_topo, u) ||
+                                                contains_vertex(section.sync_topo, u);
+        const bool  contains_target = g[v].infer.kind == core::TaskKind::Async
+                                          ? contains_vertex(section.async_prod, v)
+                                          : contains_vertex(section.const_sync_topo, v) ||
+                                                contains_vertex(section.sync_topo, v);
         if (contains_source && contains_target) {
           reverse_edge = section_positions[section_idx] % 2 != 0;
           break;
@@ -622,15 +624,13 @@ static void write_compiled_sections(std::ostringstream                  &ss,
   }
 }
 
-static std::string render_compiled_graph(const GraphPlan                    &graph,
-                                         const std::vector<Section>         &sections,
-                                         const std::map<size_t, size_t>     &tid_to_sid,
-                                         const CompiledGraphDumpMetadata    &metadata,
-                                         const GraphCompiledDumpPreferences &prefs,
-                                         std::string_view                   filename,
-                                         std::string_view                   failure_node = {},
-                                         std::string_view                   failure_context = {},
-                                         GraphFailureKind failure_kind = GraphFailureKind::Runtime) {
+static std::string
+render_compiled_graph(const GraphPlan &graph, const std::vector<Section> &sections,
+                      const std::map<size_t, size_t>     &tid_to_sid,
+                      const CompiledGraphDumpMetadata    &metadata,
+                      const GraphCompiledDumpPreferences &prefs, std::string_view filename,
+                      std::string_view failure_node = {}, std::string_view failure_context = {},
+                      GraphFailureKind failure_kind = GraphFailureKind::Runtime) {
   std::ostringstream ss;
   write_compiled_graph_header(ss, prefs, filename);
 

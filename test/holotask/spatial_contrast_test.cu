@@ -62,7 +62,7 @@ std::vector<float> spatial_contrast_reference(const std::vector<T> &input, int w
       const int y_begin = std::max(0, y - radius);
       const int y_end   = std::min(height - 1, y + radius);
 
-      double sum = 0.0;
+      double sum   = 0.0;
       int    count = 0;
       for (int sample_y = y_begin; sample_y <= y_end; ++sample_y) {
         for (int sample_x = x_begin; sample_x <= x_end; ++sample_x) {
@@ -75,7 +75,7 @@ std::vector<float> spatial_contrast_reference(const std::vector<T> &input, int w
         continue;
       }
 
-      const double mean = sum / static_cast<double>(count);
+      const double mean                  = sum / static_cast<double>(count);
       double       squared_deviation_sum = 0.0;
       for (int sample_y = y_begin; sample_y <= y_end; ++sample_y) {
         for (int sample_x = x_begin; sample_x <= x_end; ++sample_x) {
@@ -87,9 +87,8 @@ std::vector<float> spatial_contrast_reference(const std::vector<T> &input, int w
       }
 
       const size_t index = static_cast<size_t>(y * width + x);
-      output[index] = mean > 0.0
-                          ? static_cast<float>(std::sqrt(squared_deviation_sum / count) / mean)
-                          : 0.0F;
+      output[index] =
+          mean > 0.0 ? static_cast<float>(std::sqrt(squared_deviation_sum / count) / mean) : 0.0F;
     }
   }
 
@@ -119,7 +118,7 @@ protected:
 };
 
 TEST_F(SpatialContrastInferTest, PreservesShapeAndReturnsF32) {
-  const std::vector<TDesc> input = {device_desc({1, 3, 4}, DType::U16)};
+  const std::vector<TDesc> input  = {device_desc({1, 3, 4}, DType::U16)};
   const auto               result = factory.infer(input, settings());
 
   ASSERT_EQ(result.output_descs.size(), 1);
@@ -143,9 +142,9 @@ TEST_F(SpatialContrastExecuteTest, U8SlidingWindowMatchesClippedBorderReference)
   const TDesc                desc = device_desc({1, 3, 4}, DType::U8);
   const std::vector<uint8_t> input{2, 8, 3, 9, 4, 1, 7, 6, 5, 0, 2, 8};
   const auto                 expected = spatial_contrast_reference(input, 4, 3, 3);
-  const auto                 result = holonp_test::run_sync_factory(
-      factory, std::vector<TDesc>{desc},
-      std::vector<std::vector<std::byte>>{as_bytes(input)}, settings());
+  const auto                 result   = holonp_test::run_sync_factory(
+      factory, std::vector<TDesc>{desc}, std::vector<std::vector<std::byte>>{as_bytes(input)},
+      settings());
 
   ASSERT_EQ(result.output_descs.size(), 1);
   EXPECT_EQ(result.output_descs[0].shape, (std::vector<size_t>{1, 3, 4}));
@@ -155,12 +154,11 @@ TEST_F(SpatialContrastExecuteTest, U8SlidingWindowMatchesClippedBorderReference)
 
 TEST_F(SpatialContrastExecuteTest, U16HighBaselineRetainsSmallSpeckleVariance) {
   const TDesc                 desc = device_desc({1, 3, 3}, DType::U16);
-  const std::vector<uint16_t> input{60000, 60001, 60002, 60003, 60004,
-                                    60005, 60006, 60007, 60008};
+  const std::vector<uint16_t> input{60000, 60001, 60002, 60003, 60004, 60005, 60006, 60007, 60008};
   const auto                  expected = spatial_contrast_reference(input, 3, 3, 3);
-  const auto                  result = holonp_test::run_sync_factory(
-      factory, std::vector<TDesc>{desc},
-      std::vector<std::vector<std::byte>>{as_bytes(input)}, settings());
+  const auto                  result   = holonp_test::run_sync_factory(
+      factory, std::vector<TDesc>{desc}, std::vector<std::vector<std::byte>>{as_bytes(input)},
+      settings());
   const auto actual = as_floats(result.output_bytes[0]);
 
   ASSERT_EQ(actual.size(), expected.size());
@@ -174,8 +172,8 @@ TEST_F(SpatialContrastExecuteTest, ConstantInputProducesZeroContrast) {
   const TDesc                desc = device_desc({1, 2, 2}, DType::U8);
   const std::vector<uint8_t> input(4, 128);
   const auto                 result = holonp_test::run_sync_factory(
-      factory, std::vector<TDesc>{desc},
-      std::vector<std::vector<std::byte>>{as_bytes(input)}, settings());
+      factory, std::vector<TDesc>{desc}, std::vector<std::vector<std::byte>>{as_bytes(input)},
+      settings());
 
   expect_f32_near(result.output_bytes[0], std::vector<float>(4, 0.0F));
 }

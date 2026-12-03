@@ -32,7 +32,6 @@ using holoflow::core::MemLoc;
 using holoflow::core::TaskKind;
 using holoflow::core::TDesc;
 
-
 static TDesc device_desc(std::vector<size_t> shape, DType dtype) {
   return TDesc(std::move(shape), dtype, MemLoc::Device);
 }
@@ -44,8 +43,8 @@ template <typename T> static std::vector<std::byte> as_bytes(const std::vector<T
 }
 
 static void expect_near_reference(const std::vector<std::byte> &actual,
-                               const std::vector<std::byte> &expected, DType dtype,
-                               float rtol = 1e-5f) {
+                                  const std::vector<std::byte> &expected, DType dtype,
+                                  float rtol = 1e-5f) {
   ASSERT_EQ(actual.size(), expected.size());
   const size_t n = actual.size() / holoflow::core::size_of(dtype);
   if (dtype == DType::U8) {
@@ -145,7 +144,7 @@ TEST_F(SliceReferenceTest, InferredDescriptorMaterializationMatchesReferenceSlic
   expected.input_descs = {in};
   expected.input_bytes = {input_bytes};
   expected.settings    = j;
-  const auto reference    = holonp_test::invoke_reference(expected);
+  const auto reference = holonp_test::invoke_reference(expected);
 
   expect_near_reference(view_bytes.output_bytes[0], reference.output_bytes[0], DType::F32);
 }

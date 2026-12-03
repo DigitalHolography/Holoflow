@@ -40,9 +40,9 @@ void to_json(nlohmann::json &j, const SpatialContrastSettings &s) {
 }
 
 void from_json(const nlohmann::json &j, SpatialContrastSettings &s) {
-  s.window_size = j.value("window_size", 7);
+  s.window_size          = j.value("window_size", 7);
   s.temporal_window_size = j.value("temporal_window_size", 1);
-  const auto method = j.value("method", std::string{"kernel"});
+  const auto method      = j.value("method", std::string{"kernel"});
   if (method == "kernel")
     s.method = SpatialContrastMethod::Kernel;
   else if (method == "fft")
@@ -97,8 +97,7 @@ size_t num_elements(std::span<const size_t> shape) {
 template <typename InT>
 __global__ void horizontal_sums_kernel(const InT *__restrict__ input, float2 *__restrict__ sums,
                                        int width, int height, int window_size,
-                                       int temporal_window_size,
-                                       int64_t total_elements) {
+                                       int temporal_window_size, int64_t total_elements) {
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total_elements) {
     return;
@@ -114,11 +113,11 @@ __global__ void horizontal_sums_kernel(const InT *__restrict__ input, float2 *__
   const int     x_end        = (x + radius < width) ? x + radius : width - 1;
 
   // Center before squaring so a large intensity baseline does not erase small variance.
-  const float baseline = static_cast<float>(input[(idx / (plane_size * temporal_window_size)) *
-                                                 plane_size * temporal_window_size]);
-  float sum         = 0.0F;
-  float squared_sum = 0.0F;
-  const int64_t row_offset = plane_offset + static_cast<int64_t>(y) * width;
+  const float baseline = static_cast<float>(
+      input[(idx / (plane_size * temporal_window_size)) * plane_size * temporal_window_size]);
+  float         sum         = 0.0F;
+  float         squared_sum = 0.0F;
+  const int64_t row_offset  = plane_offset + static_cast<int64_t>(y) * width;
   for (int sample_x = x_begin; sample_x <= x_end; ++sample_x) {
     const float value = static_cast<float>(input[row_offset + sample_x]) - baseline;
     sum += value;
@@ -136,8 +135,8 @@ __global__ void temporal_contrast_kernel(const InT *__restrict__ input, float *_
   if (idx >= output_elements)
     return;
 
-  const int64_t plane_size = static_cast<int64_t>(width) * height;
-  const float baseline = static_cast<float>(input[idx]);
+  const int64_t plane_size  = static_cast<int64_t>(width) * height;
+  const float   baseline    = static_cast<float>(input[idx]);
   float         sum         = 0.0F;
   float         squared_sum = 0.0F;
   for (int time = 0; time < temporal_window_size; ++time) {
@@ -148,18 +147,17 @@ __global__ void temporal_contrast_kernel(const InT *__restrict__ input, float *_
   }
 
   const float centered_mean = sum / static_cast<float>(temporal_window_size);
-  const float mean = baseline + centered_mean;
-  const float variance = fmaxf(squared_sum / static_cast<float>(temporal_window_size) -
-                                  centered_mean * centered_mean, 0.0F);
+  const float mean          = baseline + centered_mean;
+  const float variance      = fmaxf(
+      squared_sum / static_cast<float>(temporal_window_size) - centered_mean * centered_mean, 0.0F);
   output[idx] = mean > 0.0F ? sqrtf(variance) / mean : 0.0F;
 }
 
 template <typename InT>
-__global__ void contrast_from_sums_kernel(const InT *__restrict__ input,
-                                          const float2 *__restrict__ horizontal_sums,
-                                          float *__restrict__ output, int width, int height,
-                                          int window_size, int temporal_window_size,
-                                          int64_t output_elements) {
+__global__ void
+contrast_from_sums_kernel(const InT *__restrict__ input, const float2 *__restrict__ horizontal_sums,
+                          float *__restrict__ output, int width, int height, int window_size,
+                          int temporal_window_size, int64_t output_elements) {
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= output_elements) {
     return;
@@ -176,26 +174,25 @@ __global__ void contrast_from_sums_kernel(const InT *__restrict__ input,
   const int     x_begin      = x > radius ? x - radius : 0;
   const int     x_end        = (x + radius < width) ? x + radius : width - 1;
 
-  const float baseline = static_cast<float>(input[plane_offset * temporal_window_size]);
-  float sum         = 0.0F;
-  float squared_sum = 0.0F;
+  const float baseline    = static_cast<float>(input[plane_offset * temporal_window_size]);
+  float       sum         = 0.0F;
+  float       squared_sum = 0.0F;
   for (int time = 0; time < temporal_window_size; ++time) {
     const int64_t time_offset = static_cast<int64_t>(time) * plane_size;
     for (int sample_y = y_begin; sample_y <= y_end; ++sample_y) {
       const float2 row_sum =
-          horizontal_sums[plane_offset + time_offset +
-                          static_cast<int64_t>(sample_y) * width + x];
+          horizontal_sums[plane_offset + time_offset + static_cast<int64_t>(sample_y) * width + x];
       sum += row_sum.x;
       squared_sum += row_sum.y;
     }
   }
 
-  const int64_t sample_count = static_cast<int64_t>(temporal_window_size) *
-                               (x_end - x_begin + 1) * (y_end - y_begin + 1);
+  const int64_t sample_count =
+      static_cast<int64_t>(temporal_window_size) * (x_end - x_begin + 1) * (y_end - y_begin + 1);
   const float centered_mean = sum / static_cast<float>(sample_count);
-  const float mean = baseline + centered_mean;
-  const float variance = fmaxf(squared_sum / static_cast<float>(sample_count) -
-                                  centered_mean * centered_mean, 0.0F);
+  const float mean          = baseline + centered_mean;
+  const float variance =
+      fmaxf(squared_sum / static_cast<float>(sample_count) - centered_mean * centered_mean, 0.0F);
   output[idx] = mean > 0.0F ? sqrtf(variance) / mean : 0.0F;
 }
 
@@ -207,13 +204,13 @@ __global__ void fill_box_kernel(cufftComplex *__restrict__ box, int fft_width, i
 
   const int x = static_cast<int>(idx % fft_width);
   const int y = static_cast<int>(idx / fft_width);
-  box[idx] = make_cuFloatComplex(x < window_size && y < window_size ? 1.0F : 0.0F, 0.0F);
+  box[idx]    = make_cuFloatComplex(x < window_size && y < window_size ? 1.0F : 0.0F, 0.0F);
 }
 
 template <typename InT>
 __global__ void prepare_fft_input_kernel(const InT *__restrict__ input,
-                                         cufftComplex *__restrict__ fft_data, int width,
-                                         int height, int fft_width, int fft_height, int radius,
+                                         cufftComplex *__restrict__ fft_data, int width, int height,
+                                         int fft_width, int fft_height, int radius,
                                          int64_t fft_elements) {
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= fft_elements)
@@ -231,7 +228,7 @@ __global__ void prepare_fft_input_kernel(const InT *__restrict__ input,
   if (x >= radius && x < radius + width && y >= radius && y < radius + height) {
     const int64_t source_idx = plane * static_cast<int64_t>(width) * height +
                                static_cast<int64_t>(y - radius) * width + (x - radius);
-    value = static_cast<float>(input[source_idx]);
+    value                    = static_cast<float>(input[source_idx]);
     if (squared)
       value *= value;
   }
@@ -239,16 +236,16 @@ __global__ void prepare_fft_input_kernel(const InT *__restrict__ input,
 }
 
 __global__ void multiply_fft_kernel(cufftComplex *__restrict__ values,
-                                    const cufftComplex *__restrict__ box,
-                                    int64_t fft_plane_size, int64_t total_elements) {
+                                    const cufftComplex *__restrict__ box, int64_t fft_plane_size,
+                                    int64_t total_elements) {
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total_elements)
     return;
 
-  const cufftComplex value = values[idx];
+  const cufftComplex value  = values[idx];
   const cufftComplex kernel = box[idx % fft_plane_size];
-  values[idx] = make_cuFloatComplex(value.x * kernel.x - value.y * kernel.y,
-                                    value.x * kernel.y + value.y * kernel.x);
+  values[idx]               = make_cuFloatComplex(value.x * kernel.x - value.y * kernel.y,
+                                                  value.x * kernel.y + value.y * kernel.x);
 }
 
 __global__ void contrast_from_fft_kernel(const cufftComplex *__restrict__ fft_data,
@@ -260,40 +257,39 @@ __global__ void contrast_from_fft_kernel(const cufftComplex *__restrict__ fft_da
   if (idx >= output_elements)
     return;
 
-  const int64_t plane_size = static_cast<int64_t>(width) * height;
-  const int64_t output_plane = idx / plane_size;
-  const int64_t pixel_idx = idx - output_plane * plane_size;
-  const int y = static_cast<int>(pixel_idx / width);
-  const int x = static_cast<int>(pixel_idx % width);
-  const int crop_offset = window_size - 1;
-  const int64_t fft_plane_size = static_cast<int64_t>(fft_width) * fft_height;
+  const int64_t plane_size        = static_cast<int64_t>(width) * height;
+  const int64_t output_plane      = idx / plane_size;
+  const int64_t pixel_idx         = idx - output_plane * plane_size;
+  const int     y                 = static_cast<int>(pixel_idx / width);
+  const int     x                 = static_cast<int>(pixel_idx % width);
+  const int     crop_offset       = window_size - 1;
+  const int64_t fft_plane_size    = static_cast<int64_t>(fft_width) * fft_height;
   const int64_t first_input_plane = output_plane * temporal_window_size;
-  const int radius = window_size / 2;
-  const int x_begin = x > radius ? x - radius : 0;
-  const int x_end = x + radius < width ? x + radius : width - 1;
-  const int y_begin = y > radius ? y - radius : 0;
-  const int y_end = y + radius < height ? y + radius : height - 1;
-  const int64_t sample_count = static_cast<int64_t>(temporal_window_size) *
-                               (x_end - x_begin + 1) * (y_end - y_begin + 1);
+  const int     radius            = window_size / 2;
+  const int     x_begin           = x > radius ? x - radius : 0;
+  const int     x_end             = x + radius < width ? x + radius : width - 1;
+  const int     y_begin           = y > radius ? y - radius : 0;
+  const int     y_end             = y + radius < height ? y + radius : height - 1;
+  const int64_t sample_count =
+      static_cast<int64_t>(temporal_window_size) * (x_end - x_begin + 1) * (y_end - y_begin + 1);
   const int64_t crop_idx = static_cast<int64_t>(y + crop_offset) * fft_width + (x + crop_offset);
 
-  float sum = 0.0F;
+  float sum         = 0.0F;
   float squared_sum = 0.0F;
   for (int time = 0; time < temporal_window_size; ++time) {
     const int64_t input_plane = first_input_plane + time;
     if (input_plane >= input_planes)
       break;
-    const auto sum_value = fft_data[(input_plane * 2) * fft_plane_size + crop_idx];
+    const auto sum_value     = fft_data[(input_plane * 2) * fft_plane_size + crop_idx];
     const auto squared_value = fft_data[(input_plane * 2 + 1) * fft_plane_size + crop_idx];
     sum += sum_value.x;
     squared_sum += squared_value.x;
   }
 
   const float fft_scale = 1.0F / static_cast<float>(fft_plane_size);
-  const float mean = sum * fft_scale / static_cast<float>(sample_count);
-  const float variance = fmaxf(squared_sum * fft_scale / static_cast<float>(sample_count) -
-                                   mean * mean,
-                               0.0F);
+  const float mean      = sum * fft_scale / static_cast<float>(sample_count);
+  const float variance =
+      fmaxf(squared_sum * fft_scale / static_cast<float>(sample_count) - mean * mean, 0.0F);
   output[idx] = mean > 0.0F ? sqrtf(variance) / mean : 0.0F;
 }
 
@@ -306,13 +302,14 @@ int next_power_of_two(int value) {
   return result;
 }
 
-__global__ void horizontal_moments_kernel(const double2 *moments, double2 *scratch,
-                                           int width, int height, int radius) {
+__global__ void horizontal_moments_kernel(const double2 *moments, double2 *scratch, int width,
+                                          int height, int radius) {
   const int p = blockIdx.x * blockDim.x + threadIdx.x;
-  if (p >= width * height) return;
-  const int x = p % width;
-  const int y = p / width;
-  double sum = 0.0, squared = 0.0;
+  if (p >= width * height)
+    return;
+  const int x   = p % width;
+  const int y   = p / width;
+  double    sum = 0.0, squared = 0.0;
   for (int sx = max(0, x - radius); sx <= min(width - 1, x + radius); ++sx) {
     const double2 value = moments[y * width + sx];
     sum += value.x;
@@ -322,23 +319,24 @@ __global__ void horizontal_moments_kernel(const double2 *moments, double2 *scrat
 }
 
 __global__ void contrast_moments_kernel(const double2 *scratch, float *output, int width,
-                                         int height, int time_size, int radius) {
+                                        int height, int time_size, int radius) {
   const int p = blockIdx.x * blockDim.x + threadIdx.x;
-  if (p >= width * height) return;
-  const int x = p % width;
-  const int y = p / width;
-  double sum = 0.0, squared = 0.0;
+  if (p >= width * height)
+    return;
+  const int x   = p % width;
+  const int y   = p / width;
+  double    sum = 0.0, squared = 0.0;
   for (int sy = max(0, y - radius); sy <= min(height - 1, y + radius); ++sy) {
     const double2 value = scratch[sy * width + x];
     sum += value.x;
     squared += value.y;
   }
-  const double count = static_cast<double>(time_size) *
-                       (min(width - 1, x + radius) - max(0, x - radius) + 1) *
-                       (min(height - 1, y + radius) - max(0, y - radius) + 1);
-  const double mean = sum / count;
+  const double count    = static_cast<double>(time_size) *
+                          (min(width - 1, x + radius) - max(0, x - radius) + 1) *
+                          (min(height - 1, y + radius) - max(0, y - radius) + 1);
+  const double mean     = sum / count;
   const double variance = fmax(squared / count - mean * mean, 0.0);
-  output[p] = mean > 0.0 ? static_cast<float>(sqrt(variance) / mean) : 0.0f;
+  output[p]             = mean > 0.0 ? static_cast<float>(sqrt(variance) / mean) : 0.0f;
 }
 
 class SpatialContrast : public holoflow::core::ISyncTask {
@@ -368,12 +366,12 @@ public:
 
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
     constexpr int block_size = 256;
-    const auto    grid_size  = static_cast<unsigned int>((total_elements_ + block_size - 1) /
-                                                         block_size);
-    const auto output_grid_size = static_cast<unsigned int>(
-        (output_elements_ + block_size - 1) / block_size);
-    const auto   *input      = ctx.inputs[0].data();
-    auto         *output     = reinterpret_cast<float *>(ctx.outputs[0].data());
+    const auto    grid_size =
+        static_cast<unsigned int>((total_elements_ + block_size - 1) / block_size);
+    const auto output_grid_size =
+        static_cast<unsigned int>((output_elements_ + block_size - 1) / block_size);
+    const auto *input  = ctx.inputs[0].data();
+    auto       *output = reinterpret_cast<float *>(ctx.outputs[0].data());
 
     if (settings_.window_size == 1) {
       const auto enqueue_temporal = [&](const auto *typed_input) {
@@ -400,9 +398,9 @@ public:
 
     if (settings_.method == SpatialContrastMethod::FFT && settings_.window_size > 1) {
       const int64_t fft_plane_size = static_cast<int64_t>(fft_width_) * fft_height_;
-      const int64_t fft_elements = input_planes_ * 2 * fft_plane_size;
-      const auto fft_grid_size = static_cast<unsigned int>((fft_elements + block_size - 1) /
-                                                           block_size);
+      const int64_t fft_elements   = input_planes_ * 2 * fft_plane_size;
+      const auto    fft_grid_size =
+          static_cast<unsigned int>((fft_elements + block_size - 1) / block_size);
       const auto enqueue_fft = [&](const auto *typed_input) {
         prepare_fft_input_kernel<<<fft_grid_size, block_size, 0, stream_>>>(
             typed_input, fft_data_.get(), width_, height_, fft_width_, fft_height_,
@@ -412,8 +410,8 @@ public:
             fft_data_.get(), box_spectrum_.get(), fft_plane_size, fft_elements);
         CUFFT_CHECK(cufftExecC2C(fft_plan_.get(), fft_data_.get(), fft_data_.get(), CUFFT_INVERSE));
         contrast_from_fft_kernel<<<output_grid_size, block_size, 0, stream_>>>(
-            fft_data_.get(), output, width_, height_, fft_width_, fft_height_, settings_.window_size,
-            temporal_window_size_, input_planes_, output_elements_);
+            fft_data_.get(), output, width_, height_, fft_width_, fft_height_,
+            settings_.window_size, temporal_window_size_, input_planes_, output_elements_);
       };
 
       switch (idesc_.dtype) {
@@ -437,8 +435,7 @@ public:
     const auto enqueue = [&](const auto *typed_input) {
       horizontal_sums_kernel<<<grid_size, block_size, 0, stream_>>>(
           typed_input, horizontal_sums_.get(), width_, height_, settings_.window_size,
-          temporal_window_size_,
-          total_elements_);
+          temporal_window_size_, total_elements_);
       contrast_from_sums_kernel<<<output_grid_size, block_size, 0, stream_>>>(
           typed_input, horizontal_sums_.get(), output, width_, height_, settings_.window_size,
           temporal_window_size_, output_elements_);
@@ -472,38 +469,37 @@ public:
   }
 
   const SpatialContrastSettings &settings() const { return settings_; }
-  const holoflow::core::TDesc  &idesc() const { return idesc_; }
+  const holoflow::core::TDesc   &idesc() const { return idesc_; }
 
 private:
   SpatialContrastSettings settings_;
-  holoflow::core::TDesc  idesc_;
-  int                    width_;
-  int                    height_;
-  int                    temporal_window_size_;
-  int64_t                total_elements_;
-  int64_t                output_elements_;
-  int64_t                input_planes_;
-  int                    fft_width_;
-  int                    fft_height_;
-  DevPtr<float2>         horizontal_sums_;
-  DevPtr<cufftComplex>   fft_data_;
-  DevPtr<cufftComplex>   box_spectrum_;
-  curaii::CufftHandle    fft_plan_;
-  curaii::CufftHandle    box_plan_;
-  cudaStream_t           stream_;
+  holoflow::core::TDesc   idesc_;
+  int                     width_;
+  int                     height_;
+  int                     temporal_window_size_;
+  int64_t                 total_elements_;
+  int64_t                 output_elements_;
+  int64_t                 input_planes_;
+  int                     fft_width_;
+  int                     fft_height_;
+  DevPtr<float2>          horizontal_sums_;
+  DevPtr<cufftComplex>    fft_data_;
+  DevPtr<cufftComplex>    box_spectrum_;
+  curaii::CufftHandle     fft_plan_;
+  curaii::CufftHandle     box_plan_;
+  cudaStream_t            stream_;
 };
 
 } // namespace
 
-void enqueue_spatial_contrast_from_moments(const double2 *moments, double2 *scratch,
-                                           float *output, int width, int height,
-                                           int temporal_window_size, int window_size,
-                                           cudaStream_t stream) {
+void enqueue_spatial_contrast_from_moments(const double2 *moments, double2 *scratch, float *output,
+                                           int width, int height, int temporal_window_size,
+                                           int window_size, cudaStream_t stream) {
   const int blocks = (static_cast<int64_t>(width) * height + 255) / 256;
   const int radius = window_size / 2;
   horizontal_moments_kernel<<<blocks, 256, 0, stream>>>(moments, scratch, width, height, radius);
   contrast_moments_kernel<<<blocks, 256, 0, stream>>>(scratch, output, width, height,
-                                                     temporal_window_size, radius);
+                                                      temporal_window_size, radius);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -534,8 +530,7 @@ SpatialContrastFactory::infer(std::span<const holoflow::core::TDesc> input_descs
             settings.method == SpatialContrastMethod::FFT,
         "method must be Kernel or FFT");
   if (settings.temporal_window_size > 1) {
-    check(idesc.rank() == 3 && idesc.shape[0] ==
-                                  static_cast<size_t>(settings.temporal_window_size),
+    check(idesc.rank() == 3 && idesc.shape[0] == static_cast<size_t>(settings.temporal_window_size),
           "3D input batch must match temporal_window_size");
   }
 
@@ -570,23 +565,22 @@ SpatialContrastFactory::create(std::span<const holoflow::core::TDesc> input_desc
                                const nlohmann::json                  &jsettings,
                                const holoflow::core::SyncCreateCtx   &ctx) const {
   (void)infer(input_descs, jsettings);
-  const auto  settings = jsettings.get<SpatialContrastSettings>();
-  const auto &idesc    = input_descs[0];
-  const auto  height   = static_cast<int>(idesc.shape[idesc.rank() - 2]);
-  const auto  width    = static_cast<int>(idesc.shape[idesc.rank() - 1]);
-  const auto  count    = num_elements(idesc.shape);
+  const auto  settings             = jsettings.get<SpatialContrastSettings>();
+  const auto &idesc                = input_descs[0];
+  const auto  height               = static_cast<int>(idesc.shape[idesc.rank() - 2]);
+  const auto  width                = static_cast<int>(idesc.shape[idesc.rank() - 1]);
+  const auto  count                = num_elements(idesc.shape);
   const auto  temporal_window_size = settings.temporal_window_size;
-  const auto  plane_size = static_cast<size_t>(width) * static_cast<size_t>(height);
-  const auto  input_planes = count / plane_size;
-  const auto  output_count = temporal_window_size > 1
-                                 ? count / static_cast<size_t>(temporal_window_size)
-                                 : count;
+  const auto  plane_size           = static_cast<size_t>(width) * static_cast<size_t>(height);
+  const auto  input_planes         = count / plane_size;
+  const auto  output_count =
+      temporal_window_size > 1 ? count / static_cast<size_t>(temporal_window_size) : count;
   DevPtr<float2>       sums;
   DevPtr<cufftComplex> fft_data;
   DevPtr<cufftComplex> box_spectrum;
   curaii::CufftHandle  fft_plan;
   curaii::CufftHandle  box_plan;
-  int                  fft_width = 0;
+  int                  fft_width  = 0;
   int                  fft_height = 0;
 
   if (settings.window_size == 1) {
@@ -594,15 +588,13 @@ SpatialContrastFactory::create(std::span<const holoflow::core::TDesc> input_desc
   } else if (settings.method == SpatialContrastMethod::Kernel) {
     sums = curaii::make_unique_device_ptr<float2>(count);
   } else {
-    const int64_t fft_min_width = static_cast<int64_t>(width) +
-                                  2LL * settings.window_size - 2;
-    const int64_t fft_min_height = static_cast<int64_t>(height) +
-                                   2LL * settings.window_size - 2;
+    const int64_t fft_min_width  = static_cast<int64_t>(width) + 2LL * settings.window_size - 2;
+    const int64_t fft_min_height = static_cast<int64_t>(height) + 2LL * settings.window_size - 2;
     check(fft_min_width <= std::numeric_limits<int>::max() &&
               fft_min_height <= std::numeric_limits<int>::max(),
           "FFT dimensions exceed supported size");
-    fft_width = next_power_of_two(static_cast<int>(fft_min_width));
-    fft_height = next_power_of_two(static_cast<int>(fft_min_height));
+    fft_width                 = next_power_of_two(static_cast<int>(fft_min_width));
+    fft_height                = next_power_of_two(static_cast<int>(fft_min_height));
     const auto fft_plane_size = static_cast<size_t>(fft_width) * fft_height;
     check(fft_plane_size <= static_cast<size_t>(std::numeric_limits<int>::max()),
           "FFT plane is too large for cuFFT");
@@ -611,14 +603,14 @@ SpatialContrastFactory::create(std::span<const holoflow::core::TDesc> input_desc
     check(input_planes <= std::numeric_limits<size_t>::max() / 2 / fft_plane_size,
           "FFT workspace size overflows");
     const auto fft_elements = input_planes * 2 * fft_plane_size;
-    fft_data = curaii::make_unique_device_ptr<cufftComplex>(fft_elements);
-    box_spectrum = curaii::make_unique_device_ptr<cufftComplex>(fft_plane_size);
+    fft_data                = curaii::make_unique_device_ptr<cufftComplex>(fft_elements);
+    box_spectrum            = curaii::make_unique_device_ptr<cufftComplex>(fft_plane_size);
 
-    int dims[2] = {fft_height, fft_width};
-    int embed[2] = {fft_height, fft_width};
-    const int distance = static_cast<int>(fft_plane_size);
-    size_t fft_work_size = 0;
-    size_t box_work_size = 0;
+    int       dims[2]       = {fft_height, fft_width};
+    int       embed[2]      = {fft_height, fft_width};
+    const int distance      = static_cast<int>(fft_plane_size);
+    size_t    fft_work_size = 0;
+    size_t    box_work_size = 0;
     CUFFT_CHECK(cufftMakePlanMany(fft_plan.get(), 2, dims, embed, 1, distance, embed, 1, distance,
                                   CUFFT_C2C, static_cast<int>(2 * input_planes), &fft_work_size));
     CUFFT_CHECK(cufftMakePlan2d(box_plan.get(), fft_height, fft_width, CUFFT_C2C, &box_work_size));
@@ -626,18 +618,17 @@ SpatialContrastFactory::create(std::span<const holoflow::core::TDesc> input_desc
     CUFFT_CHECK(cufftSetStream(box_plan.get(), ctx.stream));
     const auto box_grid = static_cast<unsigned int>((fft_plane_size + 255) / 256);
     fill_box_kernel<<<box_grid, 256, 0, ctx.stream>>>(box_spectrum.get(), fft_width, fft_height,
-                                                     settings.window_size, fft_plane_size);
-    CUFFT_CHECK(cufftExecC2C(box_plan.get(), box_spectrum.get(), box_spectrum.get(), CUFFT_FORWARD));
+                                                      settings.window_size, fft_plane_size);
+    CUFFT_CHECK(
+        cufftExecC2C(box_plan.get(), box_spectrum.get(), box_spectrum.get(), CUFFT_FORWARD));
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
   }
 
-  return std::make_unique<SpatialContrast>(settings, idesc, width, height,
-                                           temporal_window_size, static_cast<int64_t>(count),
-                                           static_cast<int64_t>(output_count),
-                                           static_cast<int64_t>(input_planes), fft_width,
-                                           fft_height, std::move(sums), std::move(fft_data),
-                                           std::move(box_spectrum), std::move(fft_plan),
-                                           std::move(box_plan), ctx.stream);
+  return std::make_unique<SpatialContrast>(
+      settings, idesc, width, height, temporal_window_size, static_cast<int64_t>(count),
+      static_cast<int64_t>(output_count), static_cast<int64_t>(input_planes), fft_width, fft_height,
+      std::move(sums), std::move(fft_data), std::move(box_spectrum), std::move(fft_plan),
+      std::move(box_plan), ctx.stream);
 }
 
 std::unique_ptr<holoflow::core::ISyncTask>
@@ -653,11 +644,10 @@ SpatialContrastFactory::update(std::unique_ptr<holoflow::core::ISyncTask> old_ta
     const auto  new_settings = jsettings.get<SpatialContrastSettings>();
     const auto &new_idesc    = input_descs[0];
     const auto &old_idesc    = old_contrast->idesc();
-    const bool  can_reuse = new_settings == old_contrast->settings() &&
-                            new_idesc.shape == old_idesc.shape &&
-                            new_idesc.strides == old_idesc.strides &&
-                            new_idesc.dtype == old_idesc.dtype &&
-                            new_idesc.mem_loc == old_idesc.mem_loc;
+    const bool  can_reuse =
+        new_settings == old_contrast->settings() && new_idesc.shape == old_idesc.shape &&
+        new_idesc.strides == old_idesc.strides && new_idesc.dtype == old_idesc.dtype &&
+        new_idesc.mem_loc == old_idesc.mem_loc;
     if (can_reuse) {
       old_contrast->update_stream(ctx.stream);
       return old_task;

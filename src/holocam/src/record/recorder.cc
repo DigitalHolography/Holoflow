@@ -134,8 +134,8 @@ void RecordingSession::worker(const RecordSettings &settings, size_t buffer_part
   worker_thread_ = std::jthread([this, settings, buffer_part_count,
                                  &recording](std::stop_token cancelled) {
     std::atomic<uint32_t> finished = 0;
-    std::atomic<bool> failed = false;
-    std::string err_msg = "";
+    std::atomic<bool>     failed   = false;
+    std::string           err_msg  = "";
     logger()->info("[RecordingSession::worker::worker_thread] worker thread started");
     {
 
@@ -146,41 +146,43 @@ void RecordingSession::worker(const RecordSettings &settings, size_t buffer_part
       remaining_to_record_.store(settings.recording_count, std::memory_order_release);
 
       // start rec and writers on other threads
-      auto rec_thread = std::jthread(
-          [this, &settings, &recording, &finished, cancelled, buffer_part_count, &writer, &err_msg, &failed] {
-            logger()->info("[RecordingSession::worker::rec_thread] recording thread started");
-            recording.store(true, std::memory_order_release);
+      auto rec_thread = std::jthread([this, &settings, &recording, &finished, cancelled,
+                                      buffer_part_count, &writer, &err_msg, &failed] {
+        logger()->info("[RecordingSession::worker::rec_thread] recording thread started");
+        recording.store(true, std::memory_order_release);
 
-            {
-              auto rec = Recorder(id_, settings.recording_count, buffer_part_count, buffer_queue_,
-                                  writer, acquisition_callback_);
-              rec.execute(cancelled, remaining_to_record_);
-            }
+        {
+          auto rec = Recorder(id_, settings.recording_count, buffer_part_count, buffer_queue_,
+                              writer, acquisition_callback_);
+          rec.execute(cancelled, remaining_to_record_);
+        }
 
-            if (!cancelled.stop_requested()) {
-              state_.store(State::WritingToDisk, std::memory_order_release);
-              finished.fetch_add(1);
-              acquisition_callback_(id_, settings.recording_count);
-              success_callback_(id_, settings.recording_count);
-            } else {
-              logger()->info("[RecordingSession::worker] record cancelled");
-              err_msg = "record cancelled";
-              failed.store(true, std::memory_order_acquire);
-            }
+        if (!cancelled.stop_requested()) {
+          state_.store(State::WritingToDisk, std::memory_order_release);
+          finished.fetch_add(1);
+          acquisition_callback_(id_, settings.recording_count);
+          success_callback_(id_, settings.recording_count);
+        } else {
+          logger()->info("[RecordingSession::worker] record cancelled");
+          err_msg = "record cancelled";
+          failed.store(true, std::memory_order_acquire);
+        }
 
-            recording.store(false, std::memory_order_release);
-            logger()->info(
-                "[RecordingSession::worker::rec_thread] recording thread finished (cancelled: {}, failed: {})",
-            cancelled.stop_requested(), failed.load(std::memory_order_acquire));
-          });
+        recording.store(false, std::memory_order_release);
+        logger()->info("[RecordingSession::worker::rec_thread] recording thread finished "
+                       "(cancelled: {}, failed: {})",
+                       cancelled.stop_requested(), failed.load(std::memory_order_acquire));
+      });
 
-      auto writer_thread = std::jthread([this, &writer, &finished, cancelled, &settings, &failed, &err_msg] {
+      auto writer_thread = std::jthread([this, &writer, &finished, cancelled, &settings, &failed,
+                                         &err_msg] {
         logger()->info("[RecordingSession::worker::writer_thread] writer thread started");
 
         try {
           writer.execute(cancelled);
         } catch (const std::system_error &e) {
-          logger()->error("[RecordingSession::worker::writer_thread] failed to write to disk: {}", e.what());
+          logger()->error("[RecordingSession::worker::writer_thread] failed to write to disk: {}",
+                          e.what());
           err_msg = std::format("failed to write to disk: {}", e.what());
           failed.store(true, std::memory_order_relaxed);
         }
@@ -188,13 +190,14 @@ void RecordingSession::worker(const RecordSettings &settings, size_t buffer_part
           finished.fetch_add(1);
           buffer_flushing_finished_callback_(id_);
         }
-        logger()->info(
-            "[RecordingSession::worker::writer_thread] writer thread finished (cancelled: {}, failed: {})",
-            cancelled.stop_requested(), failed.load(std::memory_order_acquire));
+        logger()->info("[RecordingSession::worker::writer_thread] writer thread finished "
+                       "(cancelled: {}, failed: {})",
+                       cancelled.stop_requested(), failed.load(std::memory_order_acquire));
       });
 
       constexpr size_t thread_count = 2;
-      while (finished.load(std::memory_order_acquire) < thread_count && !cancelled.stop_requested() && !failed.load(std::memory_order_acquire))
+      while (finished.load(std::memory_order_acquire) < thread_count &&
+             !cancelled.stop_requested() && !failed.load(std::memory_order_acquire))
         ;
 
       rec_thread.join();
@@ -205,9 +208,9 @@ void RecordingSession::worker(const RecordSettings &settings, size_t buffer_part
       remove_incomplete_camera_recording(settings.file_path);
       failure_callback_(id_, err_msg);
     }
-    logger()->info(
-        "[RecordingSession::worker::worker_thread] worker thread finished (cancelled: {}, failed: {})",
-        cancelled.stop_requested(), failed.load(std::memory_order_acquire));
+    logger()->info("[RecordingSession::worker::worker_thread] worker thread finished (cancelled: "
+                   "{}, failed: {})",
+                   cancelled.stop_requested(), failed.load(std::memory_order_acquire));
     state_.store(State::Free, std::memory_order_release);
   });
 }

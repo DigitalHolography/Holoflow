@@ -14,8 +14,8 @@
 #include <memory>
 #include <mutex>
 #include <span>
-#include <string>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -36,10 +36,10 @@ using holoflow::core::TDesc;
 TDesc scalar_desc() { return TDesc({1}, DType::F32, MemLoc::Host); }
 
 struct ExecutionState {
-  std::mutex             mutex;
+  std::mutex               mutex;
   std::vector<std::string> order;
-  float                  result = 0.F;
-  int                    terminal_calls = 0;
+  float                    result         = 0.F;
+  int                      terminal_calls = 0;
 
   void record(std::string node) {
     std::lock_guard lock(mutex);
@@ -225,17 +225,17 @@ holoflow::core::Registry pipeline_registry(const std::shared_ptr<ExecutionState>
                                            bool in_place = false) {
   holoflow::core::Registry registry;
   registry.register_sync("source", std::make_unique<SourceFactory>(state));
-  registry.register_sync("subtract", std::make_unique<TransformFactory>(
-                                           "subtract", [](float value) { return value - 3.F; }, state,
-                                           in_place));
+  registry.register_sync("subtract",
+                         std::make_unique<TransformFactory>(
+                             "subtract", [](float value) { return value - 3.F; }, state, in_place));
   registry.register_sync("scale", std::make_unique<TransformFactory>(
-                                       "scale", [](float value) { return value * 2.F; }, state));
+                                      "scale", [](float value) { return value * 2.F; }, state));
   registry.register_sync("sink", std::make_unique<SinkFactory>(state));
   return registry;
 }
 
 GraphSpec pipeline_graph() {
-  GraphSpec graph;
+  GraphSpec  graph;
   const auto source   = add_vertex(NodeSpec{"source", "source", {}}, graph);
   const auto subtract = add_vertex(NodeSpec{"subtract", "subtract", {}}, graph);
   const auto scale    = add_vertex(NodeSpec{"scale", "scale", {}}, graph);
@@ -260,10 +260,11 @@ std::vector<std::string> section_node_names(const holoflow::runtime::CompilerOut
 } // namespace
 
 TEST(CompilerTest, PreservesTopologicalOrderForNonCommutativePipeline) {
-  auto state = std::make_shared<ExecutionState>();
-  auto registry = pipeline_registry(state);
+  auto                        state    = std::make_shared<ExecutionState>();
+  auto                        registry = pipeline_registry(state);
   holoflow::runtime::Compiler compiler(
-      registry, {.dump_dot_on_failure = false, .verbose_tracing = false, .enable_profiling = false});
+      registry,
+      {.dump_dot_on_failure = false, .verbose_tracing = false, .enable_profiling = false});
 
   const auto output = compiler.compile(pipeline_graph());
 
@@ -273,10 +274,11 @@ TEST(CompilerTest, PreservesTopologicalOrderForNonCommutativePipeline) {
 }
 
 TEST(CompilerTest, ReusesStorageForInPlaceOutput) {
-  auto state = std::make_shared<ExecutionState>();
-  auto registry = pipeline_registry(state, true);
+  auto                        state    = std::make_shared<ExecutionState>();
+  auto                        registry = pipeline_registry(state, true);
   holoflow::runtime::Compiler compiler(
-      registry, {.dump_dot_on_failure = false, .verbose_tracing = false, .enable_profiling = false});
+      registry,
+      {.dump_dot_on_failure = false, .verbose_tracing = false, .enable_profiling = false});
 
   const auto output = compiler.compile(pipeline_graph());
   ASSERT_NE(output, nullptr);
@@ -296,11 +298,11 @@ TEST(CompilerTest, ReusesStorageForInPlaceOutput) {
 }
 
 TEST(CompilerTest, RejectsAnEdgeTargetingAUnavailableInputPort) {
-  auto state = std::make_shared<ExecutionState>();
-  auto registry = pipeline_registry(state);
+  auto                        state    = std::make_shared<ExecutionState>();
+  auto                        registry = pipeline_registry(state);
   holoflow::runtime::Compiler compiler(registry, {.dump_dot_on_failure = false});
 
-  GraphSpec graph;
+  GraphSpec  graph;
   const auto source = add_vertex(NodeSpec{"source", "source", {}}, graph);
   const auto sink   = add_vertex(NodeSpec{"sink", "sink", {}}, graph);
   add_edge(source, sink, EdgeSpec{0, 1}, graph);
@@ -309,12 +311,12 @@ TEST(CompilerTest, RejectsAnEdgeTargetingAUnavailableInputPort) {
 }
 
 TEST(CompilerTest, RejectsNegativeTensorPorts) {
-  auto state = std::make_shared<ExecutionState>();
-  auto registry = pipeline_registry(state);
+  auto                        state    = std::make_shared<ExecutionState>();
+  auto                        registry = pipeline_registry(state);
   holoflow::runtime::Compiler compiler(registry, {.dump_dot_on_failure = false});
 
   for (const auto ports : {EdgeSpec{-1, 0}, EdgeSpec{0, -1}}) {
-    GraphSpec graph;
+    GraphSpec  graph;
     const auto source = add_vertex(NodeSpec{"source", "source", {}}, graph);
     const auto sink   = add_vertex(NodeSpec{"sink", "sink", {}}, graph);
     add_edge(source, sink, ports, graph);
@@ -324,10 +326,11 @@ TEST(CompilerTest, RejectsNegativeTensorPorts) {
 }
 
 TEST(SchedulerTest, ExecutesNonCommutativeOperationsInCompiledOrder) {
-  auto state = std::make_shared<ExecutionState>();
-  auto registry = pipeline_registry(state);
+  auto                        state    = std::make_shared<ExecutionState>();
+  auto                        registry = pipeline_registry(state);
   holoflow::runtime::Compiler compiler(
-      registry, {.dump_dot_on_failure = false, .verbose_tracing = false, .enable_profiling = false});
+      registry,
+      {.dump_dot_on_failure = false, .verbose_tracing = false, .enable_profiling = false});
   auto output = compiler.compile(pipeline_graph());
 
   holoflow::runtime::Scheduler scheduler(output->graph, output->sections, output->resources,
@@ -335,15 +338,14 @@ TEST(SchedulerTest, ExecutesNonCommutativeOperationsInCompiledOrder) {
   scheduler.start();
   scheduler.wait();
 
-  EXPECT_EQ(state->order,
-            (std::vector<std::string>{"source", "subtract", "scale", "sink"}));
+  EXPECT_EQ(state->order, (std::vector<std::string>{"source", "subtract", "scale", "sink"}));
   EXPECT_FLOAT_EQ(state->result, 14.F);
 }
 
 TEST(SchedulerTest, HandlesAnEmptyCompiledGraphLifecycle) {
-  holoflow::core::Registry registry;
+  holoflow::core::Registry    registry;
   holoflow::runtime::Compiler compiler(registry, {.dump_dot_on_failure = false});
-  auto output = compiler.compile({});
+  auto                        output = compiler.compile({});
 
   holoflow::runtime::Scheduler scheduler(output->graph, output->sections, output->resources);
   scheduler.start();
@@ -357,14 +359,15 @@ TEST(SchedulerTest, HandlesAnEmptyCompiledGraphLifecycle) {
 }
 
 TEST(SchedulerTest, ExecutesAnIsolatedTerminalNodeExactlyOnce) {
-  auto state = std::make_shared<ExecutionState>();
+  auto                     state = std::make_shared<ExecutionState>();
   holoflow::core::Registry registry;
   registry.register_sync("terminal", std::make_unique<TerminalFactory>(state));
 
   GraphSpec graph;
   add_vertex(NodeSpec{"terminal", "terminal", {}}, graph);
   holoflow::runtime::Compiler compiler(
-      registry, {.dump_dot_on_failure = false, .verbose_tracing = false, .enable_profiling = false});
+      registry,
+      {.dump_dot_on_failure = false, .verbose_tracing = false, .enable_profiling = false});
   auto output = compiler.compile(graph);
 
   holoflow::runtime::Scheduler scheduler(output->graph, output->sections, output->resources);
@@ -386,8 +389,8 @@ TEST(SchedulerTest, ExecutesDisconnectedTerminalNodesExactlyOnceEach) {
   add_vertex(NodeSpec{"first", "terminal", {}}, graph);
   add_vertex(NodeSpec{"second", "terminal", {}}, graph);
   holoflow::runtime::Compiler compiler(
-      registry, {.dump_dot_on_failure = false, .verbose_tracing = false, .enable_profiling = false});
-  auto output = compiler.compile(graph);
+      registry, {.dump_dot_on_failure = false, .verbose_tracing = false, .enable_profiling =
+false}); auto output = compiler.compile(graph);
 
   holoflow::runtime::Scheduler scheduler(output->graph, output->sections, output->resources);
   scheduler.start();

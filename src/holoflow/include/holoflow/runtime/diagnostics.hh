@@ -19,7 +19,6 @@ void dump_compiled_graph_async(const std::filesystem::path &dot_path, const Comp
 void dump_compiled_graph_async(const std::filesystem::path &dot_path, const CompilerOutput &output,
                                const GraphCompiledDumpPreferences &preferences,
                                std::string graph_name, std::string failure_node,
-                               std::string failure_context,
-                               GraphFailureKind failure_kind) noexcept;
+                               std::string failure_context, GraphFailureKind failure_kind) noexcept;
 
 } // namespace holoflow::runtime

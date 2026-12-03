@@ -63,7 +63,7 @@ private:
   QLabel *batch_info_value_;
 
   QProgressBar *pipeline_start_bar_;
-  QTimer* pipeline_start_timer_;
+  QTimer       *pipeline_start_timer_;
 };
 
 } // namespace holovibes::ui

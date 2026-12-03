@@ -36,12 +36,12 @@
 namespace holovibes::ui {
 
 namespace {
-constexpr auto kKeepCurrentConfigKey     = "preferences/always_keep_current_config";
+constexpr auto kKeepCurrentConfigKey        = "preferences/always_keep_current_config";
 constexpr auto kAutoProcessedRecordCountKey = "preferences/auto_processed_record_count";
-constexpr auto kSaveControlsLayoutKey = "preferences/save_controls_layout_on_exit";
+constexpr auto kSaveControlsLayoutKey       = "preferences/save_controls_layout_on_exit";
 
-void save_graph_preferences(QSettings &settings,
-                            const holoflow::core::GraphSpecDumpPreferences &spec,
+void save_graph_preferences(QSettings                                             &settings,
+                            const holoflow::core::GraphSpecDumpPreferences        &spec,
                             const holoflow::runtime::GraphCompiledDumpPreferences &compiled) {
   settings.beginGroup("preferences/graph_spec");
   settings.setValue("rankdir", static_cast<int>(spec.rankdir));
@@ -98,8 +98,7 @@ void add_checkbox_row(QFormLayout *form, QCheckBox *checkbox, const QString &tex
 
 } // namespace
 
-void restore_graph_preferences(QSettings &settings,
-                               holoflow::core::GraphSpecDumpPreferences &spec,
+void restore_graph_preferences(QSettings &settings, holoflow::core::GraphSpecDumpPreferences &spec,
                                holoflow::runtime::GraphCompiledDumpPreferences &compiled) {
   settings.beginGroup("preferences/graph_spec");
   const int spec_rankdir = settings.value("rankdir", static_cast<int>(spec.rankdir)).toInt();
@@ -107,14 +106,15 @@ void restore_graph_preferences(QSettings &settings,
     spec.rankdir = static_cast<holoflow::core::GraphSpecDumpPreferences::Rankdir>(spec_rankdir);
   spec.floating_point_precision =
       std::clamp(settings.value("precision", spec.floating_point_precision).toInt(), 0, 17);
-  spec.dump_node_name = settings.value("node_name", spec.dump_node_name).toBool();
-  spec.dump_node_kind = settings.value("node_kind", spec.dump_node_kind).toBool();
+  spec.dump_node_name     = settings.value("node_name", spec.dump_node_name).toBool();
+  spec.dump_node_kind     = settings.value("node_kind", spec.dump_node_kind).toBool();
   spec.dump_node_settings = settings.value("node_settings", spec.dump_node_settings).toBool();
-  spec.dump_edge_indices = settings.value("edge_indices", spec.dump_edge_indices).toBool();
+  spec.dump_edge_indices  = settings.value("edge_indices", spec.dump_edge_indices).toBool();
   settings.endGroup();
 
   settings.beginGroup("preferences/graph_compiled");
-  const int compiled_rankdir = settings.value("rankdir", static_cast<int>(compiled.rankdir)).toInt();
+  const int compiled_rankdir =
+      settings.value("rankdir", static_cast<int>(compiled.rankdir)).toInt();
   if (compiled_rankdir >= 0 && compiled_rankdir <= 1)
     compiled.rankdir =
         static_cast<holoflow::runtime::GraphCompiledDumpPreferences::Rankdir>(compiled_rankdir);
@@ -125,7 +125,8 @@ void restore_graph_preferences(QSettings &settings,
       std::clamp(settings.value("precision", compiled.floating_point_precision).toInt(), 0, 17);
   compiled.dump_node_name = settings.value("node_name", compiled.dump_node_name).toBool();
   compiled.dump_node_kind = settings.value("node_kind", compiled.dump_node_kind).toBool();
-  compiled.dump_node_settings = settings.value("node_settings", compiled.dump_node_settings).toBool();
+  compiled.dump_node_settings =
+      settings.value("node_settings", compiled.dump_node_settings).toBool();
   compiled.dump_node_in_out_tids =
       settings.value("node_in_out_tids", compiled.dump_node_in_out_tids).toBool();
   compiled.dump_edge_indices = settings.value("edge_indices", compiled.dump_edge_indices).toBool();
@@ -134,10 +135,10 @@ void restore_graph_preferences(QSettings &settings,
   compiled.dump_section_info = settings.value("section_info", compiled.dump_section_info).toBool();
   compiled.dump_section_stream_addr =
       settings.value("section_stream_addr", compiled.dump_section_stream_addr).toBool();
-  compiled.dump_resource_info = settings.value("resource_info", compiled.dump_resource_info).toBool();
+  compiled.dump_resource_info =
+      settings.value("resource_info", compiled.dump_resource_info).toBool();
   settings.endGroup();
 }
-
 
 namespace {
 
@@ -148,7 +149,8 @@ public:
 
   PreferencesDialog(QWidget *parent, holovibes::pipeline::Manager &manager,
                     std::function<void()> on_auto_count_changed)
-      : QDialog(parent), manager_(manager), on_auto_count_changed_(std::move(on_auto_count_changed)) {
+      : QDialog(parent), manager_(manager),
+        on_auto_count_changed_(std::move(on_auto_count_changed)) {
     setWindowTitle(tr("Preferences"));
     setMinimumWidth(400);
     resize(600, 500);
@@ -159,7 +161,7 @@ public:
     scroll_area->setWidgetResizable(true);
     scroll_area->setFrameShape(QFrame::NoFrame);
     scroll_area->viewport()->setObjectName("preferencesScrollViewport");
-    auto *sections        = new QWidget(scroll_area);
+    auto *sections = new QWidget(scroll_area);
     sections->setObjectName("preferencesSections");
     auto *sections_layout = new QVBoxLayout(sections);
 
@@ -171,15 +173,14 @@ public:
     keep_current_config_checkbox_->setToolTip(
         tr("Keep the current processing settings, including Time Window and Time Stride, when "
            "opening a new .holo file. When off, load settings saved in the file if available."));
-    add_checkbox_row(import_form, keep_current_config_checkbox_,
-                     tr("Always keep current config"));
+    add_checkbox_row(import_form, keep_current_config_checkbox_, tr("Always keep current config"));
     import_group_box->setLayout(import_form);
     sections_layout->addWidget(import_group_box);
 
     auto *recording_group_box = new QGroupBox(tr("Recording"), this);
-    auto *recording_form = new QFormLayout();
-    auto_processed_record_count_checkbox_ = new QCheckBox(
-        tr("Set processed frame count from import range and Time Stride"), this);
+    auto *recording_form      = new QFormLayout();
+    auto_processed_record_count_checkbox_ =
+        new QCheckBox(tr("Set processed frame count from import range and Time Stride"), this);
     auto_processed_record_count_checkbox_->setChecked(
         QSettings().value(kAutoProcessedRecordCountKey, true).toBool());
     auto_processed_record_count_checkbox_->setToolTip(
@@ -190,8 +191,8 @@ public:
     recording_group_box->setLayout(recording_form);
     sections_layout->addWidget(recording_group_box);
 
-    auto *layout_group_box = new QGroupBox(tr("Layout"), this);
-    auto *layout_form = new QFormLayout();
+    auto *layout_group_box         = new QGroupBox(tr("Layout"), this);
+    auto *layout_form              = new QFormLayout();
     save_controls_layout_checkbox_ = new QCheckBox(tr("Save controls layout on exit"), this);
     save_controls_layout_checkbox_->setChecked(
         QSettings().value(kSaveControlsLayoutKey, false).toBool());
@@ -410,7 +411,8 @@ private:
         graph_compiled_dump_preferences.dump_resource_info);
     graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_->setToolTip(
         tr("Include resource information in the compiled graph."));
-    add_checkbox_row(input_form, graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_,
+    add_checkbox_row(input_form,
+                     graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_,
                      tr("Resource info"));
 
     make_collapsible(group_box, input_form);
@@ -466,18 +468,17 @@ private:
     manager_.update_graph_spec_dump_preferences(graph_spec_dump_preferences);
     manager_.update_graph_compiled_dump_preferences(graph_compiled_dump_preferences);
     manager_.set_dump_runtime_failure_graphs(runtime_failure_graph_checkbox_->isChecked());
-    QSettings settings;
-    const bool auto_count_changed =
-        settings.value(kAutoProcessedRecordCountKey, true).toBool() !=
-        auto_processed_record_count_checkbox_->isChecked();
+    QSettings  settings;
+    const bool auto_count_changed = settings.value(kAutoProcessedRecordCountKey, true).toBool() !=
+                                    auto_processed_record_count_checkbox_->isChecked();
     settings.setValue(kKeepCurrentConfigKey, keep_current_config_checkbox_->isChecked());
     settings.setValue(kAutoProcessedRecordCountKey,
                       auto_processed_record_count_checkbox_->isChecked());
     settings.setValue(kSaveControlsLayoutKey, save_controls_layout_checkbox_->isChecked());
-    save_graph_preferences(settings, graph_spec_dump_preferences,
-                           graph_compiled_dump_preferences);
+    save_graph_preferences(settings, graph_spec_dump_preferences, graph_compiled_dump_preferences);
     settings.sync();
-    if (auto_count_changed) on_auto_count_changed_();
+    if (auto_count_changed)
+      on_auto_count_changed_();
   }
 
   void connect_signals() {
@@ -537,7 +538,7 @@ private:
   }
 
   holovibes::pipeline::Manager &manager_;
-  std::function<void()> on_auto_count_changed_;
+  std::function<void()>         on_auto_count_changed_;
 
   QPushButton *apply_button_ = nullptr;
 
@@ -577,12 +578,11 @@ private:
     QCheckBox *resources_toggle_checkbox_ = nullptr;
   };
   GraphCompiledDumpPreferencesWidgets graph_compiled_dump_preferences_widgets_;
-  QCheckBox                          *runtime_failure_graph_checkbox_ = nullptr;
-  QCheckBox                          *keep_current_config_checkbox_   = nullptr;
+  QCheckBox                          *runtime_failure_graph_checkbox_       = nullptr;
+  QCheckBox                          *keep_current_config_checkbox_         = nullptr;
   QCheckBox                          *auto_processed_record_count_checkbox_ = nullptr;
-  QCheckBox                          *save_controls_layout_checkbox_ = nullptr;
+  QCheckBox                          *save_controls_layout_checkbox_        = nullptr;
 };
-
 
 } // namespace
 
