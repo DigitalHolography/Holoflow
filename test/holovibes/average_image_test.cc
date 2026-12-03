@@ -65,7 +65,14 @@ public:
     return result;
   }
 
-  std::optional<holoflow_event::Event> event() { return router_.ui_try_receive(); }
+  std::optional<holoflow_event::Event> terminal_event() {
+    while (auto event = router_.ui_try_receive()) {
+      const auto type = event->data.value("type", std::string{});
+      if (type == "recording_finished" || type == "recording_failed")
+        return event;
+    }
+    return std::nullopt;
+  }
 
 private:
   TDesc                                        image_desc_;
@@ -111,7 +118,7 @@ TEST(AverageImageTest, ReplacesRejectedFramesUntilRequestedCountIsAccepted) {
   EXPECT_EQ(writer.execute(220, false), OpResult::Ok);
   EXPECT_EQ(writer.execute(30, true), OpResult::Ok);
 
-  const auto event = writer.event();
+  const auto event = writer.terminal_event();
   ASSERT_TRUE(event.has_value());
   EXPECT_EQ(event->data.at("type"), "recording_finished");
   const QImage image(path);
@@ -128,7 +135,7 @@ TEST(AverageImageTest, FailsAfterThreeTimesTheRequestedAttempts) {
   for (int attempt = 0; attempt < 6; ++attempt)
     EXPECT_EQ(writer.execute(100, false), OpResult::Ok);
 
-  const auto event = writer.event();
+  const auto event = writer.terminal_event();
   ASSERT_TRUE(event.has_value());
   EXPECT_EQ(event->data.at("type"), "recording_failed");
   EXPECT_TRUE(QImage(path).isNull());
