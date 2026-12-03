@@ -288,12 +288,12 @@ private:
   [[nodiscard]] core::OpResult run_async_prod(GraphPlan::vertex_descriptor v);
 
 private:
-  std::atomic<bool> running_{false}; ///< True if the scheduler is running.
+  std::atomic<bool>     running_{false};  ///< True if the scheduler is running.
   std::atomic<uint64_t> stream_epoch_{0}; ///< Current source-stream epoch.
-  std::atomic<bool> stop_{false};    ///< True if a stop has been requested.
-  std::atomic<bool> paused_{false};
-  std::atomic<bool> aborted_{false};
-  bool tasks_cancelled_ = false;
+  std::atomic<bool>     stop_{false};     ///< True if a stop has been requested.
+  std::atomic<bool>     paused_{false};
+  std::atomic<bool>     aborted_{false};
+  bool                  tasks_cancelled_ = false;
   struct SectionCheckpoint {
     enum class Stage { AcquireSync, AcquireProducer, Pop, Compute, Barrier, Push, Release };
     Stage                                     stage               = Stage::AcquireSync;
@@ -1499,4 +1499,4 @@ std::optional<holoflow_event::Event> Scheduler::ui_try_receive() noexcept {
 void Scheduler::cancel_sync(GraphPlan::vertex_descriptor v) { impl_->cancel_sync(v); }
 
 void Scheduler::cancel_async(GraphPlan::vertex_descriptor v) { impl_->cancel_async(v); }
-}
+} // namespace holoflow::runtime

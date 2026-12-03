@@ -37,7 +37,6 @@ using holoflow::core::MemLoc;
 using holoflow::core::TaskKind;
 using holoflow::core::TDesc;
 
-
 // -------------------------------------------------------------------------------------------------
 // Helpers
 // -------------------------------------------------------------------------------------------------
@@ -57,8 +56,8 @@ static nlohmann::json make_jsettings(double start, double stop, double step,
 
 // Element-wise comparison: exact for integer types, toleranced for F32/CF32.
 static void expect_near_reference(const std::vector<std::byte> &actual,
-                               const std::vector<std::byte> &expected, DType dtype,
-                               float rtol = 1e-5f) {
+                                  const std::vector<std::byte> &expected, DType dtype,
+                                  float rtol = 1e-5f) {
   ASSERT_EQ(actual.size(), expected.size());
   const size_t n = actual.size() / holoflow::core::size_of(dtype);
 
@@ -101,7 +100,7 @@ static void expect_near_reference(const std::vector<std::byte> &actual,
 }
 
 static void expect_matches_reference(const std::vector<std::byte> &actual, DType dtype,
-                                  const nlohmann::json &settings) {
+                                     const nlohmann::json &settings) {
   holonp_test::ReferenceInput oi;
   oi.op        = "arange";
   oi.n_outputs = 1;

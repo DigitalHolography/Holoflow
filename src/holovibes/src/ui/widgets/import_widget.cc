@@ -127,11 +127,11 @@ QComboBox      *ImportWidget::camera_combo() { return camera_combo_; }
 QComboBox      *ImportWidget::camera_config_combo() { return camera_config_combo_; }
 
 namespace {
-bool is_readable(const std::filesystem::path& p) {
-    std::ifstream file(p);
-    return file.good();
+bool is_readable(const std::filesystem::path &p) {
+  std::ifstream file(p);
+  return file.good();
 }
-}
+} // namespace
 
 bool ImportWidget::is_source_valid() {
   if (!is_camera_mode()) {
@@ -371,18 +371,18 @@ void ImportWidget::update_source() {
 
   auto spacial_pixel_size = default_spacial_pixel_size;
   if (!is_camera_mode()) {
-    auto load_path = get_file_path().toStdString();
-    auto reader    = holofile::Reader(load_path);
-    auto footer    = reader.footer();
     try {
+      auto load_path = get_file_path().toStdString();
+      auto reader    = holofile::Reader(load_path);
+      auto footer    = reader.footer();
       spacial_pixel_size =
           footer->pipeline_settings.at("info").at("pixel_pitch").at("x").get<float>();
       logger()->debug("[ImportWidget::update_source] read spacial_pixel_size from file {}um ",
                       spacial_pixel_size);
-    } catch (const nlohmann::json::exception&) {
+    } catch (const std::exception &e) {
       logger()->warn("[ImportWidget::update_source] could not read pixel pitch from "
-                     "holofile fallback to default={}",
-                     default_spacial_pixel_size);
+                     "holofile fallback to default={}, cause: {}",
+                     default_spacial_pixel_size, e.what());
     }
   } else {
     QString source      = get_camera_type();

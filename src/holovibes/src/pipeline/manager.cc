@@ -118,6 +118,7 @@
 #include "holotask/syncs/filter2d.hh"
 #include "holotask/syncs/flatfield.hh"
 #include "holotask/syncs/fresnel_diffraction.hh"
+#include "holotask/syncs/local_pca.hh"
 #include "holotask/syncs/mean_abs.hh"
 #include "holotask/syncs/memcpy.hh"
 #include "holotask/syncs/normalize.hh"
@@ -128,7 +129,6 @@
 #include "holotask/syncs/shack_hartmann_slopes.hh"
 #include "holotask/syncs/short_time_fresnel_diffraction.hh"
 #include "holotask/syncs/spatial_contrast.hh"
-#include "holotask/syncs/local_pca.hh"
 #include "holotask/syncs/unfold2d.hh"
 #include "holotask/syncs/wrap2pi.hh"
 #include "holotask/syncs/zernike_defocus_z_prop.hh"
@@ -824,9 +824,8 @@ void Manager::poll_metrics() {
     memory.dwLength = static_cast<DWORD>(sizeof(memory));
     if (GlobalMemoryStatusEx(&memory))
       emit memory_metrics_updated(total_vram - free_vram, total_vram,
-                                  memory.ullTotalPhys - memory.ullAvailPhys,
-                                  memory.ullTotalPhys, planned_frame_bytes_,
-                                  effective_batch_frames_);
+                                  memory.ullTotalPhys - memory.ullAvailPhys, memory.ullTotalPhys,
+                                  planned_frame_bytes_, effective_batch_frames_);
   }
   if (!scheduler_ || !scheduler_->is_running()) {
     emit metrics_updated(0.0);
@@ -911,7 +910,8 @@ void Manager::poll_events() {
         }
       }
 
-      logger()->error("[Manager::poll_events] Recording {} at {} failed: {}", id, path_str, message);
+      logger()->error("[Manager::poll_events] Recording {} at {} failed: {}", id, path_str,
+                      message);
 
       emit raw_record_stopped_failure(QString::fromStdString(message), id);
     }
@@ -1157,14 +1157,15 @@ void Manager::build_graph_spec(const std::filesystem::path &log_dir) {
     }
     {
       ScopedTrace scope("Build Graph Nodes");
-      spec_ = builder->build();
-      planned_frame_bytes_ = builder->frame_bytes();
+      spec_                   = builder->build();
+      planned_frame_bytes_    = builder->frame_bytes();
       effective_batch_frames_ = builder->target_frames_per_batch();
-      planned_source_batch_ = std::max<std::size_t>(1, builder->effective_source_batch());
+      planned_source_batch_   = std::max<std::size_t>(1, builder->effective_source_batch());
       QStringList queue_depths;
       for (const auto &[name, depth] : builder->deduced_queue_depths())
         queue_depths.push_back(QString::fromStdString(name) + "=" + QString::number(depth));
-      emit auto_plan_updated(queue_depths, builder->target_frames_per_batch(), builder->effective_source_batch());
+      emit auto_plan_updated(queue_depths, builder->target_frames_per_batch(),
+                             builder->effective_source_batch());
     }
   } catch (const std::exception &e) {
     std::string diagnostic_status;

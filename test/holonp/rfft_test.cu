@@ -33,7 +33,6 @@ using holoflow::core::MemLoc;
 using holoflow::core::TaskKind;
 using holoflow::core::TDesc;
 
-
 static TDesc device_desc(std::vector<size_t> shape, DType dtype) {
   return TDesc(std::move(shape), dtype, MemLoc::Device);
 }
@@ -88,11 +87,11 @@ TEST_F(RFFTReferenceTest, F32Axis1) {
                                                  std::vector<std::vector<std::byte>>{data}, j);
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "rfft";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {d};
-  oi.input_bytes    = {data};
-  oi.settings       = j;
+  oi.op                = "rfft";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {d};
+  oi.input_bytes       = {data};
+  oi.settings          = j;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_cf32_near(run.output_bytes[0], reference.output_bytes[0]);
 }
@@ -111,11 +110,11 @@ TEST_F(RFFTUpdateTest, ReusesTaskWithSameConfig) {
       factory, std::vector<TDesc>{d}, std::vector<std::vector<std::byte>>{data}, j);
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "rfft";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {d};
-  oi.input_bytes    = {data};
-  oi.settings       = j;
+  oi.op                = "rfft";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {d};
+  oi.input_bytes       = {data};
+  oi.settings          = j;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_cf32_near(run.output_bytes[0], reference.output_bytes[0]);
 }

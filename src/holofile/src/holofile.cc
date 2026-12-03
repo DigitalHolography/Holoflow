@@ -244,14 +244,13 @@ Writer::Writer(const std::string &path, const Header &header, const Footer &foot
   impl_->footer = footer;
   try {
     auto &pipeline_settings = impl_->footer.pipeline_settings;
-    auto &pixel_pitch = pipeline_settings.at("info").at("pixel_pitch");
-    auto &x = pixel_pitch.at("x");
-    auto &y = pixel_pitch.at("y");
+    auto &pixel_pitch       = pipeline_settings.at("info").at("pixel_pitch");
+    auto &x                 = pixel_pitch.at("x");
+    auto &y                 = pixel_pitch.at("y");
 
     x = x.get<float>() * 1e6;
     y = y.get<float>() * 1e6;
-  }
-  catch(const nlohmann::json::exception& e) {
+  } catch (const nlohmann::json::exception &e) {
     logger()->warn("[Writer::Writer] could not convert pixel pitch in micrometters: {}", e.what());
   }
   // Open file

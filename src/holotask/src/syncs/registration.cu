@@ -174,16 +174,15 @@ __global__ void f32_preprocess_kernel(float *odata, const float *idata, int widt
     return;
   }
 
-  const float cx     = 0.5f * static_cast<float>(width - 1);
-  const float cy     = 0.5f * static_cast<float>(height - 1);
-  const float minDim = static_cast<float>(min(width, height));
-  const float r      = radius * 0.5f * minDim;
-  const float sx     = minDim / static_cast<float>(width);
-  const float sy     = minDim / static_cast<float>(height);
-  const float dx     = (static_cast<float>(x) - cx) * sx;
-  const float dy     = (static_cast<float>(y) - cy) * sy;
-  const size_t idx   = static_cast<size_t>(y) * static_cast<size_t>(width) +
-                     static_cast<size_t>(x);
+  const float  cx     = 0.5f * static_cast<float>(width - 1);
+  const float  cy     = 0.5f * static_cast<float>(height - 1);
+  const float  minDim = static_cast<float>(min(width, height));
+  const float  r      = radius * 0.5f * minDim;
+  const float  sx     = minDim / static_cast<float>(width);
+  const float  sy     = minDim / static_cast<float>(height);
+  const float  dx     = (static_cast<float>(x) - cx) * sx;
+  const float  dy     = (static_cast<float>(y) - cy) * sy;
+  const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
 
   if (r <= 0.0f) {
     odata[idx] = 0.0f;
@@ -236,8 +235,8 @@ __global__ void limit_xcorr_shift_kernel(float *xcorr, int width, int height,
 
   const int signed_x = x < (width + 1) / 2 ? x : x - width;
   const int signed_y = y < (height + 1) / 2 ? y : y - height;
-  const int max_x = static_cast<int>(max_shift_fraction * static_cast<float>(width));
-  const int max_y = static_cast<int>(max_shift_fraction * static_cast<float>(height));
+  const int max_x    = static_cast<int>(max_shift_fraction * static_cast<float>(width));
+  const int max_y    = static_cast<int>(max_shift_fraction * static_cast<float>(height));
   if (abs(signed_x) > max_x || abs(signed_y) > max_y) {
     xcorr[y * width + x] = -CUDART_INF_F;
   }
@@ -265,23 +264,21 @@ __global__ void extract_3x3_kernel(float *d_output, const float *d_input, int pe
 
 class Registration : public holoflow::core::ISyncTask {
 public:
-  Registration(RegistrationSettings settings, holoflow::core::TDesc input_desc,
-               cudaStream_t stream, DevPtr<float> d_mean_centered, bool ref_initialized,
-               size_t freq_size,
+  Registration(RegistrationSettings settings, holoflow::core::TDesc input_desc, cudaStream_t stream,
+               DevPtr<float> d_mean_centered, bool ref_initialized, size_t freq_size,
                curaii::CufftHandle r2c_handle, curaii::CufftHandle c2r_handle, DevPtr<float> d_ref,
                DevPtr<float> d_xcorr, DevPtr<float> d_xcorr_smoothed,
-               DevPtr<cuFloatComplex> d_freq1,
-               DevPtr<cuFloatComplex> d_freq2, size_t sum_tmp_bytes, DevPtr<uint8_t> d_sum_tmp,
-               DevPtr<float> d_sum, size_t amax_tmp_bytes, DevPtr<uint8_t> d_amax_tmp,
-               DevPtr<float> d_max, DevPtr<int64_t> d_max_idx, size_t select_tmp_bytes,
-               DevPtr<uint8_t> d_select_tmp, DevPtr<int> d_select_count,
+               DevPtr<cuFloatComplex> d_freq1, DevPtr<cuFloatComplex> d_freq2, size_t sum_tmp_bytes,
+               DevPtr<uint8_t> d_sum_tmp, DevPtr<float> d_sum, size_t amax_tmp_bytes,
+               DevPtr<uint8_t> d_amax_tmp, DevPtr<float> d_max, DevPtr<int64_t> d_max_idx,
+               size_t select_tmp_bytes, DevPtr<uint8_t> d_select_tmp, DevPtr<int> d_select_count,
                DevPtr<uint8_t> d_select_roi, DevPtr<float> d_selected)
       : settings_(std::move(settings)), input_desc_(std::move(input_desc)), stream_(stream),
         d_mean_centered_(std::move(d_mean_centered)), ref_initialized_(ref_initialized),
         freq_size_(freq_size), r2c_handle_(std::move(r2c_handle)),
         c2r_handle_(std::move(c2r_handle)), d_ref_(std::move(d_ref)), d_xcorr_(std::move(d_xcorr)),
-        d_xcorr_smoothed_(std::move(d_xcorr_smoothed)),
-        d_freq1_(std::move(d_freq1)), d_freq2_(std::move(d_freq2)), sum_tmp_bytes_(sum_tmp_bytes),
+        d_xcorr_smoothed_(std::move(d_xcorr_smoothed)), d_freq1_(std::move(d_freq1)),
+        d_freq2_(std::move(d_freq2)), sum_tmp_bytes_(sum_tmp_bytes),
         d_sum_tmp_(std::move(d_sum_tmp)), d_sum_(std::move(d_sum)), amax_tmp_bytes_(amax_tmp_bytes),
         d_amax_tmp_(std::move(d_amax_tmp)), d_max_(std::move(d_max)),
         d_max_idx_(std::move(d_max_idx)), select_tmp_bytes_(select_tmp_bytes),
@@ -319,9 +316,9 @@ public:
         if (ctx.outputs.size() > 1) {
           CUDA_CHECK(cudaMemsetAsync(ctx.outputs[1].data(), 0, input_desc_.num_bytes(), stream_));
         }
-        ref_initialized_ = true;
+        ref_initialized_            = true;
         xcorr_smoothed_initialized_ = false;
-        stream_epoch_ = epoch;
+        stream_epoch_               = epoch;
         return holoflow::core::OpResult::Ok;
       }
     }
@@ -369,10 +366,10 @@ public:
     // cannot be matched to the previous loop's reference inside the allowed search window, the
     // peak is forced onto its boundary. Re-seed the reference and pass this frame through without
     // applying a spurious correction; subsequent frames can then be registered normally.
-    const float max_shift_x = settings_.max_shift_fraction * static_cast<float>(width);
-    const float max_shift_y = settings_.max_shift_fraction * static_cast<float>(height);
+    const float max_shift_x   = settings_.max_shift_fraction * static_cast<float>(width);
+    const float max_shift_y   = settings_.max_shift_fraction * static_cast<float>(height);
     const bool  boundary_peak = shift_x >= max_shift_x - 1.0f || shift_x <= -max_shift_x + 1.0f ||
-                               shift_y >= max_shift_y - 1.0f || shift_y <= -max_shift_y + 1.0f;
+                                shift_y >= max_shift_y - 1.0f || shift_y <= -max_shift_y + 1.0f;
     if (boundary_peak) {
       CUDA_CHECK(cudaMemcpyAsync(d_ref_.get(), d_mean_centered_.get(), input_desc_.num_bytes(),
                                  cudaMemcpyDeviceToDevice, stream_));
@@ -384,8 +381,8 @@ public:
     apply_shifts(output_data, input_data, shift_x, shift_y, batch, height, width);
     const float output_mean = mean_in_roi(output_data, width * height);
     const int   pixel_count = static_cast<int>(width * height);
-    f32_add_kernel<<<(pixel_count + 255) / 256, 256, 0, stream_>>>(
-        output_data, pixel_count, input_mean - output_mean);
+    f32_add_kernel<<<(pixel_count + 255) / 256, 256, 0, stream_>>>(output_data, pixel_count,
+                                                                   input_mean - output_mean);
     CUDA_CHECK(cudaGetLastError());
     return holoflow::core::OpResult::Ok;
   }
@@ -421,8 +418,8 @@ private:
 
   void limit_xcorr(float *xcorr, std::size_t width, std::size_t height) {
     constexpr dim3 block_size(16, 16);
-    const dim3 grid_size(static_cast<unsigned int>((width + block_size.x - 1) / block_size.x),
-                         static_cast<unsigned int>((height + block_size.y - 1) / block_size.y));
+    const dim3     grid_size(static_cast<unsigned int>((width + block_size.x - 1) / block_size.x),
+                             static_cast<unsigned int>((height + block_size.y - 1) / block_size.y));
     limit_xcorr_shift_kernel<<<grid_size, block_size, 0, stream_>>>(
         xcorr, static_cast<int>(width), static_cast<int>(height), settings_.max_shift_fraction);
     CUDA_CHECK(cudaGetLastError());
@@ -452,15 +449,14 @@ private:
     return sum_val / static_cast<float>(select_count);
   }
 
-  float center_mean(float *odata, const float *idata, std::size_t b, std::size_t h,
-                    std::size_t w) {
+  float center_mean(float *odata, const float *idata, std::size_t b, std::size_t h, std::size_t w) {
     if (b != 1) {
       return 0.0f;
     }
 
-    const size_t num_pixels = w * h;
-    const float mean = mean_in_roi(idata, num_pixels);
-    int select_count = 0;
+    const size_t num_pixels   = w * h;
+    const float  mean         = mean_in_roi(idata, num_pixels);
+    int          select_count = 0;
     CUDA_CHECK(cudaMemcpyAsync(&select_count, d_select_count_.get(), sizeof(int),
                                cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -469,7 +465,7 @@ private:
     }
     constexpr dim3 block_dim(16, 16);
     const dim3     grid_dim(static_cast<unsigned int>((w + block_dim.x - 1) / block_dim.x),
-                        static_cast<unsigned int>((h + block_dim.y - 1) / block_dim.y));
+                            static_cast<unsigned int>((h + block_dim.y - 1) / block_dim.y));
 
     f32_preprocess_kernel<<<grid_dim, block_dim, 0, stream_>>>(
         odata, idata, static_cast<int>(w), static_cast<int>(h), mean, settings_.radius);
@@ -633,7 +629,7 @@ RegistrationFactory::create(std::span<const holoflow::core::TDesc> input_descs,
 
   auto d_mean_centered = make_unique_device_ptr<float>(W * H);
 
-  bool   ref_initialized = false;
+  bool ref_initialized = false;
   // cuFFT's 2D real-to-complex layout stores only W / 2 + 1 complex values per row.
   // Using H * W here makes the frequency kernels read/write past the valid R2C spectrum and
   // produces an invalid correlation matrix.
@@ -654,11 +650,11 @@ RegistrationFactory::create(std::span<const holoflow::core::TDesc> input_descs,
   CUFFT_CHECK(cufftSetStream(r2c_handle.get(), ctx.stream));
   CUFFT_CHECK(cufftSetStream(c2r_handle.get(), ctx.stream));
 
-  auto d_ref   = make_unique_device_ptr<float>(W * H);
-  auto d_xcorr = make_unique_device_ptr<float>(W * H);
+  auto d_ref            = make_unique_device_ptr<float>(W * H);
+  auto d_xcorr          = make_unique_device_ptr<float>(W * H);
   auto d_xcorr_smoothed = make_unique_device_ptr<float>(W * H);
-  auto d_freq1 = make_unique_device_ptr<cuFloatComplex>(freq_size);
-  auto d_freq2 = make_unique_device_ptr<cuFloatComplex>(freq_size);
+  auto d_freq1          = make_unique_device_ptr<cuFloatComplex>(freq_size);
+  auto d_freq2          = make_unique_device_ptr<cuFloatComplex>(freq_size);
 
   size_t amax_tmp_bytes = 0;
   auto   d_max          = make_unique_device_ptr<float>(1);
@@ -703,9 +699,8 @@ RegistrationFactory::create(std::span<const holoflow::core::TDesc> input_descs,
 
   return std::make_unique<Registration>(
       settings, input_desc, ctx.stream, std::move(d_mean_centered), ref_initialized, freq_size,
-      std::move(r2c_handle), std::move(c2r_handle), std::move(d_ref),
-      std::move(d_xcorr), std::move(d_xcorr_smoothed), std::move(d_freq1), std::move(d_freq2),
-      sum_tmp_bytes,
+      std::move(r2c_handle), std::move(c2r_handle), std::move(d_ref), std::move(d_xcorr),
+      std::move(d_xcorr_smoothed), std::move(d_freq1), std::move(d_freq2), sum_tmp_bytes,
       std::move(d_sum_tmp), std::move(d_sum), amax_tmp_bytes, std::move(d_amax_tmp),
       std::move(d_max), std::move(d_max_idx), select_tmp_bytes, std::move(d_select_tmp),
       std::move(d_select_count), std::move(d_select_roi), std::move(d_selected));

@@ -45,18 +45,18 @@ std::vector<holoflow::core::TDesc> GraphBuilderTracer::to_core_descs(std::span<c
   return out;
 }
 
-std::string GraphBuilderTracer::failure_graph_dot(
-    const holoflow::core::GraphSpecDumpPreferences &prefs) const {
+std::string
+GraphBuilderTracer::failure_graph_dot(const holoflow::core::GraphSpecDumpPreferences &prefs) const {
   if (!inference_failure_) {
     return {};
   }
 
-  const auto &failure = *inference_failure_;
-  const auto &node    = g_[failure.vertex];
+  const auto        &failure = *inference_failure_;
+  const auto        &node    = g_[failure.vertex];
   std::ostringstream label;
   label << node.name << " (" << node.kind << ")\nInference failed: " << failure.message;
   for (size_t i = 0; i < failure.inputs.size(); ++i) {
-    const auto &input = failure.inputs[i];
+    const auto                 &input = failure.inputs[i];
     const holoflow::core::TDesc contiguous{input.shape, input.dtype, input.mem_loc, input.offset};
     label << "\nInput " << i << ": shape=" << nlohmann::json(input.shape)
           << ", dtype=" << holoflow::core::to_string(input.dtype)
@@ -66,7 +66,7 @@ std::string GraphBuilderTracer::failure_graph_dot(
           << ", offset=" << input.offset;
   }
 
-  auto dot = holoflow::core::to_dot(g_, prefs);
+  auto       dot = holoflow::core::to_dot(g_, prefs);
   const auto end = dot.rfind('}');
   if (end == std::string::npos) {
     return {};

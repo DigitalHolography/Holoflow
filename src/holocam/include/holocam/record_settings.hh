@@ -27,7 +27,7 @@ using RecordPollMetricsCallback =
     std::function<void(RecordingSessionId, size_t, size_t,
                        size_t)>; // frame_written | writing speed | elasped time (s
 using RecordAcquisitionMetricsCallback = std::function<void(RecordingSessionId, size_t)>;
-using RecordSuccessCallback = std::function<void(RecordingSessionId, size_t)>;
+using RecordSuccessCallback            = std::function<void(RecordingSessionId, size_t)>;
 using RecordFailureCallback = std::function<void(RecordingSessionId, const std::string &)>;
 
 // -------------------------------------------------------------------------------------------------

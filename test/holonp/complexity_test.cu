@@ -46,15 +46,16 @@ std::vector<float> floats(const std::vector<std::byte> &bytes) {
 } // namespace
 
 TEST(HolonpGeneralCaseTest, RankThreeReductionAlongMiddleAxis) {
-  const TDesc input({2, 3, 4}, DType::F32, MemLoc::Device);
+  const TDesc        input({2, 3, 4}, DType::F32, MemLoc::Device);
   std::vector<float> values(24);
-  for (size_t i = 0; i < values.size(); ++i) values[i] = static_cast<float>(i + 1);
+  for (size_t i = 0; i < values.size(); ++i)
+    values[i] = static_cast<float>(i + 1);
 
-  holonp::SumFactory factory;
-  const std::vector<TDesc> descriptors{input};
+  holonp::SumFactory                        factory;
+  const std::vector<TDesc>                  descriptors{input};
   const std::vector<std::vector<std::byte>> payloads{float_bytes(values)};
-  const auto run = holonp_test::run_sync_factory(
-      factory, descriptors, payloads, nlohmann::json{{"axis", -2}});
+  const auto                                run =
+      holonp_test::run_sync_factory(factory, descriptors, payloads, nlohmann::json{{"axis", -2}});
 
   ASSERT_EQ(run.output_descs[0].shape, (std::vector<size_t>{2, 4}));
   EXPECT_EQ(floats(run.output_bytes[0]),
@@ -65,13 +66,13 @@ TEST(HolonpComplexityTest, SumHandlesIncreasingInputSizes) {
   holonp::SumFactory factory;
   for (const size_t count : {1024u, 65536u, 1048576u}) {
     SCOPED_TRACE(count);
-    const TDesc input({count}, DType::F32, MemLoc::Device);
-    const std::vector<float> values(count, 1.f);
-    const std::vector<TDesc> descriptors{input};
+    const TDesc                               input({count}, DType::F32, MemLoc::Device);
+    const std::vector<float>                  values(count, 1.f);
+    const std::vector<TDesc>                  descriptors{input};
     const std::vector<std::vector<std::byte>> payloads{float_bytes(values)};
 
-    const auto run = holonp_test::run_sync_factory(
-        factory, descriptors, payloads, nlohmann::json::object());
+    const auto run =
+        holonp_test::run_sync_factory(factory, descriptors, payloads, nlohmann::json::object());
     ASSERT_EQ(run.output_descs[0].shape, (std::vector<size_t>{}));
     ASSERT_EQ(run.output_bytes[0].size(), sizeof(float));
     EXPECT_FLOAT_EQ(floats(run.output_bytes[0])[0], static_cast<float>(count));
@@ -82,17 +83,18 @@ TEST(HolonpComplexityTest, MatmulHandlesIncreasingSquareMatrices) {
   holonp::MatmulFactory factory;
   for (const size_t side : {4u, 16u, 64u}) {
     SCOPED_TRACE(side);
-    const TDesc input({side, side}, DType::F32, MemLoc::Device);
-    const std::vector<TDesc> descriptors{input, input};
-    const std::vector<float> values(side * side, 1.f);
-    const auto payload = float_bytes(values);
+    const TDesc                               input({side, side}, DType::F32, MemLoc::Device);
+    const std::vector<TDesc>                  descriptors{input, input};
+    const std::vector<float>                  values(side * side, 1.f);
+    const auto                                payload = float_bytes(values);
     const std::vector<std::vector<std::byte>> payloads{payload, payload};
 
-    const auto run = holonp_test::run_sync_factory(
-        factory, descriptors, payloads, nlohmann::json::object());
+    const auto run =
+        holonp_test::run_sync_factory(factory, descriptors, payloads, nlohmann::json::object());
     ASSERT_EQ(run.output_descs[0].shape, (std::vector<size_t>{side, side}));
     const auto output = floats(run.output_bytes[0]);
     ASSERT_EQ(output.size(), side * side);
-    for (const float value : output) EXPECT_FLOAT_EQ(value, static_cast<float>(side));
+    for (const float value : output)
+      EXPECT_FLOAT_EQ(value, static_cast<float>(side));
   }
 }

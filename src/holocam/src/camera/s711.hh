@@ -14,8 +14,8 @@
 
 #pragma once
 
+#include "camera_decl.hh"
 #include "holocam/camera.hh"
 #include "holocam/camera_info.hh"
-#include "camera_decl.hh"
 
 CAMERA_DECL(S711, s711_info, 2)

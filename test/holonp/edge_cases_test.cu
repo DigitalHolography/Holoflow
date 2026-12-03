@@ -26,8 +26,8 @@
 #include "holoflow/core/tensor.hh"
 #include "holonp/abs.hh"
 #include "holonp/add.hh"
-#include "holonp/argmax.hh"
 #include "holonp/arange.hh"
+#include "holonp/argmax.hh"
 #include "holonp/concatenate.hh"
 #include "holonp/equal.hh"
 #include "holonp/fft.hh"
@@ -74,7 +74,7 @@ TEST(HolonpEdgeCaseTest, AbsHandlesSpecialFloatValues) {
   const float        nan  = std::numeric_limits<float>::quiet_NaN();
   const auto         data = as_bytes(std::vector<float>{-INFINITY, -0.F, nan, INFINITY});
 
-  const auto run = holonp_test::run_sync_factory(factory, {&desc, 1}, {&data, 1}, {});
+  const auto run    = holonp_test::run_sync_factory(factory, {&desc, 1}, {&data, 1}, {});
   const auto actual = from_bytes<float>(run.output_bytes[0]);
 
   ASSERT_EQ(actual.size(), 4u);
@@ -86,10 +86,10 @@ TEST(HolonpEdgeCaseTest, AbsHandlesSpecialFloatValues) {
 }
 
 TEST(HolonpEdgeCaseTest, UnsignedAddAndSubtractWrapAtTheDtypeWidth) {
-  const TDesc desc = device_desc({3}, DType::U8);
-  const auto  a    = as_bytes(std::vector<std::uint8_t>{255, 0, 128});
-  const auto  b    = as_bytes(std::vector<std::uint8_t>{1, 1, 128});
-  const std::array<TDesc, 2>                 input_descs{desc, desc};
+  const TDesc                                 desc = device_desc({3}, DType::U8);
+  const auto                                  a = as_bytes(std::vector<std::uint8_t>{255, 0, 128});
+  const auto                                  b = as_bytes(std::vector<std::uint8_t>{1, 1, 128});
+  const std::array<TDesc, 2>                  input_descs{desc, desc};
   const std::array<std::vector<std::byte>, 2> input_data{a, b};
 
   holonp::AddFactory add;
@@ -98,18 +98,17 @@ TEST(HolonpEdgeCaseTest, UnsignedAddAndSubtractWrapAtTheDtypeWidth) {
             (std::vector<std::uint8_t>{0, 1, 0}));
 
   holonp::SubtractFactory subtract;
-  const auto               subtract_run =
-      holonp_test::run_sync_factory(subtract, input_descs, input_data, {});
+  const auto subtract_run = holonp_test::run_sync_factory(subtract, input_descs, input_data, {});
   EXPECT_EQ(from_bytes<std::uint8_t>(subtract_run.output_bytes[0]),
             (std::vector<std::uint8_t>{254, 255, 0}));
 }
 
 TEST(HolonpEdgeCaseTest, UnsignedMultiplyWrapsAtTheDtypeWidth) {
-  holonp::MultiplyFactory factory;
-  const TDesc             desc = device_desc({2}, DType::U16);
-  const auto              a    = as_bytes(std::vector<std::uint16_t>{65535, 32768});
-  const auto              b    = as_bytes(std::vector<std::uint16_t>{2, 3});
-  const std::array<TDesc, 2>                 input_descs{desc, desc};
+  holonp::MultiplyFactory    factory;
+  const TDesc                desc = device_desc({2}, DType::U16);
+  const auto                 a    = as_bytes(std::vector<std::uint16_t>{65535, 32768});
+  const auto                 b    = as_bytes(std::vector<std::uint16_t>{2, 3});
+  const std::array<TDesc, 2> input_descs{desc, desc};
   const std::array<std::vector<std::byte>, 2> input_data{a, b};
 
   const auto run = holonp_test::run_sync_factory(factory, input_descs, input_data, {});
@@ -118,17 +117,16 @@ TEST(HolonpEdgeCaseTest, UnsignedMultiplyWrapsAtTheDtypeWidth) {
 }
 
 TEST(HolonpEdgeCaseTest, EqualTreatsNaNAsUnequal) {
-  holonp::EqualFactory factory;
-  const TDesc          desc = device_desc({3}, DType::F32);
-  const float          nan  = std::numeric_limits<float>::quiet_NaN();
-  const auto           a    = as_bytes(std::vector<float>{nan, 1.F, 2.F});
-  const auto           b    = as_bytes(std::vector<float>{nan, 1.F, nan});
-  const std::array<TDesc, 2>                 input_descs{desc, desc};
+  holonp::EqualFactory                        factory;
+  const TDesc                                 desc = device_desc({3}, DType::F32);
+  const float                                 nan  = std::numeric_limits<float>::quiet_NaN();
+  const auto                                  a    = as_bytes(std::vector<float>{nan, 1.F, 2.F});
+  const auto                                  b    = as_bytes(std::vector<float>{nan, 1.F, nan});
+  const std::array<TDesc, 2>                  input_descs{desc, desc};
   const std::array<std::vector<std::byte>, 2> input_data{a, b};
 
   const auto run = holonp_test::run_sync_factory(factory, input_descs, input_data, {});
-  EXPECT_EQ(from_bytes<std::uint8_t>(run.output_bytes[0]),
-            (std::vector<std::uint8_t>{0, 1, 0}));
+  EXPECT_EQ(from_bytes<std::uint8_t>(run.output_bytes[0]), (std::vector<std::uint8_t>{0, 1, 0}));
 }
 
 TEST(HolonpEdgeCaseTest, WhereUsesAnyNonzeroConditionAsTrue) {
@@ -139,30 +137,27 @@ TEST(HolonpEdgeCaseTest, WhereUsesAnyNonzeroConditionAsTrue) {
   const auto           x              = as_bytes(std::vector<float>{1.F, 2.F, 3.F, 4.F});
   const auto           y              = as_bytes(std::vector<float>{10.F, 20.F, 30.F, 40.F});
 
-  const std::array<TDesc, 3>                 input_descs{condition_desc, value_desc, value_desc};
+  const std::array<TDesc, 3>                  input_descs{condition_desc, value_desc, value_desc};
   const std::array<std::vector<std::byte>, 3> input_data{condition, x, y};
   const auto run = holonp_test::run_sync_factory(factory, input_descs, input_data, {});
-  EXPECT_EQ(from_bytes<float>(run.output_bytes[0]),
-            (std::vector<float>{10.F, 2.F, 3.F, 4.F}));
+  EXPECT_EQ(from_bytes<float>(run.output_bytes[0]), (std::vector<float>{10.F, 2.F, 3.F, 4.F}));
 }
 
 TEST(HolonpEdgeCaseTest, ArgmaxChoosesTheFirstIndexOnTies) {
   holonp::ArgmaxFactory factory;
   const TDesc           desc = device_desc({2, 4}, DType::F32);
-  const auto            data = as_bytes(std::vector<float>{5.F, 5.F, 1.F, 0.F,
-                                                             -1.F, -2.F, -1.F, -3.F});
-  const auto             run = holonp_test::run_sync_factory(
-      factory, {&desc, 1}, {&data, 1}, nlohmann::json{{"axis", 1}});
+  const auto data = as_bytes(std::vector<float>{5.F, 5.F, 1.F, 0.F, -1.F, -2.F, -1.F, -3.F});
+  const auto run =
+      holonp_test::run_sync_factory(factory, {&desc, 1}, {&data, 1}, nlohmann::json{{"axis", 1}});
 
-  EXPECT_EQ(from_bytes<std::uint16_t>(run.output_bytes[0]),
-            (std::vector<std::uint16_t>{0, 0}));
+  EXPECT_EQ(from_bytes<std::uint16_t>(run.output_bytes[0]), (std::vector<std::uint16_t>{0, 0}));
 }
 
 TEST(HolonpEdgeCaseTest, ArangeSupportsDescendingFractionalRanges) {
   holonp::ArangeFactory factory;
   const auto            settings = nlohmann::json{{"start", 1.0}, {"stop", 0.0}, {"step", -0.25}};
 
-  const auto run = holonp_test::run_sync_factory(factory, {}, {}, settings);
+  const auto run    = holonp_test::run_sync_factory(factory, {}, {}, settings);
   const auto actual = from_bytes<float>(run.output_bytes[0]);
   ASSERT_EQ(actual.size(), 4u);
   EXPECT_FLOAT_EQ(actual[0], 1.F);
@@ -182,8 +177,8 @@ TEST(HolonpEdgeCaseTest, ZerosPreservesZeroElementShapesDuringInference) {
 
 TEST(HolonpEdgeCaseTest, ReshapeInfersOneNegativeDimension) {
   holonp::ReshapeFactory factory;
-  const TDesc             input = device_desc({2, 3, 4}, DType::F32);
-  const auto              result = factory.infer({&input, 1}, nlohmann::json{{"shape", {-1, 4}}});
+  const TDesc            input  = device_desc({2, 3, 4}, DType::F32);
+  const auto             result = factory.infer({&input, 1}, nlohmann::json{{"shape", {-1, 4}}});
 
   ASSERT_EQ(result.output_descs.size(), 1u);
   EXPECT_EQ(result.output_descs[0].shape, (std::vector<size_t>{6, 4}));
@@ -194,8 +189,8 @@ TEST(HolonpEdgeCaseTest, SliceRejectsNonPositiveSteps) {
   const TDesc          input = device_desc({4}, DType::F32);
 
   for (const auto step : {0, -1}) {
-    const auto settings = nlohmann::json{
-        {"slices", {{{"start", nullptr}, {"stop", nullptr}, {"step", step}}}}};
+    const auto settings =
+        nlohmann::json{{"slices", {{{"start", nullptr}, {"stop", nullptr}, {"step", step}}}}};
     EXPECT_THROW(factory.infer({&input, 1}, settings), std::invalid_argument) << step;
   }
 }
@@ -205,10 +200,9 @@ TEST(HolonpEdgeCaseTest, ConcatenateAcceptsOneInput) {
   const TDesc                input = device_desc({2, 2}, DType::F32);
   const auto                 data  = as_bytes(std::vector<float>{1.F, 2.F, 3.F, 4.F});
 
-  const auto run = holonp_test::run_sync_factory(
-      factory, {&input, 1}, {&data, 1}, nlohmann::json{{"axis", 0}});
-  EXPECT_EQ(from_bytes<float>(run.output_bytes[0]),
-            (std::vector<float>{1.F, 2.F, 3.F, 4.F}));
+  const auto run =
+      holonp_test::run_sync_factory(factory, {&input, 1}, {&data, 1}, nlohmann::json{{"axis", 0}});
+  EXPECT_EQ(from_bytes<float>(run.output_bytes[0]), (std::vector<float>{1.F, 2.F, 3.F, 4.F}));
 }
 
 TEST(HolonpEdgeCaseTest, MeshgridWithOneInputIsTheInputVector) {
@@ -216,8 +210,8 @@ TEST(HolonpEdgeCaseTest, MeshgridWithOneInputIsTheInputVector) {
   const TDesc             input = device_desc({3}, DType::F32);
   const auto              data  = as_bytes(std::vector<float>{1.F, 2.F, 3.F});
 
-  const auto run = holonp_test::run_sync_factory(
-      factory, {&input, 1}, {&data, 1}, nlohmann::json{{"indexing", "ij"}});
+  const auto run = holonp_test::run_sync_factory(factory, {&input, 1}, {&data, 1},
+                                                 nlohmann::json{{"indexing", "ij"}});
   ASSERT_EQ(run.output_bytes.size(), 1u);
   EXPECT_EQ(from_bytes<float>(run.output_bytes[0]), (std::vector<float>{1.F, 2.F, 3.F}));
 }
@@ -227,10 +221,9 @@ TEST(HolonpEdgeCaseTest, FftLengthOneIsAnIdentityTransform) {
   const TDesc        input = device_desc({2, 1}, DType::F32);
   const auto         data  = as_bytes(std::vector<float>{3.F, -4.F});
 
-  const auto run = holonp_test::run_sync_factory(
-      factory, {&input, 1}, {&data, 1}, nlohmann::json{{"axis", -1}});
-  EXPECT_EQ(from_bytes<float>(run.output_bytes[0]),
-            (std::vector<float>{3.F, 0.F, -4.F, 0.F}));
+  const auto run =
+      holonp_test::run_sync_factory(factory, {&input, 1}, {&data, 1}, nlohmann::json{{"axis", -1}});
+  EXPECT_EQ(from_bytes<float>(run.output_bytes[0]), (std::vector<float>{3.F, 0.F, -4.F, 0.F}));
 }
 
 TEST(HolonpEdgeCaseTest, RfftOddLengthIncludesTheNyquistBin) {
@@ -238,8 +231,8 @@ TEST(HolonpEdgeCaseTest, RfftOddLengthIncludesTheNyquistBin) {
   const TDesc         input = device_desc({5}, DType::F32);
   const auto          data  = as_bytes(std::vector<float>{1.F, 0.F, 0.F, 0.F, 0.F});
 
-  const auto run = holonp_test::run_sync_factory(
-      factory, {&input, 1}, {&data, 1}, nlohmann::json{{"axis", 0}});
+  const auto run =
+      holonp_test::run_sync_factory(factory, {&input, 1}, {&data, 1}, nlohmann::json{{"axis", 0}});
   ASSERT_EQ(run.output_descs[0].shape, (std::vector<size_t>{3}));
   EXPECT_EQ(from_bytes<float>(run.output_bytes[0]),
             (std::vector<float>{1.F, 0.F, 1.F, 0.F, 1.F, 0.F}));
@@ -247,11 +240,10 @@ TEST(HolonpEdgeCaseTest, RfftOddLengthIncludesTheNyquistBin) {
 
 TEST(HolonpEdgeCaseTest, FftshiftUsesNumpyCenterForOddLength) {
   holonp::FFTShiftFactory factory;
-  const TDesc            input = device_desc({5}, DType::F32);
-  const auto             data  = as_bytes(std::vector<float>{0.F, 1.F, 2.F, 3.F, 4.F});
+  const TDesc             input = device_desc({5}, DType::F32);
+  const auto              data  = as_bytes(std::vector<float>{0.F, 1.F, 2.F, 3.F, 4.F});
 
-  const auto run = holonp_test::run_sync_factory(factory, {&input, 1}, {&data, 1},
-                                                nlohmann::json::object());
-  EXPECT_EQ(from_bytes<float>(run.output_bytes[0]),
-            (std::vector<float>{3.F, 4.F, 0.F, 1.F, 2.F}));
+  const auto run =
+      holonp_test::run_sync_factory(factory, {&input, 1}, {&data, 1}, nlohmann::json::object());
+  EXPECT_EQ(from_bytes<float>(run.output_bytes[0]), (std::vector<float>{3.F, 4.F, 0.F, 1.F, 2.F}));
 }

@@ -1,17 +1,17 @@
 // Copyright 2026 Digital Holography Foundation
 // Licensed under the Apache License, Version 2.0 (the "License");
 
-#include <cuda.h>
-#include <nvJitLink.h>
-#include <windows.h>
-#include <filesystem>
-#include <format>
-#include <stdexcept>
-#include <string>
-#include <vector>
 #include "curaii/cuda.hh"
 #include "curaii/nvrtc.hh"
 #include "logger.hh"
+#include <cuda.h>
+#include <filesystem>
+#include <format>
+#include <nvJitLink.h>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include <windows.h>
 
 namespace holotask::syncs {
 namespace {
@@ -193,8 +193,7 @@ std::vector<char> link_cubin(const std::vector<char> &lto_ir, int architecture,
   }
 }
 
-std::vector<char> compile_cubin(int features, int solver_sm, int architecture,
-                                const char *source) {
+std::vector<char> compile_cubin(int features, int solver_sm, int architecture, const char *source) {
   const auto assets = locate_assets();
   const auto lto_ir = compile_lto_ir(features, solver_sm, architecture, assets, source);
   return link_cubin(lto_ir, architecture, assets);
@@ -238,6 +237,5 @@ extern "C" __global__ void local_pca_heev(cuFloatComplex *matrix, float *eigenva
 )cusolverdx";
   return cusolverdx_runtime::compile_cubin(frames, architecture * 10, architecture, source);
 }
-
 
 } // namespace holotask::syncs

@@ -64,11 +64,12 @@ void start_recording(RecordingContext &recording, const std::string &path) {
   recording.router.tick();
 }
 
-std::vector<holoflow_event::Event> pump_until_terminal(
-    holoflow::core::ISyncTask &task, holoflow::core::SyncCtx &ctx,
-    RecordingContext &recording, std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+std::vector<holoflow_event::Event>
+pump_until_terminal(holoflow::core::ISyncTask &task, holoflow::core::SyncCtx &ctx,
+                    RecordingContext         &recording,
+                    std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
   std::vector<holoflow_event::Event> events;
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  const auto                         deadline = std::chrono::steady_clock::now() + timeout;
   while (std::chrono::steady_clock::now() < deadline) {
     (void)task.execute(ctx);
     recording.router.tick();
@@ -226,8 +227,8 @@ TEST(FfmpegSinkTest, RejectsAviRatesAboveMuxerLimitWithActionableMessage) {
   for (const auto *codec : {"mjpeg", "mpeg4", "ffv1"}) {
     SCOPED_TRACE(codec);
     EXPECT_NO_THROW(factory.infer(input, settings("x.avi", 2, 1000.0, "avi", codec)));
-    for (const double fps : {std::nextafter(1000.0, std::numeric_limits<double>::infinity()),
-                             37037.037037 / 32.0}) {
+    for (const double fps :
+         {std::nextafter(1000.0, std::numeric_limits<double>::infinity()), 37037.037037 / 32.0}) {
       try {
         factory.infer(input, settings("x.avi", 2, fps, "avi", codec));
         FAIL() << "AVI rate above 1000 fps was accepted";
@@ -351,12 +352,12 @@ TEST(FfmpegSinkTest, EncodesMpeg4WithFractionalFrameRates) {
 
 TEST(FfmpegSinkTest, ValidatesResizeAlgorithmOnlyWhenResizingIsEnabled) {
   holotask::sinks::FfmpegFactory factory;
-  auto disabled = settings("x.mkv");
-  disabled["resize_algorithm"] = "not-an-algorithm";
+  auto                           disabled = settings("x.mkv");
+  disabled["resize_algorithm"]            = "not-an-algorithm";
   const std::vector<TDesc> input{desc()};
   EXPECT_NO_THROW(factory.infer(input, disabled));
 
-  auto enabled = settings("x.mkv");
+  auto enabled                = settings("x.mkv");
   enabled["resize_to_square"] = true;
   enabled["resize_algorithm"] = "not-an-algorithm";
   expect_rejected(factory, desc(), enabled);
@@ -365,21 +366,21 @@ TEST(FfmpegSinkTest, ValidatesResizeAlgorithmOnlyWhenResizingIsEnabled) {
 TEST(FfmpegSinkTest, ReusesOnlyWhenAllEncoderAndGeometrySettingsMatch) {
   holotask::sinks::FfmpegFactory factory;
   const std::vector<TDesc>       input{desc()};
-  auto                           task = factory.create(input, settings("first.mkv"), {});
+  auto                           task     = factory.create(input, settings("first.mkv"), {});
   auto                          *original = task.get();
 
   task = factory.update(std::move(task), input, settings("second.mkv"), {});
   EXPECT_EQ(task.get(), original); // Path changes are mutable while the writer is idle.
 
   original = task.get();
-  task = factory.update(std::move(task), input, settings("third.mkv", 4), {});
+  task     = factory.update(std::move(task), input, settings("third.mkv", 4), {});
   EXPECT_NE(task.get(), original); // Count is part of the reuse contract.
 
-  original = task.get();
-  auto resized = settings("fourth.mkv");
+  original                    = task.get();
+  auto resized                = settings("fourth.mkv");
   resized["resize_to_square"] = true;
   resized["resize_algorithm"] = "CpuBilinear";
-  task = factory.update(std::move(task), input, resized, {});
+  task                        = factory.update(std::move(task), input, resized, {});
   EXPECT_NE(task.get(), original);
 }
 
@@ -403,7 +404,7 @@ TEST(FfmpegSinkTest, EncodesU8FramesAndEmitsCompletion) {
   const auto events = pump_until_terminal(*task, ctx, recording);
 
   size_t recorded = 0;
-  bool   flushed = false;
+  bool   flushed  = false;
   bool   finished = false;
   for (const auto &event : events) {
     const auto type = event.data.at("type");
@@ -467,15 +468,15 @@ TEST(FfmpegSinkTest, EncodesLosslessU16Frames) {
 TEST(FfmpegSinkTest, ResizesRectangularFramesToSquareOutput) {
   const auto path = test_path("holoflow_ffmpeg_sink_square.mkv");
   std::filesystem::remove(path);
-  auto video_settings = settings(path.string());
+  auto video_settings                = settings(path.string());
   video_settings["resize_to_square"] = true;
   video_settings["resize_algorithm"] = "CpuBilinear";
   holotask::sinks::FfmpegFactory factory;
-  const std::vector<TDesc> input_descs{desc()};
-  auto task = factory.create(input_descs, video_settings, {});
+  const std::vector<TDesc>       input_descs{desc()};
+  auto                           task = factory.create(input_descs, video_settings, {});
   task->bind_logger(spdlog::default_logger());
-  RecordingContext recording;
-  holoflow::core::Tensor tensor(input_descs[0]);
+  RecordingContext                     recording;
+  holoflow::core::Tensor               tensor(input_descs[0]);
   std::array<holoflow::core::TView, 1> inputs{tensor.view()};
   holoflow::core::SyncCtx ctx{inputs, {}, nullptr, &recording.handles.out, &recording.handles.in};
 
@@ -486,7 +487,7 @@ TEST(FfmpegSinkTest, ResizesRectangularFramesToSquareOutput) {
   ASSERT_TRUE(std::any_of(events.begin(), events.end(), [](const auto &event) {
     return event.data.at("type") == "recording_finished";
   }));
-  int width = 0, height = 0, frames = 0;
+  int                       width = 0, height = 0, frames = 0;
   std::vector<std::uint8_t> decoded;
   decode_u8(path, width, height, frames, decoded);
   EXPECT_EQ(width, 4);
@@ -518,13 +519,13 @@ TEST(FfmpegSinkTest, RemovesIncompleteOutputAfterStopRecording) {
 TEST(FfmpegSinkTest, ReportsOutputCreationFailureFromWriterThread) {
   const auto directory = test_path("holoflow_missing_ffmpeg_directory");
   std::filesystem::remove_all(directory);
-  const auto path = directory / "recording.mkv";
+  const auto                     path = directory / "recording.mkv";
   holotask::sinks::FfmpegFactory factory;
-  const std::vector<TDesc> input_descs{desc()};
-  auto task = factory.create(input_descs, settings(path.string(), 1), {});
+  const std::vector<TDesc>       input_descs{desc()};
+  auto                           task = factory.create(input_descs, settings(path.string(), 1), {});
   task->bind_logger(spdlog::default_logger());
-  RecordingContext recording;
-  holoflow::core::Tensor tensor(input_descs[0]);
+  RecordingContext                     recording;
+  holoflow::core::Tensor               tensor(input_descs[0]);
   std::array<holoflow::core::TView, 1> inputs{tensor.view()};
   holoflow::core::SyncCtx ctx{inputs, {}, nullptr, &recording.handles.out, &recording.handles.in};
 

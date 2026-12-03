@@ -19,14 +19,13 @@ TEST(WindowsCrashHandlerTest, WritesArtifactBeforeAccessViolationTerminatesChild
       std::filesystem::path(module_path).parent_path() / "windows_crash_handler_helper.exe";
   ASSERT_TRUE(std::filesystem::exists(helper_path)) << helper_path.string();
 
-  const auto artifact = std::filesystem::temp_directory_path() /
-                        ("holoflow_windows_crash_" + std::to_string(GetCurrentProcessId()) +
-                         ".txt");
+  const auto artifact =
+      std::filesystem::temp_directory_path() /
+      ("holoflow_windows_crash_" + std::to_string(GetCurrentProcessId()) + ".txt");
   std::error_code error;
   std::filesystem::remove(artifact, error);
 
-  std::wstring command_line = L"\"" + helper_path.wstring() + L"\" \"" + artifact.wstring() +
-                              L"\"";
+  std::wstring command_line = L"\"" + helper_path.wstring() + L"\" \"" + artifact.wstring() + L"\"";
   std::vector<wchar_t> command_buffer(command_line.begin(), command_line.end());
   command_buffer.push_back(L'\0');
 

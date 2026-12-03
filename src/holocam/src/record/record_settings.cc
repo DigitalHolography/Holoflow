@@ -35,4 +35,4 @@ void from_json(const nlohmann::json &j, RecordSettings &s) {
   j.at("pipeline_config").get_to(s.pipeline_config);
   j.at("record_queue_count").get_to(s.record_queue_count);
 }
-} // namespace holotask::sources
+} // namespace holocam

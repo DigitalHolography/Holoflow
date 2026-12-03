@@ -99,11 +99,11 @@ using json = nlohmann::json;
 void write_advanced(json &j, const Settings &s) {
   auto &advanced = j["compute_settings"]["advanced"];
 
-  advanced["buffer_size"]["auto"] = s.queue_sizing_auto;
-  advanced["buffer_size"]["max_vram_percent"] = s.max_vram_percent;
-  advanced["buffer_size"]["max_ram_percent"] = s.max_ram_percent;
+  advanced["buffer_size"]["auto"]                    = s.queue_sizing_auto;
+  advanced["buffer_size"]["max_vram_percent"]        = s.max_vram_percent;
+  advanced["buffer_size"]["max_ram_percent"]         = s.max_ram_percent;
   advanced["buffer_size"]["target_frames_per_batch"] = s.target_frames_per_batch;
-  advanced["buffer_size"]["manual_queue_depths"] = s.manual_queue_depths;
+  advanced["buffer_size"]["manual_queue_depths"]     = s.manual_queue_depths;
 
   advanced["filter2d_smooth"]["low"]  = s.filter_smooth_inner;
   advanced["filter2d_smooth"]["high"] = s.filter_smooth_outer;
@@ -155,22 +155,22 @@ void write_image_rendering(json &j, const Settings &s) {
 void write_view(json &j, const Settings &s) {
   auto &view = j["compute_settings"]["view"];
 
-  view["fft_shift"]                    = s.pp_fft_shift;
-  view["flatfield"]["enabled"]         = s.pp_flatfield;
-  view["flatfield"]["cutoff_period_m"] = s.pp_flatfield_cutoff_period_m;
-  auto &spatial_contrast                  = view["spatial_contrast"];
-  spatial_contrast["enabled"]             = s.pp_spatial_contrast;
-  spatial_contrast["local_pca_enabled"] = s.pp_local_pca;
-  spatial_contrast["local_pca_width_x"] = s.local_pca_width_x;
-  spatial_contrast["local_pca_width_y"] = s.local_pca_width_y;
-  spatial_contrast["local_pca_stride_x"] = s.local_pca_stride_x;
-  spatial_contrast["local_pca_stride_y"] = s.local_pca_stride_y;
+  view["fft_shift"]                         = s.pp_fft_shift;
+  view["flatfield"]["enabled"]              = s.pp_flatfield;
+  view["flatfield"]["cutoff_period_m"]      = s.pp_flatfield_cutoff_period_m;
+  auto &spatial_contrast                    = view["spatial_contrast"];
+  spatial_contrast["enabled"]               = s.pp_spatial_contrast;
+  spatial_contrast["local_pca_enabled"]     = s.pp_local_pca;
+  spatial_contrast["local_pca_width_x"]     = s.local_pca_width_x;
+  spatial_contrast["local_pca_width_y"]     = s.local_pca_width_y;
+  spatial_contrast["local_pca_stride_x"]    = s.local_pca_stride_x;
+  spatial_contrast["local_pca_stride_y"]    = s.local_pca_stride_y;
   spatial_contrast["local_pca_rank_factor"] = s.local_pca_rank_factor;
-  spatial_contrast["window_size"]         = s.pp_spatial_contrast_window_size;
-  spatial_contrast["dimensions"]          = s.pp_spatial_contrast_dimensions;
-  spatial_contrast["method"] = s.pp_spatial_contrast_method == 1 ? "fft" : "kernel";
-  spatial_contrast["display_max"]       = s.pp_spatial_contrast_display_max;
-  spatial_contrast["invert_display"]    = s.pp_spatial_contrast_invert_display;
+  spatial_contrast["window_size"]           = s.pp_spatial_contrast_window_size;
+  spatial_contrast["dimensions"]            = s.pp_spatial_contrast_dimensions;
+  spatial_contrast["method"]                = s.pp_spatial_contrast_method == 1 ? "fft" : "kernel";
+  spatial_contrast["display_max"]           = s.pp_spatial_contrast_display_max;
+  spatial_contrast["invert_display"]        = s.pp_spatial_contrast_invert_display;
   spatial_contrast.erase("temporal_frames");
 
   view["registration"]["registration_enabled"] = s.pp_registration;
@@ -208,12 +208,15 @@ void read_advanced(Settings &s, const json &advanced) {
   const auto &smooth      = child_or_empty(advanced, "filter2d_smooth");
 
   s.queue_sizing_auto = val(buffer_size, "auto", s.queue_sizing_auto);
-  s.max_vram_percent = val(buffer_size, "max_vram_percent", s.max_vram_percent);
-  s.max_ram_percent = val(buffer_size, "max_ram_percent", s.max_ram_percent);
-  s.target_frames_per_batch = val(buffer_size, "target_frames_per_batch", s.target_frames_per_batch);
-  if (buffer_size.contains("manual_queue_depths") && buffer_size.at("manual_queue_depths").is_array() &&
+  s.max_vram_percent  = val(buffer_size, "max_vram_percent", s.max_vram_percent);
+  s.max_ram_percent   = val(buffer_size, "max_ram_percent", s.max_ram_percent);
+  s.target_frames_per_batch =
+      val(buffer_size, "target_frames_per_batch", s.target_frames_per_batch);
+  if (buffer_size.contains("manual_queue_depths") &&
+      buffer_size.at("manual_queue_depths").is_array() &&
       buffer_size.at("manual_queue_depths").size() == s.manual_queue_depths.size())
-    s.manual_queue_depths = buffer_size.at("manual_queue_depths").get<std::array<int, kManualQueueDepthCount>>();
+    s.manual_queue_depths =
+        buffer_size.at("manual_queue_depths").get<std::array<int, kManualQueueDepthCount>>();
 
   s.filter_smooth_inner = val(smooth, "low", s.filter_smooth_inner);
   s.filter_smooth_outer = val(smooth, "high", s.filter_smooth_outer);
@@ -289,26 +292,27 @@ void read_view(Settings &s, const json &view) {
   s.pp_flatfield_cutoff_period_m =
       val(flatfield, "cutoff_period_m", s.pp_flatfield_cutoff_period_m);
   const auto &spatial_contrast = child_or_empty(view, "spatial_contrast");
-  s.pp_spatial_contrast = val(spatial_contrast, "enabled", s.pp_spatial_contrast);
+  s.pp_spatial_contrast        = val(spatial_contrast, "enabled", s.pp_spatial_contrast);
   // Old configurations may contain both modes; only the former Holovibe mode survives.
-  s.pp_local_pca = spatial_contrast.contains("holovibe_local_pca_enabled")
-      ? val(spatial_contrast, "holovibe_local_pca_enabled", false)
-      : val(spatial_contrast, "local_pca_enabled", s.pp_local_pca);
-  s.local_pca_width_x = val(spatial_contrast, "local_pca_width_x",
-      val(spatial_contrast, "holovibe_pca_width_x", s.local_pca_width_x));
-  s.local_pca_width_y = val(spatial_contrast, "local_pca_width_y",
-      val(spatial_contrast, "holovibe_pca_width_y", s.local_pca_width_y));
+  s.pp_local_pca       = spatial_contrast.contains("holovibe_local_pca_enabled")
+                             ? val(spatial_contrast, "holovibe_local_pca_enabled", false)
+                             : val(spatial_contrast, "local_pca_enabled", s.pp_local_pca);
+  s.local_pca_width_x  = val(spatial_contrast, "local_pca_width_x",
+                             val(spatial_contrast, "holovibe_pca_width_x", s.local_pca_width_x));
+  s.local_pca_width_y  = val(spatial_contrast, "local_pca_width_y",
+                             val(spatial_contrast, "holovibe_pca_width_y", s.local_pca_width_y));
   s.local_pca_stride_x = val(spatial_contrast, "local_pca_stride_x",
-      val(spatial_contrast, "holovibe_pca_stride_x", s.local_pca_stride_x));
+                             val(spatial_contrast, "holovibe_pca_stride_x", s.local_pca_stride_x));
   s.local_pca_stride_y = val(spatial_contrast, "local_pca_stride_y",
-      val(spatial_contrast, "holovibe_pca_stride_y", s.local_pca_stride_y));
-  s.local_pca_rank_factor = val(spatial_contrast, "local_pca_rank_factor",
-      val(spatial_contrast, "holovibe_pca_rank_factor", s.local_pca_rank_factor));
+                             val(spatial_contrast, "holovibe_pca_stride_y", s.local_pca_stride_y));
+  s.local_pca_rank_factor =
+      val(spatial_contrast, "local_pca_rank_factor",
+          val(spatial_contrast, "holovibe_pca_rank_factor", s.local_pca_rank_factor));
   s.pp_spatial_contrast_window_size =
       val(spatial_contrast, "window_size", s.pp_spatial_contrast_window_size);
   s.pp_spatial_contrast_dimensions =
       val(spatial_contrast, "dimensions", s.pp_spatial_contrast_dimensions);
-  const auto method = val(spatial_contrast, "method", std::string{"kernel"});
+  const auto method            = val(spatial_contrast, "method", std::string{"kernel"});
   s.pp_spatial_contrast_method = method == "fft" ? 1 : method == "kernel" ? 0 : -1;
   s.pp_spatial_contrast_display_max =
       val(spatial_contrast, "display_max", s.pp_spatial_contrast_display_max);

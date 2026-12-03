@@ -392,11 +392,10 @@ void GraphBuilder::Impl::finish_queue_plan() {
     size_t       maximum     = entry.ceiling;
     if (s_.queue_sizing_auto && entry.name == "GPU input")
       maximum = std::min(maximum, planner_->target_frames_per_batch());
-    const size_t request_depth = !s_.queue_sizing_auto             ? entry.depth
-                                 : entry.name == "sliding average" ? 16
-                                 : s_.queue_sizing_auto && entry.name == "GPU input"
-                                     ? maximum
-                                     : entry.depth;
+    const size_t request_depth = !s_.queue_sizing_auto                               ? entry.depth
+                                 : entry.name == "sliding average"                   ? 16
+                                 : s_.queue_sizing_auto && entry.name == "GPU input" ? maximum
+                                                                                     : entry.depth;
     requests.push_back(BatchQueueRequest{
         entry.name, entry.device, entry.bytes_per_slot, request_depth, entry.floor, maximum, 1,
         entry.sliding_average ? 0 : entry.extra_bytes, share_index, entry.adjustable,
@@ -557,10 +556,10 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_acquisition() {
     int source_batch = s_.load_batch;
     if (s_.queue_sizing_auto) {
       holofile::Reader reader(s_.load_path.string());
-      const auto      &header = reader.header();
-      const size_t bytes_per_frame = static_cast<size_t>(header.frame_width) *
-                                     static_cast<size_t>(header.frame_height) *
-                                     static_cast<size_t>(header.bits_per_pixel) / 8;
+      const auto      &header          = reader.header();
+      const size_t     bytes_per_frame = static_cast<size_t>(header.frame_width) *
+                                         static_cast<size_t>(header.frame_height) *
+                                         static_cast<size_t>(header.bits_per_pixel) / 8;
       // Incomplete header specs cannot support a meaningful byte-based deduction: preserve the
       // existing configured read size rather than unexpectedly replacing it with one.
       if (header.frame_width > 0 && header.frame_height > 0 && header.bits_per_pixel > 0 &&
@@ -574,11 +573,9 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_acquisition() {
         const size_t selected_frames = s_.load_end > s_.load_begin
                                            ? static_cast<size_t>(s_.load_end - s_.load_begin)
                                            : kMaximumQueueDepth;
-        const size_t temporal_stride = s_.time_stride > 0
-                                           ? static_cast<size_t>(s_.time_stride)
-                                           : 1;
-        source_batch = static_cast<int>(
-            source_planner.source_batch_frames(selected_frames, temporal_stride));
+        const size_t temporal_stride = s_.time_stride > 0 ? static_cast<size_t>(s_.time_stride) : 1;
+        source_batch =
+            static_cast<int>(source_planner.source_batch_frames(selected_frames, temporal_stride));
       }
     }
     effective_source_batch_ = static_cast<size_t>(source_batch);
@@ -696,7 +693,7 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_preprocessing(TDesc H) {
   // Window GPU-cached input too, and retain enough frames to advance a full stride
   // without filling the queue's reserved slot before an output becomes available.
   H = planned_batch_queue("GPU input", H, 64, s_.queue_sizing_auto ? 16 : 1, s_.time_window,
-                            s_.time_stride);
+                          s_.time_stride);
 
   return convert(H, {Target::F32, Strat::Real});
 }
@@ -1192,9 +1189,8 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_spatial_contrast_input(TDesc
   if (H.mem_loc != MemLoc::Device) {
     H = memcpy(H, {Device});
   }
-    
-  H = planned_batch_queue("spatial contrast GPU input", H, 64,
-                          s_.queue_sizing_auto ? 16 : 1, 1, 1);
+
+  H = planned_batch_queue("spatial contrast GPU input", H, 64, s_.queue_sizing_auto ? 16 : 1, 1, 1);
   return ascontiguousarray(H, {});
 }
 
@@ -1345,10 +1341,9 @@ void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
       holofile_write(result_rec, {path, count, settings_to_old_json(s_), true});
     } else {
       const bool resize_to_square = s_.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION;
-      ffmpeg_write(result_rec,
-                   {path, count, s_.input_sampling_frequency_hz / s_.time_stride,
-                    s_.recording_format,
-                    s_.recording_codec, resize_to_square, s_.recording_resize_algorithm});
+      ffmpeg_write(result_rec, {path, count, s_.input_sampling_frequency_hz / s_.time_stride,
+                                s_.recording_format, s_.recording_codec, resize_to_square,
+                                s_.recording_resize_algorithm});
     }
   }
 

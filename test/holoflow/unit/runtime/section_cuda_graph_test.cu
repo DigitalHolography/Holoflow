@@ -1048,7 +1048,7 @@ TEST_F(SectionCudaGraphTest, PauseRetainsEveryCompletedOperationAndGraphVariant)
 }
 
 TEST_F(SectionCudaGraphTest, StoppingPausedSchedulerCancelsTasksExactlyOnce) {
-  auto out = compile();
+  auto      out = compile();
   Scheduler scheduler(out->graph, out->sections, out->resources);
   state->operation_hook = [&](const char *point) {
     if (std::string(point) == "pop")

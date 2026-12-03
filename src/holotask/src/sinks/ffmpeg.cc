@@ -41,9 +41,9 @@ extern "C" {
 namespace holotask::sinks {
 namespace {
 
-constexpr int    kMpeg4MaxFps               = 65535;
-constexpr int    kMaxFrameRateDenominator   = 100000;
-constexpr int    kAviMaxFps                  = 1000;
+constexpr int kMpeg4MaxFps             = 65535;
+constexpr int kMaxFrameRateDenominator = 100000;
+constexpr int kAviMaxFps               = 1000;
 
 const std::map<std::string, int> kMaxFpsByFormat = {
     {"avi", kAviMaxFps},
@@ -103,7 +103,9 @@ AVPixelFormat choose_pixel_format(const AVCodec *codec, const detail::RecordingG
       throw std::invalid_argument("FfmpegFactory error: MJPEG pixel formats are unspecified");
 
     constexpr AVPixelFormat full_range_formats[] = {
-        AV_PIX_FMT_YUVJ420P, AV_PIX_FMT_YUVJ422P, AV_PIX_FMT_YUVJ444P,
+        AV_PIX_FMT_YUVJ420P,
+        AV_PIX_FMT_YUVJ422P,
+        AV_PIX_FMT_YUVJ444P,
     };
     for (const auto format : full_range_formats) {
       if (supports(format))
@@ -152,7 +154,8 @@ void validate_ffmpeg_settings(const FfmpegSettings            &settings,
     check(settings.fps <= max_fps->second,
           settings.format + " export supports at most " + std::to_string(max_fps->second) +
               " fps; increase the time stride or choose another output format (current export "
-              "fps: " + std::to_string(settings.fps) + ")");
+              "fps: " +
+              std::to_string(settings.fps) + ")");
   }
   check(!settings.format.empty(), "format must not be empty");
   check(!settings.codec.empty(), "codec must not be empty");
@@ -386,9 +389,9 @@ private:
     packet_ = av_packet_alloc();
     if (frame_ == nullptr || packet_ == nullptr)
       throw std::runtime_error("Failed to allocate FFmpeg frame or packet");
-    frame_->format = output_pixel_format_;
-    frame_->width  = codec_context_->width;
-    frame_->height = codec_context_->height;
+    frame_->format      = output_pixel_format_;
+    frame_->width       = codec_context_->width;
+    frame_->height      = codec_context_->height;
     frame_->color_range = codec_context_->color_range;
     // Frame properties survive av_frame_make_writable(), so set quality only once.
     frame_->quality  = codec_context_->global_quality;

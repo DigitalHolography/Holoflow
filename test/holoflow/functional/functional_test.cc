@@ -48,14 +48,14 @@ GraphSpec async_math_graph() {
 
 GraphSpec representative_streaming_graph() {
   GraphSpec graph;
-  auto      source          = add_vertex(NodeSpec{"source", "sequence", {}}, graph);
-  auto      double_bridge   = add_vertex(NodeSpec{"double-bridge", "bridge", {}}, graph);
-  auto      triple_bridge   = add_vertex(NodeSpec{"triple-bridge", "bridge", {}}, graph);
-  auto      double_branch   = add_vertex(NodeSpec{"double", "double", {}}, graph);
-  auto      triple_branch   = add_vertex(NodeSpec{"triple", "triple", {}}, graph);
-  auto      combine         = add_vertex(NodeSpec{"combine", "add", {}}, graph);
-  auto      normalize       = add_vertex(NodeSpec{"normalize", "normalize", {}}, graph);
-  auto      history         = add_vertex(NodeSpec{"history", "history", {}}, graph);
+  auto      source        = add_vertex(NodeSpec{"source", "sequence", {}}, graph);
+  auto      double_bridge = add_vertex(NodeSpec{"double-bridge", "bridge", {}}, graph);
+  auto      triple_bridge = add_vertex(NodeSpec{"triple-bridge", "bridge", {}}, graph);
+  auto      double_branch = add_vertex(NodeSpec{"double", "double", {}}, graph);
+  auto      triple_branch = add_vertex(NodeSpec{"triple", "triple", {}}, graph);
+  auto      combine       = add_vertex(NodeSpec{"combine", "add", {}}, graph);
+  auto      normalize     = add_vertex(NodeSpec{"normalize", "normalize", {}}, graph);
+  auto      history       = add_vertex(NodeSpec{"history", "history", {}}, graph);
   add_edge(source, double_bridge, EdgeSpec{0, 0}, graph);
   add_edge(source, triple_bridge, EdgeSpec{0, 0}, graph);
   add_edge(double_bridge, double_branch, EdgeSpec{0, 0}, graph);
@@ -111,7 +111,7 @@ TEST(FunctionalPipelineTest, ExecutesSmallPipelineWithinFloatingPointTolerance) 
   holoflow::runtime::Compiler compiler(
       registry,
       {.dump_dot_on_failure = false, .verbose_tracing = false, .enable_profiling = false});
-  auto output = compiler.compile(sync_math_graph());
+  auto                         output = compiler.compile(sync_math_graph());
   holoflow::runtime::Scheduler scheduler(output->graph, output->sections, output->resources);
 
   scheduler.start();
@@ -154,26 +154,25 @@ TEST(FunctionalPipelineTest, ExecutesAcrossAnAsyncBoundary) {
 }
 
 TEST(FunctionalPipelineTest, ExecutesRepresentativeStreamingGraphWithinTolerance) {
-  constexpr size_t frame_count = 3;
+  constexpr size_t         frame_count = 3;
   const std::vector<float> base{0.1F, 0.2F};
   auto                     state = std::make_shared<holoflow::test::MathState>();
   holoflow::core::Registry registry;
-  registry.register_sync("sequence", std::make_unique<holoflow::test::SequenceSourceFactory>(
-                                         base, state));
-  registry.register_async("bridge", std::make_unique<holoflow::test::AsyncBridgeFactory>(
-                                      state, 0x5EEDU, 3));
+  registry.register_sync("sequence",
+                         std::make_unique<holoflow::test::SequenceSourceFactory>(base, state));
+  registry.register_async("bridge",
+                          std::make_unique<holoflow::test::AsyncBridgeFactory>(state, 0x5EEDU, 3));
   registry.register_sync("double", std::make_unique<holoflow::test::ScaleFactory>(2.F, state));
   registry.register_sync("triple", std::make_unique<holoflow::test::ScaleFactory>(3.F, state));
   registry.register_sync("add", std::make_unique<holoflow::test::AddFactory>(state));
-  registry.register_sync("normalize",
-                         std::make_unique<holoflow::test::ScaleFactory>(0.1F, state));
-  registry.register_sync("history", std::make_unique<holoflow::test::HistoryCollectFactory>(
-                                           frame_count, state));
+  registry.register_sync("normalize", std::make_unique<holoflow::test::ScaleFactory>(0.1F, state));
+  registry.register_sync(
+      "history", std::make_unique<holoflow::test::HistoryCollectFactory>(frame_count, state));
 
   holoflow::runtime::Compiler compiler(
       registry,
       {.dump_dot_on_failure = false, .verbose_tracing = false, .enable_profiling = false});
-  auto output = compiler.compile(representative_streaming_graph());
+  auto                         output = compiler.compile(representative_streaming_graph());
   holoflow::runtime::Scheduler scheduler(output->graph, output->sections, output->resources);
 
   scheduler.start();

@@ -24,10 +24,9 @@ namespace holotask::syncs {
 
 // Contrast from per-pixel temporal (sum, sum of squares), using the same clipped spatial window
 // and population variance as SpatialContrast. Scratch contains one double2 per image pixel.
-void enqueue_spatial_contrast_from_moments(const double2 *moments, double2 *scratch,
-                                           float *output, int width, int height,
-                                           int temporal_window_size, int window_size,
-                                           cudaStream_t stream);
+void enqueue_spatial_contrast_from_moments(const double2 *moments, double2 *scratch, float *output,
+                                           int width, int height, int temporal_window_size,
+                                           int window_size, cudaStream_t stream);
 
 enum class SpatialContrastMethod : uint8_t { Kernel, FFT };
 
@@ -36,9 +35,9 @@ enum class SpatialContrastMethod : uint8_t { Kernel, FFT };
 // -------------------------------------------------------------------------------------------------
 
 struct SpatialContrastSettings {
-  int window_size = 7;
-  int temporal_window_size = 1;
-  SpatialContrastMethod method = SpatialContrastMethod::Kernel;
+  int                   window_size          = 7;
+  int                   temporal_window_size = 1;
+  SpatialContrastMethod method               = SpatialContrastMethod::Kernel;
 
   bool operator==(const SpatialContrastSettings &) const = default;
 };

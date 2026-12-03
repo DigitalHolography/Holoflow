@@ -33,7 +33,6 @@ using holoflow::core::MemLoc;
 using holoflow::core::TaskKind;
 using holoflow::core::TDesc;
 
-
 static TDesc device_desc(std::vector<size_t> shape, DType dtype) {
   return TDesc(std::move(shape), dtype, MemLoc::Device);
 }
@@ -45,8 +44,8 @@ template <typename T> static std::vector<std::byte> as_bytes(const std::vector<T
 }
 
 static void expect_near_reference(const std::vector<std::byte> &actual,
-                               const std::vector<std::byte> &expected, DType dtype,
-                               float rtol = 1e-5f) {
+                                  const std::vector<std::byte> &expected, DType dtype,
+                                  float rtol = 1e-5f) {
   ASSERT_EQ(actual.size(), expected.size());
   const size_t n = actual.size() / holoflow::core::size_of(dtype);
   if (dtype == DType::U8) {
@@ -113,11 +112,11 @@ TEST_F(MeshgridReferenceTest, F32XYTwoInputs) {
   const auto run = holonp_test::run_sync_factory(factory, std::vector<TDesc>{x, y}, data, j);
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "meshgrid";
-  oi.n_outputs      = 2;
-  oi.input_descs    = {x, y};
-  oi.input_bytes    = data;
-  oi.settings       = j;
+  oi.op                = "meshgrid";
+  oi.n_outputs         = 2;
+  oi.input_descs       = {x, y};
+  oi.input_bytes       = data;
+  oi.settings          = j;
   const auto reference = holonp_test::invoke_reference(oi);
   ASSERT_EQ(run.output_bytes.size(), 2u);
   ASSERT_EQ(reference.output_bytes.size(), 2u);
@@ -139,11 +138,11 @@ TEST_F(MeshgridReferenceTest, U16IJThreeInputs) {
   const auto run = holonp_test::run_sync_factory(factory, std::vector<TDesc>{a, b, c}, data, j);
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "meshgrid";
-  oi.n_outputs      = 3;
-  oi.input_descs    = {a, b, c};
-  oi.input_bytes    = data;
-  oi.settings       = j;
+  oi.op                = "meshgrid";
+  oi.n_outputs         = 3;
+  oi.input_descs       = {a, b, c};
+  oi.input_bytes       = data;
+  oi.settings          = j;
   const auto reference = holonp_test::invoke_reference(oi);
   ASSERT_EQ(run.output_bytes.size(), 3u);
   ASSERT_EQ(reference.output_bytes.size(), 3u);
@@ -169,11 +168,11 @@ TEST_F(MeshgridUpdateTest, ReusesTaskWithSameConfig) {
   const auto run = holonp_test::run_sync_factory_update(factory, std::vector<TDesc>{x, y}, data, j);
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "meshgrid";
-  oi.n_outputs      = 2;
-  oi.input_descs    = {x, y};
-  oi.input_bytes    = data;
-  oi.settings       = j;
+  oi.op                = "meshgrid";
+  oi.n_outputs         = 2;
+  oi.input_descs       = {x, y};
+  oi.input_bytes       = data;
+  oi.settings          = j;
   const auto reference = holonp_test::invoke_reference(oi);
   ASSERT_EQ(run.output_bytes.size(), 2u);
   expect_near_reference(run.output_bytes[0], reference.output_bytes[0], DType::F32);
