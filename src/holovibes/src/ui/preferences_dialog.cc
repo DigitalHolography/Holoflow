@@ -21,27 +21,31 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QGroupBox>
+#include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QPalette>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
 #include <QSpinBox>
+#include <QStackedWidget>
 #include <QStringList>
 #include <QVBoxLayout>
 #include <algorithm>
 
 #include "pipeline/manager.hh"
-#include "ui/widgets/collapsible_section.hh"
 
 namespace holovibes::ui {
 
 namespace {
-constexpr auto kKeepCurrentConfigKey     = "preferences/always_keep_current_config";
+constexpr auto kKeepCurrentConfigKey        = "preferences/always_keep_current_config";
 constexpr auto kAutoProcessedRecordCountKey = "preferences/auto_processed_record_count";
-constexpr auto kSaveControlsLayoutKey = "preferences/save_controls_layout_on_exit";
+constexpr auto kSaveControlsLayoutKey       = "preferences/save_controls_layout_on_exit";
 
-void save_graph_preferences(QSettings &settings,
-                            const holoflow::core::GraphSpecDumpPreferences &spec,
+void save_graph_preferences(QSettings                                             &settings,
+                            const holoflow::core::GraphSpecDumpPreferences        &spec,
                             const holoflow::runtime::GraphCompiledDumpPreferences &compiled) {
   settings.beginGroup("preferences/graph_spec");
   settings.setValue("rankdir", static_cast<int>(spec.rankdir));
@@ -85,10 +89,30 @@ QComboBox *create_combo_box(QWidget *parent, const QStringList &items) {
 // Keep checkboxes separate from their labels so every interactive control shares the same edge.
 // For rows with multiple controls, order them label, action button, then selector.
 void add_control_row(QFormLayout *form, QWidget *control, const QString &text) {
-  auto *label = new QLabel(text, control->parentWidget());
-  label->setFixedWidth(280);
+  auto *row    = new QWidget(form->parentWidget());
+  auto *layout = new QHBoxLayout(row);
+  layout->setContentsMargins(0, 4, 0, 4);
+  auto *details        = new QWidget(row);
+  auto *details_layout = new QVBoxLayout(details);
+  details_layout->setContentsMargins(0, 0, 0, 0);
+  auto *label = new QLabel(text, details);
   label->setBuddy(control);
-  form->addRow(label, control);
+  details_layout->addWidget(label);
+  const QString description =
+      control->toolTip().isEmpty() ? QObject::tr("Description to be added.") : control->toolTip();
+  auto *explanation = new QLabel(description, details);
+  explanation->setWordWrap(true);
+  QFont small_font = explanation->font();
+  small_font.setPointSize(std::max(7, small_font.pointSize() - 1));
+  explanation->setFont(small_font);
+  explanation->setForegroundRole(QPalette::PlaceholderText);
+  details_layout->addWidget(explanation);
+  details->setMinimumWidth(220);
+  layout->addWidget(details, 1);
+  control->setMinimumWidth(180);
+  layout->addWidget(control);
+  row->setProperty("searchText", (text + ' ' + description).toLower());
+  form->addRow(row);
 }
 
 void add_checkbox_row(QFormLayout *form, QCheckBox *checkbox, const QString &text) {
@@ -98,8 +122,7 @@ void add_checkbox_row(QFormLayout *form, QCheckBox *checkbox, const QString &tex
 
 } // namespace
 
-void restore_graph_preferences(QSettings &settings,
-                               holoflow::core::GraphSpecDumpPreferences &spec,
+void restore_graph_preferences(QSettings &settings, holoflow::core::GraphSpecDumpPreferences &spec,
                                holoflow::runtime::GraphCompiledDumpPreferences &compiled) {
   settings.beginGroup("preferences/graph_spec");
   const int spec_rankdir = settings.value("rankdir", static_cast<int>(spec.rankdir)).toInt();
@@ -107,14 +130,15 @@ void restore_graph_preferences(QSettings &settings,
     spec.rankdir = static_cast<holoflow::core::GraphSpecDumpPreferences::Rankdir>(spec_rankdir);
   spec.floating_point_precision =
       std::clamp(settings.value("precision", spec.floating_point_precision).toInt(), 0, 17);
-  spec.dump_node_name = settings.value("node_name", spec.dump_node_name).toBool();
-  spec.dump_node_kind = settings.value("node_kind", spec.dump_node_kind).toBool();
+  spec.dump_node_name     = settings.value("node_name", spec.dump_node_name).toBool();
+  spec.dump_node_kind     = settings.value("node_kind", spec.dump_node_kind).toBool();
   spec.dump_node_settings = settings.value("node_settings", spec.dump_node_settings).toBool();
-  spec.dump_edge_indices = settings.value("edge_indices", spec.dump_edge_indices).toBool();
+  spec.dump_edge_indices  = settings.value("edge_indices", spec.dump_edge_indices).toBool();
   settings.endGroup();
 
   settings.beginGroup("preferences/graph_compiled");
-  const int compiled_rankdir = settings.value("rankdir", static_cast<int>(compiled.rankdir)).toInt();
+  const int compiled_rankdir =
+      settings.value("rankdir", static_cast<int>(compiled.rankdir)).toInt();
   if (compiled_rankdir >= 0 && compiled_rankdir <= 1)
     compiled.rankdir =
         static_cast<holoflow::runtime::GraphCompiledDumpPreferences::Rankdir>(compiled_rankdir);
@@ -125,7 +149,8 @@ void restore_graph_preferences(QSettings &settings,
       std::clamp(settings.value("precision", compiled.floating_point_precision).toInt(), 0, 17);
   compiled.dump_node_name = settings.value("node_name", compiled.dump_node_name).toBool();
   compiled.dump_node_kind = settings.value("node_kind", compiled.dump_node_kind).toBool();
-  compiled.dump_node_settings = settings.value("node_settings", compiled.dump_node_settings).toBool();
+  compiled.dump_node_settings =
+      settings.value("node_settings", compiled.dump_node_settings).toBool();
   compiled.dump_node_in_out_tids =
       settings.value("node_in_out_tids", compiled.dump_node_in_out_tids).toBool();
   compiled.dump_edge_indices = settings.value("edge_indices", compiled.dump_edge_indices).toBool();
@@ -134,10 +159,10 @@ void restore_graph_preferences(QSettings &settings,
   compiled.dump_section_info = settings.value("section_info", compiled.dump_section_info).toBool();
   compiled.dump_section_stream_addr =
       settings.value("section_stream_addr", compiled.dump_section_stream_addr).toBool();
-  compiled.dump_resource_info = settings.value("resource_info", compiled.dump_resource_info).toBool();
+  compiled.dump_resource_info =
+      settings.value("resource_info", compiled.dump_resource_info).toBool();
   settings.endGroup();
 }
-
 
 namespace {
 
@@ -148,20 +173,35 @@ public:
 
   PreferencesDialog(QWidget *parent, holovibes::pipeline::Manager &manager,
                     std::function<void()> on_auto_count_changed)
-      : QDialog(parent), manager_(manager), on_auto_count_changed_(std::move(on_auto_count_changed)) {
+      : QDialog(parent), manager_(manager),
+        on_auto_count_changed_(std::move(on_auto_count_changed)) {
     setWindowTitle(tr("Preferences"));
-    setMinimumWidth(400);
-    resize(600, 500);
+    setMinimumSize(640, 420);
+    resize(900, 620);
 
     auto *dialog_layout = new QVBoxLayout(this);
-    auto *scroll_area   = new QScrollArea(this);
-    scroll_area->setObjectName("preferencesScrollArea");
-    scroll_area->setWidgetResizable(true);
-    scroll_area->setFrameShape(QFrame::NoFrame);
-    scroll_area->viewport()->setObjectName("preferencesScrollViewport");
-    auto *sections        = new QWidget(scroll_area);
-    sections->setObjectName("preferencesSections");
-    auto *sections_layout = new QVBoxLayout(sections);
+    auto *search        = new QLineEdit(this);
+    search->setPlaceholderText(tr("Search preferences"));
+    dialog_layout->addWidget(search);
+    auto *body = new QHBoxLayout();
+    dialog_layout->addLayout(body, 1);
+    auto *categories = new QListWidget(this);
+    categories->setFixedWidth(190);
+    body->addWidget(categories);
+    auto *pages = new QStackedWidget(this);
+    body->addWidget(pages, 1);
+    const auto add_category = [categories, pages](QGroupBox *group) {
+      auto *page = new QScrollArea(pages);
+      page->setWidgetResizable(true);
+      page->setFrameShape(QFrame::NoFrame);
+      auto *content = new QWidget(page);
+      auto *column  = new QVBoxLayout(content);
+      column->addWidget(group);
+      column->addStretch();
+      page->setWidget(content);
+      pages->addWidget(page);
+      categories->addItem(group->title());
+    };
 
     auto *import_group_box        = new QGroupBox(tr("Import"), this);
     auto *import_form             = new QFormLayout();
@@ -171,15 +211,14 @@ public:
     keep_current_config_checkbox_->setToolTip(
         tr("Keep the current processing settings, including Time Window and Time Stride, when "
            "opening a new .holo file. When off, load settings saved in the file if available."));
-    add_checkbox_row(import_form, keep_current_config_checkbox_,
-                     tr("Always keep current config"));
+    add_checkbox_row(import_form, keep_current_config_checkbox_, tr("Always keep current config"));
     import_group_box->setLayout(import_form);
-    sections_layout->addWidget(import_group_box);
+    add_category(import_group_box);
 
     auto *recording_group_box = new QGroupBox(tr("Recording"), this);
-    auto *recording_form = new QFormLayout();
-    auto_processed_record_count_checkbox_ = new QCheckBox(
-        tr("Set processed frame count from import range and Time Stride"), this);
+    auto *recording_form      = new QFormLayout();
+    auto_processed_record_count_checkbox_ =
+        new QCheckBox(tr("Set processed frame count from import range and Time Stride"), this);
     auto_processed_record_count_checkbox_->setChecked(
         QSettings().value(kAutoProcessedRecordCountKey, true).toBool());
     auto_processed_record_count_checkbox_->setToolTip(
@@ -188,10 +227,10 @@ public:
     add_checkbox_row(recording_form, auto_processed_record_count_checkbox_,
                      tr("Set processed frame count automatically"));
     recording_group_box->setLayout(recording_form);
-    sections_layout->addWidget(recording_group_box);
+    add_category(recording_group_box);
 
-    auto *layout_group_box = new QGroupBox(tr("Layout"), this);
-    auto *layout_form = new QFormLayout();
+    auto *layout_group_box         = new QGroupBox(tr("Layout"), this);
+    auto *layout_form              = new QFormLayout();
     save_controls_layout_checkbox_ = new QCheckBox(tr("Save controls layout on exit"), this);
     save_controls_layout_checkbox_->setChecked(
         QSettings().value(kSaveControlsLayoutKey, false).toBool());
@@ -200,16 +239,16 @@ public:
     add_checkbox_row(layout_form, save_controls_layout_checkbox_,
                      tr("Save controls layout on exit"));
     layout_group_box->setLayout(layout_form);
-    sections_layout->addWidget(layout_group_box);
+    add_category(layout_group_box);
 
     // Dump preferences
     auto *graph_spec_dump_group_box =
         setup_graph_spec_dump_preferences(manager_.get_graph_spec_dump_preferences());
-    sections_layout->addWidget(graph_spec_dump_group_box);
+    add_category(graph_spec_dump_group_box);
 
     auto *graph_compiled_dump_group_box =
         setup_graph_compiled_dump_preferences(manager_.get_graph_compiled_dump_preferences());
-    sections_layout->addWidget(graph_compiled_dump_group_box);
+    add_category(graph_compiled_dump_group_box);
 
     auto *runtime_failure_group_box = new QGroupBox(tr("Failure Diagnostics"), this);
     auto *runtime_failure_form      = new QFormLayout();
@@ -222,10 +261,28 @@ public:
     add_checkbox_row(runtime_failure_form, runtime_failure_graph_checkbox_,
                      tr("Dump graph on failure"));
     runtime_failure_group_box->setLayout(runtime_failure_form);
-    sections_layout->addWidget(runtime_failure_group_box);
-    sections_layout->addStretch();
-    scroll_area->setWidget(sections);
-    dialog_layout->addWidget(scroll_area);
+    add_category(runtime_failure_group_box);
+    connect(categories, &QListWidget::currentRowChanged, pages, &QStackedWidget::setCurrentIndex);
+    categories->setCurrentRow(0);
+    connect(search, &QLineEdit::textChanged, this, [categories, pages](const QString &query) {
+      const QString needle = query.trimmed().toLower();
+      for (int i = 0; i < pages->count(); ++i) {
+        bool       has_match = needle.isEmpty();
+        const auto rows      = pages->widget(i)->findChildren<QWidget *>();
+        for (QWidget *row : rows) {
+          if (!row->property("searchText").isValid())
+            continue;
+          const bool matches =
+              needle.isEmpty() || row->property("searchText").toString().contains(needle);
+          row->setVisible(matches);
+          has_match |= matches;
+        }
+        categories->item(i)->setHidden(!has_match);
+        if (has_match && (categories->currentRow() < 0 ||
+                          categories->item(categories->currentRow())->isHidden()))
+          categories->setCurrentRow(i);
+      }
+    });
 
     // Apply / Close
     auto *button_box = new QDialogButtonBox(QDialogButtonBox::Close, this);
@@ -239,13 +296,9 @@ public:
   }
 
 private:
-  void make_collapsible(CollapsibleSection *group_box, QFormLayout *form) {
-    group_box->setContentForm(form);
-  }
-
   QGroupBox *
   setup_graph_spec_dump_preferences(const GraphSpecDumpPreferences &graph_spec_dump_preferences) {
-    auto *group_box  = new CollapsibleSection(tr("Graph Dump Spec"), this, false);
+    auto *group_box  = new QGroupBox(tr("Graph Dump Spec"), this);
     auto *input_form = new QFormLayout();
     input_form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
 
@@ -297,14 +350,14 @@ private:
     add_checkbox_row(input_form, graph_spec_dump_preferences_widgets_.edge_indices_checkbox_,
                      tr("Edge indices"));
 
-    make_collapsible(group_box, input_form);
+    group_box->setLayout(input_form);
     return group_box;
   }
 
   // TODO add compiled graph preferences args
   QGroupBox *setup_graph_compiled_dump_preferences(
       const GraphCompiledDumpPreferences &graph_compiled_dump_preferences) {
-    auto *group_box  = new CollapsibleSection(tr("Graph Compiled Spec"), this, false);
+    auto *group_box  = new QGroupBox(tr("Graph Compiled Spec"), this);
     auto *input_form = new QFormLayout();
     input_form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
 
@@ -410,10 +463,11 @@ private:
         graph_compiled_dump_preferences.dump_resource_info);
     graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_->setToolTip(
         tr("Include resource information in the compiled graph."));
-    add_checkbox_row(input_form, graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_,
+    add_checkbox_row(input_form,
+                     graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_,
                      tr("Resource info"));
 
-    make_collapsible(group_box, input_form);
+    group_box->setLayout(input_form);
     return group_box;
   }
 
@@ -466,18 +520,17 @@ private:
     manager_.update_graph_spec_dump_preferences(graph_spec_dump_preferences);
     manager_.update_graph_compiled_dump_preferences(graph_compiled_dump_preferences);
     manager_.set_dump_runtime_failure_graphs(runtime_failure_graph_checkbox_->isChecked());
-    QSettings settings;
-    const bool auto_count_changed =
-        settings.value(kAutoProcessedRecordCountKey, true).toBool() !=
-        auto_processed_record_count_checkbox_->isChecked();
+    QSettings  settings;
+    const bool auto_count_changed = settings.value(kAutoProcessedRecordCountKey, true).toBool() !=
+                                    auto_processed_record_count_checkbox_->isChecked();
     settings.setValue(kKeepCurrentConfigKey, keep_current_config_checkbox_->isChecked());
     settings.setValue(kAutoProcessedRecordCountKey,
                       auto_processed_record_count_checkbox_->isChecked());
     settings.setValue(kSaveControlsLayoutKey, save_controls_layout_checkbox_->isChecked());
-    save_graph_preferences(settings, graph_spec_dump_preferences,
-                           graph_compiled_dump_preferences);
+    save_graph_preferences(settings, graph_spec_dump_preferences, graph_compiled_dump_preferences);
     settings.sync();
-    if (auto_count_changed) on_auto_count_changed_();
+    if (auto_count_changed)
+      on_auto_count_changed_();
   }
 
   void connect_signals() {
@@ -537,7 +590,7 @@ private:
   }
 
   holovibes::pipeline::Manager &manager_;
-  std::function<void()> on_auto_count_changed_;
+  std::function<void()>         on_auto_count_changed_;
 
   QPushButton *apply_button_ = nullptr;
 
@@ -577,12 +630,11 @@ private:
     QCheckBox *resources_toggle_checkbox_ = nullptr;
   };
   GraphCompiledDumpPreferencesWidgets graph_compiled_dump_preferences_widgets_;
-  QCheckBox                          *runtime_failure_graph_checkbox_ = nullptr;
-  QCheckBox                          *keep_current_config_checkbox_   = nullptr;
+  QCheckBox                          *runtime_failure_graph_checkbox_       = nullptr;
+  QCheckBox                          *keep_current_config_checkbox_         = nullptr;
   QCheckBox                          *auto_processed_record_count_checkbox_ = nullptr;
-  QCheckBox                          *save_controls_layout_checkbox_ = nullptr;
+  QCheckBox                          *save_controls_layout_checkbox_        = nullptr;
 };
-
 
 } // namespace
 

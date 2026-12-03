@@ -80,8 +80,10 @@
 #include "holotask/sinks/ffmpeg_formats.hh"
 #include "logger.hh"
 #include "settings_loader.hh"
+#include "ui/advanced_settings_dialog.hh"
 #include "ui/graph_visualizer_widget.hh"
 #include "ui/preferences_dialog.hh"
+#include "ui/settings_file_ui_state.hh"
 #include "ui/update_checker.hh"
 #include "ui/visualization_workspace.hh"
 #include "ui/widgets/collapsible_section.hh"
@@ -229,7 +231,9 @@ void restore_combo_text(QSettings &settings, const char *key, QComboBox *combo_b
     return;
   }
 
-  const int index = combo_box->findText(text);
+  int index = combo_box->findText(text);
+  if (index < 0)
+    index = combo_box->findData(text);
   if (index >= 0) {
     combo_box->setCurrentIndex(index);
   }
@@ -1744,12 +1748,14 @@ void MainWindow::configure_window() {
 
   auto *file_menu     = menuBar()->addMenu(tr("&File"));
   auto *settings_menu = file_menu->addMenu(tr("Settings"));
+  connect(settings_menu->addAction(tr("Advanced Settings...")), &QAction::triggered, this,
+          &MainWindow::show_advanced_settings);
+  settings_menu->addSeparator();
   connect(settings_menu->addAction(tr("Save Settings File...")), &QAction::triggered, this,
           &MainWindow::save_settings_file);
   connect(settings_menu->addAction(tr("Load Settings File...")), &QAction::triggered, this,
           &MainWindow::load_settings_file);
-  settings_menu->addSeparator();
-  auto *preferences = settings_menu->addAction(tr("Preferences"));
+  auto *preferences = file_menu->addAction(tr("Preferences"));
   preferences->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+P")));
   preferences->setShortcutContext(Qt::ApplicationShortcut);
   connect(preferences, &QAction::triggered, this, &MainWindow::show_preferences);
@@ -1979,6 +1985,7 @@ void MainWindow::save_settings_file() {
   }
 
   try {
+    save_persistent_state(true);
     auto settings_json = pipeline::settings_to_old_json(get_pipeline_settings());
     settings_json["holoflow_settings_file"] = {
         {"version", 1},
@@ -1989,6 +1996,8 @@ void MainWindow::save_settings_file() {
         {"recording_codec", export_widget_->get_codec().toStdString()},
         {"recording_resize_algorithm", export_widget_->get_resize_algorithm().toStdString()},
         {"load_method", import_widget_->get_load_method().toStdString()}};
+    settings_json["holoflow_settings_file"]["ui_settings"] =
+        export_settings_file_ui_state(current_mode_);
     const QByteArray settings_bytes = QByteArray::fromStdString(settings_json.dump(2));
     QSaveFile        file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(settings_bytes) != settings_bytes.size() ||
@@ -2039,6 +2048,19 @@ bool MainWindow::load_settings_file_from_path(const QString &path, bool show_err
       restore_combo("view_image_type", view_widget_->image_type_combo());
       restore_combo("export_image_type", export_widget_->image_type_combo());
       restore_combo("load_method", import_widget_->load_method_combo());
+      if (file_options.contains("ui_settings")) {
+        save_persistent_state(true);
+        import_settings_file_ui_state(current_mode_, file_options.at("ui_settings"));
+        restore_persistent_state(true);
+      }
+      if (doppler_mode_) {
+        render_widget_->set_space_transform(QStringLiteral("Fresnel Diffraction"));
+        render_widget_->set_time_transform(QStringLiteral("Global PCA"));
+      }
+      if (clinical_mode_) {
+        pipeline_queues_widget_->set_queue_sizing_auto(true);
+        export_widget_->set_clinical_mode(true);
+      }
     }
     QSettings().setValue(kLastSettingsFileKey, path);
     update_if_running();
@@ -2061,6 +2083,70 @@ void MainWindow::load_settings_file() {
   if (!path.isEmpty()) {
     load_settings_file_from_path(path, true);
   }
+}
+
+void MainWindow::show_advanced_settings() {
+  if (current_mode_.isEmpty())
+    return;
+  save_persistent_state(true);
+
+  const auto items = [](QComboBox *combo) {
+    QStringList values;
+    for (int i = 0; i < combo->count(); ++i)
+      values.append(combo->itemText(i));
+    return values;
+  };
+  const auto data_items = [](QComboBox *combo) {
+    QStringList values;
+    for (int i = 0; i < combo->count(); ++i)
+      values.append(combo->itemData(i).toString());
+    return values;
+  };
+  QMap<QString, QStringList> choices{
+      {QStringLiteral("import/load_method"), items(import_widget_->load_method_combo())},
+      {QStringLiteral("import/camera_type"), items(import_widget_->camera_combo())},
+      {QStringLiteral("import/camera_config"), items(import_widget_->camera_config_combo())},
+      {QStringLiteral("rendering/image_mode"), items(render_widget_->image_combo())},
+      {QStringLiteral("rendering/space_transform"), items(render_widget_->space_transform_combo())},
+      {QStringLiteral("rendering/time_transform"),
+       {QStringLiteral("None"), QStringLiteral("RFFT"), QStringLiteral("FFT"),
+        QStringLiteral("Local PCA"), QStringLiteral("Global PCA"), QStringLiteral("LSCI (3D)")}},
+      {QStringLiteral("rendering/convolution"), items(render_widget_->convolution_combo())},
+      {QStringLiteral("view/image_type"), items(view_widget_->image_type_combo())},
+      {QStringLiteral("view/spatial_contrast_method"),
+       items(render_widget_->spatial_contrast_method())},
+      {QStringLiteral("export/image_type"), items(export_widget_->image_type_combo())},
+      {QStringLiteral("export/resize_algorithm"),
+       data_items(export_widget_->resize_algorithm_combo())},
+      {QStringLiteral("export/tag"), items(export_widget_->tag_combo())},
+  };
+  AdvancedSettingsDialog dialog(
+      current_mode_, choices,
+      [this](const AdvancedSettingsDialog::Values &values) {
+        QSettings settings;
+        settings.beginGroup(QStringLiteral("modes/%1").arg(current_mode_));
+        for (auto it = values.cbegin(); it != values.cend(); ++it) {
+          settings.setValue(it.key(), it.value());
+        }
+        settings.endGroup();
+        settings.sync();
+        {
+          const QScopedValueRollback<bool> loading(loading_holofile_, true);
+          restore_persistent_state(true);
+        }
+        if (doppler_mode_) {
+          render_widget_->set_space_transform(QStringLiteral("Fresnel Diffraction"));
+          render_widget_->set_time_transform(QStringLiteral("Global PCA"));
+        }
+        if (clinical_mode_) {
+          pipeline_queues_widget_->set_queue_sizing_auto(true);
+          export_widget_->set_clinical_mode(true);
+        }
+        update_if_running();
+        validate_inputs();
+      },
+      this);
+  dialog.exec();
 }
 
 void MainWindow::show_preferences() {

@@ -131,6 +131,7 @@ private:
   void check_for_updates();
   void show_fft_frequency_tool();
   void show_preferences();
+  void show_advanced_settings();
   void save_settings_file();
   void load_settings_file();
   bool load_settings_file_from_path(const QString &path, bool show_error);
