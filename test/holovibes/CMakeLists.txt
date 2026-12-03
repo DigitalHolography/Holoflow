@@ -15,6 +15,7 @@
 set(TARGET holovibes_test)
 
 set(SOURCES
+    average_image_test.cc
     graph_builder_failure_test.cc
     graph_builder_timing_test.cc
     logger_test.cc
@@ -24,6 +25,7 @@ set(SOURCES
     settings_test.cc
     update_checker_test.cc
     ../../src/holovibes/src/pipeline/validation.cc
+    ../../src/holovibes/src/tasks/sinks/average_image.cc
     ../../src/holovibes/src/pipeline/settings.cc
     ../../src/holovibes/src/pipeline/batch_planner.cc
     ../../src/holovibes/src/pipeline/graph_builder_tracer.cc
@@ -50,7 +52,10 @@ target_link_libraries(${TARGET}
     holonp
     nlohmann_json::nlohmann_json
     GTest::gtest_main
+    holoflow
+    holoflow_event
     Qt6::Core
+    Qt6::Gui
     Qt6::Network
 )
 

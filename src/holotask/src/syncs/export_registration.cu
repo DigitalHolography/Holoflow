@@ -1,0 +1,844 @@
+// Copyright 2026 Digital Holography Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "holotask/syncs/registration.hh"
+
+#include <cub/cub.cuh>
+#include <math_constants.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+#include "bug.hh"
+#include "curaii/cuda.hh"
+#include "curaii/cufft.hh"
+#include "logger.hh"
+#include "syncs/phase_correlation.cuh"
+
+template <typename T> using DevPtr  = curaii::unique_device_ptr<T>;
+template <typename T> using HostPtr = curaii::unique_host_ptr<T>;
+
+using curaii::make_unique_device_ptr;
+
+namespace holotask::syncs {
+
+namespace {
+
+struct RegistrationEstimate {
+  float shift_x;
+  float shift_y;
+  float rotation_degrees;
+  float rotation_score;
+  float psr;
+  int   accepted;
+};
+
+struct RegistrationTelemetry {
+  HostPtr<RegistrationEstimate> estimate;
+  cudaEvent_t                   ready = nullptr;
+  size_t                        frame_index{};
+  bool                          pending = false;
+};
+
+inline constexpr int   kRotationCandidateCount = 41;
+inline constexpr float kRotationStepDegrees    = 0.25f;
+// Real recordings have a much flatter Fourier-magnitude correlation than the
+// synthetic registration fixtures. Translation PSR and motion bounds remain
+// the primary rejection criteria; this threshold only rejects unusable angular
+// estimates.
+// Rotation is more sensitive to weak spectral structure than translation. Keep
+// accepting frames whose translation is reliable, but only apply a rotation
+// when the angular correlation itself is strong enough to justify interpolation.
+inline constexpr float kMinimumRotationApplicationScore = 0.10f;
+
+__global__ void spectrum_magnitude_kernel(float *magnitude, const cuFloatComplex *frequency,
+                                          int frequency_width, int width, int height) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= width * height)
+    return;
+
+  const int  x         = idx % width;
+  const int  y         = idx / width;
+  const int  kx        = x - width / 2;
+  const int  ky        = y - height / 2;
+  const int  source_kx = kx >= 0 ? kx : -kx;
+  const int  source_ky = kx >= 0 ? ky : -ky;
+  const int  source_y  = source_ky >= 0 ? source_ky : source_ky + height;
+  const auto value     = frequency[source_y * frequency_width + source_kx];
+  magnitude[idx]       = log1pf(sqrtf(value.x * value.x + value.y * value.y));
+}
+
+__global__ void rotation_scores_kernel(float *scores, const float *current, const float *reference,
+                                       int width, int height) {
+  __shared__ float sum_reference[256];
+  __shared__ float sum_current[256];
+  __shared__ float sum_reference_sq[256];
+  __shared__ float sum_current_sq[256];
+  __shared__ float sum_product[256];
+  __shared__ int   sample_count[256];
+
+  const int   candidate = blockIdx.x;
+  const float degrees =
+      (static_cast<float>(candidate) - 0.5f * (kRotationCandidateCount - 1)) * kRotationStepDegrees;
+  const float radians = degrees * (CUDART_PI_F / 180.0f);
+  const float cosine  = cosf(radians);
+  const float sine    = sinf(radians);
+  // The shifted spectrum has DC at the integer half-size. Rotate in cycles/pixel:
+  // a frequency bin spans 1/width horizontally and 1/height vertically.
+  const float     cx     = static_cast<float>(width / 2);
+  const float     cy     = static_cast<float>(height / 2);
+  constexpr float min_r2 = 0.01f;
+  constexpr float max_r2 = 0.20f;
+
+  float         sr            = 0.0f;
+  float         sc            = 0.0f;
+  float         srr           = 0.0f;
+  float         scc           = 0.0f;
+  float         src           = 0.0f;
+  int           count         = 0;
+  constexpr int sample_stride = 4;
+  const int     sample_width  = (width + sample_stride - 1) / sample_stride;
+  const int     sample_height = (height + sample_stride - 1) / sample_stride;
+  for (int sample = threadIdx.x; sample < sample_width * sample_height; sample += blockDim.x) {
+    const int   x   = (sample % sample_width) * sample_stride;
+    const int   y   = (sample / sample_width) * sample_stride;
+    const int   idx = y * width + x;
+    const float dx  = (static_cast<float>(x) - cx) / width;
+    const float dy  = (static_cast<float>(y) - cy) / height;
+    const float r2  = dx * dx + dy * dy;
+    if (r2 < min_r2 || r2 > max_r2)
+      continue;
+
+    const float sx = cx + width * (cosine * dx - sine * dy);
+    const float sy = cy + height * (sine * dx + cosine * dy);
+    const int   x0 = static_cast<int>(floorf(sx));
+    const int   y0 = static_cast<int>(floorf(sy));
+    if (x0 < 0 || x0 + 1 >= width || y0 < 0 || y0 + 1 >= height)
+      continue;
+    const float fx  = sx - static_cast<float>(x0);
+    const float fy  = sy - static_cast<float>(y0);
+    const float c00 = current[y0 * width + x0];
+    const float c10 = current[y0 * width + x0 + 1];
+    const float c01 = current[(y0 + 1) * width + x0];
+    const float c11 = current[(y0 + 1) * width + x0 + 1];
+    const float cv  = (1.0f - fx) * (1.0f - fy) * c00 + fx * (1.0f - fy) * c10 +
+                      (1.0f - fx) * fy * c01 + fx * fy * c11;
+    const float rv  = reference[idx];
+    sr += rv;
+    sc += cv;
+    srr += rv * rv;
+    scc += cv * cv;
+    src += rv * cv;
+    ++count;
+  }
+
+  sum_reference[threadIdx.x]    = sr;
+  sum_current[threadIdx.x]      = sc;
+  sum_reference_sq[threadIdx.x] = srr;
+  sum_current_sq[threadIdx.x]   = scc;
+  sum_product[threadIdx.x]      = src;
+  sample_count[threadIdx.x]     = count;
+  __syncthreads();
+  for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      sum_reference[threadIdx.x] += sum_reference[threadIdx.x + stride];
+      sum_current[threadIdx.x] += sum_current[threadIdx.x + stride];
+      sum_reference_sq[threadIdx.x] += sum_reference_sq[threadIdx.x + stride];
+      sum_current_sq[threadIdx.x] += sum_current_sq[threadIdx.x + stride];
+      sum_product[threadIdx.x] += sum_product[threadIdx.x + stride];
+      sample_count[threadIdx.x] += sample_count[threadIdx.x + stride];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    const float n         = static_cast<float>(sample_count[0]);
+    const float numerator = n * sum_product[0] - sum_reference[0] * sum_current[0];
+    const float denominator =
+        sqrtf(fmaxf(0.0f, n * sum_reference_sq[0] - sum_reference[0] * sum_reference[0]) *
+              fmaxf(0.0f, n * sum_current_sq[0] - sum_current[0] * sum_current[0]));
+    scores[candidate] = denominator > 1e-12f ? numerator / denominator : -1.0f;
+  }
+}
+
+__global__ void finalize_rotation_kernel(RegistrationEstimate *estimate, const float *scores) {
+  if (blockIdx.x != 0 || threadIdx.x != 0)
+    return;
+  int best = 0;
+  for (int i = 1; i < kRotationCandidateCount; ++i) {
+    if (scores[i] > scores[best])
+      best = i;
+  }
+  constexpr int zero_rotation = (kRotationCandidateCount - 1) / 2;
+  // FFT magnitudes can have a broad angular maximum. Do not introduce a small,
+  // interpolating rotation unless it improves the zero-rotation hypothesis by
+  // a meaningful margin.
+  if (!isfinite(scores[best]) || scores[best] < kMinimumRotationApplicationScore ||
+      scores[best] - scores[zero_rotation] < 0.01f) {
+    estimate->rotation_degrees = 0.0f;
+    estimate->rotation_score   = scores[zero_rotation];
+    return;
+  }
+  float offset = 0.0f;
+  if (best > 0 && best + 1 < kRotationCandidateCount) {
+    const float lower       = scores[best - 1];
+    const float center      = scores[best];
+    const float upper       = scores[best + 1];
+    const float denominator = lower - 2.0f * center + upper;
+    if (isfinite(denominator) && fabsf(denominator) > 1e-12f)
+      offset = fminf(0.5f, fmaxf(-0.5f, 0.5f * (lower - upper) / denominator));
+  }
+  estimate->rotation_degrees =
+      (static_cast<float>(best) + offset - 0.5f * (kRotationCandidateCount - 1)) *
+      kRotationStepDegrees;
+  estimate->rotation_score = scores[best];
+}
+
+__global__ void rotate_image_kernel(float *output, const float *input,
+                                    const RegistrationEstimate *estimate, int width, int height) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= width || y >= height)
+    return;
+  const float radians = estimate->rotation_degrees * (CUDART_PI_F / 180.0f);
+  const float cosine  = cosf(radians);
+  const float sine    = sinf(radians);
+  const float cx      = 0.5f * static_cast<float>(width - 1);
+  const float cy      = 0.5f * static_cast<float>(height - 1);
+  const float dx      = static_cast<float>(x) - cx;
+  const float dy      = static_cast<float>(y) - cy;
+  const float sx      = cx + cosine * dx - sine * dy;
+  const float sy      = cy + sine * dx + cosine * dy;
+  const int   x0      = static_cast<int>(floorf(sx));
+  const int   y0      = static_cast<int>(floorf(sy));
+  if (x0 < 0 || x0 + 1 >= width || y0 < 0 || y0 + 1 >= height) {
+    output[y * width + x] = 0.0f;
+    return;
+  }
+  const float fx        = sx - static_cast<float>(x0);
+  const float fy        = sy - static_cast<float>(y0);
+  output[y * width + x] = (1.0f - fx) * (1.0f - fy) * input[y0 * width + x0] +
+                          fx * (1.0f - fy) * input[y0 * width + x0 + 1] +
+                          (1.0f - fx) * fy * input[(y0 + 1) * width + x0] +
+                          fx * fy * input[(y0 + 1) * width + x0 + 1];
+}
+
+__global__ void phase_cross_power_kernel(cuFloatComplex *current, const cuFloatComplex *reference,
+                                         int frequency_width, int width, int height, int size) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= size)
+    return;
+
+  const int   kx                = idx % frequency_width;
+  const int   row               = idx / frequency_width;
+  const int   ky                = row <= height / 2 ? row : row - height;
+  const float nx                = 2.0f * static_cast<float>(kx) / static_cast<float>(width);
+  const float ny                = 2.0f * static_cast<float>(ky) / static_cast<float>(height);
+  const float normalized_radius = sqrtf(nx * nx + ny * ny);
+  const float cycles            = sqrtf(static_cast<float>(kx * kx + ky * ky));
+  if (cycles < 2.0f || normalized_radius > 0.9f) {
+    current[idx] = make_cuFloatComplex(0.0f, 0.0f);
+    return;
+  }
+
+  current[idx] = detail::normalized_cross_power(current[idx], reference[idx]);
+}
+
+__global__ void psr_stats_kernel(const float *correlation, const int64_t *peak_index, float *stats,
+                                 int width, int height) {
+  const int idx   = blockIdx.x * blockDim.x + threadIdx.x;
+  const int peak  = static_cast<int>(*peak_index);
+  const int px    = peak % width;
+  const int py    = peak / width;
+  float     value = 0.0f;
+  if (idx < width * height) {
+    const int dx = abs(idx % width - px);
+    const int dy = abs(idx / width - py);
+    if (min(dx, width - dx) > 5 || min(dy, height - dy) > 5)
+      value = correlation[idx];
+  }
+
+  using BlockReduce = cub::BlockReduce<float, 256>;
+  __shared__ typename BlockReduce::TempStorage sum_storage;
+  __shared__ typename BlockReduce::TempStorage squares_storage;
+  const float                                  sum = BlockReduce(sum_storage).Sum(value);
+  const float squares = BlockReduce(squares_storage).Sum(value * value);
+  if (threadIdx.x == 0) {
+    atomicAdd(&stats[0], sum);
+    atomicAdd(&stats[1], squares);
+  }
+}
+
+__global__ void finalize_estimate_kernel(RegistrationEstimate *estimate, const float *correlation,
+                                         const float *peak_value, const int64_t *peak_index,
+                                         const float *stats, const float *roi_sum, int width,
+                                         int height, float max_translation) {
+  if (blockIdx.x != 0 || threadIdx.x != 0)
+    return;
+
+  if (!isfinite(*roi_sum) || *peak_index < 0 || *peak_index >= int64_t(width) * height) {
+    *estimate = {};
+    return;
+  }
+  const int   peak    = static_cast<int>(*peak_index);
+  const int   px      = peak % width;
+  const int   py      = peak / width;
+  const int   xm      = (px + width - 1) % width;
+  const int   xp      = (px + 1) % width;
+  const int   ym      = (py + height - 1) % height;
+  const int   yp      = (py + 1) % height;
+  const float center  = correlation[peak];
+  float       shift_x = detail::circular_signed_coordinate(px, width);
+  float       shift_y = detail::circular_signed_coordinate(py, height);
+  shift_x += detail::parabolic_peak_offset(correlation[py * width + xm], center,
+                                           correlation[py * width + xp]);
+  shift_y += detail::parabolic_peak_offset(correlation[ym * width + px], center,
+                                           correlation[yp * width + px]);
+
+  // Phase correlation measured translation in the derotated frame. Convert it
+  // to source-image axes for the final inverse warp and displacement bound.
+  const float angle     = estimate->rotation_degrees * (CUDART_PI_F / 180.0f);
+  const float source_dx = cosf(angle) * shift_x - sinf(angle) * shift_y;
+  const float source_dy = sinf(angle) * shift_x + cosf(angle) * shift_y;
+
+  const int   sidelobe_count = width * height - min(width, 11) * min(height, 11);
+  const float mean = sidelobe_count > 0 ? stats[0] / static_cast<float>(sidelobe_count) : 0.0f;
+  const float variance =
+      sidelobe_count > 0 ? fmaxf(0.0f, stats[1] / static_cast<float>(sidelobe_count) - mean * mean)
+                         : 0.0f;
+  const float stddev   = sqrtf(variance);
+  const float psr      = stddev > 1e-12f ? (*peak_value - mean) / stddev : 0.0f;
+  const bool  accepted = isfinite(shift_x) && isfinite(shift_y) && isfinite(psr) && psr >= 8.0f &&
+                         isfinite(estimate->rotation_degrees) &&
+                         fabsf(source_dx) <= max_translation && fabsf(source_dy) <= max_translation;
+  estimate->shift_x    = source_dx;
+  estimate->shift_y    = source_dy;
+  estimate->psr        = psr;
+  estimate->accepted   = accepted ? 1 : 0;
+}
+
+__global__ void f32_shift_subpixel_kernel(float *odata, uint8_t *valid, const float *idata,
+                                          const RegistrationEstimate *estimate, int w, int h) {
+  int x = blockIdx.x * blockDim.x + threadIdx.x;
+  int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= w || y >= h)
+    return;
+
+  const float shift_x = estimate->accepted ? estimate->shift_x : 0.0f;
+  const float shift_y = estimate->accepted ? estimate->shift_y : 0.0f;
+  const float angle =
+      estimate->accepted ? estimate->rotation_degrees * (CUDART_PI_F / 180.0f) : 0.0f;
+  const float cosine = cosf(angle);
+  const float sine   = sinf(angle);
+  const float cx     = 0.5f * static_cast<float>(w - 1);
+  const float cy     = 0.5f * static_cast<float>(h - 1);
+  const float px     = static_cast<float>(x) - cx;
+  const float py     = static_cast<float>(y) - cy;
+  float       src_x  = cx + cosine * px - sine * py + shift_x;
+  float       src_y  = cy + sine * px + cosine * py + shift_y;
+
+  int x0 = static_cast<int>(floor(src_x));
+  int y0 = static_cast<int>(floor(src_y));
+  int x1 = x0 + 1;
+  int y1 = y0 + 1;
+
+  float dx = src_x - static_cast<float>(x0);
+  float dy = src_y - static_cast<float>(y0);
+
+  int dst_idx = y * w + x;
+
+  auto wrap_coord = [](int coord, int size) {
+    coord = coord % size;
+    if (coord < 0)
+      coord += size;
+    return coord;
+  };
+
+  int x0_wrap = wrap_coord(x0, w);
+  int x1_wrap = wrap_coord(x1, w);
+  int y0_wrap = wrap_coord(y0, h);
+  int y1_wrap = wrap_coord(y1, h);
+
+  float i00 = idata[y0_wrap * w + x0_wrap];
+  float i10 = idata[y0_wrap * w + x1_wrap];
+  float i01 = idata[y1_wrap * w + x0_wrap];
+  float i11 = idata[y1_wrap * w + x1_wrap];
+
+  odata[dst_idx] = (1.0f - dx) * (1.0f - dy) * i00 + dx * (1.0f - dy) * i10 +
+                   (1.0f - dx) * dy * i01 + dx * dy * i11;
+  if (x == 0 && y == 0)
+    valid[0] = estimate->accepted ? uint8_t{1} : uint8_t{0};
+}
+
+__device__ bool in_ellipse(int x, int y, int width, int height, float radius) {
+  const float cx     = 0.5f * (width - 1);
+  const float cy     = 0.5f * (height - 1);
+  const float minDim = static_cast<float>(min(width, height));
+  const float r      = radius * 0.5f * minDim;
+  const float r2     = r * r;
+  const float sx     = minDim / static_cast<float>(width);
+  const float sy     = minDim / static_cast<float>(height);
+  const float dx     = static_cast<float>(x) - cx;
+  const float dy     = static_cast<float>(y) - cy;
+  const float dxs    = dx * sx;
+  const float dys    = dy * sy;
+  return (dxs * dxs + dys * dys) <= r2;
+}
+
+__global__ void roi_sum_kernel(const float *idata, const uint8_t *roi, float *sum, int count,
+                               int center) {
+  __shared__ float partial[256];
+  const int        idx   = blockIdx.x * blockDim.x + threadIdx.x;
+  float            value = 0.0f;
+  if (idx < count) {
+    // Subtract a common baseline before summing so a uniform nonzero frame
+    // remains exactly zero after centering. Any nonfinite pixel invalidates the frame.
+    value = !isfinite(idata[idx]) ? CUDART_NAN_F : (roi[idx] ? idata[idx] - idata[center] : 0.0f);
+  }
+  partial[threadIdx.x] = value;
+  __syncthreads();
+  for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride)
+      partial[threadIdx.x] += partial[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0)
+    atomicAdd(sum, partial[0]);
+}
+
+__global__ void f32_center_mask_kernel(float *odata, const float *idata, const uint8_t *roi,
+                                       int width, int height, float radius, const float *sum,
+                                       const int *roi_count) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= width * height) {
+    return;
+  }
+  if (!roi[idx]) {
+    odata[idx] = 0.0f;
+    return;
+  }
+
+  const int   x                = idx % width;
+  const int   y                = idx / width;
+  const float cx               = 0.5f * static_cast<float>(width - 1);
+  const float cy               = 0.5f * static_cast<float>(height - 1);
+  const float rx               = 0.5f * radius * static_cast<float>(width);
+  const float ry               = 0.5f * radius * static_cast<float>(height);
+  const float dx               = (static_cast<float>(x) - cx) / rx;
+  const float dy               = (static_cast<float>(y) - cy) / ry;
+  const float squared_distance = dx * dx + dy * dy;
+  const float mean             = *roi_count > 0 ? *sum / static_cast<float>(*roi_count) : 0.0f;
+  odata[idx]                   = detail::preprocess_phase_correlation_value(
+      idata[idx] - idata[(height / 2) * width + width / 2], mean, squared_distance);
+}
+
+__global__ void ellipse_mask_kernel(uint8_t *roi, int *roi_count, int width, int height,
+                                    float radius) {
+  const int  x        = blockIdx.x * blockDim.x + threadIdx.x;
+  const int  y        = blockIdx.y * blockDim.y + threadIdx.y;
+  const bool in_image = x < width && y < height;
+  const bool selected = in_image && radius > 0.0f && in_ellipse(x, y, width, height, radius);
+  if (in_image)
+    roi[y * width + x] = selected;
+  const int count = __syncthreads_count(selected);
+  if (threadIdx.x == 0 && threadIdx.y == 0)
+    atomicAdd(roi_count, count);
+}
+
+} // namespace
+
+// -------------------------------------------------------------------------------------------------
+// ExportRegistration task implementation
+// -------------------------------------------------------------------------------------------------
+
+class ExportRegistration : public holoflow::core::ISyncTask {
+public:
+  ExportRegistration(RegistrationSettings settings, holoflow::core::TDesc input_desc,
+                     cudaStream_t stream)
+      : settings_(settings), input_desc_(std::move(input_desc)), stream_(stream) {
+    const auto width       = input_desc_.shape.back();
+    const auto height      = input_desc_.shape[input_desc_.shape.size() - 2];
+    const auto pixels      = height * width;
+    freq_size_             = height * (width / 2 + 1);
+    d_mean_centered_       = make_unique_device_ptr<float>(pixels);
+    d_xcorr_               = make_unique_device_ptr<float>(pixels);
+    d_freq1_               = make_unique_device_ptr<cuFloatComplex>(freq_size_);
+    d_freq2_               = make_unique_device_ptr<cuFloatComplex>(freq_size_);
+    d_sum_                 = make_unique_device_ptr<float>(1);
+    d_max_                 = make_unique_device_ptr<float>(1);
+    d_max_idx_             = make_unique_device_ptr<int64_t>(1);
+    d_select_count_        = make_unique_device_ptr<int>(1);
+    d_select_roi_          = make_unique_device_ptr<uint8_t>(pixels);
+    d_psr_stats_           = make_unique_device_ptr<float>(2);
+    d_estimate_            = make_unique_device_ptr<RegistrationEstimate>(1);
+    d_rotated_             = make_unique_device_ptr<float>(pixels);
+    d_reference_magnitude_ = make_unique_device_ptr<float>(pixels);
+    d_current_magnitude_   = make_unique_device_ptr<float>(pixels);
+    d_rotation_scores_     = make_unique_device_ptr<float>(kRotationCandidateCount);
+
+    size_t work_size;
+    CUFFT_CHECK(cufftMakePlan2d(r2c_handle_.get(), static_cast<int>(height),
+                                static_cast<int>(width), CUFFT_R2C, &work_size));
+    CUFFT_CHECK(cufftMakePlan2d(c2r_handle_.get(), static_cast<int>(height),
+                                static_cast<int>(width), CUFFT_C2R, &work_size));
+    update_stream(stream);
+    CUDA_CHECK(cub::DeviceReduce::ArgMax(nullptr, amax_tmp_bytes_, d_xcorr_.get(), d_max_.get(),
+                                         d_max_idx_.get(), pixels, stream_));
+    d_amax_tmp_ = make_unique_device_ptr<uint8_t>(amax_tmp_bytes_);
+    CUDA_CHECK(cudaMemsetAsync(d_select_count_.get(), 0, sizeof(int), stream_));
+    const dim3 block_size(16, 16);
+    const dim3 grid_size(static_cast<unsigned int>((width + block_size.x - 1) / block_size.x),
+                         static_cast<unsigned int>((height + block_size.y - 1) / block_size.y));
+    ellipse_mask_kernel<<<grid_size, block_size, 0, stream_>>>(
+        d_select_roi_.get(), d_select_count_.get(), static_cast<int>(width),
+        static_cast<int>(height), settings_.radius);
+    CUDA_CHECK(cudaGetLastError());
+    for (auto &slot : telemetry_) {
+      slot.estimate = curaii::make_unique_host_ptr<RegistrationEstimate>(1);
+      CUDA_CHECK(cudaEventCreateWithFlags(&slot.ready, cudaEventDisableTiming));
+    }
+  }
+
+  ~ExportRegistration() override {
+    for (auto &slot : telemetry_)
+      if (slot.ready)
+        cudaEventDestroy(slot.ready);
+  }
+
+  holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
+    handle_recording_events(ctx);
+    flush_telemetry();
+    if (ctx.cancelled && ctx.cancelled->load(std::memory_order_acquire)) {
+      return holoflow::core::OpResult::Cancelled;
+    }
+
+    if (ctx.inputs.empty() || ctx.outputs.size() < 2) {
+      return holoflow::core::OpResult::NotReady;
+    }
+
+    auto &input_view  = ctx.inputs[0];
+    auto &output_view = ctx.outputs[0];
+
+    float *input_data  = reinterpret_cast<float *>(input_view.data());
+    float *output_data = reinterpret_cast<float *>(output_view.data());
+    auto  *valid_data  = reinterpret_cast<uint8_t *>(ctx.outputs[1].data());
+
+    // ExportRegistration is part of the live graph, but only needs to do the expensive
+    // phase-correlation work while an image recording is active.
+    if (!recording_) {
+      CUDA_CHECK(cudaMemcpyAsync(output_data, input_data, input_desc_.num_bytes(),
+                                 cudaMemcpyDeviceToDevice, stream_));
+      CUDA_CHECK(cudaMemsetAsync(valid_data, 0, sizeof(uint8_t), stream_));
+      return holoflow::core::OpResult::Ok;
+    }
+
+    const auto width  = input_desc_.shape.back();
+    const auto height = input_desc_.shape[input_desc_.shape.size() - 2];
+    const auto batch  = input_desc_.rank() == 3 ? input_desc_.shape[0] : 1;
+
+    center_mean(d_mean_centered_.get(), input_data, batch, height, width);
+
+    if (!ref_initialized_) {
+      CUDA_CHECK(cudaMemsetAsync(d_estimate_.get(), 0, sizeof(RegistrationEstimate), stream_));
+      CUDA_CHECK(cudaMemcpyAsync(output_data, input_data, input_desc_.num_bytes(),
+                                 cudaMemcpyDeviceToDevice, stream_));
+      CUFFT_CHECK(cufftExecR2C(r2c_handle_.get(), d_mean_centered_.get(), d_freq2_.get()));
+      // Require a usable autocorrelation peak before adopting a recording reference.
+      // An unusable candidate is excluded from recording and the next frame is tried.
+      CUDA_CHECK(cudaMemcpyAsync(d_freq1_.get(), d_freq2_.get(),
+                                 freq_size_ * sizeof(cuFloatComplex), cudaMemcpyDeviceToDevice,
+                                 stream_));
+      inverse_cross_power(d_xcorr_.get());
+      estimate_shift(width, height);
+      int accepted = 0;
+      CUDA_CHECK(cudaMemcpyAsync(&accepted, &d_estimate_.get()->accepted, sizeof(accepted),
+                                 cudaMemcpyDeviceToHost, stream_));
+      CUDA_CHECK(cudaStreamSynchronize(stream_));
+      ref_initialized_ = accepted != 0;
+      CUDA_CHECK(cudaMemsetAsync(valid_data, ref_initialized_ ? 1 : 0, sizeof(uint8_t), stream_));
+      if (ref_initialized_)
+        build_spectrum_magnitude(d_reference_magnitude_.get(), d_freq2_.get(), width, height);
+      logger()->debug("[ExportRegistration] Frame {}: reference candidate accepted={}",
+                      frame_index_++, ref_initialized_);
+      return holoflow::core::OpResult::Ok;
+    }
+
+    estimate_rotation(d_mean_centered_.get(), width, height);
+    rotate_for_correlation(d_rotated_.get(), d_mean_centered_.get(), width, height);
+    xcorr(d_xcorr_.get(), d_rotated_.get());
+    estimate_shift(width, height);
+    apply_shifts(output_data, valid_data, input_data, batch, height, width);
+    CUDA_CHECK(cudaGetLastError());
+
+    schedule_telemetry();
+    ++frame_index_;
+    return holoflow::core::OpResult::Ok;
+  }
+
+  void update_stream(cudaStream_t stream) {
+    stream_ = stream;
+    CUFFT_CHECK(cufftSetStream(r2c_handle_.get(), stream_));
+    CUFFT_CHECK(cufftSetStream(c2r_handle_.get(), stream_));
+  }
+
+  const RegistrationSettings  &settings() const { return settings_; }
+  const holoflow::core::TDesc &input_desc() const { return input_desc_; }
+
+private:
+  void flush_telemetry() {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto &slot : telemetry_) {
+      if (!slot.pending)
+        continue;
+      const auto status = cudaEventQuery(slot.ready);
+      if (status == cudaErrorNotReady)
+        continue;
+      CUDA_CHECK(status);
+      if (now - last_telemetry_time_ < std::chrono::seconds{1})
+        continue;
+      const auto &estimate = *slot.estimate;
+      logger()->debug(
+          "[ExportRegistration] Frame {}: shift=({:.3f}, {:.3f}), rotation={:.3f}, score={:.3f}, "
+          "PSR={:.2f}, accepted={}",
+          slot.frame_index, estimate.shift_x, estimate.shift_y, estimate.rotation_degrees,
+          estimate.rotation_score, estimate.psr, estimate.accepted != 0);
+      slot.pending         = false;
+      last_telemetry_time_ = now;
+      return;
+    }
+  }
+
+  void schedule_telemetry() {
+    if (!logger()->should_log(spdlog::level::debug))
+      return;
+    for (auto &slot : telemetry_) {
+      if (slot.pending)
+        return;
+      slot.frame_index = frame_index_;
+      slot.pending     = true;
+      CUDA_CHECK(cudaMemcpyAsync(slot.estimate.get(), d_estimate_.get(), sizeof(*slot.estimate),
+                                 cudaMemcpyDeviceToHost, stream_));
+      CUDA_CHECK(cudaEventRecord(slot.ready, stream_));
+      return;
+    }
+    logger()->warn("[ExportRegistration] Telemetry queue full; frame {} telemetry dropped",
+                   frame_index_);
+  }
+
+  void handle_recording_events(holoflow::core::SyncCtx &ctx) {
+    if (!ctx.event_reader)
+      return;
+    while (auto event = ctx.event_reader->try_pop()) {
+      const auto type = event->data.value("type", std::string{});
+      if (type == "start_recording") {
+        ref_initialized_ = false;
+        recording_       = true;
+        frame_index_     = 0;
+        CUDA_CHECK(cudaMemsetAsync(d_estimate_.get(), 0, sizeof(RegistrationEstimate), stream_));
+        logger()->debug("[ExportRegistration] Received start_recording; reference reset");
+      } else if (type == "stop_recording") {
+        ref_initialized_ = false;
+        recording_       = false;
+        CUDA_CHECK(cudaMemsetAsync(d_estimate_.get(), 0, sizeof(RegistrationEstimate), stream_));
+        logger()->debug("[ExportRegistration] Received stop_recording; reference reset");
+      }
+    }
+  }
+
+  void xcorr(float *odata, const float *idata) {
+    auto *idata_nc = const_cast<float *>(idata);
+    CUFFT_CHECK(cufftExecR2C(r2c_handle_.get(), idata_nc, d_freq1_.get()));
+    inverse_cross_power(odata);
+  }
+
+  void inverse_cross_power(float *odata) {
+    int block_size = 256;
+    int grid_size  = (static_cast<int>(freq_size_) + block_size - 1) / block_size;
+
+    const auto width           = static_cast<int>(input_desc_.shape.back());
+    const auto height          = static_cast<int>(input_desc_.shape[input_desc_.shape.size() - 2]);
+    const auto frequency_width = width / 2 + 1;
+    phase_cross_power_kernel<<<grid_size, block_size, 0, stream_>>>(d_freq1_.get(), d_freq2_.get(),
+                                                                    frequency_width, width, height,
+                                                                    static_cast<int>(freq_size_));
+
+    CUFFT_CHECK(cufftExecC2R(c2r_handle_.get(), d_freq1_.get(), odata));
+    CUDA_CHECK(cudaGetLastError());
+  }
+
+  void build_spectrum_magnitude(float *output, const cuFloatComplex *frequency, std::size_t width,
+                                std::size_t height) {
+    constexpr int block_size = 256;
+    const int     grid_size  = (static_cast<int>(width * height) + block_size - 1) / block_size;
+    spectrum_magnitude_kernel<<<grid_size, block_size, 0, stream_>>>(
+        output, frequency, static_cast<int>(width / 2 + 1), static_cast<int>(width),
+        static_cast<int>(height));
+  }
+
+  void estimate_rotation(const float *input, std::size_t width, std::size_t height) {
+    auto *input_nc = const_cast<float *>(input);
+    CUFFT_CHECK(cufftExecR2C(r2c_handle_.get(), input_nc, d_freq1_.get()));
+    build_spectrum_magnitude(d_current_magnitude_.get(), d_freq1_.get(), width, height);
+    rotation_scores_kernel<<<kRotationCandidateCount, 256, 0, stream_>>>(
+        d_rotation_scores_.get(), d_current_magnitude_.get(), d_reference_magnitude_.get(),
+        static_cast<int>(width), static_cast<int>(height));
+    finalize_rotation_kernel<<<1, 1, 0, stream_>>>(d_estimate_.get(), d_rotation_scores_.get());
+    CUDA_CHECK(cudaGetLastError());
+  }
+
+  void rotate_for_correlation(float *output, const float *input, std::size_t width,
+                              std::size_t height) {
+    const dim3 block_size(16, 16);
+    const dim3 grid_size(static_cast<unsigned int>((width + block_size.x - 1) / block_size.x),
+                         static_cast<unsigned int>((height + block_size.y - 1) / block_size.y));
+    rotate_image_kernel<<<grid_size, block_size, 0, stream_>>>(
+        output, input, d_estimate_.get(), static_cast<int>(width), static_cast<int>(height));
+  }
+
+  void estimate_shift(std::size_t width, std::size_t height) {
+    CUDA_CHECK(cub::DeviceReduce::ArgMax(d_amax_tmp_.get(), amax_tmp_bytes_, d_xcorr_.get(),
+                                         d_max_.get(), d_max_idx_.get(), width * height, stream_));
+    CUDA_CHECK(cudaMemsetAsync(d_psr_stats_.get(), 0, 2 * sizeof(float), stream_));
+    constexpr int block_size = 256;
+    const int     grid_size  = (static_cast<int>(width * height) + block_size - 1) / block_size;
+    psr_stats_kernel<<<grid_size, block_size, 0, stream_>>>(
+        d_xcorr_.get(), d_max_idx_.get(), d_psr_stats_.get(), static_cast<int>(width),
+        static_cast<int>(height));
+    const float max_translation =
+        settings_.max_shift_fraction * static_cast<float>(std::min(width, height));
+    finalize_estimate_kernel<<<1, 1, 0, stream_>>>(
+        d_estimate_.get(), d_xcorr_.get(), d_max_.get(), d_max_idx_.get(), d_psr_stats_.get(),
+        d_sum_.get(), static_cast<int>(width), static_cast<int>(height), max_translation);
+    CUDA_CHECK(cudaGetLastError());
+  }
+
+  void center_mean(float *odata, const float *idata, std::size_t b, std::size_t h, std::size_t w) {
+    if (b != 1) {
+      return;
+    }
+
+    const size_t  num_pixels = w * h;
+    constexpr int block_dim  = 256;
+    const size_t  grid_dim   = (num_pixels + block_dim - 1) / block_dim;
+
+    CUDA_CHECK(cudaMemsetAsync(d_sum_.get(), 0, sizeof(float), stream_));
+    roi_sum_kernel<<<static_cast<unsigned int>(grid_dim), block_dim, 0, stream_>>>(
+        idata, d_select_roi_.get(), d_sum_.get(), static_cast<int>(num_pixels),
+        static_cast<int>((h / 2) * w + w / 2));
+    f32_center_mask_kernel<<<static_cast<unsigned int>(grid_dim), block_dim, 0, stream_>>>(
+        odata, idata, d_select_roi_.get(), static_cast<int>(w), static_cast<int>(h),
+        settings_.radius, d_sum_.get(), d_select_count_.get());
+    CUDA_CHECK(cudaGetLastError());
+  }
+
+  void apply_shifts(float *odata, uint8_t *valid, const float *idata, std::size_t b, std::size_t h,
+                    std::size_t w) {
+    if (b != 1) {
+      return;
+    }
+
+    dim3 block_size(16, 16);
+    dim3 grid_size(static_cast<unsigned int>((w + block_size.x - 1) / block_size.x),
+                   static_cast<unsigned int>((h + block_size.y - 1) / block_size.y));
+    f32_shift_subpixel_kernel<<<grid_size, block_size, 0, stream_>>>(
+        odata, valid, idata, d_estimate_.get(), static_cast<int>(w), static_cast<int>(h));
+    CUDA_CHECK(cudaGetLastError());
+  }
+
+  RegistrationSettings                  settings_;
+  holoflow::core::TDesc                 input_desc_;
+  cudaStream_t                          stream_;
+  DevPtr<float>                         d_mean_centered_;
+  bool                                  ref_initialized_ = false;
+  bool                                  recording_       = false;
+  size_t                                freq_size_;
+  curaii::CufftHandle                   r2c_handle_;
+  curaii::CufftHandle                   c2r_handle_;
+  DevPtr<float>                         d_xcorr_;
+  DevPtr<cuFloatComplex>                d_freq1_;
+  DevPtr<cuFloatComplex>                d_freq2_;
+  DevPtr<float>                         d_sum_;
+  size_t                                amax_tmp_bytes_ = 0;
+  DevPtr<uint8_t>                       d_amax_tmp_;
+  DevPtr<float>                         d_max_;
+  DevPtr<int64_t>                       d_max_idx_;
+  DevPtr<int>                           d_select_count_;
+  DevPtr<uint8_t>                       d_select_roi_;
+  DevPtr<float>                         d_psr_stats_;
+  DevPtr<RegistrationEstimate>          d_estimate_;
+  DevPtr<float>                         d_rotated_;
+  DevPtr<float>                         d_reference_magnitude_;
+  DevPtr<float>                         d_current_magnitude_;
+  DevPtr<float>                         d_rotation_scores_;
+  std::array<RegistrationTelemetry, 16> telemetry_;
+  std::chrono::steady_clock::time_point last_telemetry_time_{};
+  size_t                                frame_index_ = 0;
+};
+
+// -------------------------------------------------------------------------------------------------
+// ExportRegistrationFactory
+// -------------------------------------------------------------------------------------------------
+
+holoflow::core::InferResult
+ExportRegistrationFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
+                                 const nlohmann::json                  &jsettings) const {
+  auto inferred = RegistrationFactory{}.infer(input_descs, jsettings);
+  inferred.output_descs[1] =
+      holoflow::core::TDesc({1}, holoflow::core::DType::U8, holoflow::core::MemLoc::Device);
+  return inferred;
+}
+
+std::unique_ptr<holoflow::core::ISyncTask>
+ExportRegistrationFactory::create(std::span<const holoflow::core::TDesc> input_descs,
+                                  const nlohmann::json                  &jsettings,
+                                  const holoflow::core::SyncCreateCtx   &ctx) const {
+  (void)infer(input_descs, jsettings);
+  return std::make_unique<ExportRegistration>(jsettings.get<RegistrationSettings>(), input_descs[0],
+                                              ctx.stream);
+}
+
+std::unique_ptr<holoflow::core::ISyncTask>
+ExportRegistrationFactory::update(std::unique_ptr<holoflow::core::ISyncTask> old_task,
+                                  std::span<const holoflow::core::TDesc>     input_descs,
+                                  const nlohmann::json                      &jsettings,
+                                  const holoflow::core::SyncCreateCtx       &ctx) const {
+  (void)infer(input_descs, jsettings);
+
+  auto *old_registration = dynamic_cast<ExportRegistration *>(old_task.get());
+  if (old_registration == nullptr) {
+    return create(input_descs, jsettings, ctx);
+  }
+
+  const auto &new_input_desc = input_descs[0];
+  const auto &old_input_desc = old_registration->input_desc();
+  const auto  settings       = jsettings.get<RegistrationSettings>();
+  const bool  can_reuse      = settings == old_registration->settings() &&
+                               new_input_desc.shape == old_input_desc.shape &&
+                               new_input_desc.strides == old_input_desc.strides &&
+                               new_input_desc.dtype == old_input_desc.dtype &&
+                               new_input_desc.mem_loc == old_input_desc.mem_loc;
+
+  if (can_reuse) {
+    old_registration->update_stream(ctx.stream);
+    return old_task;
+  }
+
+  return create(input_descs, jsettings, ctx);
+}
+
+} // namespace holotask::syncs

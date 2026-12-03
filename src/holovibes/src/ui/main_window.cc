@@ -847,6 +847,8 @@ void MainWindow::update_recording_path_preview() {
     directory = QDir::currentPath();
   }
 
+  while (QFileInfo::exists(QDir(directory).filePath(recording_file_name(next_acquisition_id_))))
+    ++next_acquisition_id_;
   export_widget_->set_file_path(
       QDir(directory).filePath(recording_file_name(next_acquisition_id_)));
   update_acquisition_label();
@@ -1454,17 +1456,41 @@ void MainWindow::initialize_display_widgets() {
   xy_processed_widget_->set_display_inverted(false);
   connect(view_widget_->registration_ellipse_check(), &QCheckBox::toggled, this,
           [this](bool checked) {
-            xy_processed_widget_->set_registration_ellipse_enabled(checked);
-            if (checked) {
+            const bool export_ellipse = export_widget_->is_motion_compensation_enabled();
+            xy_processed_widget_->set_registration_ellipse_enabled(checked || export_ellipse);
+            if (export_ellipse) {
+              xy_processed_widget_->set_registration_ellipse_radius(
+                  export_widget_->get_motion_compensation_radius());
+            } else if (checked) {
               xy_processed_widget_->set_registration_ellipse_radius(
                   view_widget_->get_registration_radius());
             }
           });
   connect(view_widget_->registration_radius(), qOverload<double>(&QDoubleSpinBox::valueChanged),
           this, [this](double value) {
+            if (export_widget_->is_motion_compensation_enabled()) {
+              return;
+            }
             if (view_widget_->is_registration_ellipse_enabled()) {
               xy_processed_widget_->set_registration_ellipse_radius(value);
             }
+          });
+  connect(export_widget_->motion_compensation_check(), &QCheckBox::toggled, this,
+          [this](bool checked) {
+            const bool view_ellipse = view_widget_->is_registration_ellipse_enabled();
+            xy_processed_widget_->set_registration_ellipse_enabled(checked || view_ellipse);
+            if (checked) {
+              xy_processed_widget_->set_registration_ellipse_radius(
+                  export_widget_->get_motion_compensation_radius());
+            } else if (view_ellipse) {
+              xy_processed_widget_->set_registration_ellipse_radius(
+                  view_widget_->get_registration_radius());
+            }
+          });
+  connect(export_widget_->motion_compensation_radius_spin(),
+          qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double radius) {
+            if (export_widget_->is_motion_compensation_enabled())
+              xy_processed_widget_->set_registration_ellipse_radius(radius);
           });
 }
 
@@ -2098,7 +2124,8 @@ void MainWindow::on_update_record(size_t id, size_t frame_recorded, size_t writi
 }
 
 void MainWindow::on_update_acquisition(size_t id, size_t frame_acquired) {
-  record_widget_->update_record_queue_acquired(id, static_cast<int>(frame_acquired));
+  const auto progress = std::min<size_t>(frame_acquired, std::numeric_limits<int>::max());
+  record_widget_->update_record_queue_acquired(id, static_cast<int>(progress));
 }
 
 void MainWindow::on_raw_record_flushing_finished(size_t id) {
@@ -2429,6 +2456,8 @@ void MainWindow::apply_validation_result(const pipeline::ValidationResult &resul
       case SettingsField::RecordingCount:
         export_widget_->mark_frames_invalid();
         break;
+      case SettingsField::RecordingMotionCompensation:
+        break;
       case SettingsField::AutofocusNbSubaps:
         render_widget_->autofocus_widget()->mark_nb_subaps_invalid();
         break;
@@ -2478,6 +2507,8 @@ void MainWindow::refresh_validation_tooltips(const pipeline::ValidationResult &r
       FieldBinding{SettingsField::PpRegistration, view_widget_->registration_check()},
       FieldBinding{SettingsField::RecordingPath, export_widget_->file_line_edit()},
       FieldBinding{SettingsField::RecordingCount, export_widget_->frames_spin()},
+      FieldBinding{SettingsField::RecordingMotionCompensation,
+                   export_widget_->motion_compensation_check()},
       FieldBinding{SettingsField::AutofocusNbSubaps,
                    render_widget_->autofocus_widget()->nb_subaps_spin()},
       FieldBinding{SettingsField::AutofocusNbIter,
@@ -2533,7 +2564,8 @@ MainWindow::build_validation_context(const pipeline::Settings &settings) const {
   }
 
   if (settings.recording_method != pipeline::RecordingMethod::NONE) {
-    context.recording_path_error = pipeline::validate_recording_path(settings.recording_path);
+    if (!std::filesystem::exists(settings.recording_path))
+      context.recording_path_error = pipeline::validate_recording_path(settings.recording_path);
   }
 
   return context;
@@ -2888,12 +2920,15 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
     } else {
       s.recording_method = RecordingMethod::NONE;
     }
-    s.recording_path             = export_widget_->get_file_path().toStdString();
-    s.recording_count            = export_widget_->get_frame_count();
-    s.recording_format           = export_widget_->get_format().toStdString();
-    s.recording_codec            = export_widget_->get_codec().toStdString();
-    s.recording_resize_algorithm = export_widget_->get_resize_algorithm().toStdString();
-    s.recording_queue_count      = export_widget_->get_queue_count();
+    s.recording_path                 = export_widget_->get_file_path().toStdString();
+    s.recording_count                = export_widget_->get_frame_count();
+    s.recording_format               = export_widget_->get_format().toStdString();
+    s.recording_codec                = export_widget_->get_codec().toStdString();
+    s.recording_motion_compensation  = export_widget_->is_motion_compensation_enabled();
+    s.recording_motion_compensation_radius =
+        static_cast<float>(export_widget_->get_motion_compensation_radius());
+    s.recording_resize_algorithm     = export_widget_->get_resize_algorithm().toStdString();
+    s.recording_queue_count          = export_widget_->get_queue_count();
   }
 
   // Auto-Focus Settings
@@ -3137,6 +3172,8 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
     if (codec_index >= 0) {
       export_widget_->codec_combo()->setCurrentIndex(codec_index);
     }
+    export_widget_->set_motion_compensation_enabled(s.recording_motion_compensation);
+    export_widget_->set_motion_compensation_radius(s.recording_motion_compensation_radius);
     export_widget_->set_resize_algorithm(QString::fromStdString(s.recording_resize_algorithm));
     // recording_method not exposed (always RAW in get_pipeline_settings)
   }
