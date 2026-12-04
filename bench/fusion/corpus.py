@@ -1,0 +1,260 @@
+# Copyright 2026 Digital Holography Foundation
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Portable fusion corpus. Generation uses only the standard library."""
+
+from hashlib import sha256
+from itertools import pairwise
+import json
+from pathlib import Path
+import random
+
+HERE = Path(__file__).resolve().parent
+VERSION = 2
+SIZES = {"F32": 4, "CF32": 8, "F16": 2}
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def identifier(kind, content):
+    digest = sha256(canonical([VERSION, content]).encode()).hexdigest()[:20]
+    return f"{kind}-{digest}"
+
+
+class Graph:
+    def __init__(self):
+        self.nodes = {}
+        self.edges = []
+        self.inputs = {}
+
+    def input(self, name, shape, dtype, distribution, stride=1):
+        pitch = SIZES[dtype] * stride
+        strides = []
+        for extent in reversed(shape):
+            strides.insert(0, pitch)
+            pitch *= extent
+        self.inputs[name] = dict(
+            shape=list(shape),
+            dtype=dtype,
+            strides=strides,
+            mem_loc="Device",
+            offset=0,
+            values=distribution,
+        )
+        return name
+
+    def op(self, name, kind, *sources, **params):
+        self.nodes[name] = {"type": kind, "params": params}
+        for port, source in enumerate(sources):
+            self.edges.append({"from": source, "out": 0, "to": name, "in": port})
+        return name
+
+
+def candidate(graph, outputs, backend, groups, reason=None, eligibility="eligible", **options):
+    """Each replacement produces its terminal. Crossing edges define its actual ABI."""
+    regions = []
+    lost = set()
+    for group in groups:
+        terminal = group[-1]
+        interior = set(group[:-1])
+        external = [e for e in graph.edges if e["to"] in group and e["from"] not in group]
+        lost.update(interior.intersection(outputs))
+        lost.update(
+            e["from"] for e in graph.edges if e["from"] in interior and e["to"] not in group
+        )
+        regions.append(dict(nodes=group, inputs=external, outputs=[terminal]))
+    if lost:
+        eligibility, reason = (
+            "invalid",
+            "Replacement discards required value(s): " + ", ".join(sorted(lost)),
+        )
+    impl = dict(backend=backend, regions=regions, options=options)
+    return {
+        **impl,
+        "eligibility": eligibility,
+        "reason": reason or "Typed operations and observable ports are preserved.",
+    }
+
+
+def map_case(seed, variant):
+    g = Graph()
+    n = variant.get("n", 65536)
+    x = g.input("x", [n], "F32", "signed", variant.get("stride", 1))
+    steps = []
+    for op in variant.get("ops", seed["ops"]):
+        args = [x]
+        if op in ("Add", "Maximum"):
+            shape = [1] if variant.get("broadcast") and op == "Add" else [n]
+            args.append(g.input("b", shape, "F32", "zero" if op == "Maximum" else "signed"))
+        x = g.op(f"m{len(steps)}", op, *args)
+        steps.append(x)
+        if len(steps) == 1 and variant.get("half"):
+            for target in ("F16", "F32"):
+                x = g.op(f"m{len(steps)}", "Conversion", x, target=target, strategy="Real")
+                steps.append(x)
+    outputs = [x]
+    if variant.get("shared"):
+        outputs.append(steps[0])
+    if variant.get("branch"):
+        outputs.append(g.op("branch", "Square", steps[0]))
+    candidates = []
+    # Enumerate every partition by taking every subset of internal boundaries.
+    for mask in range(1 << (len(steps) - 1)):
+        boundaries = [0] + [i for i in range(1, len(steps)) if mask & (1 << (i - 1))] + [len(steps)]
+        groups = [steps[a:b] for a, b in pairwise(boundaries)]
+        backend = "primitive" if len(groups) == len(steps) else "cuda-map"
+        candidates.append(candidate(g, outputs, backend, groups))
+    if variant.get("half"):
+        candidates.append(
+            candidate(
+                g,
+                outputs,
+                "cuda-map",
+                [steps],
+                "The case permits intermediate FP16 rounding differences within its output tolerance.",
+                elide_half=True,
+            )
+        )
+    return g, outputs, candidates
+
+
+def fft_case(seed, variant):
+    recipe = seed["recipe"]
+    g = Graph()
+    shape = variant.get("shape", [8, 24, 32])
+    x = g.input("x", shape, "F32" if recipe == "lens" else "CF32", "signed")
+    norm = variant.get("norm", "backward")
+    if recipe == "lens":
+        lens = g.input("lens", shape[-2:], "CF32", "unit_phase")
+        g.op("load", "Multiply", x, lens)
+        g.op("fft", "FFT2", "load", inverse=False, axes=[-2, -1], norm=norm)
+        end = g.op("magnitude", "Abs", "fft")
+    elif recipe in ("real", "abs"):
+        g.op("fft", "FFT2", x, inverse=True, axes=[-2, -1], norm=norm)
+        end = g.op("projection", "Real" if recipe == "real" else "Abs", "fft")
+    else:
+        g.op("fft", "FFT", x, axis=variant.get("axis", 0), inverse=False, norm=norm)
+        g.op("magnitude", "Abs", "fft")
+        end = g.op("power", "Square", "magnitude")
+        if recipe == "bands":
+            parts = []
+            for begin, stop in ((0, 2), (5, 8)):
+                slices = [dict(start=begin, stop=stop, step=1)] + [
+                    dict(start=None, stop=None, step=1)
+                ] * 2
+                parts.append(g.op(f"slice{begin}", "Slice", end, slices=slices))
+            end = g.op("packed", "Concatenate", *parts, axis=0)
+    outputs = [end, "fft"] if variant.get("shared") else [end]
+    steps = list(g.nodes)
+    candidates = [candidate(g, outputs, "primitive", [[op] for op in steps])]
+    if recipe in ("power", "bands"):
+        candidates.append(candidate(g, outputs, "cuda-map", [["magnitude", "power"]]))
+    candidates.append(candidate(g, outputs, "cufft-callback", [steps]))
+    if recipe == "lens":
+        candidates.append(
+            candidate(
+                g,
+                outputs,
+                "cufftdx",
+                [steps],
+                "Approximate FP16 transform subject to the case error budget.",
+                "unknown",
+            )
+        )
+    return g, outputs, candidates
+
+
+def variations(seed, rng, extra):
+    yield "base", {}
+    if seed["family"] == "map":
+        yield "shared", {"shared": True}
+        yield "branch", {"branch": True}
+        yield "stride", {"stride": 2}
+        yield "odd", {"n": 4093}
+        if seed["name"] == "map-abs-power":
+            yield "half", {"half": True}
+        if "Add" in seed["ops"]:
+            yield "broadcast", {"broadcast": True}
+        for i in range(extra):
+            ops = list(seed["ops"])
+            ops.insert(rng.randrange(len(ops) + 1), rng.choice(["Abs", "Square"]))
+            yield (
+                f"generated-{i}",
+                dict(
+                    n=rng.randint(128, 131072),
+                    stride=rng.choice([1, 2, 3]),
+                    shared=rng.choice([False, True]),
+                    ops=ops,
+                ),
+            )
+    else:
+        yield "shared", {"shared": True}
+        if seed["recipe"] == "lens":
+            yield "dx", {"shape": [2, 320, 512]}
+        else:
+            yield "ortho", {"norm": "ortho"}
+        if seed["recipe"] == "power":
+            yield "axis", {"axis": 2}
+            yield "prime", {"shape": [131, 8, 16]}
+        for i in range(extra):
+            yield (
+                f"generated-{i}",
+                dict(
+                    shape=[rng.randint(8, 32), rng.randint(8, 64), rng.randint(8, 64)],
+                    shared=rng.choice([False, True]),
+                ),
+            )
+
+
+def generate(seed_value=17, extra=0):
+    if extra < 0:
+        raise ValueError("extra must be nonnegative")
+    seeds = json.loads((HERE / "seeds.json").read_text())
+    for seed in seeds:
+        rng = random.Random(f"{seed_value}/{seed['name']}")
+        build = {"map": map_case, "fft": fft_case}[seed["family"]]
+        for variation, settings in variations(seed, rng, extra):
+            g, outputs, candidates = build(seed, settings)
+            tolerance = (0, 0) if seed["family"] == "map" else (2e-5, 2e-5)
+            if settings.get("half"):
+                # Below the FP16 normal range, rounding error is absolute. For |x| <=
+                # 2^-14, squaring changes by about 2 * 2^-14 * 2^-25 at most.
+                tolerance = (2e-3, 2**-38)
+            elif variation == "dx":
+                tolerance = (0.01, 0.01)
+            x = dict(
+                inputs=g.inputs,
+                graph=dict(nodes=g.nodes, edges=g.edges),
+                outputs=outputs,
+                input_seed=seed_value,
+                accuracy=dict(rtol=tolerance[0], peak_atol=tolerance[1]),
+            )
+            case_id = identifier("x", x)
+            for c in candidates:
+                c["id"] = identifier(
+                    "candidate", [case_id, c["backend"], c["regions"], c["options"]]
+                )
+            yield dict(
+                version=VERSION,
+                id=case_id,
+                family=seed["family"],
+                lineage=seed["name"],
+                variation=variation,
+                split=seed.get("split", "development"),
+                source=seed["source"],
+                x=x,
+                candidates=sorted(candidates, key=lambda c: c["backend"] != "primitive"),
+            )

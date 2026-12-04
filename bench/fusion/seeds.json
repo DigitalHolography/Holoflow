@@ -1,0 +1,10 @@
+[
+  {"name":"map-abs-power","family":"map","ops":["Abs","Square"],"source":"test/python/test_finite.py::test_fft_power_store_with_batched_offsets_and_shared_spectrum"},
+  {"name":"map-power-chain","family":"map","ops":["Add","Abs","Square"],"source":"example/python/holography_demo/scientific.py::_lsci"},
+  {"name":"map-lsci","family":"map","ops":["Maximum","Sqrt"],"split":"held-out","source":"example/python/holography_demo/scientific.py::_lsci"},
+  {"name":"fft-power","family":"fft","recipe":"power","source":"test/python/test_finite.py::test_fft_power_store_with_batched_offsets_and_shared_spectrum"},
+  {"name":"fft-bands","family":"fft","recipe":"bands","source":"test/python/test_finite.py::test_fft_store_fusions_for_packed_bands_and_inverse_projections"},
+  {"name":"ifft-real","family":"fft","recipe":"real","source":"test/python/test_finite.py::test_fft_store_fusions_for_packed_bands_and_inverse_projections"},
+  {"name":"ifft-magnitude","family":"fft","recipe":"abs","source":"test/python/test_finite.py::test_fft_store_fusions_for_packed_bands_and_inverse_projections"},
+  {"name":"fft-fresnel","family":"fft","recipe":"lens","source":"src/python/fft_fusion.hh::lower_fft_tasks"}
+]

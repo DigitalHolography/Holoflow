@@ -15,3 +15,7 @@
 add_subdirectory(fresnel_propagation)
 
 add_subdirectory(pca)
+
+if(TARGET holoflow_python)
+    add_subdirectory(fusion)
+endif()
