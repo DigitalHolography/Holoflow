@@ -41,14 +41,18 @@ def sized_cases(case, l2, tiers):
     if fft:
         p = fft["params"]
         axes = p["axes"] if fft["type"] == "FFT2" else [p["axis"]]
-        axis = next(
-            i for i in range(len(shape)) if i not in {a % len(shape) for a in axes}
-        )
-    unit = prod(shape) // shape[axis] * SIZES[primary["dtype"]]
+        transformed = {a % len(shape) for a in axes}
+        axis = next((i for i in range(len(shape)) if i not in transformed), None)
     cells = {}
     for tier in tiers:
         target = TIERS[tier]
-        n = shape[axis] if target is None else max(1, round(l2 * target / unit))
+        # A rank-two registration callback requires one image at its original FFT geometry.
+        n = shape[axis] if axis is not None else None
+        if target is not None:
+            if axis is None:
+                continue
+            unit = prod(shape) // n * SIZES[primary["dtype"]]
+            n = max(1, round(l2 * target / unit))
         if case["family"] == "map" and shape[axis] % 2:
             n |= 1
         if n in cells:
@@ -56,7 +60,7 @@ def sized_cases(case, l2, tiers):
             continue
         sized = deepcopy(case)
         for name, d in x["inputs"].items():
-            if d["shape"] != shape or name == "lens":
+            if axis is None or d["shape"] != shape or name == "lens":
                 continue
             new_shape = list(shape)
             new_shape[axis] = n
@@ -78,7 +82,7 @@ def sized_cases(case, l2, tiers):
         sized["size"] = dict(
             tiers=[tier],
             axis=axis,
-            primary_bytes=n * unit,
+            primary_bytes=prod(sized["x"]["inputs"]["x"]["shape"]) * SIZES[primary["dtype"]],
             physical_primary_bytes=sized["x"]["inputs"]["x"]["strides"][0]
             * sized["x"]["inputs"]["x"]["shape"][0],
         )
@@ -125,7 +129,8 @@ def calibrate(gpu, l2, modes):
 
 def ring_count(x, oracle, l2):
     dynamic = [
-        k for k, d in x["inputs"].items() if d["values"] in ("signed", "finite_signed", "camera")
+        k for k, d in x["inputs"].items()
+        if d["values"] in ("signed", "finite_signed", "camera", "roi_mean", "translation_ramp")
     ]
     # Count logical data actually touched. Stride holes and alignment padding
     # would overstate the reuse distance. Constants and scratch are shared.

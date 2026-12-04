@@ -7,18 +7,26 @@
 #include "holoflow/runtime/detail/ptx_kernel.hh"
 #include "holonp/abs.hh"
 #include "holonp/concatenate.hh"
+#include "holonp/conj.hh"
 #include "holonp/cooperative.hh"
 #include "holonp/fft.hh"
 #include "holonp/fft2.hh"
 #include "holonp/math_unary.hh"
+#include "holonp/matmul.hh"
 #include "holonp/max.hh"
 #include "holonp/mean.hh"
 #include "holonp/min.hh"
 #include "holonp/multiply.hh"
 #include "holonp/real.hh"
+#include "holonp/slice.hh"
 #include "holonp/square.hh"
+#include "holonp/subtract.hh"
 #include "holonp/sum.hh"
+#include "holonp/transpose.hh"
+#include "holotask/syncs/angular_spectrum.hh"
 #include "holotask/syncs/conversion.hh"
+#include "holotask/syncs/mean_abs.hh"
+#include "holotask/syncs/pca.hh"
 #include <cuda.h>
 #include <cufft.h>
 #include <pybind11/pybind11.h>
@@ -115,6 +123,14 @@ static const core::Registry &host_registry() {
     r->register_sync("Multiply", std::make_unique<holonp::MultiplyFactory>());
     r->register_sync("FFT", std::make_unique<holonp::FFTFactory>());
     r->register_sync("Sum", std::make_unique<holonp::SumFactory>());
+    r->register_sync("Mean", std::make_unique<holonp::MeanFactory>());
+    r->register_sync("Real", std::make_unique<holonp::RealFactory>());
+    r->register_sync("Conj", std::make_unique<holonp::ConjFactory>());
+    r->register_sync("Subtract", std::make_unique<holonp::SubtractFactory>());
+    r->register_sync("Slice", std::make_unique<holonp::SliceFactory>());
+    r->register_sync("Concatenate", std::make_unique<holonp::ConcatenateFactory>());
+    r->register_sync("Transpose", std::make_unique<holonp::TransposeFactory>());
+    r->register_sync("Matmul", std::make_unique<holonp::MatmulFactory>());
     r->register_sync("Abs", std::make_unique<holonp::AbsFactory>());
     r->register_sync("Sqrt", std::make_unique<holonp::SqrtFactory>());
     r->register_sync("Square", std::make_unique<holonp::SquareFactory>());
@@ -261,7 +277,12 @@ public:
     std::vector<core::TDesc> desc;
     for (const auto &input : inputs)
       desc.push_back(input->desc());
-    auto                             params = Json::parse(settings);
+    auto params = Json::parse(settings);
+    // Transpose is a view in the primitive Gram graph. Preserve the actual matrix strides.
+    if (kind == "MatmulTransposedRight")
+      desc.at(1) = holonp::TransposeFactory{}
+                       .infer(std::span(&desc.at(1), 1), {{"axes", {0, 2, 1}}})
+                       .output_descs.at(0);
     core::SyncCreateCtx              ctx{.stream = stream_.get()};
     Buffer                           output;
     std::shared_ptr<core::ISyncTask> task;
@@ -291,6 +312,18 @@ public:
         };
         if (kind == "FresnelDiffraction")
           build(ht::FresnelDiffractionFactory{});
+        else if (kind == "AngularSpectrum")
+          build(ht::AngularSpectrumFactory{});
+        else if (kind == "MeanAbs")
+          build(ht::MeanAbsFactory{});
+        else if (kind == "MatmulTransposedRight")
+          build(holonp::MatmulFactory{});
+        else if (kind == "FusedMatmul")
+          build(ht::FusedMatmulFactory{});
+        else if (kind == "Conj")
+          build(holonp::ConjFactory{});
+        else if (kind == "Subtract")
+          build(holonp::SubtractFactory{});
         else if (kind == "Conversion")
           build(host_registry().get_sync(kind));
         else if (kind == "FFT")
@@ -325,10 +358,12 @@ public:
     if (log.find("using power kernel") != std::string::npos ||
         log.find("using separate kernels") != std::string::npos)
       fallback = log;
-    steps_.push_back([this, inputs, output, task]() {
+    steps_.push_back([this, inputs, output, task, desc]() {
       std::vector<core::TView> in;
-      for (auto &input : inputs)
+      for (auto &input : inputs) {
         in.push_back(view(input));
+        in.back().desc = desc[in.size() - 1];
+      }
       std::array    out{view(output)};
       core::SyncCtx call{in, out, &cancelled_, nullptr, nullptr};
       if (task->execute(call) != core::OpResult::Ok)
@@ -337,20 +372,20 @@ public:
     return output;
   }
 
-  Buffer pack(Buffer source, const std::vector<std::pair<size_t, size_t>> &ranges) {
+  Buffer pack(Buffer source, const std::vector<std::pair<size_t, size_t>> &ranges, size_t axis) {
     std::vector<core::TView> views;
     std::vector<core::TDesc> descriptors;
     for (auto [first, last] : ranges) {
       auto view = source->view();
-      if (first >= last || last > view.desc.shape.at(0))
+      if (first >= last || last > view.desc.shape.at(axis))
         throw std::invalid_argument("Invalid band");
-      view.desc.offset += first * view.desc.strides.at(0);
-      view.desc.shape[0] = last - first;
+      view.desc.offset += first * view.desc.strides.at(axis);
+      view.desc.shape[axis] = last - first;
       views.push_back(view);
       descriptors.push_back(view.desc);
     }
     holonp::ConcatenateFactory factory;
-    Json                       settings = {{"axis", 0}};
+    Json                       settings = {{"axis", axis}};
     auto                       output =
         std::make_shared<core::Tensor>(factory.infer(descriptors, settings).output_descs.at(0));
     std::shared_ptr<core::ISyncTask> task =
@@ -505,7 +540,7 @@ PYBIND11_MODULE(_fusion_gpu, m) {
       .def_readonly("observed_host", &Program::observed_host)
       .def("map", &Program::map)
       .def("map_outputs", &Program::map_outputs)
-      .def("pack", &Program::pack)
+      .def("pack", &Program::pack, py::arg("source"), py::arg("ranges"), py::arg("axis") = 0)
       .def("prepare", &Program::prepare)
       .def("prepare_ring", &Program::prepare_ring)
       .def("sample_mode", &Program::sample_mode)

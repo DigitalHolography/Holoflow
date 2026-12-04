@@ -209,9 +209,10 @@ class FiniteTest(unittest.TestCase):
                                capture=False, fuse_tasks=enabled) as run:
                 run.start()
                 values.append(run.result())
-                dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
-                self.assertEqual("power_bands" in dot, enabled)
-                self.assertEqual(dot.count("cuFFT inverse projection store callback"), 2 if enabled else 0)
+            # Closing the run flushes the asynchronous graph diagnostics.
+            dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+            self.assertEqual("power_bands" in dot, enabled)
+            self.assertEqual(dot.count("cuFFT inverse projection store callback"), 2 if enabled else 0)
         for reference, actual in zip(*values, strict=True):
             np.testing.assert_allclose(actual, reference, rtol=2e-6, atol=1e-5)
 
@@ -232,9 +233,9 @@ class FiniteTest(unittest.TestCase):
                                capture=False, fuse_tasks=enabled) as run:
                 run.start()
                 results.append(run.result())
-                dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
-                self.assertEqual(dot.count("cuFFT power store callback"), 3 if enabled else 0)
-                self.assertIn(r"shared_spectrum\n{", dot)
+            dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+            self.assertEqual(dot.count("cuFFT power store callback"), 3 if enabled else 0)
+            self.assertIn(r"shared_spectrum\n{", dot)
         for reference, actual in zip(*results, strict=True):
             np.testing.assert_allclose(actual, reference, rtol=2e-6, atol=1e-5)
 

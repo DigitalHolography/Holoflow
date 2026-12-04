@@ -45,7 +45,7 @@ def graph_listing(x):
     return "\n".join([*lines, "return " + ", ".join(x["outputs"])])
 
 
-def map_kernel_layout(row, candidate):
+def region_layout(row, candidate):
     x = row["x"]
     nodes = x["graph"]["nodes"]
     groups = [region["nodes"] for region in candidate["regions"]]
@@ -67,7 +67,7 @@ def map_kernel_layout(row, candidate):
             for n in group
             if not (elide_half and nodes[n]["type"] == "Conversion")
         ]
-        if not is_chain(x, group):
+        if not is_chain(x, group) or len(region["outputs"]) > 1:
             ops = [
                 f"{n}={operation(n)}("
                 + ", ".join(
@@ -108,8 +108,8 @@ def candidate_layout(row, candidate, include_names=False):
             f"{recipe['absorbed'][i]} → {p}" for p, i in enumerate(recipe["exports"])
         )
         return " ".join(units) + " · host ports " + ports
-    if row["family"] == "map":
-        return map_kernel_layout(row, candidate)
+    if row["family"] == "map" or (row.get("pipeline_sites") and row["lineage"] != "fresnel-diffraction"):
+        return region_layout(row, candidate)
     if row["family"] == "reduction":
         nodes = row["x"]["graph"]["nodes"]
         units = []
@@ -214,7 +214,7 @@ def dashboard_data(rows):
             {"metadata": y.get("metadata", {}), "cases": {}},
         )
         parent = row.get("parent_id", row["id"])
-        origin = seeds.get(
+        origin = row.get("provenance") or seeds.get(
             (row["lineage"], row["source"]),
             {"source": "Unclassified", "relation": "Unreviewed source", "note": ""},
         )
@@ -235,6 +235,7 @@ def dashboard_data(rows):
                 "family": row["family"],
                 "split": row.get("split"),
                 "reference": row["source"],
+                "pipeline_sites": row.get("pipeline_sites", []),
                 "origin": origin,
                 "construction": construction,
                 "sizes": {},
@@ -251,8 +252,7 @@ def dashboard_data(rows):
                         compiler_selected=c.get(
                             "compiler_selected", c.get("host_offer", {}).get("selected", False)
                         ),
-                        cooperative_pick=c.get("compiler_selected") is False
-                        and c.get("host_offer", {}).get("selected", False),
+                        cooperative_pick=c.get("host_offer", {}).get("selected", False),
                         layout=candidate_layout(row, c),
                         kinds=fusion_kinds(row, c),
                         witnesses=lost_values(row["x"], c),

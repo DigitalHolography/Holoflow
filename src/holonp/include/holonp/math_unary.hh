@@ -39,6 +39,18 @@ public:
   }
 };
 
+class RealPointwise : public holoflow::core::ISyncTaskFactory {
+public:
+  Pointwise pointwise(std::span<const holoflow::core::TDesc> inputs,
+                      const nlohmann::json                  &settings) const override {
+    using holoflow::core::DType;
+    if (!settings.empty() || inputs.size() != 1 || inputs[0].dtype != DType::CF32)
+      return std::nullopt;
+    return ScalarFunction{DType::F32, "eval",
+                          "__device__ float eval(cuFloatComplex z) { return z.x; }"};
+  }
+};
+
 #define HOLONP_UNARY_FACTORY(Name, Base)                                                           \
   class Name##Factory : public Base {                                                              \
   public:                                                                                          \
@@ -60,7 +72,7 @@ using LogSettings      = UnaryMathSettings;
 using IsfiniteSettings = UnaryMathSettings;
 
 HOLONP_UNARY_FACTORY(Sqrt, SqrtPointwise)
-HOLONP_UNARY_FACTORY(Real, holoflow::core::ISyncTaskFactory)
+HOLONP_UNARY_FACTORY(Real, RealPointwise)
 HOLONP_UNARY_FACTORY(Imag, holoflow::core::ISyncTaskFactory)
 HOLONP_UNARY_FACTORY(Angle, holoflow::core::ISyncTaskFactory)
 HOLONP_UNARY_FACTORY(Log, holoflow::core::ISyncTaskFactory)

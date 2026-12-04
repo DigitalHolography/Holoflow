@@ -106,7 +106,8 @@ function selectRun(id) {
             reasons.push(o.result.reason || "Other structural rejection");
           if (o.result.status === "unsupported") reasons.push(o.result.reason || "Unsupported backend");
           const search = [
-            c.lineage, c.variation, c.family, c.reference, c.id, v.id, v.layout, v.backend, "C" + (index + 1),
+            c.lineage, c.variation, c.family, c.reference, ...(c.pipeline_sites || []),
+            c.id, v.id, v.layout, v.backend, "C" + (index + 1),
             ...v.kinds, ...reasons, ...v.witnesses.flat()
           ].join(" ").toLowerCase();
           records.push({c, s, d, v, o, index, reasons, search, id: records.length});
@@ -216,8 +217,8 @@ function casesView(rows) {
 function evidence(r) {
   const result = r.o.result;
   const lines = [r.v.id, "Status · " + result.status];
-  if (r.v.cooperative_pick) lines.push("Selected with specialized FFT rewrites disabled");
-  if (r.v.compiler_selected) lines.push("Selected by the compiler with cooperative fusion enabled");
+  if (r.v.cooperative_pick) lines.push("Selected by the cooperative planner");
+  else if (r.v.compiler_selected) lines.push("Selected by the compiler");
   const contract = result.contract;
   lines.push("Contract verdict · " + (contract?.verdict || "Not assessed"));
   if (contract?.evidence) lines.push(contract.evidence);
@@ -292,7 +293,8 @@ function detailView(rows) {
       '<button class="link" data-back>← Back to ' + esc(state.view.toLowerCase()) + '</button><h2>' +
       esc(c.lineage + " / " + c.variation) + '</h2><p>' +
       [c.origin.source, c.origin.relation, c.construction, c.family, c.eligibility, ...(c.unknowns === "Has unknown candidates" ? [c.unknowns] : [])].map(tag).join("") +
-      '</p><p class="note">' + esc(c.origin.note) + '</p><p class="source">' + esc(c.reference) +
+      '</p><p class="note">' + esc(c.origin.note) + '</p><p class="source">' +
+      unique([c.reference, ...(c.pipeline_sites || [])]).map(esc).join('<br>') +
       '</p><small>' + esc([c.id, c.split].filter(Boolean).join(" · ")) + '</small>');
   if (!matches.length) return html + panel(empty("This case has no observations matching the filters."));
   html += '<label><input type="checkbox" id="all-candidates"' + (state.all ? " checked" : "") +

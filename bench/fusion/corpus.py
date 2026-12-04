@@ -293,6 +293,9 @@ def reduction_case(seed, variant):
 
 
 def variations(seed, rng, extra):
+    if seed.get("pipeline_fixture"):
+        yield "base", {}
+        return
     if seed.get("recipe") == "fresnel-reference":
         for dtype in ("U8", "U16", "F16", "F32", "CF32"):
             yield dtype.lower(), {"dtype": dtype}
@@ -359,13 +362,14 @@ def generate(seed_value=17, extra=0):
     seeds = json.loads((HERE / "seeds.json").read_text())
     for seed in seeds:
         rng = random.Random(f"{seed_value}/{seed['name']}")
-        build = {"map": map_case, "fft": fft_case, "reduction": reduction_case}[
-            seed["family"]
-        ]
         for variation, settings in variations(seed, rng, extra):
-            if seed.get("recipe") in ("diamond", "two-taps"):
+            if seed.get("pipeline_fixture"):
+                from pipeline_cases import pipeline_case
+                g, outputs, candidates = pipeline_case(seed)
+            elif seed.get("recipe") in ("diamond", "two-taps"):
                 g, outputs, candidates = topology_case(seed)
             else:
+                build = {"map": map_case, "fft": fft_case, "reduction": reduction_case}[seed["family"]]
                 g, outputs, candidates = build(seed, settings)
             tolerance = (0, 0) if seed["family"] == "map" else (2e-5, 2e-5)
             if seed.get("recipe") == "minmax":
@@ -393,6 +397,8 @@ def generate(seed_value=17, extra=0):
                 id=case_id,
                 family=seed["family"],
                 lineage=seed["name"],
+                **({"pipeline_sites": seed["pipeline_sites"], "provenance": seed["provenance"]}
+                   if "pipeline_sites" in seed else {}),
                 **({"host_study": True} if seed.get("host_study") else {}),
                 variation=variation,
                 split=seed.get("split", "development"),

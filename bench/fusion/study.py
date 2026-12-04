@@ -59,6 +59,7 @@ def read_lines(path):
 def selected(case, args):
     return (
         (not getattr(args, "hosts_only", False) or has_host_fixture(case))
+        and (not getattr(args, "pipeline_audit", False) or bool(case.get("pipeline_sites")))
         and (not getattr(args, "lineage", None) or case["lineage"] == args.lineage)
         and (args.family is None or case["family"] == args.family)
         and (args.case is None or args.case in (case["id"], case.get("parent_id")))
@@ -159,7 +160,7 @@ def policy_rankings(case, results, policies):
 
 
 def has_host_fixture(case):
-    return case.get("host_study", False)
+    return bool(case.get("host_study") or case.get("pipeline_sites"))
 
 
 def add_host_offers(gpu, case):
@@ -201,6 +202,7 @@ def add_host_offers(gpu, case):
                 "FFT": "FFT output fusion",
                 "FFT2": "FFT output fusion",
                 "Sum": "Reduction input fusion",
+                "Mean": "Reduction input fusion",
                 "cuda-map": "Pointwise chain",
             }[recipe["host"]]
         ]
@@ -295,6 +297,8 @@ def evaluate_case(gpu, case, modes, l2, sweep):
                         raise ValueError(
                             "Paired negative fixture did not produce its expected counterexample"
                         )
+            elif backend == "proposed":
+                row.update(status="not implemented", availability="not implemented", reason=candidate["reason"])
             elif backend == "cufftdx" and (
                 x["inputs"]["x"]["shape"][-2:] != [320, 512]
                 or gpu.target()["sm"] not in (86, 120)
@@ -372,7 +376,7 @@ def evaluate_case(gpu, case, modes, l2, sweep):
                     status="execution-error", validation="unmeasured", reason=str(err)
                 )
     compiler = {}
-    if (case["family"] == "fft" or has_host_fixture(case)) and "original" in case[
+    if (case["family"] in ("fft", "matmul") or has_host_fixture(case)) and "original" in case[
         "size"
     ]["tiers"]:
         from compiler_check import check_compiler
@@ -449,6 +453,8 @@ def run(args):
             )
         modes = tuple(dict.fromkeys(args.mode or MODES))
         cases = [cell for c in cases for cell in sized_cases(c, l2, args.size or TIERS)]
+        if not cases:
+            raise ValueError("No matching sizes. Fixed two-dimensional FFTs support the original size only.")
         policy = dict(
             zip(("primitive", "linear", "exports", "graph"), POLICIES, strict=True)
         ).get(args.policy)
@@ -616,13 +622,14 @@ def main():
     for command in ("generate", "evaluate", "report"):
         p = sub.add_parser(command)
         p.add_argument("--out", type=Path, default=DEFAULT)
-        p.add_argument("--family", choices=("map", "fft", "reduction"))
+        p.add_argument("--family", choices=("map", "fft", "reduction", "matmul"))
+        p.add_argument("--pipeline-audit", action="store_true", help="Select source-audited pipeline fixtures")
         p.add_argument("--lineage", help="Case lineage, for example fresnel-diffraction")
         p.add_argument("--case", help="Stable case ID")
         p.add_argument(
             "--hosts-only",
             action="store_true",
-            help="Select the cooperative FFT and Sum host fixtures",
+            help="Select host fixtures and source-audited pipeline cases for cooperative discovery",
         )
         p.add_argument("--seed", type=int)
         if command == "generate":

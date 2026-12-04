@@ -38,6 +38,51 @@ class FusionCorpusTest(unittest.TestCase):
             if (c["lineage"], c["variation"]) == (lineage, variation)
         )
 
+    def test_pipeline_audit_sources_and_alternatives(self):
+        import ast
+
+        audited = [c for c in self.cases if c.get("pipeline_sites")]
+        proposals = {"xy-moment-1", "xy-moment-2", "temporal-complex-bands",
+                     "lsci-paired-moments", "welch-window-power"}
+        implemented = {"fresnel-diffraction", "angular-spectrum", "xy-moment-0",
+                       "registration-center-roi", "registration-conj-product",
+                       "registration-phase-multiply", "pca-gram"}
+        self.assertLessEqual(proposals | implemented, {c["lineage"] for c in audited})
+        for case in audited:
+            with self.subTest(case=case["lineage"]):
+                for site in case["pipeline_sites"]:
+                    path, symbol = site.split("::", 1)
+                    source = (HERE.parents[1] / path).read_text(encoding="utf-8")
+                    if path.endswith(".py"):
+                        self.assertIn(symbol, {n.name for n in ast.walk(ast.parse(source))
+                                              if isinstance(n, ast.FunctionDef)})
+                    else:
+                        self.assertIn(symbol + "(", source)
+                self.assertEqual(case["candidates"][0]["backend"], "primitive")
+                if case["lineage"] in proposals:
+                    full = next(c for c in case["candidates"] if c["backend"] == "proposed")
+                    self.assertEqual(full["eligibility"], "unknown")
+                    self.assertEqual(full["regions"][0]["outputs"], case["x"]["outputs"])
+                if case["lineage"] in implemented:
+                    self.assertTrue(any(c["eligibility"] == "eligible"
+                                        for c in case["candidates"][1:]))
+
+    def test_pipeline_observable_boundaries(self):
+        by_name = {c["lineage"]: c for c in self.cases}
+        bands = by_name["temporal-complex-bands"]["x"]
+        nodes = bands["graph"]["nodes"]
+        self.assertEqual(nodes["fft"]["params"]["axis"], 1)
+        self.assertEqual(nodes["bands"]["params"]["axis"], 1)
+        self.assertEqual([(nodes[n]["params"]["slices"][1]["start"],
+                           nodes[n]["params"]["slices"][1]["stop"])
+                          for n in ("positive", "negative")], [(2, 6), (26, 30)])
+        self.assertNotIn("Abs", {n["type"] for n in nodes.values()})
+        self.assertEqual(by_name["lsci-paired-moments"]["x"]["outputs"], ["first", "second"])
+        for name in ("registration-center-roi", "registration-conj-product"):
+            cells = sized_cases(by_name[name], 1 << 20, TIERS)
+            self.assertEqual([c["size"]["tiers"] for c in cells], [["original"]])
+            self.assertEqual(cells[0]["id"], by_name[name]["id"])
+
     def test_discovery_against_independent_partitions(self):
         from itertools import permutations
         from cooperative import enrich, POLICIES

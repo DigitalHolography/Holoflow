@@ -10,10 +10,78 @@ import numpy as np
 from compiler_check import check_compiler
 from corpus import Graph, generate
 from study import add_host_offers, load_gpu
-from workload import download, inputs_for, prepare, reference
+from workload import download, inputs_for, mismatch, prepare, reference
 
 
 class CooperativeExecutionTest(unittest.TestCase):
+    def test_pipeline_cooperative_acceptance(self):
+        examples = [
+            ("xy-moment-0", ["magnitude", "moment"], "cuda-transform-mean"),
+            ("registration-phase-multiply", ["product", "fft", "projected"], "cufft2-load-store-callbacks"),
+        ]
+        for lineage, stages, path in examples:
+            with self.subTest(lineage=lineage):
+                case = self.fixture(lineage, "base")
+                (selected,) = [c for c in case["candidates"] if c.get("host_offer", {}).get("selected")]
+                self.assertEqual(selected["host_offer"]["recipe"]["absorbed"], stages)
+                x = case["x"]
+                _, inputs = inputs_for(x)
+                oracle = reference(x, inputs)
+                checks = check_compiler(case, inputs, {n: oracle[n] for n in x["outputs"]})
+                self.assertEqual(checks["cooperative"]["absorbed"][stages[-1]], stages)
+                self.assertEqual(checks["cooperative"]["host_paths"][stages[-1]], path)
+                for check in checks.values():
+                    self.assertIsNone(check["witness"])
+
+    def test_mean_host_preserves_shared_magnitude_and_rejects_multiple_axes(self):
+        for shared, axes, reason in [(True, [-3], "intermediate"), (False, [1, 2], "one reduction axis")]:
+            with self.subTest(shared=shared, axes=axes):
+                case = next(c for c in generate() if c["lineage"] == "xy-moment-0")
+                x = case["x"]
+                x["graph"]["nodes"]["moment"]["params"]["axis"] = axes
+                if shared:
+                    x["outputs"].append("magnitude")
+                add_host_offers(self.gpu, case)
+                (offer,) = [c["host_offer"] for c in case["candidates"] if "host_offer" in c]
+                self.assertFalse(offer["selected"])
+                self.assertIn(reason, offer["rejection"])
+
+    def test_inverse_phase_projection_fallback(self):
+        case = next(c for c in generate() if c["lineage"] == "registration-phase-multiply")
+        x = case["x"]
+        x["graph"]["nodes"]["fft"]["params"]["norm"] = "ortho"
+        add_host_offers(self.gpu, case)
+        pick = next(c for c in case["candidates"] if c.get("host_offer", {}).get("selected"))
+        recipe = pick["host_offer"]["recipe"]
+        recipe["stages"][recipe["anchor"]]["settings"]["allow_store_callback"] = False
+        physical, logical = inputs_for(x)
+        buffers = {k: self.gpu.upload(a.shape, x["inputs"][k]["dtype"], a.tobytes())
+                   for k, a in physical.items()}
+        oracle = reference(x, logical)
+        program, outputs = prepare(self.gpu, case, pick, buffers, oracle)
+        self.assertEqual(program.observed_host, "fft2-separate-map")
+        expected = {"projected": oracle["projected"]}
+        self.assertIsNone(mismatch({"projected": download(outputs["projected"])}, expected,
+                                   x["accuracy"], False))
+
+    def test_pipeline_fragments_and_native_alternatives(self):
+        for case in generate():
+            if not case.get("pipeline_sites") or case["lineage"] == "fresnel-diffraction":
+                continue
+            x = case["x"]
+            physical, logical = inputs_for(x)
+            oracle = reference(x, logical)
+            expected = {k: oracle[k] for k in x["outputs"]}
+            inputs = {k: self.gpu.upload(a.shape, x["inputs"][k]["dtype"], a.tobytes())
+                      for k, a in physical.items()}
+            for candidate in case["candidates"]:
+                if candidate["backend"] == "proposed":
+                    continue
+                with self.subTest(case=case["lineage"], backend=candidate["backend"]):
+                    program, outputs = prepare(self.gpu, case, candidate, inputs, oracle)
+                    actual = {k: download(buffer) for k, buffer in outputs.items()}
+                    self.assertIsNone(mismatch(actual, expected, x["accuracy"], False))
+
     def fixture(self, lineage, variation):
         case = next(
             c

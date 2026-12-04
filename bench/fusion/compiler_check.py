@@ -94,22 +94,34 @@ def check_compiler(case, inputs, expected):
     x = case["x"]
     with TemporaryDirectory() as directory:
         path = Path(directory) / "clock.holo"
-        # One zero-valued frame drives the finite scheduler. The graph sees the same
-        # input arrays as the resident-buffer runner, with a mutable field and fixed lens.
-        path.write_bytes(
-            struct.pack("<IHHIIIQB35sH", 0x4F4C4F48, 66, 16, 1, 1, 1, 2, 0, bytes(35), 0)
-        )
+        # The Gram matcher requires a raw U8 source. Other fixtures use one zero
+        # frame to drive the finite scheduler with the resident runner's input arrays.
+        gram = case["lineage"] == "pca-gram"
+        frames = 1
+        if gram:
+            field = inputs["x"]
+            frames = field.shape[0] * field.shape[1]
+            with path.open("wb") as stream:
+                stream.write(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 8, 512, 320,
+                                         frames, field.nbytes, 0, bytes(35)))
+                field.tofile(stream)
+        else:
+            path.write_bytes(
+                struct.pack("<IHHIIIQB35sH", 0x4F4C4F48, 66, 16, 1, 1, 1, 2, 0, bytes(35), 0)
+            )
 
         def pipeline():
-            zero = (
-                hf.sources.holofile(path, batch_size=1, loop=False).to("device").astype(hf.float32)
-            )
+            clock = hf.sources.holofile(path, batch_size=frames, loop=False).to("device")
             values = {}
             for key, array in inputs.items():
+                if gram and key == "x":
+                    values[key] = clock.reshape(array.shape, copy=False)
+                    continue
                 tensor = hf.asarray(array.real)
                 if np.iscomplexobj(array):
                     tensor = tensor.astype(hf.complex64) + hf.asarray(array.imag) * 1j
                 if key == "x":
+                    zero = clock.astype(hf.float32).reshape((1,) * array.ndim, copy=False)
                     tensor = tensor + (
                         zero if tensor.dtype == zero.dtype else zero.astype(tensor.dtype)
                     )
@@ -129,7 +141,7 @@ def check_compiler(case, inputs, expected):
         graph = hf.trace(pipeline)
         evidence = {}
         modes = [("false", False, False), ("true", True, False)]
-        if any(c.get("host_offer") for c in case["candidates"]):
+        if case.get("pipeline_sites") or any(c.get("host_offer") for c in case["candidates"]):
             modes[0] = ("false", False, True)
             modes.append(("cooperative", True, True))
         for label, enabled, cooperative in modes:
@@ -138,10 +150,13 @@ def check_compiler(case, inputs, expected):
                 capture=False,
                 fuse_tasks=enabled,
                 cooperative_fusion=cooperative,
+                fuse_specialized_fft=not cooperative,
             ) as run:
                 run.start()
                 arrays = run.result()
             dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+            if gram and ("FusedMatmul" in dot) != enabled:
+                raise ValueError(f"Unexpected Gram lowering with fuse_tasks={enabled}")
             planned = {
                 c["host_offer"]["recipe"]["absorbed"][-1]
                 for c in case["candidates"]
@@ -153,6 +168,7 @@ def check_compiler(case, inputs, expected):
             evidence[label] = {
                 "missing_selected_hosts": missing,
                 "host_paths": run.cooperative_paths,
+                "absorbed": run.cooperative_stages,
                 "witness": mismatch(
                     dict(zip(x["outputs"], arrays, strict=True)),
                     expected,
@@ -164,6 +180,7 @@ def check_compiler(case, inputs, expected):
                     for m in (
                         "CooperativeFusion",
                         "FusedFFT2",
+                        "FusedMatmul",
                         "cuFFT power store callback",
                         "power_bands",
                         "cuFFT inverse projection store callback",

@@ -644,10 +644,10 @@ FFT2Factory::create(std::span<const holoflow::core::TDesc> inputs, const nlohman
 std::string FFT2Factory::decline(const fusion::ScalarChain &chain, const fusion::core::TDesc &input,
                                  const nlohmann::json &json, std::span<const int> exports) const {
   const auto settings = json.get<FFT2Settings>();
-  if (settings.inverse || !settings.load.empty() || !settings.projection.empty() ||
+  if (!settings.load.empty() || !settings.projection.empty() ||
       input.dtype != fusion::core::DType::CF32 ||
       (!chain.stages.empty() && chain.stages.back().output != fusion::core::DType::F32))
-    return "FFT2 host requires an unprojected forward CF32 transform and F32 post-chain";
+    return "FFT2 host requires a plain CF32 transform with any post-chain ending in F32";
   if (exports.size() != 1)
     return "FFT2 host exports only the terminal value";
   return {};

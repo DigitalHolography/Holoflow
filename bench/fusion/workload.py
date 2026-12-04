@@ -57,6 +57,34 @@ def inputs_for(x):
             v = coordinates(h, optics["dy"])
             phase = np.float32(np.pi) / (np.float32(optics["lambda"]) * np.float32(optics["z"]))
             values = np.exp(1j * phase * (u * u + (v * v)[:, None])).astype(dtype)
+        elif desc["values"] == "ellipse":
+            h, w = shape
+            y, u = np.ogrid[:h, :w]
+            values = (((u - w/2)/(0.4*w))**2 + ((y - h/2)/(0.4*h))**2 <= 1).astype(dtype)
+        elif desc["values"] == "roi_mean":
+            values = np.zeros(shape, dtype)  # Filled from this frame below.
+        elif desc["values"] == "translation_ramp":
+            h, w = shape
+            dy, dx = rng.uniform(-3, 3, 2)
+            cycles = dy * np.fft.fftfreq(h)[:, None] + dx * np.fft.fftfreq(w)[None, :]
+            values = np.exp(2j * np.pi * cycles).astype(dtype)
+        elif desc["values"] == "angular_transfer":
+            optics = desc["optics"]
+            h, w = shape
+            pitch, wavelength, z = (np.float32(optics[k]) for k in ("dx", "lambda", "z"))
+            u = np.fft.fftfreq(w, d=pitch).astype(np.float32)
+            v = np.fft.fftfreq(h, d=pitch).astype(np.float32)
+            root = np.sqrt(np.maximum(0, 1 - wavelength**2 * (u*u + (v*v)[:, None])))
+            phase = np.float32(2*np.pi) * z / wavelength * root
+            values = np.exp(1j * phase).astype(dtype)
+        elif desc["values"] in ("frequency_m1", "frequency_m2"):
+            # Same ordering as build_freq_weights for T=32 and bins [2,10).
+            pos = np.arange(2, 10, dtype=dtype) * (37000 / 32)
+            values = np.concatenate((pos, pos - 37000))
+            if desc["values"] == "frequency_m2":
+                values = np.square(values)
+        elif desc["values"] == "hann_periodic":
+            values = np.hanning(shape[0] + 1)[:-1].astype(dtype)
         elif desc["values"] == "zero":
             values = np.zeros(n, dtype)
         elif desc["values"] == "unit_phase":
@@ -77,6 +105,8 @@ def inputs_for(x):
             values[: 5 * stride : stride] = [1 + 2**-12, -0.0, 0.0, np.nan, -1.5]
         physical[name] = values.reshape(shape) if stride == 1 else values
         logical[name] = values[::stride].reshape(shape)
+    if "roi_mean" in logical and x["inputs"]["roi_mean"]["values"] == "roi_mean":
+        physical["roi_mean"][...] = logical["x"][logical["roi"] != 0].mean()
     return physical, logical
 
 
@@ -103,8 +133,9 @@ def topological(x):
 
 def reference(x, inputs):
     values = inputs.copy()
-    unary = {"Abs": np.abs, "Sqrt": np.sqrt, "Square": np.square, "Real": np.real}
-    binary = {"Maximum": np.fmax, "Multiply": np.multiply, "Add": np.add}
+    unary = {"Abs": np.abs, "Sqrt": np.sqrt, "Square": np.square, "Real": np.real, "Conj": np.conj}
+    binary = {"Maximum": np.fmax, "Multiply": np.multiply, "Add": np.add,
+              "Subtract": np.subtract, "Matmul": np.matmul}
     for name in topological(x):
         node = x["graph"]["nodes"][name]
         kind, p = node["type"], node["params"]
@@ -113,6 +144,8 @@ def reference(x, inputs):
             v = unary[kind](args[0])
         elif kind in binary:
             v = binary[kind](*args)
+        elif kind == "Transpose":
+            v = args[0].transpose(p["axes"])
         elif kind == "Conversion":
             v = args[0].astype(NP[p["target"]])
         elif kind in ("Min", "Max", "Mean", "Sum"):
@@ -225,8 +258,9 @@ def fft_region(program, x, group, buffers, backend):
 
 
 def band_bounds(x, concat):
+    axis = x["graph"]["nodes"][concat]["params"]["axis"]
     slices = [
-        x["graph"]["nodes"][s]["params"]["slices"][0] for s in operands(x, concat)
+        x["graph"]["nodes"][s]["params"]["slices"][axis] for s in operands(x, concat)
     ]
     return [(s["start"], s["stop"]) for s in slices]
 
@@ -333,6 +367,10 @@ def prepare(gpu, case, candidate, inputs, oracle):
             buffers.update(
                 reduction_kernel(program, x, group, exports, buffers, oracle, backend)
             )
+        elif len(group) > 1 and backend.startswith("task-"):
+            options = candidate["options"]
+            buffers[key] = program.task(backend.removeprefix("task-"), json.dumps(options["settings"]),
+                                        [buffers[n] for n in options["bindings"]])
         elif len(group) > 1 and backend == "fresnel-compiled":
             field = operands(x, group[0])[0]
             buffers[key] = program.task("FresnelCallback", "{}", [buffers[field], buffers["lens"]])
@@ -357,12 +395,19 @@ def prepare(gpu, case, candidate, inputs, oracle):
                     case["pointwise"],
                 )
             )
-        elif node["type"] == "Slice":
-            # A leading-axis slice is a view. Concatenate consumes its source and row bounds.
+        elif node["type"] in ("Slice", "Transpose"):
+            # These zero-copy views are bound by the consuming task below.
             continue
+        elif node["type"] == "Matmul" and nodes.get(sources[1], {}).get("type") == "Transpose":
+            transpose = nodes[sources[1]]["params"]["axes"]
+            if transpose != [0, 2, 1]:
+                raise ValueError(f"Unsupported right-hand matrix view {transpose}")
+            (right,) = operands(x, sources[1])
+            buffers[key] = program.task("MatmulTransposedRight", json.dumps(node["params"]),
+                                        [buffers[sources[0]], buffers[right]])
         elif node["type"] == "Concatenate":
             (parent,) = {operands(x, s)[0] for s in sources}
-            buffers[key] = program.pack(buffers[parent], band_bounds(x, key))
+            buffers[key] = program.pack(buffers[parent], band_bounds(x, key), node["params"]["axis"])
         else:
             buffers[key] = program.task(
                 node["type"], json.dumps(node["params"]), [buffers[a] for a in sources]

@@ -182,6 +182,177 @@
       "source": "HoloDoppler example",
       "relation": "Propagation stage",
       "note": "Magnitude after a quadratic lens and a forward spatial FFT. The reference field contains 32 frames of 320 by 512 pixels."
+    },
+    "pipeline_sites": [
+      "example/python/holography_demo/propagation.py::fresnel_diffraction_decomposed",
+      "src/holovibes/src/pipeline/graph_builder.cc::GraphBuilder::Impl::fresnel_diffraction_numpy",
+      "src/holovibes/src/pipeline/graph_builder.cc::GraphBuilder::Impl::build_spatial_propagation"
+    ]
+  },
+  {
+    "name": "registration-center-roi",
+    "family": "fft",
+    "recipe": "center_roi",
+    "pipeline_fixture": true,
+    "source": "example/python/holography_demo/scientific.py::register_maps",
+    "pipeline_sites": [
+      "example/python/holography_demo/scientific.py::register_maps"
+    ],
+    "provenance": {
+      "source": "HoloDoppler",
+      "relation": "Source-matched fragment",
+      "note": "Subtract the supplied ROI mean, apply the ellipse, then transform the real image. The ROI reduction is outside this fragment. The Python builder explicitly selects the load callback."
+    }
+  },
+  {
+    "name": "registration-conj-product",
+    "family": "fft",
+    "recipe": "conj_product",
+    "pipeline_fixture": true,
+    "source": "example/python/holography_demo/scientific.py::register_maps",
+    "pipeline_sites": [
+      "example/python/holography_demo/scientific.py::register_maps"
+    ],
+    "provenance": {
+      "source": "HoloDoppler",
+      "relation": "Source-matched fragment",
+      "note": "Given the moving spectrum and held reference, form the conjugate product and take the magnitude of the inverse FFT. The Python builder explicitly selects the load callback."
+    }
+  },
+  {
+    "name": "registration-phase-multiply",
+    "family": "fft",
+    "recipe": "phase_multiply",
+    "pipeline_fixture": true,
+    "source": "example/python/holography_demo/scientific.py::register_maps",
+    "pipeline_sites": [
+      "example/python/holography_demo/scientific.py::register_maps"
+    ],
+    "provenance": {
+      "source": "HoloDoppler",
+      "relation": "Source-matched fragment",
+      "note": "Apply a shared translation ramp to packed map spectra in the inverse FFT and export the real projection. The Python builder explicitly selects the load callback."
+    }
+  },
+  {
+    "name": "angular-spectrum",
+    "family": "fft",
+    "recipe": "angular-spectrum",
+    "pipeline_fixture": true,
+    "source": "src/holovibes/src/pipeline/graph_builder.cc::GraphBuilder::Impl::build_spatial_propagation",
+    "pipeline_sites": [
+      "src/holovibes/src/pipeline/graph_builder.cc::GraphBuilder::Impl::build_spatial_propagation"
+    ],
+    "provenance": {
+      "source": "Holovibes C++",
+      "relation": "Source-matched fragment",
+      "note": "Real input with equal pixel pitches, no padding or band filter. The native task owns the transfer plane and leaves the inverse transform unnormalized."
+    }
+  },
+  {
+    "name": "xy-moment-0",
+    "family": "reduction",
+    "recipe": "m0",
+    "pipeline_fixture": true,
+    "source": "src/holovibes/src/pipeline/graph_builder.cc::GraphBuilder::Impl::build_xy_view",
+    "pipeline_sites": [
+      "src/holovibes/src/pipeline/graph_builder.cc::GraphBuilder::Impl::build_xy_view"
+    ],
+    "provenance": {
+      "source": "Holovibes C++",
+      "relation": "Source-matched fragment",
+      "note": "The complex M0 branch calls MeanAbs over frequency and retains the axis."
+    }
+  },
+  {
+    "name": "xy-moment-1",
+    "family": "reduction",
+    "recipe": "m1",
+    "pipeline_fixture": true,
+    "source": "src/holovibes/src/pipeline/graph_builder.cc::GraphBuilder::Impl::build_xy_view",
+    "pipeline_sites": [
+      "src/holovibes/src/pipeline/graph_builder.cc::GraphBuilder::Impl::build_xy_view"
+    ],
+    "provenance": {
+      "source": "Holovibes C++",
+      "relation": "Source-matched fragment",
+      "note": "M1 averages magnitude times the signed frequency of each selected bin."
+    }
+  },
+  {
+    "name": "xy-moment-2",
+    "family": "reduction",
+    "recipe": "m2",
+    "pipeline_fixture": true,
+    "source": "src/holovibes/src/pipeline/graph_builder.cc::GraphBuilder::Impl::build_xy_view",
+    "pipeline_sites": [
+      "src/holovibes/src/pipeline/graph_builder.cc::GraphBuilder::Impl::build_xy_view"
+    ],
+    "provenance": {
+      "source": "Holovibes C++",
+      "relation": "Source-matched fragment",
+      "note": "M2 averages magnitude times the squared bin frequency. Constant weights are prepared before timing."
+    }
+  },
+  {
+    "name": "temporal-complex-bands",
+    "family": "fft",
+    "recipe": "complex-bands",
+    "pipeline_fixture": true,
+    "source": "src/holovibes/src/pipeline/graph_builder.cc::GraphBuilder::Impl::build_time_frequency_analysis",
+    "pipeline_sites": [
+      "src/holovibes/src/pipeline/graph_builder.cc::GraphBuilder::Impl::build_time_frequency_analysis"
+    ],
+    "provenance": {
+      "source": "Holovibes C++",
+      "relation": "Source-matched fragment",
+      "note": "The FFT branch selects positive and negative complex slices along batch axis 1, then concatenates them before spatial propagation."
+    }
+  },
+  {
+    "name": "welch-window-power",
+    "family": "fft",
+    "recipe": "welch-taper",
+    "pipeline_fixture": true,
+    "source": "example/python/holography_demo/scientific.py::spectral_power",
+    "pipeline_sites": [
+      "example/python/holography_demo/scientific.py::spectral_power"
+    ],
+    "provenance": {
+      "source": "HoloDoppler",
+      "relation": "Source-matched fragment",
+      "note": "One Hann-tapered time window and its orthonormal power spectrum. Overlap, accumulation and energy normalization follow this fragment."
+    }
+  },
+  {
+    "name": "lsci-paired-moments",
+    "family": "reduction",
+    "recipe": "lsci-moments",
+    "pipeline_fixture": true,
+    "source": "example/python/holography_demo/scientific.py::_lsci",
+    "pipeline_sites": [
+      "example/python/holography_demo/scientific.py::_lsci"
+    ],
+    "provenance": {
+      "source": "HoloDoppler",
+      "relation": "Source-matched fragment",
+      "note": "The input is the offset-corrected window. Both the mean and mean of squares are observable before spatial filtering."
+    }
+  },
+  {
+    "name": "pca-gram",
+    "family": "matmul",
+    "recipe": "pca-gram",
+    "pipeline_fixture": true,
+    "source": "example/python/holography_demo/temporal.py::pipelined_pca",
+    "pipeline_sites": [
+      "example/python/holography_demo/temporal.py::pipelined_pca",
+      "src/holovibes/src/pipeline/graph_builder.cc::GraphBuilder::Impl::build_time_frequency_analysis"
+    ],
+    "provenance": {
+      "source": "HoloDoppler and Holovibes C++",
+      "relation": "Source-matched fragment",
+      "note": "One 32-frame U8 packet at 320 by 512. The two Gram operands share the same widened matrix and the transpose is a view."
     }
   }
 ]

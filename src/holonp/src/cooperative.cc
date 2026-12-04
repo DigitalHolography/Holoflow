@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "holonp/cooperative.hh"
 #include "holoflow/runtime/detail/ptx_kernel.hh"
+#include "holonp/mean.hh"
 #include "holonp/sum.hh"
 #include <bit>
 #include <numeric>
@@ -237,8 +238,8 @@ std::unique_ptr<core::ISyncTask> make_fft_post(const ScalarChain &chain, float s
                                       "fft-separate-map");
 }
 
-std::unique_ptr<core::ISyncTask> make_sum(const ScalarChain &chain, int axis,
-                                          const core::SyncCreateCtx &ctx) {
+static std::unique_ptr<core::ISyncTask> make_reduction(const ScalarChain &chain, int axis,
+                                                       bool mean, const core::SyncCreateCtx &ctx) {
   const auto &shape = chain.input.shape;
   if (axis < 0)
     axis += static_cast<int>(shape.size());
@@ -248,18 +249,25 @@ std::unique_ptr<core::ISyncTask> make_sum(const ScalarChain &chain, int axis,
   const auto count = chain.input.num_elements() / extent;
   auto       source =
       scalar_definitions(chain) + std::format(R"(
-extern "C" __global__ void map_kernel(const float* input, float* output) {{
+extern "C" __global__ void map_kernel(const {}* input, float* output) {{
   size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if(i>={}ULL) return;
   const size_t stride={}ULL, extent={}ULL;
   size_t base=(i/stride)*extent*stride+i%stride;
   float sum=0;
   for(size_t j=0;j<extent;++j) sum += {};
-  output[i]=sum;
+  output[i]={};
 }})",
-                                              count, stride, extent,
-                                              scalar_expression(chain, "input[base+j*stride]"));
-  return std::make_unique<KernelTask>(source, count, ctx.stream, "cuda-transform-sum");
+                                              cuda_type(chain.input.dtype), count, stride, extent,
+                                              scalar_expression(chain, "input[base+j*stride]"),
+                                              mean ? "sum / float(extent)" : "sum");
+  return std::make_unique<KernelTask>(source, count, ctx.stream,
+                                      mean ? "cuda-transform-mean" : "cuda-transform-sum");
+}
+
+std::unique_ptr<core::ISyncTask> make_sum(const ScalarChain &chain, int axis,
+                                          const core::SyncCreateCtx &ctx) {
+  return make_reduction(chain, axis, false, ctx);
 }
 
 core::InferResult Factory::infer(std::span<const core::TDesc> inputs,
@@ -297,5 +305,20 @@ std::unique_ptr<fusion::core::ISyncTask>
 SumFactory::build(const fusion::ScalarChain &chain, const nlohmann::json  &json,
                   std::span<const int>, const fusion::core::SyncCreateCtx &ctx) const {
   return fusion::make_sum(chain, json.get<SumSettings>().axis.front(), ctx);
+}
+
+std::string MeanFactory::decline(const fusion::ScalarChain &, const fusion::core::TDesc &input,
+                                 const nlohmann::json &json, std::span<const int> exports) const {
+  if (json.get<MeanSettings>().axis.size() != 1 || input.dtype != fusion::core::DType::F32)
+    return "Mean requires one reduction axis and F32 transformed samples";
+  if (exports.size() != 1)
+    return "Mean cannot export a traversed intermediate";
+  return {};
+}
+
+std::unique_ptr<fusion::core::ISyncTask>
+MeanFactory::build(const fusion::ScalarChain &chain, const nlohmann::json  &json,
+                   std::span<const int>, const fusion::core::SyncCreateCtx &ctx) const {
+  return fusion::make_reduction(chain, json.get<MeanSettings>().axis.front(), true, ctx);
 }
 } // namespace holonp
