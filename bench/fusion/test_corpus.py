@@ -38,6 +38,197 @@ class FusionCorpusTest(unittest.TestCase):
             if (c["lineage"], c["variation"]) == (lineage, variation)
         )
 
+    def test_discovery_against_independent_partitions(self):
+        from itertools import permutations
+        from cooperative import enrich, POLICIES
+
+        def partitions(names):
+            if not names:
+                yield []
+                return
+            head, *rest = names
+            for groups in partitions(rest):
+                yield [[head], *groups]
+                for i, g in enumerate(groups):
+                    yield [*groups[:i], [head, *g], *groups[i + 1 :]]
+
+        # This oracle partitions the entire node set, then tries every unit order.
+        # It never grows a candidate or calls the planner's connectivity/export checks.
+        def reference_schedules(x):
+            edges = [(e["from"], e["to"]) for e in x["graph"]["edges"]]
+            wanted = set()
+            for groups in partitions(list(x["graph"]["nodes"])):
+                key = []
+                for group in groups:
+                    members = set(group)
+                    reachable = {group[0]}
+                    for _ in group:
+                        reachable |= {
+                            n
+                            for a, b in edges
+                            for n in (a, b)
+                            if n in members and (a in reachable or b in reachable)
+                        }
+                    if reachable != members:
+                        break
+                    outputs = {a for a, b in edges if a in members and b not in members}
+                    outputs |= members.intersection(x["outputs"])
+                    key.append((tuple(sorted(group)), tuple(sorted(outputs))))
+                else:
+                    for order in permutations(groups):
+                        ready = set(x["inputs"])
+                        for g in order:
+                            if any(
+                                a not in ready and a not in g
+                                for a, b in edges
+                                if b in g
+                            ):
+                                break
+                            ready.update(g)
+                        else:
+                            wanted.add(tuple(sorted(key)))
+                            break
+            return wanted
+
+        def query(kind, args, settings):
+            return dict(
+                output=settings.get("target", "F32"),
+                device_source="test scalar",
+                entry="eval",
+            )
+
+        from corpus import Graph, candidate
+
+        g = Graph()
+        src = g.input("x", [16], "F32", "signed")
+        a = g.op("a", "Abs", src)
+        b = g.op("b", "Square", a)
+        c = g.op("c", "Square", a)
+        d = g.op("d", "Add", b, c)
+        e = g.op("e", "Abs", d)
+        f = g.op("f", "Add", b, e)
+        outputs = [c, f]
+        six_nodes = dict(
+            family="map",
+            lineage="six-node",
+            variation="reconvergence",
+            id="test",
+            x=dict(
+                graph=dict(nodes=g.nodes, edges=g.edges),
+                inputs=g.inputs,
+                outputs=outputs,
+            ),
+            candidates=[
+                dict(
+                    candidate(g, outputs, "primitive", [[n] for n in g.nodes]),
+                    id="baseline",
+                )
+            ],
+        )
+        for c in [*self.cases, six_nodes]:
+            if c["family"] != "map":
+                continue
+            with self.subTest(case=(c["lineage"], c["variation"])):
+                enrich(c, query)
+                x = c["x"]
+                schedules = set()
+                for v in c["candidates"]:
+                    if POLICIES[-1] not in v.get("policies", []):
+                        continue
+                    groups = [
+                        (tuple(sorted(r["nodes"])), tuple(sorted(r["outputs"])))
+                        for r in v["regions"]
+                    ]
+                    covered = {n for g, _ in groups for n in g}
+                    groups += [
+                        ((n,), (n,)) for n in x["graph"]["nodes"] if n not in covered
+                    ]
+                    key = tuple(sorted(groups))
+                    self.assertNotIn(key, schedules)
+                    schedules.add(key)
+                self.assertEqual(schedules, reference_schedules(x))
+                all_nodes = tuple(sorted(x["graph"]["nodes"]))
+                expected = {
+                    ("map-lsci", "shared"): ("m0", "m1"),
+                    ("map-lsci", "branch"): ("branch", "m1"),
+                    ("map-two-taps", "base"): ("end", "first", "second"),
+                    ("map-diamond", "base"): ("joined",),
+                }.get((c["lineage"], c["variation"]))
+                if expected:
+                    self.assertIn(((all_nodes, expected),), schedules)
+                if c["lineage"] == "map-diamond":
+                    self.assertFalse(
+                        any(
+                            g == ("joined", "left", "root")
+                            for key in schedules
+                            for g, _ in key
+                        )
+                    )
+                    full = next(
+                        v for v in c["candidates"] if len(v["regions"][0]["nodes"]) == 4
+                    )
+                    self.assertEqual(full["policies"], [POLICIES[-1]])
+                    for a in c["ablations"]:
+                        needs_fact = (a["fact"], a["value"]) != ("uses", "joined")
+                        self.assertEqual(full["id"] in a["missing"], needs_fact)
+                    self.assertTrue(
+                        any(a["conservative_exports"] for a in c["ablations"])
+                    )
+                    self.assertEqual(c["split"], "held-out")
+
+    def test_individual_policies_match_combined_study(self):
+        from copy import deepcopy
+        from cooperative import enrich, POLICIES
+        from study import policy_rankings
+
+        base = self.case("map-diamond", "base")
+
+        def scalar(*args):
+            return dict(output="F32", device_source="test scalar", entry="eval")
+
+        all_policies = deepcopy(base)
+        enrich(all_policies, scalar)
+        for policy in POLICIES:
+            case = deepcopy(base)
+            enrich(case, scalar, policy)
+            ids = {c["id"] for c in case["candidates"]}
+            self.assertEqual(
+                ids,
+                {
+                    c["id"]
+                    for c in all_policies["candidates"]
+                    if policy in c["policies"]
+                },
+            )
+            results = {
+                cid: dict(status="validated", samples_us=[1.0] * 7) for cid in ids
+            }
+            rank = policy_rankings(case, results, [policy])[policy]
+            self.assertEqual(set(rank["candidates"]), ids)
+        self.assertEqual(len(all_policies["candidates"]), 10)
+
+    def test_opaque_task_and_unsupported_indexing(self):
+        from cooperative import enrich
+
+        c = self.case("map-lsci", "branch")
+
+        def only_sqrt(kind, args, params):
+            if kind == "Sqrt":
+                return dict(output="F32", device_source="test scalar", entry="eval")
+            return dict(descriptor=args[0])
+
+        enrich(c, only_sqrt)
+        self.assertIn("unknown", c["pointwise"]["m0"])
+        self.assertFalse(any(v.get("policies") for v in c["candidates"][1:]))
+        self.assertIn("entry", c["pointwise"]["m1"])
+        c = self.case("map-lsci", "base")
+        c["x"]["inputs"]["x"]["offset"] = 1
+        enrich(
+            c,
+            lambda *args: dict(output="F32", device_source="test scalar", entry="eval"),
+        )
+        self.assertIn("indexing", c["pointwise"]["m0"]["unknown"])
+
     def test_reference(self):
         selected = [self.case("map-lsci", "base"), self.case("fft-power", "shared")]
         self.assertEqual(list(read_lines(HERE / "reference.jsonl")), selected)
@@ -68,6 +259,12 @@ class FusionCorpusTest(unittest.TestCase):
                     params = fft["params"]
                     axes = params.get("axes", [params.get("axis")])
                     self.assertNotIn(axis, [i % len(q["shape"]) for i in axes])
+                if case["family"] == "reduction":
+                    for n in cell["x"]["graph"]["nodes"].values():
+                        self.assertNotIn(
+                            axis,
+                            [a % len(q["shape"]) for a in n["params"].get("axis", [])],
+                        )
         case = self.case("map-abs-power", "base")
         (cell,) = sized_cases(case, 65536 * 4, ["original", "near"])
         self.assertEqual(cell["size"]["tiers"], ["original", "near"])
@@ -94,7 +291,7 @@ class FusionCorpusTest(unittest.TestCase):
         self.assertEqual(results["rotating"]["c"]["samples_us"], [2000] * 7)
 
     def test_matrix_report_ranks_each_mode_against_its_own_baseline(self):
-        from report import render
+        from report import dashboard_data
 
         (case,) = sized_cases(self.case("map-abs-power", "base"), 1 << 20, ["original"])
         base, fused = [c["id"] for c in case["candidates"]]
@@ -123,10 +320,210 @@ class FusionCorpusTest(unittest.TestCase):
                     ),
                 }
             )
-        page = render(rows)
-        self.assertIn("20.00 µs · 0.50×", page)
-        self.assertIn("25.00 µs · 2.00×<br><strong>Retained", page)
-        self.assertEqual(page.count("<section"), 1)
+        size = dashboard_data(rows)["test"]["cases"][case["parent_id"]]["sizes"][
+            case["id"]
+        ]
+        same, evicted = [d["observations"][1] for d in size["conditions"]]
+        self.assertEqual((same["us"], same["speed"], same["kept"]), (20, 0.5, False))
+        self.assertEqual(
+            (evicted["us"], evicted["speed"], evicted["kept"]), (25, 2, True)
+        )
+
+    def test_dashboard_provenance_and_fusion_kinds(self):
+        from report import dashboard_data, fusion_kinds
+
+        case = next(
+            c
+            for c in generate(17, 1)
+            if c["lineage"] == "map-lsci" and c["variation"] == "generated-0"
+        )
+        observed = {
+            c["id"]: dict(status="unmeasured", samples_us=[])
+            for c in case["candidates"]
+        }
+        row = dict(
+            case, y=dict(run_id="r", results=observed, ranking=ranking(case, observed))
+        )
+        view = dashboard_data([row])["r"]["cases"][case["id"]]
+        self.assertEqual(view["origin"]["source"], "HoloDoppler")
+        self.assertEqual(view["construction"], "Seeded fuzz variation")
+        self.assertEqual(
+            view["sizes"][case["id"]]["conditions"][0]["mode"], "historical"
+        )
+        bands = self.case("fft-bands", "base")
+        self.assertEqual(
+            [fusion_kinds(bands, c) for c in bands["candidates"]],
+            [
+                ["Primitive baseline"],
+                ["Pointwise chain"],
+                ["FFT output fusion", "Band packing"],
+            ],
+        )
+        fresnel = self.case("fft-fresnel", "dx")
+        self.assertEqual(
+            fusion_kinds(fresnel, fresnel["candidates"][-1]),
+            ["FFT input fusion", "FFT output fusion"],
+        )
+
+    def test_dashboard_rejection_witnesses(self):
+        from collections import Counter
+        from report import lost_values
+
+        counts = Counter()
+        for case in self.cases:
+            for c in case["candidates"]:
+                witnesses = lost_values(case["x"], c)
+                if witnesses:
+                    self.assertEqual(c["eligibility"], "invalid")
+                elif c["eligibility"] == "invalid":
+                    self.assertEqual(
+                        (case["lineage"], case["variation"]),
+                        ("reduce-minmax", "different-axis"),
+                    )
+                counts.update({w[0] for w in witnesses})
+        self.assertEqual(
+            counts,
+            {"Drops required output": 11, "Drops value used by another operation": 4},
+        )
+
+    def test_paired_contracts(self):
+        from contracts import assess, observation
+
+        for variant in ("shared", "branch"):
+            case = self.case("map-abs-power", variant)
+            _, one, both = case["candidates"]
+            self.assertNotEqual(one["id"], both["id"])
+            for candidate, expected in ((one, "ineligible"), (both, "eligible")):
+                # Deliberately corrupt the label. Only the comparison may change.
+                r = observation(
+                    case["x"],
+                    dict(candidate, expected_contract="unknown", eligibility="unknown"),
+                )
+                self.assertEqual(r["verdict"], expected)
+            self.assertIn(
+                "graph output" if variant == "shared" else "branch",
+                observation(case["x"], one)["regions"][0]["evidence"],
+            )
+            self.assertEqual(both["regions"][0]["outputs"], ["m0", "m1"])
+            self.assertEqual(
+                assess(case["x"], "unmodeled", both["regions"], {})["verdict"],
+                "unknown",
+            )
+            self.assertEqual(
+                assess(case["x"], "unmodeled", one["regions"], {})["verdict"],
+                "ineligible",
+            )
+        self.assertEqual(self.case("reduce-square-mean", "base")["split"], "held-out")
+        for lineage, variation, expected in [
+            ("reduce-minmax", "base", "eligible"),
+            ("reduce-minmax", "axis-alias", "eligible"),
+            ("reduce-minmax", "different-axis", "ineligible"),
+            ("reduce-square-mean", "base", "eligible"),
+            ("reduce-square-mean", "shared", "ineligible"),
+        ]:
+            case = self.case(lineage, variation)
+            r = observation(case["x"], case["candidates"][-1])
+            self.assertEqual(
+                (r["verdict"], r["expected"], r["comparison"]),
+                (expected, expected, "agreement"),
+            )
+
+    def test_contract_uses_ports_and_descriptors(self):
+        from copy import deepcopy
+        from contracts import assess
+
+        case = self.case("reduce-minmax", "base")
+        c = case["candidates"][-1]
+        x = deepcopy(case["x"])
+
+        def verdict():
+            return assess(x, c["backend"], c["regions"], {})["verdict"]
+
+        c["regions"][0]["nodes"].reverse()
+        self.assertEqual(verdict(), "eligible")
+        for old, new in (("x", "frame"), ("low", "a"), ("high", "b")):
+            collection = x["inputs"] if old in x["inputs"] else x["graph"]["nodes"]
+            collection[new] = collection.pop(old)
+            for edge in [*x["graph"]["edges"], *c["regions"][0]["inputs"]]:
+                for key in ("from", "to"):
+                    if edge[key] == old:
+                        edge[key] = new
+            for ports in (
+                x["outputs"],
+                c["regions"][0]["outputs"],
+                c["regions"][0]["nodes"],
+            ):
+                ports[:] = [new if p == old else p for p in ports]
+        self.assertEqual(verdict(), "eligible")
+        x["inputs"]["frame"]["strides"][-1] *= 2
+        self.assertEqual(verdict(), "ineligible")
+        x["inputs"]["frame"]["strides"][-1] //= 2
+        c["regions"][0]["inputs"].pop()
+        self.assertEqual(verdict(), "ineligible")
+
+    def test_contract_rejects_unschedulable_region(self):
+        from contracts import assess
+
+        x = self.case("map-power-chain", "base")["x"]
+        nodes = ["m0", "m2"]
+        region = dict(
+            nodes=nodes,
+            outputs=nodes,
+            inputs=[
+                e
+                for e in x["graph"]["edges"]
+                if e["to"] in nodes and e["from"] not in nodes
+            ],
+        )
+        result = assess(x, "cuda-map", [region], {})
+        self.assertEqual(result["verdict"], "ineligible")
+        self.assertIn("dependency cycle", result["evidence"])
+
+    def test_axis_counterexample_has_equal_output_shapes(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("NumPy required for the numerical witness")
+        from workload import paired_counterexample, reference
+
+        case = self.case("reduce-minmax", "different-axis")
+        values = np.array([[[1], [7]], [[3], [2]]], dtype=np.float32)
+        oracle = reference(case["x"], {"x": values})
+        self.assertEqual(oracle["low"].shape, oracle["high"].shape)
+        self.assertEqual(oracle["high"].ravel().tolist(), [7, 3])
+        self.assertEqual(values.max(axis=0).ravel().tolist(), [3, 7])
+        witness = paired_counterexample(case["x"], case["candidates"][-1], oracle)
+        self.assertEqual((witness["output"], witness["index"]), ("high", 0))
+
+    def test_offline_report_embeds_source_as_data(self):
+        import json
+        from report import render
+
+        case = self.case("map-abs-power", "base")
+        observed = {
+            c["id"]: dict(status="unmeasured", samples_us=[])
+            for c in case["candidates"]
+        }
+        source = "pipeline</script><script>unexpected()</script>"
+        page = render(
+            [
+                {
+                    **case,
+                    "source": source,
+                    "y": dict(
+                        run_id="r", results=observed, ranking=ranking(case, observed)
+                    ),
+                }
+            ]
+        )
+        payload = page.split('<script type="application/json" id="data">', 1)[1].split(
+            "</script>", 1
+        )[0]
+        self.assertNotIn("<", payload)
+        self.assertEqual(
+            json.loads(payload)["r"]["cases"][case["id"]]["reference"], source
+        )
+        self.assertNotIn("/* DASHBOARD_JS */", page)
 
     def test_reproducibility_and_split(self):
         a, b = list(generate(3, 3)), list(generate(3, 3))

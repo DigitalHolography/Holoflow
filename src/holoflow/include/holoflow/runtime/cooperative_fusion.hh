@@ -1,0 +1,247 @@
+// Copyright 2026 Digital Holography Foundation
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "holoflow/core/cooperative_fusion.hh"
+#include "holoflow/core/registry.hh"
+#include "holoflow/runtime/graph_exec_types.hh"
+#include <boost/graph/topological_sort.hpp>
+#include <map>
+#include <set>
+
+namespace holoflow::runtime::cooperative {
+using Graph  = holoflow::runtime::GraphPlan;
+using Vertex = Graph::vertex_descriptor;
+using Port   = std::pair<Vertex, int>;
+
+struct Offer {
+  std::vector<Vertex> nodes;
+  std::vector<Port>   inputs;
+  std::map<Port, int> bindings; // (member, original input port) -> replacement input
+  std::map<Port, int> outputs;
+  core::NodeSpec      replacement;
+  std::string         rejection;
+};
+
+inline std::vector<Offer> discover(const Graph &graph, const core::Registry &registry) {
+  const auto         &factory = registry.get_sync("CooperativeFusion");
+  std::vector<Offer>  offers;
+  std::vector<Vertex> order;
+  boost::topological_sort(graph, std::back_inserter(order));
+  std::reverse(order.begin(), order.end());
+  std::map<Vertex, const core::fusion::Host *> hosts;
+  std::set<Vertex>                             scalars;
+  for (auto v : order) {
+    const auto &node = graph[v];
+    if (node.infer.input_descs.empty() || node.infer.input_descs.size() > 2 ||
+        in_degree(v, graph) != node.infer.input_descs.size() ||
+        node.infer.output_descs.size() != 1 || !registry.is_sync_registered(node.spec.kind))
+      continue;
+    const auto &f = registry.get_sync(node.spec.kind);
+    if (auto host = dynamic_cast<const core::fusion::Host *>(&f))
+      hosts[v] = host;
+    if (f.pointwise(node.infer.input_descs, node.spec.settings))
+      scalars.insert(v);
+  }
+
+  auto propose = [&](const std::vector<Vertex> &nodes, int anchor) {
+    Offer offer{.nodes = nodes, .replacement = graph[nodes.back()].spec};
+    auto &spec   = offer.replacement;
+    spec.kind    = "CooperativeFusion";
+    auto &recipe = spec.settings = nlohmann::json::object();
+    recipe["anchor"]             = anchor;
+    recipe["host"]               = anchor < 0 ? "cuda-map" : graph[nodes[anchor]].spec.kind;
+    std::vector<int> exports;
+    for (int i = 0; i < static_cast<int>(nodes.size()); ++i) {
+      auto v = nodes[i];
+      recipe["stages"].push_back(
+          {{"kind", graph[v].spec.kind}, {"settings", graph[v].spec.settings}});
+      recipe["absorbed"].push_back(graph[v].spec.name);
+      for (int p = 0; p < static_cast<int>(graph[v].infer.input_descs.size()); ++p) {
+        auto [begin, end] = in_edges(v, graph);
+        auto edge = std::find_if(begin, end, [&](auto e) { return graph[e].spec.in_idx == p; });
+        if (edge == end)
+          return;
+        auto producer = source(*edge, graph);
+        Port value{producer, graph[*edge].spec.out_idx};
+        if (p == 0 && i) {
+          if (value != Port{nodes[i - 1], 0})
+            return;
+        } else {
+          if (std::ranges::find(nodes, producer) != nodes.end())
+            return;
+          int port = static_cast<int>(offer.inputs.size());
+          offer.inputs.push_back(value);
+          offer.bindings[{v, p}] = port;
+          if (p == 1)
+            recipe["stages"].back()["side_port"] = port;
+        }
+      }
+      // Published Python tensors have explicit sink edges in the finite graph.
+      bool live = out_degree(v, graph) == 0;
+      for (auto e : boost::make_iterator_range(out_edges(v, graph)))
+        if (std::ranges::find(nodes, target(e, graph)) == nodes.end())
+          live = true;
+      if (live) {
+        offer.outputs[{v, 0}] = static_cast<int>(exports.size());
+        exports.push_back(i);
+      }
+    }
+    recipe["exports"] = exports;
+    std::vector<core::TDesc> inputs;
+    for (auto [source, port] : offer.inputs)
+      inputs.push_back(graph[source].infer.output_descs.at(port));
+    try {
+      auto inferred = factory.infer(inputs, recipe);
+      for (const auto &[original, mapped] : offer.outputs)
+        if (nlohmann::json(inferred.output_descs.at(mapped)) !=
+            nlohmann::json(graph[original.first].infer.output_descs.at(original.second)))
+          throw std::invalid_argument("Export descriptor mismatch");
+    } catch (const std::invalid_argument &e) {
+      offer.rejection = e.what();
+    }
+    offers.push_back(std::move(offer));
+  };
+  using Position = core::fusion::Host::Position;
+  for (auto start : order) {
+    const bool host_start = hosts.contains(start) && hosts.at(start)->position() != Position::Last;
+    if (!host_start && !scalars.contains(start))
+      continue;
+    std::vector<Vertex> path{start};
+    auto                visit = [&](auto &self, Vertex v, int anchor, bool binary) -> void {
+      for (auto edge : boost::make_iterator_range(out_edges(v, graph))) {
+        if (graph[edge].spec.in_idx != 0 || graph[edge].spec.out_idx != 0)
+          continue;
+        auto next = target(edge, graph);
+        if (scalars.contains(next)) {
+          bool side = graph[next].infer.input_descs.size() == 2;
+          if (side && (anchor >= 0 || binary))
+            continue;
+          path.push_back(next);
+          if (anchor >= 0 || !(binary || side))
+            propose(path, anchor);
+          self(self, next, anchor, binary || side);
+          path.pop_back();
+        }
+        if (anchor < 0 && hosts.contains(next)) {
+          auto pos = hosts.at(next)->position();
+          if (pos == Position::First || (binary && pos != Position::Both))
+            continue;
+          path.push_back(next);
+          int index = static_cast<int>(path.size()) - 1;
+          propose(path, index);
+          if (pos == Position::Both)
+            self(self, next, index, binary);
+          path.pop_back();
+        }
+      }
+    };
+    visit(visit, start, host_start ? 0 : -1, graph[start].infer.input_descs.size() == 2);
+  }
+  std::map<Vertex, size_t> rank;
+  for (size_t i = 0; i < order.size(); ++i)
+    rank[order[i]] = i;
+  std::stable_sort(offers.begin(), offers.end(), [&](const Offer &a, const Offer &b) {
+    if (a.nodes.size() != b.nodes.size())
+      return a.nodes.size() > b.nodes.size();
+    if (a.nodes.front() != b.nodes.front())
+      return rank.at(a.nodes.front()) < rank.at(b.nodes.front());
+    return std::tie(a.replacement.settings.at("host"), a.nodes) <
+           std::tie(b.replacement.settings.at("host"), b.nodes);
+  });
+  return offers;
+}
+
+// Validate the proposed physical interface independently of the host recipe.
+inline bool matches_boundary(const Graph &graph, const Offer &offer) {
+  if (offer.nodes.empty())
+    return false;
+  std::set<Vertex> members(offer.nodes.begin(), offer.nodes.end());
+  std::set<Port>   required;
+  for (auto v : members) {
+    for (auto e : boost::make_iterator_range(in_edges(v, graph))) {
+      auto from = source(e, graph);
+      if (!members.contains(from)) {
+        auto it = offer.bindings.find({v, graph[e].spec.in_idx});
+        if (it == offer.bindings.end() || it->second < 0 ||
+            size_t(it->second) >= offer.inputs.size() ||
+            offer.inputs[it->second] != Port{from, graph[e].spec.out_idx})
+          return false;
+      }
+    }
+    for (auto e : boost::make_iterator_range(out_edges(v, graph)))
+      if (!members.contains(target(e, graph)))
+        required.emplace(v, graph[e].spec.out_idx);
+    if (out_degree(v, graph) == 0)
+      for (int p = 0; p < static_cast<int>(graph[v].infer.output_descs.size()); ++p)
+        required.emplace(v, p);
+  }
+  std::set<int> ports;
+  for (const auto &[value, index] : offer.outputs) {
+    if (!required.erase(value) || index < 0 || index >= static_cast<int>(offer.outputs.size()) ||
+        !ports.insert(index).second)
+      return false;
+  }
+  return required.empty();
+}
+
+inline core::GraphSpec contract(const Graph &graph, const std::vector<const Offer *> &selected) {
+  std::map<Vertex, const Offer *> owner;
+  for (auto *offer : selected)
+    for (auto v : offer->nodes)
+      owner.emplace(v, offer);
+  core::GraphSpec          result;
+  std::map<Vertex, Vertex> mapped;
+  for (auto v : boost::make_iterator_range(vertices(graph))) {
+    if (!owner.contains(v))
+      mapped[v] = add_vertex(graph[v].spec, result);
+    else if (v == owner.at(v)->nodes.front()) {
+      auto *offer = owner.at(v);
+      auto  fused = add_vertex(offer->replacement, result);
+      for (auto member : offer->nodes)
+        mapped[member] = fused;
+    }
+  }
+  for (auto e : boost::make_iterator_range(edges(graph))) {
+    auto from = source(e, graph), to = target(e, graph);
+    auto ports = graph[e].spec;
+    if (mapped.at(from) == mapped.at(to))
+      continue;
+    if (owner.contains(from))
+      ports.out_idx = owner.at(from)->outputs.at({from, ports.out_idx});
+    if (owner.contains(to)) {
+      ports.in_idx = owner.at(to)->bindings.at({to, ports.in_idx});
+    }
+    add_edge(mapped.at(from), mapped.at(to), ports, result);
+  }
+  return result;
+}
+
+inline std::vector<const Offer *> select(const Graph &graph, const std::vector<Offer> &offers) {
+  std::set<Vertex>           used;
+  std::vector<const Offer *> selected;
+  for (const auto &offer : offers) {
+    if (!offer.rejection.empty() || !matches_boundary(graph, offer) ||
+        std::ranges::any_of(offer.nodes, [&](auto v) { return used.contains(v); }))
+      continue;
+    selected.push_back(&offer);
+    auto                candidate = contract(graph, selected);
+    std::vector<Vertex> order;
+    try {
+      boost::topological_sort(candidate, std::back_inserter(order));
+    } catch (const boost::not_a_dag &) {
+      selected.pop_back();
+      continue;
+    }
+    used.insert(offer.nodes.begin(), offer.nodes.end());
+  }
+  return selected;
+}
+
+inline std::optional<core::GraphSpec> lower(const Graph &graph, const core::Registry &registry) {
+  auto offers   = discover(graph, registry);
+  auto selected = select(graph, offers);
+  if (selected.empty())
+    return {};
+  return contract(graph, selected);
+}
+} // namespace holoflow::runtime::cooperative

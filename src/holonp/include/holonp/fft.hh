@@ -19,7 +19,7 @@
 #include <span>
 #include <vector>
 
-#include "holoflow/core/tasks.hh"
+#include "holonp/cooperative.hh"
 
 namespace holonp {
 
@@ -58,8 +58,15 @@ void from_json(const nlohmann::json &j, FFTSettings &s);
 // Factory
 // -------------------------------------------------------------------------------------------------
 
-class FFTFactory : public holoflow::core::ISyncTaskFactory {
+class FFTFactory : public holoflow::core::ISyncTaskFactory, public fusion::Host {
 public:
+  Position    position() const override { return Position::First; }
+  std::string decline(const fusion::ScalarChain &, const holoflow::core::TDesc &,
+                      const nlohmann::json &, std::span<const int>) const override;
+  std::unique_ptr<holoflow::core::ISyncTask>
+  build(const fusion::ScalarChain &, const nlohmann::json &, std::span<const int>,
+        const holoflow::core::SyncCreateCtx &) const override;
+
   holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc> input_descs,
                                     const nlohmann::json &jsettings) const override;
 

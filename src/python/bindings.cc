@@ -4,6 +4,8 @@
 #include "array_collector.hh"
 #include "fft_fusion.hh"
 #include "finite_graph.hh"
+#include "holoflow/runtime/cooperative_fusion.hh"
+#include "holonp/cooperative.hh"
 #include "latency.hh"
 #include "phase_fusion.hh"
 #include "slope_fusion.hh"
@@ -122,6 +124,7 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
                      std::make_unique<holotask::syncs::FusedSpatialFlatfieldFactory>());
     r->register_sync("FusedPhaseCorrection",
                      std::make_unique<holotask::syncs::FusedPhaseCorrectionFactory>());
+    r->register_sync("CooperativeFusion", std::make_unique<holonp::fusion::Factory>(*r));
     r->register_sync("FusedFFT2", std::make_unique<holoflow::python::FusedFft2Factory>(*r));
     r->register_sync("FusedMatmul", std::make_unique<holotask::syncs::FusedMatmulFactory>());
     r->register_sync("FusedFilter2D", std::make_unique<holotask::syncs::Filter2DFactory>(true));
@@ -275,7 +278,8 @@ private:
 class Executable {
 public:
   explicit Executable(const hc::GraphSpec &spec, const std::string &log_dir, bool capture,
-                      std::unique_ptr<hr::CompilerOutput> previous = {}, bool fuse_tasks = true)
+                      std::unique_ptr<hr::CompilerOutput> previous = {}, bool fuse_tasks = true,
+                      bool cooperative_fusion = false, bool fuse_specialized_fft = true)
       : capture_(!log_dir.empty() && capture ? std::make_unique<ProfileCapture>(log_dir) : nullptr),
         log_dir_(log_dir), registry_(make_registry(true)),
         compiler_(std::make_unique<hr::Compiler>(
@@ -285,17 +289,24 @@ public:
                 .dump_dot_on_failure = !log_dir.empty(),
                 .verbose_tracing     = false,
                 .enable_profiling    = false,
-                .lower_tasks         = fuse_tasks ? holoflow::python::lower_fft_tasks : nullptr,
-                .lower_matmul_tasks  = fuse_tasks ? holotask::syncs::lower_matmul_tasks : nullptr,
-                .lower_phase_tasks   = fuse_tasks ? holoflow::python::lower_phase_tasks : nullptr,
+                .lower_tasks =
+                    fuse_tasks && fuse_specialized_fft
+                        ? (cooperative_fusion ? holoflow::python::lower_specialized_fft_tasks
+                                              : holoflow::python::lower_fft_tasks)
+                        : nullptr,
+                .lower_matmul_tasks = fuse_tasks ? holotask::syncs::lower_matmul_tasks : nullptr,
+                .lower_phase_tasks  = fuse_tasks ? holoflow::python::lower_phase_tasks : nullptr,
                 .lower_spatial_flatfield_tasks =
                     fuse_tasks ? holoflow::python::lower_spatial_flatfield_tasks : nullptr,
-                .lower_slope_tasks = fuse_tasks ? holoflow::python::lower_slope_tasks : nullptr})) {
+                .lower_slope_tasks = fuse_tasks ? holoflow::python::lower_slope_tasks : nullptr,
+                .lower_cooperative_tasks = fuse_tasks && cooperative_fusion
+                                               ? holoflow::runtime::cooperative::lower
+                                               : nullptr})) {
     for (const auto v : boost::make_iterator_range(vertices(spec))) {
-      if (spec[v].kind == "FusedFFT2" || spec[v].kind == "FusedMatmul" ||
-          spec[v].kind == "FusedPhaseCorrection" || spec[v].kind == "FusedSpatialFlatfield" ||
-          spec[v].kind == "FusedFilter2D" || spec[v].kind == "FusedShackHartmannSlopes" ||
-          spec[v].kind == "FusedZernikeFromSlopes")
+      if (spec[v].kind == "CooperativeFusion" || spec[v].kind == "FusedFFT2" ||
+          spec[v].kind == "FusedMatmul" || spec[v].kind == "FusedPhaseCorrection" ||
+          spec[v].kind == "FusedSpatialFlatfield" || spec[v].kind == "FusedFilter2D" ||
+          spec[v].kind == "FusedShackHartmannSlopes" || spec[v].kind == "FusedZernikeFromSlopes")
         throw std::invalid_argument(spec[v].kind + " is an internal compiler task");
       node_ids_.insert(spec[v].name);
     }
@@ -307,11 +318,25 @@ public:
       if (auto *probe = dynamic_cast<holoflow::python::ThroughputTask *>(task.get()))
         probes_.emplace(id, probe);
     }
+    if (cooperative_fusion && fuse_tasks) {
+      for (auto v : boost::make_iterator_range(vertices(output_->graph))) {
+        const auto &node = output_->graph[v].spec;
+        if (node.kind != "CooperativeFusion")
+          continue;
+        const auto &task = *output_->resources.tasks.at(node.name);
+        cooperative_stages_[node.name] =
+            node.settings.at("absorbed").get<std::vector<std::string>>();
+        cooperative_paths_[node.name] =
+            dynamic_cast<const holonp::fusion::ExecutionPath &>(task).execution_path();
+      }
+    }
     scheduler_ = std::make_unique<hr::Scheduler>(
         output_->graph, output_->sections, output_->resources, std::chrono::milliseconds{1000},
         hr::Scheduler::FailureCallback{}, hr::Scheduler::FailurePolicy::Capture);
     configure_latency();
   }
+  const std::map<std::string, std::string> &cooperative_paths() const { return cooperative_paths_; }
+  const auto &cooperative_stages() const { return cooperative_stages_; }
   ~Executable() {
     try {
       if (scheduler_ && scheduler_->is_running()) {
@@ -606,6 +631,8 @@ private:
     }
   }
 
+  std::map<std::string, std::string>              cooperative_paths_;
+  std::map<std::string, std::vector<std::string>> cooperative_stages_;
   // Destruction order matters: scheduler borrows output; compiler borrows registry.
   std::unique_ptr<ProfileCapture>                           capture_;
   std::string                                               log_dir_;
@@ -631,9 +658,11 @@ public:
   std::string                 json() const { return hc::to_json(spec_).dump(); }
   std::string                 dot() const { return hc::to_dot(spec_); }
   std::unique_ptr<Executable> compile(const std::string &log_dir, bool capture,
-                                      Executable *previous, bool fuse_tasks) const {
+                                      Executable *previous, bool fuse_tasks,
+                                      bool cooperative_fusion, bool fuse_specialized_fft) const {
     auto output = previous ? previous->take_compilation() : nullptr;
-    return std::make_unique<Executable>(spec_, log_dir, capture, std::move(output), fuse_tasks);
+    return std::make_unique<Executable>(spec_, log_dir, capture, std::move(output), fuse_tasks,
+                                        cooperative_fusion, fuse_specialized_fft);
   }
 
 private:
@@ -745,6 +774,29 @@ PYBIND11_MODULE(_native, m) {
       .def_property_readonly("device", [](const hc::TDesc &d) {
         return d.mem_loc == hc::MemLoc::Host ? "host" : "device";
       });
+  m.def("_pointwise_contract",
+        [](const std::string &kind, const std::string &inputs,
+           const std::string &settings) -> py::object {
+          static const auto registry = make_registry();
+          if (!registry->is_sync_registered(kind))
+            return py::none();
+          auto        descs   = Json::parse(inputs).get<std::vector<hc::TDesc>>();
+          const auto &factory = registry->get_sync(kind);
+          const auto  params  = Json::parse(settings);
+          const auto  scalar  = factory.pointwise(descs, params);
+          py::dict    result;
+          if (!scalar) {
+            // A primitive can supply a typed input to a downstream pointwise island.
+            const auto inferred = factory.infer(descs, params);
+            if (inferred.output_descs.size() == 1)
+              result["descriptor"] = Json(inferred.output_descs.front()).dump();
+            return result;
+          }
+          result["output"]        = Json(scalar->output).get<std::string>();
+          result["entry"]         = scalar->entry;
+          result["device_source"] = scalar->device_source;
+          return result;
+        });
   py::class_<Builder>(m, "Builder")
       .def(py::init<>())
       .def("add", &Builder::add)
@@ -756,8 +808,11 @@ PYBIND11_MODULE(_native, m) {
       .def("to_dot", &Graph::dot)
       .def("compile", &Graph::compile, py::arg("log_dir") = "", py::arg("capture") = true,
            py::arg("previous") = nullptr, py::arg("fuse_tasks") = true,
+           py::arg("cooperative_fusion") = false, py::arg("fuse_specialized_fft") = true,
            py::call_guard<py::gil_scoped_release>());
   py::class_<Executable>(m, "Executable", py::release_gil_before_calling_cpp_dtor())
+      .def_property_readonly("cooperative_stages", &Executable::cooperative_stages)
+      .def_property_readonly("cooperative_paths", &Executable::cooperative_paths)
       .def("start", &Executable::start, py::call_guard<py::gil_scoped_release>())
       .def("stop", &Executable::stop)
       .def("wait", &Executable::wait, py::call_guard<py::gil_scoped_release>())

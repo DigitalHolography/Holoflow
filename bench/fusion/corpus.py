@@ -22,7 +22,7 @@ import random
 
 HERE = Path(__file__).resolve().parent
 VERSION = 2
-SIZES = {"F32": 4, "CF32": 8, "F16": 2}
+SIZES = {"U8": 1, "U16": 2, "F32": 4, "CF32": 8, "F16": 2}
 
 
 def canonical(value):
@@ -63,19 +63,33 @@ class Graph:
         return name
 
 
-def candidate(graph, outputs, backend, groups, reason=None, eligibility="eligible", **options):
-    """Each replacement produces its terminal. Crossing edges define its actual ABI."""
+def candidate(
+    graph,
+    outputs,
+    backend,
+    groups,
+    reason=None,
+    eligibility="eligible",
+    *,
+    exports=None,
+    **options,
+):
+    """Crossing edges and named exports define each replacement's ABI."""
     regions = []
     lost = set()
-    for group in groups:
-        terminal = group[-1]
-        interior = set(group[:-1])
-        external = [e for e in graph.edges if e["to"] in group and e["from"] not in group]
+    for i, group in enumerate(groups):
+        exported = exports[i] if exports is not None else [group[-1]]
+        interior = set(group) - set(exported)
+        external = [
+            e for e in graph.edges if e["to"] in group and e["from"] not in group
+        ]
         lost.update(interior.intersection(outputs))
         lost.update(
-            e["from"] for e in graph.edges if e["from"] in interior and e["to"] not in group
+            e["from"]
+            for e in graph.edges
+            if e["from"] in interior and e["to"] not in group
         )
-        regions.append(dict(nodes=group, inputs=external, outputs=[terminal]))
+        regions.append(dict(nodes=group, inputs=external, outputs=exported))
     if lost:
         eligibility, reason = (
             "invalid",
@@ -98,12 +112,16 @@ def map_case(seed, variant):
         args = [x]
         if op in ("Add", "Maximum"):
             shape = [1] if variant.get("broadcast") and op == "Add" else [n]
-            args.append(g.input("b", shape, "F32", "zero" if op == "Maximum" else "signed"))
+            args.append(
+                g.input("b", shape, "F32", "zero" if op == "Maximum" else "signed")
+            )
         x = g.op(f"m{len(steps)}", op, *args)
         steps.append(x)
         if len(steps) == 1 and variant.get("half"):
             for target in ("F16", "F32"):
-                x = g.op(f"m{len(steps)}", "Conversion", x, target=target, strategy="Real")
+                x = g.op(
+                    f"m{len(steps)}", "Conversion", x, target=target, strategy="Real"
+                )
                 steps.append(x)
     outputs = [x]
     if variant.get("shared"):
@@ -113,10 +131,23 @@ def map_case(seed, variant):
     candidates = []
     # Enumerate every partition by taking every subset of internal boundaries.
     for mask in range(1 << (len(steps) - 1)):
-        boundaries = [0] + [i for i in range(1, len(steps)) if mask & (1 << (i - 1))] + [len(steps)]
+        boundaries = (
+            [0]
+            + [i for i in range(1, len(steps)) if mask & (1 << (i - 1))]
+            + [len(steps)]
+        )
         groups = [steps[a:b] for a, b in pairwise(boundaries)]
         backend = "primitive" if len(groups) == len(steps) else "cuda-map"
         candidates.append(candidate(g, outputs, backend, groups))
+    if (
+        seed["name"] == "map-abs-power"
+        and len(steps) == 2
+        and (variant.get("shared") or variant.get("branch"))
+    ):
+        candidates[0]["expected_contract"] = "ineligible"
+        both = candidate(g, outputs, "cuda-map", [steps], exports=[steps])
+        both["expected_contract"] = "eligible"
+        candidates.append(both)
     if variant.get("half"):
         candidates.append(
             candidate(
@@ -131,9 +162,42 @@ def map_case(seed, variant):
     return g, outputs, candidates
 
 
+def topology_case(seed):
+    g = Graph()
+    x = g.input("x", [65536], "F32", "signed")
+    if seed["recipe"] == "diamond":
+        root = g.op("root", "Abs", x)
+        left = g.op("left", "Sqrt", root)
+        right = g.op("right", "Square", root)
+        outputs = [g.op("joined", "Add", left, right)]
+    else:
+        first = g.op("first", "Abs", x)
+        second = g.op("second", "Square", first)
+        outputs = [g.op("end", "Square", second), first, second]
+    return g, outputs, [candidate(g, outputs, "primitive", [[n] for n in g.nodes])]
+
+
 def fft_case(seed, variant):
     recipe = seed["recipe"]
     g = Graph()
+    if recipe == "fresnel-reference":
+        dtype = variant["dtype"]
+        field = g.input("x", [32, 320, 512], dtype, "camera")
+        lens = g.input("lens", [320, 512], "CF32", "quadratic_lens")
+        g.inputs[lens]["optics"] = {"lambda": 852e-9, "dx": 20e-6, "dy": 20e-6, "z": 0.492}
+        convert = dtype in ("U8", "U16", "F16")
+        if convert:
+            field = g.op("widen", "Conversion", field, target="F32", strategy="Real")
+        product = g.op("product", "Multiply", field, lens)
+        spectrum = g.op("fft", "FFT2", product, axes=[-2, -1], inverse=False, norm="backward")
+        outputs = [g.op("magnitude", "Abs", spectrum)]
+        stages = list(g.nodes)
+        manual_groups = [["widen"], stages[1:]] if convert else [stages]
+        return g, outputs, [
+            candidate(g, outputs, "primitive", [[n] for n in stages]),
+            candidate(g, outputs, "fresnel-compiled", manual_groups if dtype == "F16" else [stages]),
+            candidate(g, outputs, "fresnel-manual", manual_groups),
+        ]
     shape = variant.get("shape", [8, 24, 32])
     x = g.input("x", shape, "F32" if recipe == "lens" else "CF32", "signed")
     norm = variant.get("norm", "backward")
@@ -142,6 +206,14 @@ def fft_case(seed, variant):
         g.op("load", "Multiply", x, lens)
         g.op("fft", "FFT2", "load", inverse=False, axes=[-2, -1], norm=norm)
         end = g.op("magnitude", "Abs", "fft")
+    elif recipe == "host-root":
+        g.op("fft", "FFT", x, axis=0, inverse=False, norm="ortho")
+        g.op("magnitude", "Abs", "fft")
+        end = g.op("root", "Sqrt", "magnitude")
+        outputs = (
+            [end, "magnitude", "fft"] if variant.get("intermediate") else [end, "fft"]
+        )
+        return g, outputs, [candidate(g, outputs, "primitive", [[n] for n in g.nodes])]
     elif recipe in ("real", "abs"):
         g.op("fft", "FFT2", x, inverse=True, axes=[-2, -1], norm=norm)
         end = g.op("projection", "Real" if recipe == "real" else "Abs", "fft")
@@ -177,9 +249,71 @@ def fft_case(seed, variant):
     return g, outputs, candidates
 
 
+def reduction_case(seed, variant):
+    g = Graph()
+    x = g.input("x", [16, 16, 256], "F32", "finite_signed")
+    if seed["recipe"] == "host-sum":
+        source = g.op("amplitude", "Abs", x) if variant.get("chain") else x
+        square = g.op("squared", "Square", source)
+        total = g.op(
+            "total", "Sum", square, axis=[variant.get("axis", 0)], keepdims=False
+        )
+        outputs = [total, square] if variant.get("shared") else [total]
+        return g, outputs, [candidate(g, outputs, "primitive", [[n] for n in g.nodes])]
+    if seed["recipe"] == "minmax":
+        low = g.op("low", "Min", x, axis=[0], keepdims=False)
+        high = g.op("high", "Max", x, axis=[variant.get("max_axis", 0)], keepdims=False)
+        steps = outputs = [low, high]
+        mismatch = variant.get("max_axis") == 1
+        fused = candidate(
+            g,
+            outputs,
+            "cuda-minmax",
+            [steps],
+            exports=[outputs],
+            eligibility="invalid" if mismatch else "eligible",
+            reason="A single traversal cannot reduce both specified axes."
+            if mismatch
+            else None,
+        )
+        fused["fusion_kinds"] = ["Combined reductions"]
+        fused["expected_contract"] = "ineligible" if mismatch else "eligible"
+    else:
+        square = g.op("squared", "Square", x)
+        mean = g.op("mean", "Mean", square, axis=[0], keepdims=False)
+        steps = [square, mean]
+        outputs = [mean, square] if variant.get("shared") else [mean]
+        fused = candidate(g, outputs, "cuda-transform-mean", [steps])
+        fused["fusion_kinds"] = ["Reduction input fusion"]
+        fused["expected_contract"] = (
+            "ineligible" if variant.get("shared") else "eligible"
+        )
+    primitive = candidate(g, outputs, "primitive", [[n] for n in steps])
+    return g, outputs, [primitive, fused]
+
+
 def variations(seed, rng, extra):
+    if seed.get("recipe") == "fresnel-reference":
+        for dtype in ("U8", "U16", "F16", "F32", "CF32"):
+            yield dtype.lower(), {"dtype": dtype}
+        return
     yield "base", {}
-    if seed["family"] == "map":
+    if seed.get("recipe") == "host-root":
+        yield "intermediate", {"intermediate": True}
+        return
+    if seed.get("recipe") == "host-sum":
+        yield "chain", {"chain": True, "axis": -3}
+        yield "shared", {"shared": True, "chain": True}
+        return
+    if seed.get("recipe") in ("diamond", "two-taps"):
+        return
+    if seed["family"] == "reduction":
+        if seed["recipe"] == "minmax":
+            yield "axis-alias", {"max_axis": -3}
+            yield "different-axis", {"max_axis": 1}
+        else:
+            yield "shared", {"shared": True}
+    elif seed["family"] == "map":
         yield "shared", {"shared": True}
         yield "branch", {"branch": True}
         yield "stride", {"stride": 2}
@@ -225,10 +359,17 @@ def generate(seed_value=17, extra=0):
     seeds = json.loads((HERE / "seeds.json").read_text())
     for seed in seeds:
         rng = random.Random(f"{seed_value}/{seed['name']}")
-        build = {"map": map_case, "fft": fft_case}[seed["family"]]
+        build = {"map": map_case, "fft": fft_case, "reduction": reduction_case}[
+            seed["family"]
+        ]
         for variation, settings in variations(seed, rng, extra):
-            g, outputs, candidates = build(seed, settings)
+            if seed.get("recipe") in ("diamond", "two-taps"):
+                g, outputs, candidates = topology_case(seed)
+            else:
+                g, outputs, candidates = build(seed, settings)
             tolerance = (0, 0) if seed["family"] == "map" else (2e-5, 2e-5)
+            if seed.get("recipe") == "minmax":
+                tolerance = (0, 0)
             if settings.get("half"):
                 # Below the FP16 normal range, rounding error is absolute. For |x| <=
                 # 2^-14, squaring changes by about 2 * 2^-14 * 2^-25 at most.
@@ -252,9 +393,12 @@ def generate(seed_value=17, extra=0):
                 id=case_id,
                 family=seed["family"],
                 lineage=seed["name"],
+                **({"host_study": True} if seed.get("host_study") else {}),
                 variation=variation,
                 split=seed.get("split", "development"),
                 source=seed["source"],
                 x=x,
-                candidates=sorted(candidates, key=lambda c: c["backend"] != "primitive"),
+                candidates=sorted(
+                    candidates, key=lambda c: c["backend"] != "primitive"
+                ),
             )

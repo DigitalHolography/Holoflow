@@ -36,6 +36,19 @@ void from_json(const nlohmann::json &j, AbsSettings &s);
 
 class AbsFactory : public holoflow::core::ISyncTaskFactory {
 public:
+  Pointwise pointwise(std::span<const holoflow::core::TDesc> inputs,
+                      const nlohmann::json                  &settings) const override {
+    using holoflow::core::DType;
+    if (!settings.empty() || inputs.size() != 1)
+      return std::nullopt;
+    if (inputs[0].dtype == DType::F32)
+      return ScalarFunction{DType::F32, "eval",
+                            "__device__ float eval(float a) { return fabsf(a); }"};
+    if (inputs[0].dtype == DType::CF32)
+      return ScalarFunction{DType::F32, "fused_magnitude", fft_fusion().device_source};
+    return std::nullopt;
+  }
+
   FftFusion fft_fusion() const noexcept override {
     return {FftFusionRole::Magnitude, "__device__ float fused_magnitude(cuFloatComplex x) { return "
                                       "sqrtf(x.x * x.x + x.y * x.y); }"};

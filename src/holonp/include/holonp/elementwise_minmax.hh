@@ -27,8 +27,21 @@ void to_json(nlohmann::json &, const ElementwiseMinMaxSettings &);
 
 void from_json(const nlohmann::json &, ElementwiseMinMaxSettings &);
 
-#define HOLONP_BINARY_FACTORY(Name)                                                                \
-  class Name##Factory : public holoflow::core::ISyncTaskFactory {                                  \
+class MaximumPointwise : public holoflow::core::ISyncTaskFactory {
+public:
+  Pointwise pointwise(std::span<const holoflow::core::TDesc> inputs,
+                      const nlohmann::json                  &settings) const override {
+    using holoflow::core::DType;
+    if (!settings.empty() || inputs.size() != 2 || inputs[0].dtype != DType::F32 ||
+        inputs[1].dtype != DType::F32)
+      return std::nullopt;
+    return ScalarFunction{DType::F32, "eval",
+                          "__device__ float eval(float a, float b) { return fmaxf(a, b); }"};
+  }
+};
+
+#define HOLONP_BINARY_FACTORY(Name, Base)                                                          \
+  class Name##Factory : public Base {                                                              \
   public:                                                                                          \
     holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc>,                      \
                                       const nlohmann::json &) const override;                      \
@@ -43,5 +56,6 @@ void from_json(const nlohmann::json &, ElementwiseMinMaxSettings &);
 using MaximumSettings = ElementwiseMinMaxSettings;
 using MinimumSettings = ElementwiseMinMaxSettings;
 
-HOLONP_BINARY_FACTORY(Maximum) HOLONP_BINARY_FACTORY(Minimum)
+HOLONP_BINARY_FACTORY(Maximum, MaximumPointwise)
+HOLONP_BINARY_FACTORY(Minimum, holoflow::core::ISyncTaskFactory)
 } // namespace holonp

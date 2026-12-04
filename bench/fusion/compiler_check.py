@@ -14,18 +14,82 @@
 
 """Check the production compiler on exactly one trace, outside the resident-buffer timings."""
 
-from pathlib import Path
 import struct
+import sys
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
-
 from workload import mismatch, operands, topological
 
 
-def check_fft(case, inputs, expected):
-    import holoflow as hf
+def check_fresnel(case, inputs, expected):
+    examples = str(Path(__file__).resolve().parents[2] / "example/python")
+    if examples not in sys.path:
+        sys.path.insert(0, examples)
+    from fresnel_fusion import MODES, trace_recording
+
+    field = inputs["x"]
+    batch, height, width = field.shape
+    kind = case["variation"]
+    # Float fixtures derive from exactly representable half-integer camera samples.
+    frames = (field.real * 2).astype(np.uint8) if kind in ("f32", "cf32") else field
+    if kind == "f16":
+        frames = np.rint(field.astype(np.float32) * 10).astype(np.uint8)
+    evidence = {}
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "camera.holo"
+        with path.open("wb") as stream:
+            header = struct.pack(
+                "<IHHIIIQB35s", 0x4F4C4F48, 66, frames.itemsize * 8,
+                width, height, batch, frames.nbytes, 0, bytes(35),
+            )
+            stream.write(header)
+            frames.tofile(stream)
+        optics = case["x"]["inputs"]["lens"]["optics"]
+        graph = trace_recording(path, batch, kind, optics)
+        manual = trace_recording(path, batch, kind, optics, manual=True)
+        required = {
+            "compiled": "FusedFFT2",
+            "manual": "FresnelDiffraction",
+            "cooperative": "CooperativeFusion",
+        }
+        for mode, flags in MODES.items():
+            trace = manual if mode == "manual" else graph
+            with trace.compile(Path(directory) / mode, capture=False, **flags) as run:
+                run.start()
+                magnitude = run.result()
+            dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+            markers = [m for m in required.values() if m in dot]
+            if (mode in required and required[mode] not in markers) or (
+                mode == "decomposed" and markers
+            ):
+                raise ValueError(f"{mode} Fresnel graph has unexpected compiled markers {markers}")
+            if mode == "cooperative" and (
+                run.cooperative_paths.get("magnitude") != "cufft2-load-store-callbacks"
+                or "FusedFFT2" in markers
+            ):
+                raise ValueError(f"Expected cooperative FFT2 load and store callbacks in {run.cooperative_paths}")
+            if mode == "cooperative":
+                stages = run.cooperative_stages.get("magnitude", [])
+                required_stages = list(topological(case["x"]))
+                if stages[-len(required_stages):] != required_stages:
+                    raise ValueError(f"Expected {required_stages} in one FFT2 host, got {stages}")
+            evidence[mode] = dict(
+                absorbed=run.cooperative_stages,
+                compiled_markers=markers,
+                host_paths=run.cooperative_paths,
+                witness=mismatch({"magnitude": magnitude}, expected, case["x"]["accuracy"], False),
+            )
+    return evidence
+
+
+def check_compiler(case, inputs, expected):
+    if case.get("lineage") == "fresnel-diffraction":
+        return check_fresnel(case, inputs, expected)
     from holoflow._graph import operation
+
+    import holoflow as hf
 
     x = case["x"]
     with TemporaryDirectory() as directory:
@@ -64,20 +128,41 @@ def check_fft(case, inputs, expected):
 
         graph = hf.trace(pipeline)
         evidence = {}
-        for enabled in (False, True):
+        modes = [("false", False, False), ("true", True, False)]
+        if any(c.get("host_offer") for c in case["candidates"]):
+            modes[0] = ("false", False, True)
+            modes.append(("cooperative", True, True))
+        for label, enabled, cooperative in modes:
             with graph.compile(
-                Path(directory) / str(enabled), capture=False, fuse_tasks=enabled
+                Path(directory) / label,
+                capture=False,
+                fuse_tasks=enabled,
+                cooperative_fusion=cooperative,
             ) as run:
                 run.start()
                 arrays = run.result()
             dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
-            evidence[str(enabled).lower()] = {
+            planned = {
+                c["host_offer"]["recipe"]["absorbed"][-1]
+                for c in case["candidates"]
+                if c.get("host_offer", {}).get("selected")
+            }
+            missing = (
+                sorted(planned - run.cooperative_paths.keys()) if cooperative and enabled else []
+            )
+            evidence[label] = {
+                "missing_selected_hosts": missing,
+                "host_paths": run.cooperative_paths,
                 "witness": mismatch(
-                    dict(zip(x["outputs"], arrays, strict=True)), expected, x["accuracy"], False
+                    dict(zip(x["outputs"], arrays, strict=True)),
+                    expected,
+                    x["accuracy"],
+                    False,
                 ),
                 "compiled_markers": [
                     m
                     for m in (
+                        "CooperativeFusion",
                         "FusedFFT2",
                         "cuFFT power store callback",
                         "power_bands",

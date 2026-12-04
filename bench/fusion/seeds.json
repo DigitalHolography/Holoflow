@@ -1,10 +1,187 @@
 [
-  {"name":"map-abs-power","family":"map","ops":["Abs","Square"],"source":"test/python/test_finite.py::test_fft_power_store_with_batched_offsets_and_shared_spectrum"},
-  {"name":"map-power-chain","family":"map","ops":["Add","Abs","Square"],"source":"example/python/holography_demo/scientific.py::_lsci"},
-  {"name":"map-lsci","family":"map","ops":["Maximum","Sqrt"],"split":"held-out","source":"example/python/holography_demo/scientific.py::_lsci"},
-  {"name":"fft-power","family":"fft","recipe":"power","source":"test/python/test_finite.py::test_fft_power_store_with_batched_offsets_and_shared_spectrum"},
-  {"name":"fft-bands","family":"fft","recipe":"bands","source":"test/python/test_finite.py::test_fft_store_fusions_for_packed_bands_and_inverse_projections"},
-  {"name":"ifft-real","family":"fft","recipe":"real","source":"test/python/test_finite.py::test_fft_store_fusions_for_packed_bands_and_inverse_projections"},
-  {"name":"ifft-magnitude","family":"fft","recipe":"abs","source":"test/python/test_finite.py::test_fft_store_fusions_for_packed_bands_and_inverse_projections"},
-  {"name":"fft-fresnel","family":"fft","recipe":"lens","source":"src/python/fft_fusion.hh::lower_fft_tasks"}
+  {
+    "name": "map-abs-power",
+    "family": "map",
+    "ops": [
+      "Abs",
+      "Square"
+    ],
+    "source": "test/python/test_finite.py::test_fft_power_store_with_batched_offsets_and_shared_spectrum",
+    "provenance": {
+      "source": "Regression test",
+      "relation": "Adapted fragment",
+      "note": "Abs followed by Square on FFT outputs in the test. This fixture uses a real input."
+    }
+  },
+  {
+    "name": "map-power-chain",
+    "family": "map",
+    "ops": [
+      "Add",
+      "Abs",
+      "Square"
+    ],
+    "source": "example/python/holography_demo/scientific.py::_lsci",
+    "provenance": {
+      "source": "HoloDoppler",
+      "relation": "Pipeline-inspired",
+      "note": "A synthetic Add, Abs and Square chain inspired by the LSCI moment calculation."
+    }
+  },
+  {
+    "name": "map-lsci",
+    "family": "map",
+    "ops": [
+      "Maximum",
+      "Sqrt"
+    ],
+    "split": "held-out",
+    "source": "example/python/holography_demo/scientific.py::_lsci",
+    "provenance": {
+      "source": "HoloDoppler",
+      "relation": "Source-matched fragment",
+      "note": "The LSCI standard deviation uses sqrt(maximum(variance, 0))."
+    }
+  },
+  {
+    "name": "fft-power",
+    "host_study": true,
+    "family": "fft",
+    "recipe": "power",
+    "source": "test/python/test_finite.py::test_fft_power_store_with_batched_offsets_and_shared_spectrum",
+    "provenance": {
+      "source": "Regression test",
+      "relation": "Source-matched fragment",
+      "note": "The test computes square(abs(FFT(x))) and also exercises a shared spectrum."
+    }
+  },
+  {
+    "name": "fft-bands",
+    "family": "fft",
+    "recipe": "bands",
+    "source": "test/python/test_finite.py::test_fft_store_fusions_for_packed_bands_and_inverse_projections",
+    "provenance": {
+      "source": "Regression test",
+      "relation": "Source-matched fragment",
+      "note": "The test packs two slices of the temporal power spectrum."
+    }
+  },
+  {
+    "name": "ifft-real",
+    "family": "fft",
+    "recipe": "real",
+    "source": "test/python/test_finite.py::test_fft_store_fusions_for_packed_bands_and_inverse_projections",
+    "provenance": {
+      "source": "Regression test",
+      "relation": "Source-matched fragment",
+      "note": "The test projects an inverse 2D transform to its real component."
+    }
+  },
+  {
+    "name": "ifft-magnitude",
+    "family": "fft",
+    "recipe": "abs",
+    "source": "test/python/test_finite.py::test_fft_store_fusions_for_packed_bands_and_inverse_projections",
+    "provenance": {
+      "source": "Regression test",
+      "relation": "Source-matched fragment",
+      "note": "The test takes the magnitude of an inverse 2D transform."
+    }
+  },
+  {
+    "name": "fft-fresnel",
+    "family": "fft",
+    "recipe": "lens",
+    "source": "src/python/fft_fusion.hh::lower_fft_tasks",
+    "provenance": {
+      "source": "Compiler implementation",
+      "relation": "Compiler-derived fixture",
+      "note": "Models the lens multiply, FFT2 and magnitude handled by Fresnel lowering."
+    }
+  },
+  {
+    "name": "reduce-minmax",
+    "family": "reduction",
+    "recipe": "minmax",
+    "source": "bench/fusion/corpus.py::reduction_case",
+    "provenance": {
+      "source": "Synthetic experiment",
+      "relation": "Controlled fixture",
+      "note": "Sibling minimum and maximum reductions share an input and vary the maximum axis."
+    }
+  },
+  {
+    "name": "reduce-square-mean",
+    "family": "reduction",
+    "recipe": "square-mean",
+    "split": "held-out",
+    "source": "example/python/holography_demo/scientific.py::_lsci",
+    "provenance": {
+      "source": "HoloDoppler",
+      "relation": "Source-matched fragment",
+      "note": "LSCI computes the second moment as mean(square(shifted), axis=0). The fixture supplies shifted as its input."
+    }
+  },
+  {
+    "name": "map-two-taps",
+    "family": "map",
+    "recipe": "two-taps",
+    "split": "development",
+    "source": "bench/fusion/corpus.py::topology_case",
+    "provenance": {
+      "source": "Synthetic experiment",
+      "relation": "Controlled fixture",
+      "note": "A chain exposes two intermediates and its final value."
+    }
+  },
+  {
+    "name": "map-diamond",
+    "family": "map",
+    "recipe": "diamond",
+    "split": "held-out",
+    "source": "bench/fusion/corpus.py::topology_case",
+    "provenance": {
+      "source": "Synthetic experiment",
+      "relation": "Controlled fixture",
+      "note": "Two different uses of the same value rejoin at an addition."
+    }
+  },
+  {
+    "name": "fft-host-root",
+    "host_study": true,
+    "family": "fft",
+    "recipe": "host-root",
+    "split": "held-out",
+    "source": "bench/fusion/corpus.py",
+    "provenance": {
+      "source": "Synthetic experiment",
+      "relation": "Controlled fixture",
+      "note": "An alternate FFT post-chain exercises intermediate and spectrum exports."
+    }
+  },
+  {
+    "name": "reduce-host-sum",
+    "host_study": true,
+    "family": "reduction",
+    "recipe": "host-sum",
+    "split": "held-out",
+    "source": "bench/fusion/corpus.py",
+    "provenance": {
+      "source": "Synthetic experiment",
+      "relation": "Controlled fixture",
+      "note": "A reduction consumes the same scalar contribution as an FFT post-chain."
+    }
+  },
+  {
+    "name": "fresnel-diffraction",
+    "family": "fft",
+    "recipe": "fresnel-reference",
+    "host_study": true,
+    "source": "test/python/fresnel_doppler_decomposed.py::fresnel_diffraction",
+    "provenance": {
+      "source": "HoloDoppler example",
+      "relation": "Propagation stage",
+      "note": "Magnitude after a quadratic lens and a forward spatial FFT. The reference field contains 32 frames of 320 by 512 pixels."
+    }
+  }
 ]

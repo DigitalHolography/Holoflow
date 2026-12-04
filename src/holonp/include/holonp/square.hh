@@ -35,6 +35,14 @@ void from_json(const nlohmann::json &j, SquareSettings &s);
 
 class SquareFactory : public holoflow::core::ISyncTaskFactory {
 public:
+  Pointwise pointwise(std::span<const holoflow::core::TDesc> inputs,
+                      const nlohmann::json                  &settings) const override {
+    using holoflow::core::DType;
+    if (!settings.empty() || inputs.size() != 1 || inputs[0].dtype != DType::F32)
+      return std::nullopt;
+    return ScalarFunction{DType::F32, "eval", "__device__ float eval(float a) { return a * a; }"};
+  }
+
   holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc> input_descs,
                                     const nlohmann::json &jsettings) const override;
 

@@ -27,6 +27,7 @@ set(SOURCES
     ascontiguousarray_test.cu
     concatenate_test.cu
     conj_test.cu
+    cooperative_test.cc
     copy_test.cu
     complexity_test.cu
     divide_test.cu

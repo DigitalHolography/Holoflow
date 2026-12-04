@@ -63,6 +63,7 @@ target_link_libraries(${TARGET}
     PUBLIC
     project_options
     curaii
+    cuda
     holoflow
     spdlog::spdlog
     nlohmann_json::nlohmann_json

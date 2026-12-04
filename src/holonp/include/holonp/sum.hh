@@ -14,7 +14,7 @@
 
 #pragma once
 
-#include "holoflow/core/tasks.hh"
+#include "holonp/cooperative.hh"
 #include <nlohmann/json.hpp>
 #include <span>
 #include <vector>
@@ -31,9 +31,16 @@ void to_json(nlohmann::json &, const SumSettings &);
 
 void from_json(const nlohmann::json &, SumSettings &);
 
-class SumFactory : public holoflow::core::ISyncTaskFactory {
+class SumFactory : public holoflow::core::ISyncTaskFactory, public fusion::Host {
 
 public:
+  Position    position() const override { return Position::Last; }
+  std::string decline(const fusion::ScalarChain &, const holoflow::core::TDesc &,
+                      const nlohmann::json &, std::span<const int>) const override;
+  std::unique_ptr<holoflow::core::ISyncTask>
+  build(const fusion::ScalarChain &, const nlohmann::json &, std::span<const int>,
+        const holoflow::core::SyncCreateCtx &) const override;
+
   holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc>,
                                     const nlohmann::json &) const override;
   std::unique_ptr<holoflow::core::ISyncTask>

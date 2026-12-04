@@ -38,6 +38,20 @@ void from_json(const nlohmann::json &j, MultiplySettings &s);
 
 class MultiplyFactory : public holoflow::core::ISyncTaskFactory {
 public:
+  Pointwise pointwise(std::span<const holoflow::core::TDesc> inputs,
+                      const nlohmann::json                  &settings) const override {
+    using holoflow::core::DType;
+    if (!settings.empty() || inputs.size() != 2 || inputs[1].dtype != DType::CF32)
+      return std::nullopt;
+    if (inputs[0].dtype == DType::CF32)
+      return ScalarFunction{DType::CF32, "fused_multiply", fft_fusion().device_source};
+    if (inputs[0].dtype == DType::F32)
+      return ScalarFunction{DType::CF32, "eval",
+                            "__device__ cuFloatComplex eval(float a, cuFloatComplex b) { return "
+                            "cuCmulf(make_cuFloatComplex(a, 0), b); }"};
+    return std::nullopt;
+  }
+
   FftFusion fft_fusion() const noexcept override {
     return {FftFusionRole::Load, "__device__ cuFloatComplex fused_multiply(cuFloatComplex a, "
                                  "cuFloatComplex b) { return cuCmulf(a, b); }"};

@@ -142,8 +142,9 @@ public:
   }
 };
 
-inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &graph,
-                                                      const core::Registry     &registry) {
+inline std::optional<core::GraphSpec> lower_fft_tasks_impl(const runtime::GraphPlan &graph,
+                                                           const core::Registry     &registry,
+                                                           bool                      cooperative) {
   using Vertex = runtime::GraphPlan::vertex_descriptor;
   using Role   = core::ITaskFactory::FftFusionRole;
   using DType  = core::DType;
@@ -262,12 +263,15 @@ inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &
         desc(square).dtype != DType::F32 || desc(square).shape != desc(*field).shape)
       continue;
 
-    const auto &settings      = graph[*fft].spec.settings;
-    const auto  packed        = settings.value("axis", -1) == 0 && !settings.value("inverse", false)
-                                    ? match_packed_bands(square)
-                                    : std::nullopt;
-    const auto  terminal      = packed ? packed->terminal : square;
-    auto        node          = graph[terminal].spec;
+    const auto &settings = graph[*fft].spec.settings;
+    const auto  packed   = settings.value("axis", -1) == 0 && !settings.value("inverse", false)
+                               ? match_packed_bands(square)
+                               : std::nullopt;
+    if (cooperative && !packed && !settings.value("inverse", false) &&
+        desc(*field).dtype == DType::CF32)
+      continue;
+    const auto terminal       = packed ? packed->terminal : square;
+    auto       node           = graph[terminal].spec;
     node.kind                 = "FFT";
     node.settings             = settings;
     node.settings["power"]    = true;
@@ -489,6 +493,15 @@ inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &
       add_edge(mapped.at(*replacement.lens), mapped.at(v), core::EdgeSpec{0, 1}, spec);
   }
   return spec;
+}
+
+inline std::optional<core::GraphSpec> lower_fft_tasks(const runtime::GraphPlan &graph,
+                                                      const core::Registry     &registry) {
+  return lower_fft_tasks_impl(graph, registry, false);
+}
+inline std::optional<core::GraphSpec> lower_specialized_fft_tasks(const runtime::GraphPlan &graph,
+                                                                  const core::Registry &registry) {
+  return lower_fft_tasks_impl(graph, registry, true);
 }
 
 } // namespace holoflow::python

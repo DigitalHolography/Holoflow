@@ -15,12 +15,13 @@
 """Interpret primitive cases with NumPy and materialize their candidate implementations."""
 
 import json
+from graphlib import TopologicalSorter
 from math import prod
 
 import numpy as np
 
-NP = {"F32": np.float32, "F16": np.float16, "CF32": np.complex64}
-CUDA = {"F32": "float", "F16": "__half", "CF32": "float2"}
+NP = {"U8": np.uint8, "U16": np.uint16, "F32": np.float32, "F16": np.float16, "CF32": np.complex64}
+CUDA = {"U8": "unsigned char", "U16": "unsigned short", "F32": "float", "F16": "__half", "CF32": "float2"}
 
 
 def inputs_for(x):
@@ -31,7 +32,32 @@ def inputs_for(x):
         shape = desc["shape"]
         stride = desc["strides"][-1] // np.dtype(dtype).itemsize
         n = prod(shape) * stride
-        if desc["values"] == "zero":
+        if desc["values"] == "camera":
+            pixels = rng.integers(0, 256, n, dtype=np.uint8)
+            if dtype == np.uint16:
+                values = pixels.astype(dtype) * 257
+            elif dtype == np.float16:
+                values = (pixels.astype(np.float32) * 0.1).astype(dtype)
+            elif dtype == np.float32:
+                values = pixels.astype(dtype) * 0.5
+            elif dtype == np.complex64:
+                values = pixels.astype(dtype) * np.complex64(0.5 + 0.25j) - np.complex64(32j)
+            else:
+                values = pixels
+        elif desc["values"] == "quadratic_lens":
+            optics = desc["optics"]
+            h, w = shape
+            span = max(h, w)
+
+            def coordinates(n, pitch):
+                center_offset = (span - n) // 2 - span / 2
+                return (np.arange(n, dtype=np.float32) + center_offset) * np.float32(pitch)
+
+            u = coordinates(w, optics["dx"])
+            v = coordinates(h, optics["dy"])
+            phase = np.float32(np.pi) / (np.float32(optics["lambda"]) * np.float32(optics["z"]))
+            values = np.exp(1j * phase * (u * u + (v * v)[:, None])).astype(dtype)
+        elif desc["values"] == "zero":
             values = np.zeros(n, dtype)
         elif desc["values"] == "unit_phase":
             values = np.exp(1j * rng.uniform(-np.pi, np.pi, n)).astype(dtype)
@@ -40,8 +66,13 @@ def inputs_for(x):
             if dtype == np.complex64:
                 values = values + 1j * rng.uniform(-1, 1, n)
             values = values.astype(dtype)
-        if name == "x" and all(
-            node["type"] not in ("FFT", "FFT2") for node in x["graph"]["nodes"].values()
+        if (
+            name == "x"
+            and desc["values"] == "signed"
+            and all(
+                node["type"] not in ("FFT", "FFT2")
+                for node in x["graph"]["nodes"].values()
+            )
         ):
             values[: 5 * stride : stride] = [1 + 2**-12, -0.0, 0.0, np.nan, -1.5]
         physical[name] = values.reshape(shape) if stride == 1 else values
@@ -84,6 +115,11 @@ def reference(x, inputs):
             v = binary[kind](*args)
         elif kind == "Conversion":
             v = args[0].astype(NP[p["target"]])
+        elif kind in ("Min", "Max", "Mean", "Sum"):
+            reduce = {"Min": np.min, "Max": np.max, "Mean": np.mean, "Sum": np.sum}[
+                kind
+            ]
+            v = reduce(args[0], axis=tuple(p["axis"]), keepdims=p["keepdims"])
         elif kind == "FFT":
             v = np.fft.fft(args[0], axis=p["axis"], norm=p["norm"]).astype(np.complex64)
         elif kind == "FFT2":
@@ -101,7 +137,7 @@ def reference(x, inputs):
     return values
 
 
-def map_kernel(program, x, group, buffers, oracle, options):
+def map_kernel(program, x, group, exports, buffers, oracle, options, facts):
     """Emit one typed statement per primitive, including each explicit rounding boundary."""
     args = list(
         dict.fromkeys(
@@ -111,7 +147,7 @@ def map_kernel(program, x, group, buffers, oracle, options):
             if source not in group
         )
     )
-    shape = oracle[group[-1]].shape
+    shape = tuple(facts[exports[0]]["shape"])
     names, signature, code = {}, [], []
     for i, key in enumerate(args):
         buf = buffers[key]
@@ -122,39 +158,50 @@ def map_kernel(program, x, group, buffers, oracle, options):
             stride = desc["strides"][-1] // np.dtype(NP[buf.dtype]).itemsize
         index = "0" if oracle[key].size == 1 else f"i*{stride}"
         names[key] = f"a{i}[{index}]"
+    functions = []
     for i, key in enumerate(group):
-        node = x["graph"]["nodes"][key]
-        kind = node["type"]
         sources = operands(x, key)
-        a = names[sources[0]]
-        b = names[sources[1]] if len(sources) == 2 else None
-        if kind == "Abs" and np.iscomplexobj(oracle[sources[0]]):
-            expr = f"sqrtf({a}.x*{a}.x + {a}.y*{a}.y)"
-        elif kind == "Conversion":
-            convert = {"F16": "__float2half_rn", "F32": "__half2float"}[
-                node["params"]["target"]
-            ]
-            expr = a if options.get("elide_half") else f"{convert}({a})"
+        scalar = facts[key]
+        if "unknown" in scalar:
+            raise ValueError(f"No pointwise lowering for {key}: {scalar['unknown']}")
+        args_list = ", ".join(names[n] for n in sources)
+        if (
+            options.get("elide_half")
+            and x["graph"]["nodes"][key]["type"] == "Conversion"
+        ):
+            expr = names[sources[0]]
         else:
-            expr = {
-                "Square": f"({a}*{a})",
-                "Abs": f"fabsf({a})",
-                "Maximum": f"fmaxf({a},{b})",
-                "Add": f"({a}+{b})",
-                "Sqrt": f"sqrtf({a})",
-            }[kind]
+            functions.append(f"namespace op{i} {{ {scalar['device_source']} }}")
+            expr = f"op{i}::{scalar['entry']}({args_list})"
         names[key] = f"v{i}"
         code.append(f"const auto v{i} = {expr};")
-    out_type = next(k for k, v in NP.items() if v == oracle[group[-1]].dtype)
-    signature.append(f"{CUDA[out_type]} *out")
+    types = []
+    for i, key in enumerate(exports):
+        if tuple(facts[key]["shape"]) != shape:
+            raise ValueError("Map exports must share an iteration domain")
+        kind = facts[key]["output"]
+        types.append(kind)
+        signature.append(f"{CUDA[kind]} *out{i}")
+        code.append(f"out{i}[i] = {names[key]};")
     source = (
-        '#include <cuda_fp16.h>\nextern "C" __global__ void map_kernel('
+        "#include <cuda_fp16.h>\n#include <cuComplex.h>\n"
+        + "\n".join(functions)
+        + '\nextern "C" __global__ void map_kernel('
         + ", ".join(signature)
         + f") {{ unsigned i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= {prod(shape)}) return;\n"
         + "\n".join(code)
-        + f"\nout[i] = {names[group[-1]]}; }}"
+        + "\n}"
     )
-    return program.map(source, [buffers[a] for a in args], list(shape), out_type)
+    inputs = [buffers[a] for a in args]
+    if len(exports) == 1:
+        return {exports[0]: program.map(source, inputs, list(shape), types[0])}
+    return dict(
+        zip(
+            exports,
+            program.map_outputs(source, inputs, list(shape), types),
+            strict=True,
+        )
+    )
 
 
 def fft_region(program, x, group, buffers, backend):
@@ -184,25 +231,131 @@ def band_bounds(x, concat):
     return [(s["start"], s["stop"]) for s in slices]
 
 
+def region_schedule(x, regions):
+    """Topologically order replacement units, including nodes outside all regions."""
+    owners = {n: tuple(r["nodes"]) for r in regions for n in r["nodes"]}
+    exports = {tuple(r["nodes"]): r["outputs"] for r in regions}
+    dependencies = {}
+    for node in topological(x):
+        unit = owners.get(node, (node,))
+        deps = dependencies.setdefault(unit, set())
+        for source in operands(x, node):
+            parent = owners.get(source, (source,))
+            if source not in x["inputs"] and parent != unit:
+                deps.add(parent)
+    for unit in TopologicalSorter(dependencies).static_order():
+        yield unit, exports.get(unit, list(unit))
+
+
+def reduction_kernel(program, x, group, exports, buffers, oracle, backend):
+    (source_name,) = operands(x, group[0])
+    shape = oracle[source_name].shape
+    (axis,) = x["graph"]["nodes"][group[-1]]["params"]["axis"]
+    axis %= len(shape)
+    out_shape = shape[:axis] + shape[axis + 1 :]
+    stride = prod(shape[axis + 1 :])
+    extent = shape[axis]
+    if backend == "cuda-minmax":
+        if any(
+            operands(x, n) != [source_name]
+            or x["graph"]["nodes"][n]["params"]["axis"][0] % len(shape) != axis
+            for n in group
+        ):
+            raise ValueError("Min and Max require the same input and reduction axis")
+        init = "float low = x[start], high = x[start];"
+        step = "low = fminf(low, v); high = fmaxf(high, v);"
+        values = {
+            n: {"Min": "low", "Max": "high"}[x["graph"]["nodes"][n]["type"]]
+            for n in group
+        }
+    else:
+        init, step = "float sum = 0;", "sum += v * v;"
+        values = {group[-1]: f"sum / {extent}.0f"}
+    outputs = [f"float *out{i}" for i in range(len(exports))]
+    stores = " ".join(f"out{i}[i] = {values[n]};" for i, n in enumerate(exports))
+    code = f"""extern "C" __global__ void map_kernel(const float *x, {", ".join(outputs)}) {{
+        unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= {prod(out_shape)}) return;
+        unsigned start = (i / {stride}) * {extent * stride} + i % {stride};
+        {init}
+        for (unsigned j = 0; j < {extent}; ++j) {{
+            float v = x[start + j * {stride}];
+            {step}
+        }}
+        {stores}
+    }}"""
+    outputs = program.map_outputs(
+        code, [buffers[source_name]], list(out_shape), ["F32"] * len(exports)
+    )
+    return dict(zip(exports, outputs, strict=True))
+
+
+def paired_counterexample(x, candidate, oracle):
+    """Replay the proposed bindings or compare the one-traversal result with NumPy."""
+    bound = set(x["inputs"])
+    for group, exports in region_schedule(x, candidate["regions"]):
+        for node in group:
+            for source in operands(x, node):
+                if source not in group and source not in bound:
+                    return dict(missing=source, consumer=node)
+        bound.update(exports)
+    for name in x["outputs"]:
+        if name not in bound:
+            return dict(missing=name, consumer="graph output")
+    if candidate["backend"] == "cuda-minmax":
+        names = {
+            x["graph"]["nodes"][n]["type"]: n for n in candidate["regions"][0]["nodes"]
+        }
+        low, high = names["Min"], names["Max"]
+        axis = tuple(x["graph"]["nodes"][low]["params"]["axis"])
+        (source,) = operands(x, low)
+        actual = np.max(oracle[source], axis=axis)
+        return mismatch({high: actual}, {high: oracle[high]}, x["accuracy"], False)
+    return None
+
+
 def prepare(gpu, case, candidate, inputs, oracle):
     x = case["x"]
     nodes = x["graph"]["nodes"]
     program = gpu.Program()
     buffers = inputs.copy()
-    regions = {r["nodes"][-1]: r["nodes"] for r in candidate["regions"]}
-    hidden = {name for group in regions.values() for name in group[:-1]}
-    for key in topological(x):
-        if key in hidden:
-            continue
-        group = regions.get(key, [key])
+    for group, exports in region_schedule(x, candidate["regions"]):
+        key = group[-1]
         node = nodes[key]
         sources = operands(x, key)
         backend = candidate["backend"]
-        if len(group) > 1 and backend in ("cufft-callback", "cufftdx"):
+        if len(group) > 1 and "host_offer" in candidate:
+            sources = candidate["host_offer"]["inputs"]
+            recipe = candidate["host_offer"]["recipe"]
+            result = program.host(json.dumps(recipe), [buffers[n] for n in sources])
+            buffers.update(zip(exports, result, strict=True))
+        elif len(group) > 1 and backend in ("cuda-minmax", "cuda-transform-mean"):
+            buffers.update(
+                reduction_kernel(program, x, group, exports, buffers, oracle, backend)
+            )
+        elif len(group) > 1 and backend == "fresnel-compiled":
+            field = operands(x, group[0])[0]
+            buffers[key] = program.task("FresnelCallback", "{}", [buffers[field], buffers["lens"]])
+        elif len(group) > 1 and backend == "fresnel-manual":
+            field, lens = operands(x, group[0])
+            params = {**x["inputs"][lens]["optics"], "output_magnitude": True}
+            buffers[key] = program.task("FresnelDiffraction", json.dumps(params), [buffers[field]])
+        elif len(group) > 1 and backend in ("cufft-callback", "cufftdx"):
             buffers[key] = fft_region(program, x, group, buffers, backend)
-        elif case["family"] == "map" or len(group) > 1:
-            buffers[key] = map_kernel(
-                program, x, group, buffers, oracle, candidate["options"]
+        elif len(group) > 1 or (
+            case["family"] == "map" and "unknown" not in case["pointwise"][key]
+        ):
+            buffers.update(
+                map_kernel(
+                    program,
+                    x,
+                    group,
+                    exports,
+                    buffers,
+                    oracle,
+                    candidate["options"],
+                    case["pointwise"],
+                )
             )
         elif node["type"] == "Slice":
             # A leading-axis slice is a view. Concatenate consumes its source and row bounds.

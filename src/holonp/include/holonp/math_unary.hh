@@ -27,8 +27,20 @@ void to_json(nlohmann::json &, const UnaryMathSettings &);
 
 void from_json(const nlohmann::json &, UnaryMathSettings &);
 
-#define HOLONP_UNARY_FACTORY(Name)                                                                 \
-  class Name##Factory : public holoflow::core::ISyncTaskFactory {                                  \
+class SqrtPointwise : public holoflow::core::ISyncTaskFactory {
+public:
+  Pointwise pointwise(std::span<const holoflow::core::TDesc> inputs,
+                      const nlohmann::json                  &settings) const override {
+    using holoflow::core::DType;
+    if (!settings.empty() || inputs.size() != 1 || inputs[0].dtype != DType::F32)
+      return std::nullopt;
+    return ScalarFunction{DType::F32, "eval",
+                          "__device__ float eval(float a) { return sqrtf(a); }"};
+  }
+};
+
+#define HOLONP_UNARY_FACTORY(Name, Base)                                                           \
+  class Name##Factory : public Base {                                                              \
   public:                                                                                          \
     holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc>,                      \
                                       const nlohmann::json &) const override;                      \
@@ -47,11 +59,11 @@ using AngleSettings    = UnaryMathSettings;
 using LogSettings      = UnaryMathSettings;
 using IsfiniteSettings = UnaryMathSettings;
 
-HOLONP_UNARY_FACTORY(Sqrt)
-HOLONP_UNARY_FACTORY(Real)
-HOLONP_UNARY_FACTORY(Imag)
-HOLONP_UNARY_FACTORY(Angle)
-HOLONP_UNARY_FACTORY(Log)
-HOLONP_UNARY_FACTORY(Isfinite)
+HOLONP_UNARY_FACTORY(Sqrt, SqrtPointwise)
+HOLONP_UNARY_FACTORY(Real, holoflow::core::ISyncTaskFactory)
+HOLONP_UNARY_FACTORY(Imag, holoflow::core::ISyncTaskFactory)
+HOLONP_UNARY_FACTORY(Angle, holoflow::core::ISyncTaskFactory)
+HOLONP_UNARY_FACTORY(Log, holoflow::core::ISyncTaskFactory)
+HOLONP_UNARY_FACTORY(Isfinite, holoflow::core::ISyncTaskFactory)
 
 } // namespace holonp

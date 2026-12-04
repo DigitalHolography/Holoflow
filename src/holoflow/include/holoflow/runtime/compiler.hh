@@ -64,6 +64,8 @@ public:
         lower_spatial_flatfield_tasks;
     std::function<std::optional<core::GraphSpec>(const GraphPlan &, const core::Registry &)>
         lower_slope_tasks;
+    std::function<std::optional<core::GraphSpec>(const GraphPlan &, const core::Registry &)>
+        lower_cooperative_tasks;
   };
 
   explicit Compiler(core::Registry &registry, Config config = {});

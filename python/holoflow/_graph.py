@@ -252,6 +252,8 @@ class Executable:
 
     def __init__(self, native, outputs=None, artifacts=None):
         self._native = native
+        self.cooperative_paths = native.cooperative_paths
+        self.cooperative_stages = native.cooperative_stages
         self.artifacts = artifacts
         self._outputs = outputs
         self._arrays = {}
@@ -395,19 +397,29 @@ class Graph:
     def to_dot(self) -> str:
         return self._native.to_dot()
 
-    def compile(self, log_dir=None, *, capture=True, fuse_tasks=True) -> Executable:
-        """Compile with optional diagnostics and Perfetto capture in a unique directory."""
-        artifacts = None if log_dir is None else Artifacts.create(log_dir)
-        return self._compile(artifacts, capture=capture, fuse_tasks=fuse_tasks)
+    def compile(self, log_dir=None, *, capture=True, fuse_tasks=True,
+                cooperative_fusion=False, fuse_specialized_fft=True) -> Executable:
+        """Compile the graph. Enable cooperative_fusion to allow typed scalar host offers.
 
-    def _compile(self, artifacts=None, *, capture=True, previous=None, fuse_tasks=True):
+        fuse_tasks=False disables every fusion pass. cooperative_paths on the executable
+        records the implementation built for each cooperative replacement.
+        cooperative_stages lists its original graph nodes in evaluation order. Disable
+        fuse_specialized_fft to compare host offers on the same FFT graph.
+        """
+        artifacts = None if log_dir is None else Artifacts.create(log_dir)
+        return self._compile(artifacts, capture=capture, fuse_tasks=fuse_tasks,
+                             cooperative_fusion=cooperative_fusion, fuse_specialized_fft=fuse_specialized_fft)
+
+    def _compile(self, artifacts=None, *, capture=True, previous=None, fuse_tasks=True,
+                 cooperative_fusion=False, fuse_specialized_fft=True):
         if artifacts is not None:
             artifacts.descriptor_json.write_text(json.dumps(self.to_json(), indent=2), encoding="utf-8")
             artifacts.descriptor_dot.write_text(self.to_dot(), encoding="utf-8")
         try:
             log_dir = "" if artifacts is None else str(artifacts.directory)
             if previous is None:
-                native = self._native.compile(log_dir, capture, fuse_tasks=fuse_tasks)
+                native = self._native.compile(log_dir, capture, fuse_tasks=fuse_tasks,
+                                              cooperative_fusion=cooperative_fusion, fuse_specialized_fft=fuse_specialized_fft)
             else:
                 previous._acquire()
                 try:
@@ -415,7 +427,7 @@ class Graph:
                     if not previous._joined or not old.completed():
                         raise ValueError("Graph update requires a completed and joined finite run")
                     try:
-                        native = self._native.compile(log_dir, capture, old, fuse_tasks)
+                        native = self._native.compile(log_dir, capture, old, fuse_tasks, cooperative_fusion, fuse_specialized_fft)
                     finally:
                         previous._native = None
                 finally:

@@ -1,16 +1,24 @@
 // Copyright 2026 Digital Holography Foundation
 // SPDX-License-Identifier: Apache-2.0
 #include "curaii/cufft.hh"
-#include "curaii/nvrtc.hh"
 #include "fresnel_cuda_graph.cuh"
 #include "fresnel_diffraction/fused_f16.hh"
+#include "holoflow/runtime/cooperative_fusion.hh"
+#include "holoflow/runtime/detail/ptx_kernel.hh"
 #include "holonp/abs.hh"
 #include "holonp/concatenate.hh"
+#include "holonp/cooperative.hh"
 #include "holonp/fft.hh"
 #include "holonp/fft2.hh"
+#include "holonp/math_unary.hh"
+#include "holonp/max.hh"
+#include "holonp/mean.hh"
+#include "holonp/min.hh"
 #include "holonp/multiply.hh"
 #include "holonp/real.hh"
 #include "holonp/square.hh"
+#include "holonp/sum.hh"
+#include "holotask/syncs/conversion.hh"
 #include <cuda.h>
 #include <cufft.h>
 #include <pybind11/pybind11.h>
@@ -34,49 +42,8 @@ static void driver(CUresult status) {
   }
 }
 
-struct Module {
-  CUmodule   handle{};
-  CUfunction kernel{};
-  ~Module() {
-    if (handle)
-      cuModuleUnload(handle);
-  }
-};
-
-static std::shared_ptr<Module> compile_map(const std::string &source) {
-  int            device{};
-  cudaDeviceProp prop{};
-  CUDA_CHECK(cudaGetDevice(&device));
-  CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
-  static std::map<std::pair<int, std::string>, std::weak_ptr<Module>> cache;
-  std::erase_if(cache, [](const auto &entry) { return entry.second.expired(); });
-  auto &slot = cache[{device, source}];
-  if (auto module = slot.lock())
-    return module;
-  curaii::NvrtcProgram program(source.c_str(), "fusion_map.cu", 0, nullptr, nullptr);
-  const char          *root = std::getenv("CUDA_PATH");
-  if (!root)
-    throw std::runtime_error("Set CUDA_PATH to the CUDA toolkit directory");
-  std::string include = std::string("-I") + root + "/include";
-  std::string arch    = "-arch=compute_" + std::to_string(prop.major) + std::to_string(prop.minor);
-  const char *options[] = {include.c_str(), arch.c_str(), "--fmad=false"};
-  if (nvrtcCompileProgram(program.get(), 3, options) != NVRTC_SUCCESS) {
-    size_t size{};
-    NVRTC_CHECK(nvrtcGetProgramLogSize(program.get(), &size));
-    std::string log(size, '\0');
-    NVRTC_CHECK(nvrtcGetProgramLog(program.get(), log.data()));
-    throw std::runtime_error(log);
-  }
-  size_t size{};
-  NVRTC_CHECK(nvrtcGetPTXSize(program.get(), &size));
-  std::vector<char> code(size);
-  NVRTC_CHECK(nvrtcGetPTX(program.get(), code.data()));
-  auto compiled = std::make_shared<Module>();
-  driver(cuModuleLoadData(&compiled->handle, code.data()));
-  driver(cuModuleGetFunction(&compiled->kernel, compiled->handle, "map_kernel"));
-  slot = compiled;
-  return compiled;
-}
+using holoflow::runtime::detail::compile_map;
+using Module = holoflow::runtime::detail::PtxKernel;
 
 static Buffer allocate(const std::vector<size_t> &shape, const std::string &type) {
   return std::make_shared<core::Tensor>(
@@ -139,6 +106,71 @@ static std::pair<double, double> measure(cudaStream_t stream, int count, const R
   return {work, eviction};
 }
 
+// The host fixtures run the same discovery, selection and factories as the compiler.
+static const core::Registry &host_registry() {
+  static const auto registry = [] {
+    auto r = std::make_unique<core::Registry>();
+    r->register_sync("FFT2", std::make_unique<holonp::FFT2Factory>());
+    r->register_sync("Conversion", std::make_unique<ht::ConversionFactory>());
+    r->register_sync("Multiply", std::make_unique<holonp::MultiplyFactory>());
+    r->register_sync("FFT", std::make_unique<holonp::FFTFactory>());
+    r->register_sync("Sum", std::make_unique<holonp::SumFactory>());
+    r->register_sync("Abs", std::make_unique<holonp::AbsFactory>());
+    r->register_sync("Sqrt", std::make_unique<holonp::SqrtFactory>());
+    r->register_sync("Square", std::make_unique<holonp::SquareFactory>());
+    r->register_sync("CooperativeFusion", std::make_unique<holonp::fusion::Factory>(*r));
+    return r;
+  }();
+  return *registry;
+}
+
+static std::string host_offers(const std::string &fixture, const std::vector<std::string> &order) {
+  namespace planner                        = holoflow::runtime::cooperative;
+  auto                                   x = Json::parse(fixture);
+  planner::Graph                         graph;
+  std::map<std::string, planner::Vertex> ids;
+  for (const auto &[name, d] : x.at("inputs").items()) {
+    auto v = ids[name]          = add_vertex(graph);
+    graph[v].spec.name          = name;
+    graph[v].infer.output_descs = {d.get<core::TDesc>()};
+  }
+  for (const auto &name : order) {
+    auto        v = ids[name] = add_vertex(graph);
+    const auto &node          = x.at("graph").at("nodes").at(name);
+    graph[v].spec             = {name, node.at("type"), node.at("params")};
+    std::vector<core::TDesc> inputs;
+    for (const auto &e : x.at("graph").at("edges")) {
+      if (e.at("to") != name)
+        continue;
+      auto from = ids.at(e.at("from"));
+      int  port = e.at("in"), out = e.at("out");
+      if (inputs.size() <= port)
+        inputs.resize(port + 1);
+      inputs[port] = graph[from].infer.output_descs.at(out);
+      add_edge(from, v, {.spec = {out, port}}, graph);
+    }
+    graph[v].infer =
+        host_registry().get_sync(graph[v].spec.kind).infer(inputs, graph[v].spec.settings);
+  }
+  for (const auto &name : x.at("outputs")) {
+    auto sink = add_vertex(graph);
+    add_edge(ids.at(name), sink, {.spec = {0, 0}}, graph);
+  }
+  auto offers = planner::discover(graph, host_registry());
+  auto chosen = planner::select(graph, offers);
+  Json result = Json::array();
+  for (auto &offer : offers) {
+    std::vector<std::string> inputs;
+    for (auto [source, port] : offer.inputs)
+      inputs.push_back(graph[source].spec.name);
+    result.push_back({{"recipe", offer.replacement.settings},
+                      {"inputs", inputs},
+                      {"rejection", offer.rejection},
+                      {"selected", std::ranges::find(chosen, &offer) != chosen.end()}});
+  }
+  return result.dump();
+}
+
 class Program {
   curaii::CudaStream                            stream_{cudaStreamNonBlocking};
   std::vector<std::function<void()>>            steps_;
@@ -169,22 +201,60 @@ public:
   std::string fallback;
   Buffer map(const std::string &source, const Buffers &inputs, const std::vector<size_t> &shape,
              const std::string &type) {
-    auto output = allocate(shape, type);
+    return map_outputs(source, inputs, shape, {type}).front();
+  }
+
+  Buffers map_outputs(const std::string &source, const Buffers &inputs,
+                      const std::vector<size_t> &shape, const std::vector<std::string> &types) {
+    if (types.empty())
+      throw std::invalid_argument("A generated kernel needs at least one output");
+    Buffers outputs;
+    for (const auto &type : types)
+      outputs.push_back(allocate(shape, type));
     auto module = compile_map(source);
     auto stream = stream_.get();
-    steps_.push_back([this, inputs, output, module, stream]() {
+    steps_.push_back([this, inputs, outputs, module, stream]() {
       std::vector<void *> values;
       for (const auto &buffer : inputs)
         values.push_back(view(buffer).data());
-      values.push_back(view(output).data());
+      for (const auto &output : outputs)
+        values.push_back(view(output).data());
       std::vector<void *> args;
       for (auto &value : values)
         args.push_back(&value);
-      auto blocks = (output->desc().num_elements() + 255) / 256;
+      auto blocks = (outputs.front()->desc().num_elements() + 255) / 256;
       driver(cuLaunchKernel(module->kernel, static_cast<unsigned>(blocks), 1, 1, 256, 1, 1, 0,
                             stream, args.data(), nullptr));
     });
-    return output;
+    return outputs;
+  }
+
+  std::string observed_host;
+  Buffers     host(const std::string &settings, const Buffers &inputs) {
+    holonp::fusion::Factory  factory(host_registry());
+    auto                     recipe = Json::parse(settings);
+    std::vector<core::TDesc> desc;
+    for (auto &b : inputs)
+      desc.push_back(b->desc());
+    Buffers outputs;
+    for (const auto &d : factory.infer(desc, recipe).output_descs)
+      outputs.push_back(std::make_shared<core::Tensor>(d));
+    std::shared_ptr<core::ISyncTask> task = factory.create(desc, recipe, {.stream = stream_.get()});
+    observed_host = dynamic_cast<const holonp::fusion::ExecutionPath &>(*task).execution_path();
+    if (observed_host == "fft-separate-map" || observed_host == "fft2-separate-map")
+      fallback = "FFT scalar operations executed as separate maps";
+    steps_.push_back([this, inputs, outputs, task]() {
+      std::vector<core::TView> in;
+      for (const auto &b : inputs)
+        in.push_back(view(b));
+      std::vector<core::TView> out;
+      for (const auto &output : outputs)
+        out.push_back(view(output));
+      core::SyncCtx call{in, out, &cancelled_, nullptr, nullptr};
+      if (task->execute(call) != core::OpResult::Ok)
+        throw std::runtime_error("Host execution failed");
+    });
+    return outputs;
   }
 
   Buffer task(const std::string &kind, const std::string &settings, const Buffers &inputs) {
@@ -219,12 +289,24 @@ public:
           output = std::make_shared<core::Tensor>(factory.infer(desc, params).output_descs.at(0));
           task   = factory.create(desc, params, ctx);
         };
-        if (kind == "FFT")
+        if (kind == "FresnelDiffraction")
+          build(ht::FresnelDiffractionFactory{});
+        else if (kind == "Conversion")
+          build(host_registry().get_sync(kind));
+        else if (kind == "FFT")
           build(holonp::FFTFactory{});
         else if (kind == "FFT2")
           build(holonp::FFT2Factory{});
         else if (kind == "Multiply")
           build(holonp::MultiplyFactory{});
+        else if (kind == "Min")
+          build(holonp::MinFactory{});
+        else if (kind == "Max")
+          build(holonp::MaxFactory{});
+        else if (kind == "Sum" || kind == "Sqrt")
+          build(host_registry().get_sync(kind));
+        else if (kind == "Mean")
+          build(holonp::MeanFactory{});
         else if (kind == "Abs")
           build(holonp::AbsFactory{});
         else if (kind == "Square")
@@ -415,10 +497,14 @@ PYBIND11_MODULE(_fusion_gpu, m) {
     size_t cursor = 0;
     return measure(stream.get(), count, graphs, cursor, timer);
   });
+  m.def("host_offers", &host_offers);
   py::class_<Program>(m, "Program")
       .def(py::init<>())
       .def("task", &Program::task)
+      .def("host", &Program::host)
+      .def_readonly("observed_host", &Program::observed_host)
       .def("map", &Program::map)
+      .def("map_outputs", &Program::map_outputs)
       .def("pack", &Program::pack)
       .def("prepare", &Program::prepare)
       .def("prepare_ring", &Program::prepare_ring)

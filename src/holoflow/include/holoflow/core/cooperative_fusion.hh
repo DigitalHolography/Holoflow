@@ -1,0 +1,43 @@
+// Copyright 2026 Digital Holography Foundation
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "holoflow/core/tasks.hh"
+
+namespace holoflow::core::fusion {
+// A load stage consumes the preceding value at port zero. A binary stage also
+// reads a contiguous trailing-shape operand at the same output coordinate.
+struct LoadStage {
+  ITaskFactory::ScalarFunction scalar;
+  bool                         side_operand;
+};
+struct ScalarChain {
+  TDesc                                     input;
+  std::vector<ITaskFactory::ScalarFunction> stages;
+  std::optional<TDesc>                      field, side;
+  std::vector<LoadStage>                    load;
+};
+
+// Each host examines its inferred scalar neighborhood. Exports are indices in
+// graph order (including the anchor). An empty reason accepts this signature.
+class Host {
+public:
+  // Both permits a load chain, a store chain, or one on each side.
+  enum class Position { First, Last, Both };
+  virtual ~Host()                      = default;
+  virtual Position    position() const = 0;
+  virtual std::string decline(const ScalarChain &, const TDesc &anchor_input,
+                              const nlohmann::json &anchor, std::span<const int> exports) const = 0;
+  virtual std::unique_ptr<ISyncTask> build(const ScalarChain &, const nlohmann::json &anchor,
+                                           std::span<const int> exports,
+                                           const SyncCreateCtx &) const                         = 0;
+};
+
+// Set during construction, before graph recording. The resident study reads it
+// directly from the task it will time.
+class ExecutionPath {
+public:
+  virtual ~ExecutionPath()                        = default;
+  virtual std::string_view execution_path() const = 0;
+};
+
+} // namespace holoflow::core::fusion

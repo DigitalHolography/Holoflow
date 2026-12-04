@@ -15,9 +15,11 @@
 """Self-contained HTML view of measured fusion candidates."""
 
 from graphlib import TopologicalSorter
-from html import escape
+from pathlib import Path
 import json
 from statistics import median
+
+from cooperative import boundary, is_chain
 
 
 def graph_listing(x):
@@ -58,13 +60,30 @@ def map_kernel_layout(row, candidate):
         return node["type"]
 
     kernels = []
-    for group in groups:
+    for region in candidate["regions"]:
+        group = region["nodes"]
         ops = [
             operation(n)
             for n in group
             if not (elide_half and nodes[n]["type"] == "Conversion")
         ]
-        kernels.append("[" + " → ".join(ops) + "]")
+        if not is_chain(x, group):
+            ops = [
+                f"{n}={operation(n)}("
+                + ", ".join(
+                    e["from"]
+                    for e in sorted(x["graph"]["edges"], key=lambda e: e["in"])
+                    if e["to"] == n
+                )
+                + ")"
+                for n in group
+            ]
+            kernel = "[" + ", ".join(ops) + "]"
+        else:
+            kernel = "[" + " → ".join(ops) + "]"
+        if len(region["outputs"]) > 1:
+            kernel += " → {" + ", ".join(region["outputs"]) + "}"
+        kernels.append(kernel)
     # A branch outside the candidate regions still runs as a standalone map.
     for name in sorted(nodes.keys() - covered):
         sources = [
@@ -78,9 +97,44 @@ def map_kernel_layout(row, candidate):
 
 
 def candidate_layout(row, candidate, include_names=False):
+    if offer := candidate.get("host_offer"):
+        recipe = offer["recipe"]
+        nodes = row["x"]["graph"]["nodes"]
+        units = [
+            "[" + " → ".join(nodes[n]["type"] for n in r["nodes"]) + "]"
+            for r in candidate["regions"]
+        ]
+        ports = ", ".join(
+            f"{recipe['absorbed'][i]} → {p}" for p, i in enumerate(recipe["exports"])
+        )
+        return " ".join(units) + " · host ports " + ports
     if row["family"] == "map":
         return map_kernel_layout(row, candidate)
+    if row["family"] == "reduction":
+        nodes = row["x"]["graph"]["nodes"]
+        units = []
+        for region in candidate["regions"]:
+            ops = [
+                nodes[n]["type"]
+                + (
+                    f"(axis={nodes[n]['params']['axis'][0]})"
+                    if "axis" in nodes[n]["params"]
+                    else ""
+                )
+                for n in region["nodes"]
+            ]
+            joiner = " + " if candidate["backend"] == "cuda-minmax" else " → "
+            units.append(
+                "[" + joiner.join(ops) + "] → {" + ", ".join(region["outputs"]) + "}"
+            )
+        return " · ".join(units)
     nodes = row["x"]["graph"]["nodes"]
+    if row.get("lineage") == "fresnel-diffraction":
+        return " ".join(
+            "[FresnelDiffraction]" if candidate["backend"] == "fresnel-manual" and len(region["nodes"]) > 1
+            else "[" + " → ".join(nodes[n]["type"] for n in region["nodes"]) + "]"
+            for region in candidate["regions"]
+        )
     groups = [
         " → ".join(
             f"{n} ({nodes[n]['type']})" if include_names else nodes[n]["type"]
@@ -97,217 +151,173 @@ def candidate_layout(row, candidate, include_names=False):
     return desc
 
 
-def case_section(row):
-    y = row["y"]
-    rank = y["ranking"]
-    results = y["results"]
-    baseline = next(c["id"] for c in row["candidates"] if c["backend"] == "primitive")
-    base_samples = results[baseline]["samples_us"]
-    table, retained = [], []
-    for i, c in enumerate(row["candidates"], start=1):
-        cid = c["id"]
-        result = results[cid]
-        samples = result["samples_us"]
-        us = median(samples) if samples else None
-        timing = "—" if us is None else f"{us:.3f}"
-        speed = f"{median(base_samples) / us:.2f}×" if base_samples and us else "—"
-        desc = candidate_layout(row, c, include_names=True)
-        backend = c["backend"]
-        if result.get("observed_backend") and result["observed_backend"] != backend:
-            backend += " → " + result["observed_backend"]
-        name = f"C{i} · {backend}"
-        selected = cid in rank["candidates"]
-        if selected:
-            retained.append(name)
-        details = [cid]
-        if samples:
-            details.append(
-                "Round timings (µs): " + ", ".join(f"{v:.3f}" for v in samples)
+HERE = Path(__file__).resolve().parent
+
+
+def fusion_kinds(row, candidate):
+    if candidate.get("fusion_kinds"):
+        return candidate["fusion_kinds"]
+    if candidate["backend"] == "primitive":
+        return ["Primitive baseline"]
+    nodes = row["x"]["graph"]["nodes"]
+    kinds = []
+    for region in candidate["regions"]:
+        ops = [nodes[n]["type"] for n in region["nodes"]]
+        if len(ops) < 2:
+            continue
+        if candidate["backend"] == "cuda-map":
+            kinds.append(
+                "Pointwise chain"
+                if is_chain(row["x"], region["nodes"])
+                else "Pointwise branches"
             )
-        details.extend(
-            str(result[k])
-            for k in ("reason", "fallback_reason", "witness")
-            if k in result
-        )
-        table.append(
-            f'<tr class="{"kept" if selected else ""}"><td><strong>{escape(name)}</strong><br>{escape(desc)}'
-            "<details><summary>Evidence</summary><small>"
-            + "<br>".join(map(escape, details))
-            + f"</small></details></td><td>{escape(result['status'])}</td><td>{timing}</td>"
-            f"<td>{speed}</td><td>{'Retained' if selected else '—'}</td></tr>"
-        )
-    decision = ", ".join(retained) or "No candidate retained"
-    context = [
-        row["id"],
-        f"v{row['version']}",
-        y.get("run_id", ""),
-        y.get("metadata", {}).get("target", {}).get("gpu", ""),
-    ]
-    return (
-        f"<section><h2>{escape(row['lineage'])} / {escape(row['variation'])}</h2>"
-        f"<p><strong>{escape(rank['status'].capitalize())}</strong> · {escape(decision)}</p>"
-        f"<small>{escape(' · '.join(filter(None, context)))}</small>"
-        f"<pre>{escape(graph_listing(row['x']))}</pre>"
-        '<div class="scroll"><table><thead><tr><th>Candidate and fused operations</th>'
-        "<th>Evaluation</th><th>Median (µs)</th><th>Speedup</th><th>Selection</th></tr></thead><tbody>"
-        + "".join(table)
-        + "</tbody></table></div></section>"
-    )
+        for i, op in enumerate(ops):
+            if op in ("FFT", "FFT2"):
+                if i:
+                    kinds.append("FFT input fusion")
+                if i + 1 < len(ops):
+                    kinds.append("FFT output fusion")
+        if "Slice" in ops and "Concatenate" in ops:
+            kinds.append("Band packing")
+    return list(dict.fromkeys(kinds)) or ["Other fusion"]
 
 
-def matrix_section(cells):
-    from conditions import MODES
-
-    example = cells[0]
-    lineage, variation = example["lineage"], example["variation"]
-    parts = [
-        f'<section id="{escape(example["parent_id"] + "-" + example["y"]["run_id"])}">'
-        f"<h2>{escape(lineage)} / {escape(variation)}</h2>",
-        f"<details><summary>Primitive graph · {escape(example['parent_id'])}</summary>"
-        f"<pre>{escape(graph_listing(example['x']))}</pre></details>",
-    ]
-    sizes = {}
-    for row in cells:
-        sizes.setdefault(row["id"], {})[row["y"]["mode"]] = row
-    for by_mode in sizes.values():
-        row = next(iter(by_mode.values()))
-        modes = [m for m in MODES if m in by_mode]
-        size = row["size"]
-        shape = " × ".join(map(str, row["x"]["inputs"]["x"]["shape"]))
-        mib = size["primary_bytes"] / (1 << 20)
-        ring = by_mode.get("rotating", {}).get("y", {}).get("ring")
-        context = f"{shape} · {mib:.3g} MiB logical input"
-        if ring:
-            context += f" · {ring['slots']:,} rotating slots ({ring['working_set_bytes'] / 2**20:.1f} MiB)"
-        parts += [
-            f"<h3>{escape(' / '.join(size['tiers']))}</h3><p>{escape(context)}</p>",
-            '<div class="scroll"><table><thead><tr><th>Candidate and fused operations</th>',
-        ]
-        for mode in modes:
-            title = {
-                "same": "Same buffers",
-                "rotating": "Rotating buffers",
-                "evicted": "Same buffers + L2 sweep",
-            }[mode]
-            rank = by_mode[mode]["y"]["ranking"]
-            parts.append(f"<th>{title}<br>{escape(rank['status'].capitalize())}</th>")
-        parts.append("</tr></thead><tbody>")
-        for i, c in enumerate(row["candidates"], start=1):
-            cid = c["id"]
-            desc = candidate_layout(row, c)
-            parts.append(
-                f"<tr><td><strong>C{i} · {escape(c['backend'])}</strong><br>{escape(desc)}</td>"
-            )
-            for mode in modes:
-                y = by_mode[mode]["y"]
-                res = y["results"][cid]
-                base = y["results"][row["candidates"][0]["id"]]["samples_us"]
-                samples = res["samples_us"]
-                val = escape(res["status"])
-                if samples:
-                    val = f"{median(samples):.2f} µs"
-                    if base:
-                        val += f" · {median(base) / median(samples):.2f}×"
-                    if res["status"] != "validated":
-                        val += f" · {escape(res['status'])}"
-                keep = cid in y["ranking"]["candidates"]
-                evidence = [cid]
-                if samples:
-                    evidence += [
-                        "Rounds (µs) " + ", ".join(f"{n:.2f}" for n in samples),
-                        "Replays per round " + ", ".join(map(str, res["repetitions"])),
+def lost_values(x, candidate):
+    """Keep distinct witnesses when an interior value crosses two boundaries."""
+    witnesses = []
+    for region in candidate["regions"]:
+        interior = set(region["nodes"]) - set(region["outputs"])
+        for name in sorted(interior.intersection(x["outputs"])):
+            witnesses.append(["Drops required output", name])
+        for edge in x["graph"]["edges"]:
+            if edge["from"] in interior and edge["to"] not in region["nodes"]:
+                witnesses.append(
+                    [
+                        "Drops value used by another operation",
+                        f"{edge['from']} → {edge['to']} (input {edge['in']})",
                     ]
-                    if base and i != 1:
-                        evidence.append(
-                            f"Faster than primitive in {res['paired_wins_vs_primitive']}/{len(samples)} rounds"
-                        )
-                if res.get("sweep_us"):
-                    evidence.append(
-                        f"Median sweep {median(res['sweep_us']):.1f} µs (excluded)"
-                    )
-                evidence += [
-                    str(res[k])
-                    for k in ("reason", "fallback_reason", "witness")
-                    if k in res
-                ]
-                parts.append(
-                    f'<td class="{"kept" if keep else ""}">{val}'
-                    + ("<br><strong>Retained</strong>" if keep else "")
-                    + "<details><summary>Evidence</summary><small>"
-                    + "<br>".join(map(escape, evidence))
-                    + "</small></details></td>"
                 )
-            parts.append("</tr>")
-        parts.append("</tbody></table></div>")
-    return "".join([*parts, "</section>"])
+    return witnesses
+
+
+def dashboard_data(rows):
+    seeds = {
+        (s["name"], s["source"]): s["provenance"]
+        for s in json.loads((HERE / "seeds.json").read_text(encoding="utf-8"))
+        if "provenance" in s
+    }
+    runs = {}
+    for row in rows:
+        y = row["y"]
+        run = runs.setdefault(
+            y.get("run_id", "Historical run"),
+            {"metadata": y.get("metadata", {}), "cases": {}},
+        )
+        parent = row.get("parent_id", row["id"])
+        origin = seeds.get(
+            (row["lineage"], row["source"]),
+            {"source": "Unclassified", "relation": "Unreviewed source", "note": ""},
+        )
+        variation = row["variation"]
+        construction = (
+            "Seeded fuzz variation"
+            if variation.startswith("generated-")
+            else "Base fixture"
+            if variation == "base"
+            else "Curated variation"
+        )
+        case = run["cases"].setdefault(
+            parent,
+            {
+                "id": parent,
+                "lineage": row["lineage"],
+                "variation": variation,
+                "family": row["family"],
+                "split": row.get("split"),
+                "reference": row["source"],
+                "origin": origin,
+                "construction": construction,
+                "sizes": {},
+            },
+        )
+        sizes = case["sizes"]
+        if row["id"] not in sizes:
+            candidates = []
+            for c in row["candidates"]:
+                candidates.append(
+                    dict(
+                        id=c["id"],
+                        backend=c["backend"],
+                        compiler_selected=c.get(
+                            "compiler_selected", c.get("host_offer", {}).get("selected", False)
+                        ),
+                        cooperative_pick=c.get("compiler_selected") is False
+                        and c.get("host_offer", {}).get("selected", False),
+                        layout=candidate_layout(row, c),
+                        kinds=fusion_kinds(row, c),
+                        witnesses=lost_values(row["x"], c),
+                        policies=c.get("policies", []),
+                        exports=[
+                            {
+                                n: boundary(row["x"], r["nodes"]).get(n, [])
+                                for n in r["outputs"]
+                            }
+                            for r in c["regions"]
+                        ]
+                        if "pointwise" in row
+                        else [],
+                    )
+                )
+            sizes[row["id"]] = dict(
+                tiers=row.get("size", {}).get("tiers", ["original"]),
+                shape=row["x"]["inputs"]["x"]["shape"],
+                bytes=row.get("size", {}).get("primary_bytes"),
+                graph=graph_listing(row["x"]),
+                tasks=row.get("pointwise", {}),
+                ablations=row.get("ablations", []),
+                candidates=candidates,
+                conditions=[],
+            )
+        size = sizes[row["id"]]
+        base = next(c["id"] for c in size["candidates"] if c["backend"] == "primitive")
+        base_samples = y["results"][base]["samples_us"]
+        observations = []
+        for c in size["candidates"]:
+            result = y["results"][c["id"]]
+            samples = result["samples_us"]
+            us = median(samples) if samples else None
+            observations.append(
+                dict(
+                    result=result,
+                    us=us,
+                    speed=median(base_samples) / us if base_samples and us else None,
+                    kept=c["id"] in y["ranking"]["candidates"],
+                )
+            )
+        size["conditions"].append(
+            dict(
+                mode=y.get("mode", "historical"),
+                ranking=y["ranking"]["status"],
+                ring=y.get("ring"),
+                compiler=y.get("compiler", {}),
+                policies=y.get("policies", {}),
+                observations=observations,
+            )
+        )
+    return runs
 
 
 def render(rows):
-    sections, matrix, runs = [], {}, {}
-    candidates = 0
-    for row in rows:
-        y = row["y"]
-        if "mode" in y:
-            runs[y["run_id"]] = y["metadata"]
-            matrix.setdefault((y["run_id"], row["parent_id"]), []).append(row)
-        else:
-            sections.append(case_section(row))
-        candidates += len(row["candidates"])
-    sections += [matrix_section(cells) for cells in matrix.values()]
-    notes = []
-    for run, meta in runs.items():
-        control, target = meta["cache_control"], meta["target"]
-        info = [run, target["gpu"], f"{target['l2_bytes'] / 2**20:g} MiB L2"]
-        if "warm_us" in control:
-            info.append(
-                f"{control['probe_bytes'] / 2**20:g} MiB read probe "
-                f"{median(control['warm_us']):.2f} µs warm, "
-                f"{median(control['post_sweep_us']):.2f} µs after a "
-                f"{control['sweep_bytes'] / 2**20:g} MiB sweep"
-            )
-            if not control["slower_after_sweep"]:
-                info.append("Probe did not confirm eviction")
-        if "sweep_error" in control:
-            info.append("Sweep unavailable · " + control["sweep_error"])
-        if timings := control.get("minimal_graph_us"):
-            info.append(
-                "Minimal graph at fixed addresses "
-                + ", ".join(f"{mode} {value:.2f} µs" for mode, value in timings.items())
-            )
-        notes.append("<p><small>" + escape(" · ".join(info)) + "</small></p>")
-        cases = []
-        for (rid, parent), cells in matrix.items():
-            if rid == run:
-                row = cells[0]
-                cases.append(
-                    f'<a href="#{escape(parent + "-" + run)}">'
-                    f"{escape(row['lineage'])} / {escape(row['variation'])}</a>"
-                )
-        notes.append(
-            "<details><summary>Jump to a graph</summary><nav>"
-            + "".join(cases)
-            + "</nav></details>"
+    data = json.dumps(
+        dashboard_data(rows), ensure_ascii=True, separators=(",", ":"), allow_nan=False
+    )
+    template = (HERE / "dashboard.html").read_text(encoding="utf-8")
+    return (
+        template.replace(
+            "/* DASHBOARD_CSS */", (HERE / "dashboard.css").read_text(encoding="utf-8")
         )
-    return """<!doctype html><html lang="en"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>Fusion comparisons</title>
-<style>
-*{box-sizing:border-box}body{margin:0 auto;max-width:1120px;padding:24px;color:#192c35;background:#f6f8f8;
-font:16px/1.5 "Segoe UI",sans-serif}h1,h2,p{margin:0 0 .45em}h2{font-size:1.22rem}
-section{padding:22px;margin:20px 0;background:white;border:1px solid #d5dddd;border-radius:8px}
-pre,small{font-family:Consolas,monospace}pre{padding:12px;background:#f0f4f4;overflow:auto}
-small{color:#41555e;overflow-wrap:anywhere}.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse}
-td,th{text-align:left;padding:8px;border-bottom:1px solid #dae1e2;vertical-align:top}
-td:nth-child(n+3),th:nth-child(n+3){text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
-.kept{background:#e2f5e9}summary{cursor:pointer;color:#285e72}th{font-size:.85em}
-td details small{display:block;white-space:normal;min-width:9rem}
-nav{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:.3em}
-</style><main><h1>Fusion comparisons</h1>""" + (
-        f"<p>{len(sections)} case evaluations · {candidates} candidate observations</p>"
-        "<p>For map candidates, each bracket is one workload kernel. Arrows join operations "
-        "inside that kernel. Adjacent brackets have an intermediate buffer between them on a chain.</p>"
-        "<p>Speedup is relative to each graph’s primitive baseline. Lower median time is faster. "
-        "Green rows show the benchmark’s retained candidates, including ties. Inconclusive timings "
-        "and cases with no comparison leave the selection empty.</p>"
-        + "".join(notes + sections)
-        + "</main></html>\n"
+        .replace(
+            "/* DASHBOARD_JS */", (HERE / "dashboard.js").read_text(encoding="utf-8")
+        )
+        .replace("<!-- DASHBOARD_DATA -->", data.replace("<", "\\u003c"))
     )

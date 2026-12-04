@@ -26,7 +26,9 @@ import sys
 import tempfile
 from uuid import uuid4
 
-from corpus import HERE, VERSION, canonical, generate
+from corpus import Graph, HERE, VERSION, candidate, canonical, generate, identifier
+from contracts import observation
+from cooperative import POLICIES, enrich
 
 ROOT = HERE.parents[1]
 DEFAULT = ROOT / "build/fusion"
@@ -56,7 +58,9 @@ def read_lines(path):
 
 def selected(case, args):
     return (
-        (args.family is None or case["family"] == args.family)
+        (not getattr(args, "hosts_only", False) or has_host_fixture(case))
+        and (not getattr(args, "lineage", None) or case["lineage"] == args.lineage)
+        and (args.family is None or case["family"] == args.family)
         and (args.case is None or args.case in (case["id"], case.get("parent_id")))
         and (args.seed is None or case["x"]["input_seed"] == args.seed)
     )
@@ -81,13 +85,14 @@ DLL_HANDLES = []
 
 def provenance(gpu):
     import numpy as np
+    from holoflow import _native
 
     def command(*args):
         try:
             return subprocess.check_output(
                 args, cwd=ROOT, text=True, stderr=subprocess.DEVNULL
             ).strip()
-        except OSError, subprocess.CalledProcessError:
+        except (OSError, subprocess.CalledProcessError):
             return None
 
     target = dict(gpu.target())
@@ -105,6 +110,7 @@ def provenance(gpu):
         commit=command("git", "rev-parse", "HEAD"),
         harness_digest=sha256(canonical(sources).encode()).hexdigest(),
         binary_digest=sha256(Path(gpu.__file__).read_bytes()).hexdigest(),
+        factory_binary_digest=sha256(Path(_native.__file__).read_bytes()).hexdigest(),
         dirty=bool(
             command(
                 "git",
@@ -120,9 +126,108 @@ def provenance(gpu):
     )
 
 
+def native_pointwise(kind, inputs, params):
+    from holoflow import _native
+
+    try:
+        contract = _native._pointwise_contract(
+            kind, canonical(inputs), canonical(params)
+        )
+    except (RuntimeError, ValueError):
+        # A standalone primitive may decline inference for an unsupported layout.
+        return None
+    if contract and "descriptor" in contract:
+        contract["descriptor"] = json.loads(contract["descriptor"])
+    return contract
+
+
+def policy_rankings(case, results, policies):
+    decisions = {}
+    for policy in policies:
+        pool = {
+            c["id"]: results[c["id"]]
+            for c in case["candidates"]
+            if policy in c.get("policies", [])
+        }
+        decision = ranking(case, pool)
+        if len(pool) == 1:
+            cid, row = next(iter(pool.items()))
+            if row["status"] == "validated" and row["samples_us"]:
+                decision = dict(status="primitive only", candidates=[cid])
+        decisions[policy] = decision
+    return decisions
+
+
+def has_host_fixture(case):
+    return case.get("host_study", False)
+
+
+def add_host_offers(gpu, case):
+    from workload import topological
+
+    x = case["x"]
+    graph = Graph()
+    graph.edges = x["graph"]["edges"]
+    order = list(topological(x))
+    offers = json.loads(gpu.host_offers(json.dumps(x), order))
+    for offer in offers:
+        recipe = offer["recipe"]
+        group = recipe["absorbed"]
+        exports = [group[i] for i in recipe["exports"]]
+        backend = "host-" + recipe["host"]
+        groups = [
+            group if n == group[0] else [n]
+            for n in order if n == group[0] or n not in group
+        ]
+        row = candidate(
+            graph,
+            x["outputs"],
+            backend,
+            groups,
+            exports=[exports if g == group else g for g in groups],
+            eligibility="invalid" if offer["rejection"] else "eligible",
+            reason=offer["rejection"]
+            or "Native host accepted the observable boundary.",
+        )
+        row["id"] = identifier(
+            "candidate", [case["id"], backend, row["regions"], recipe]
+        )
+        if case["lineage"] == "fresnel-diffraction":
+            # The specialized constant-lens rewrite runs before host discovery.
+            row["compiler_selected"] = False
+        row["host_offer"] = offer
+        row["fusion_kinds"] = [
+            {
+                "FFT": "FFT output fusion",
+                "FFT2": "FFT output fusion",
+                "Sum": "Reduction input fusion",
+                "cuda-map": "Pointwise chain",
+            }[recipe["host"]]
+        ]
+        if recipe["host"] == "FFT2":
+            row["fusion_kinds"] = []
+            if recipe["anchor"] > 0:
+                row["fusion_kinds"].append("FFT input fusion")
+            if recipe["anchor"] + 1 < len(group):
+                row["fusion_kinds"].append("FFT output fusion")
+        case["candidates"].append(row)
+    if case["lineage"] == "fresnel-diffraction":
+        next(c for c in case["candidates"] if c["backend"] == "fresnel-compiled")["compiler_selected"] = True
+    elif offers and not any(o["selected"] for o in offers):
+        case["candidates"][0]["compiler_selected"] = True
+
+
 def evaluate_case(gpu, case, modes, l2, sweep):
     from conditions import ring_count, time_programs
-    from workload import NP, download, inputs_for, mismatch, prepare, reference
+    from workload import (
+        NP,
+        download,
+        inputs_for,
+        mismatch,
+        paired_counterexample,
+        prepare,
+        reference,
+    )
     import numpy as np
 
     x = case["x"]
@@ -184,6 +289,12 @@ def evaluate_case(gpu, case, modes, l2, sweep):
         try:
             if candidate["eligibility"] == "invalid":
                 row.update(status="invalid", reason=candidate["reason"])
+                if candidate.get("expected_contract") == "ineligible":
+                    row["counterexample"] = paired_counterexample(x, candidate, oracle)
+                    if not row["counterexample"]:
+                        raise ValueError(
+                            "Paired negative fixture did not produce its expected counterexample"
+                        )
             elif backend == "cufftdx" and (
                 x["inputs"]["x"]["shape"][-2:] != [320, 512]
                 or gpu.target()["sm"] not in (86, 120)
@@ -198,9 +309,8 @@ def evaluate_case(gpu, case, modes, l2, sweep):
                 actual = {k: download(b) for k, b in outputs.items()}
                 failure = check(actual, expected, primitive, logical)
                 row.update(
-                    observed_backend="separate-kernel-fallback"
-                    if program.fallback
-                    else backend,
+                    observed_backend=program.observed_host
+                    or ("separate-kernel-fallback" if program.fallback else backend),
                     availability="fallback" if program.fallback else "available",
                 )
                 if program.fallback:
@@ -262,11 +372,13 @@ def evaluate_case(gpu, case, modes, l2, sweep):
                     status="execution-error", validation="unmeasured", reason=str(err)
                 )
     compiler = {}
-    if case["family"] == "fft" and "original" in case["size"]["tiers"]:
-        from compiler_check import check_fft
+    if (case["family"] == "fft" or has_host_fixture(case)) and "original" in case[
+        "size"
+    ]["tiers"]:
+        from compiler_check import check_compiler
 
         try:
-            compiler = check_fft(case, {k: oracle[k] for k in inputs}, expected)
+            compiler = check_compiler(case, {k: oracle[k] for k in inputs}, expected)
         except (RuntimeError, ValueError) as err:
             compiler = {"error": str(err)}
     time_programs(programs, results, modes, sweep)
@@ -337,6 +449,14 @@ def run(args):
             )
         modes = tuple(dict.fromkeys(args.mode or MODES))
         cases = [cell for c in cases for cell in sized_cases(c, l2, args.size or TIERS)]
+        policy = dict(
+            zip(("primitive", "linear", "exports", "graph"), POLICIES, strict=True)
+        ).get(args.policy)
+        meta["policies"] = [policy] if policy else list(POLICIES)
+        for case in cases:
+            enrich(case, native_pointwise, policy)
+            if not policy and has_host_fixture(case):
+                add_host_offers(gpu, case)
         sweep, meta["cache_control"] = calibrate(gpu, l2, modes)
         meta["timing"] = (
             "in-graph GPU globaltimer markers, seven rounds of >=20 ms including conditioning"
@@ -371,14 +491,19 @@ def run(args):
                         for m in modes
                     }
                 if "error" in compiler or any(
-                    row.get("witness")
+                    row.get("witness") or row.get("missing_selected_hosts")
                     for row in compiler.values()
                     if isinstance(row, dict)
                 ):
                     errors.append((case["id"], compiler))
+                predictions = {
+                    c["id"]: observation(case["x"], c, case["pointwise"])
+                    for c in case["candidates"]
+                }
                 for mode, results in conditions.items():
                     base = results[case["candidates"][0]["id"]]["samples_us"]
                     for cid, result in results.items():
+                        result["contract"] = predictions[cid]
                         if base and result["samples_us"]:
                             result["paired_wins_vs_primitive"] = sum(
                                 a < b
@@ -406,6 +531,7 @@ def run(args):
                         results=results,
                         compiler=compiler,
                         ranking=label,
+                        policies=policy_rankings(case, results, meta["policies"]),
                     )
 
         write_lines(path, evaluate())
@@ -465,7 +591,7 @@ def run(args):
                         {
                             k: v
                             for k, v in candidate.items()
-                            if k not in ("eligibility", "reason")
+                            if k not in ("eligibility", "reason", "expected_contract")
                         }
                     )
                     y["results"][candidate["id"]]["semantics"] = {
@@ -490,8 +616,14 @@ def main():
     for command in ("generate", "evaluate", "report"):
         p = sub.add_parser(command)
         p.add_argument("--out", type=Path, default=DEFAULT)
-        p.add_argument("--family", choices=("map", "fft"))
+        p.add_argument("--family", choices=("map", "fft", "reduction"))
+        p.add_argument("--lineage", help="Case lineage, for example fresnel-diffraction")
         p.add_argument("--case", help="Stable case ID")
+        p.add_argument(
+            "--hosts-only",
+            action="store_true",
+            help="Select the cooperative FFT and Sum host fixtures",
+        )
         p.add_argument("--seed", type=int)
         if command == "generate":
             p.add_argument(
@@ -502,6 +634,12 @@ def main():
             )
         if command == "evaluate":
             from conditions import MODES, TIERS
+
+            p.add_argument(
+                "--policy",
+                choices=("primitive", "linear", "exports", "graph"),
+                help="Measure only schedules admitted by this pointwise policy",
+            )
 
             p.add_argument(
                 "--size", action="append", choices=TIERS, help="Size tier (repeatable)"

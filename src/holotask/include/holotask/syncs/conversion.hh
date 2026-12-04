@@ -55,6 +55,26 @@ void from_json(const nlohmann::json &j, ConversionSettings &cs);
 
 class ConversionFactory : public holoflow::core::ISyncTaskFactory {
 public:
+  Pointwise pointwise(std::span<const holoflow::core::TDesc> inputs,
+                      const nlohmann::json                  &settings) const override {
+    using holoflow::core::DType;
+    if (inputs.size() != 1 || settings.size() != 2 || settings.value("strategy", "") != "Real")
+      return std::nullopt;
+    if (settings.value("target", "") == "F32" && inputs[0].dtype == DType::U8)
+      return ScalarFunction{DType::F32, "eval",
+                            "__device__ float eval(unsigned char a) { return float(a); }"};
+    if (settings.value("target", "") == "F32" && inputs[0].dtype == DType::U16)
+      return ScalarFunction{DType::F32, "eval",
+                            "__device__ float eval(unsigned short a) { return float(a); }"};
+    if (inputs[0].dtype == DType::F32 && settings.value("target", "") == "F16")
+      return ScalarFunction{DType::F16, "eval",
+                            "__device__ __half eval(float a) { return __float2half_rn(a); }"};
+    if (inputs[0].dtype == DType::F16 && settings.value("target", "") == "F32")
+      return ScalarFunction{DType::F32, "eval",
+                            "__device__ float eval(__half a) { return __half2float(a); }"};
+    return std::nullopt;
+  }
+
   holoflow::core::ExecutionUpdatePolicy execution_update_policy() const noexcept override {
     return holoflow::core::ExecutionUpdatePolicy::ExplicitInvalidation;
   }

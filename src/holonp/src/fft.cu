@@ -191,24 +191,42 @@ __device__ void store_power_callback(
   return utils::compile_fft_callback(src, "store_power_callback.cu");
 }
 
-class FFT : public holoflow::core::ISyncTask {
+CachedLto store_chain_lto(const fusion::ScalarChain &chain, bool spectrum) {
+  auto source = fusion::scalar_definitions(chain) + R"(
+struct StoreInfo { float scale; float *output; };
+__device__ void store_power_callback(void *dataOut, unsigned long long offset,
+    cuFloatComplex element, void *callerInfo, void *) {
+  auto *info = (StoreInfo *)callerInfo;
+  auto value = make_cuFloatComplex(element.x * info->scale, element.y * info->scale);
+)";
+  if (spectrum)
+    source += "((cuFloatComplex*)dataOut)[offset] = value;";
+  source += "info->output[offset] = " + fusion::scalar_expression(chain, "value") + ";}";
+  return utils::compile_fft_callback(source, "cooperative_fft_store.cu");
+}
+
+class FFT : public holoflow::core::ISyncTask, public fusion::ExecutionPath {
 public:
   FFT(FFTSettings settings, holoflow::core::TDesc idesc, curaii::CufftHandle &&plan, size_t n_fft,
       size_t exec_count, size_t exec_stride, holoflow::core::DType input_dtype, cudaStream_t stream,
       std::vector<char> load_lto, std::vector<char> store_lto,
       DevPtr<FFTStoreCallbackInfo> d_store_info, DevPtr<cuFloatComplex> power_scratch,
-      DevPtr<int> bin_map, bool power_callback)
+      DevPtr<int> bin_map, bool power_callback, bool spectrum,
+      std::unique_ptr<fusion::core::ISyncTask> post)
       : settings_(std::move(settings)), idesc_(std::move(idesc)), plan_(std::move(plan)),
         n_fft_(n_fft), exec_count_(exec_count), exec_stride_(exec_stride),
         input_dtype_(input_dtype), stream_(stream), load_lto_(std::move(load_lto)),
         store_lto_(std::move(store_lto)), d_store_info_(std::move(d_store_info)),
         power_scratch_(std::move(power_scratch)), bin_map_(std::move(bin_map)),
-        power_callback_(power_callback) {}
+        power_callback_(power_callback), spectrum_(spectrum), post_(std::move(post)) {}
+  std::string_view execution_path() const override {
+    return post_ ? "fft-separate-map" : power_callback_ ? "cufft-store-callback" : "cufft";
+  }
 
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override;
   bool                     supports_cuda_graph() const noexcept override { return true; }
   void                     record_cuda_graph(holoflow::core::CudaGraphCtx &ctx) override {
-    enqueue(ctx.inputs[0], ctx.outputs[0]);
+    enqueue(ctx.inputs[0], ctx.outputs);
   }
 
   const FFTSettings           &settings() const { return settings_; }
@@ -221,33 +239,35 @@ public:
   }
 
 private:
-  void                         enqueue(holoflow::core::TView &input, holoflow::core::TView &output);
-  FFTSettings                  settings_;
-  holoflow::core::TDesc        idesc_;
-  curaii::CufftHandle          plan_;
-  size_t                       n_fft_;
-  size_t                       exec_count_;
-  size_t                       exec_stride_;
-  holoflow::core::DType        input_dtype_;
-  cudaStream_t                 stream_;
-  std::vector<char>            load_lto_;
-  std::vector<char>            store_lto_;
-  DevPtr<FFTStoreCallbackInfo> d_store_info_;
-  DevPtr<cuFloatComplex>       power_scratch_;
-  DevPtr<int>                  bin_map_;
-  bool                         power_callback_;
+  void        enqueue(holoflow::core::TView &input, std::span<holoflow::core::TView> outputs);
+  FFTSettings settings_;
+  holoflow::core::TDesc                    idesc_;
+  curaii::CufftHandle                      plan_;
+  size_t                                   n_fft_;
+  size_t                                   exec_count_;
+  size_t                                   exec_stride_;
+  holoflow::core::DType                    input_dtype_;
+  cudaStream_t                             stream_;
+  std::vector<char>                        load_lto_;
+  std::vector<char>                        store_lto_;
+  DevPtr<FFTStoreCallbackInfo>             d_store_info_;
+  DevPtr<cuFloatComplex>                   power_scratch_;
+  DevPtr<int>                              bin_map_;
+  bool                                     power_callback_;
+  bool                                     spectrum_;
+  std::unique_ptr<fusion::core::ISyncTask> post_;
 };
 
 } // namespace
 
 holoflow::core::OpResult FFT::execute(holoflow::core::SyncCtx &ctx) {
-  enqueue(ctx.inputs[0], ctx.outputs[0]);
+  enqueue(ctx.inputs[0], ctx.outputs);
   return holoflow::core::OpResult::Ok;
 }
 
-void FFT::enqueue(holoflow::core::TView &input, holoflow::core::TView &output) {
+void FFT::enqueue(holoflow::core::TView &input, std::span<holoflow::core::TView> outputs) {
   auto *idata = input.data();
-  auto *odata = output.data();
+  auto *odata = outputs.back().data();
 
   auto *in_f  = reinterpret_cast<float *>(idata);
   auto *in_c  = reinterpret_cast<cuFloatComplex *>(idata);
@@ -258,14 +278,25 @@ void FFT::enqueue(holoflow::core::TView &input, holoflow::core::TView &output) {
     const auto offset = i * exec_stride_;
     auto *in_ptr  = input_dtype_ == holoflow::core::DType::F32 ? static_cast<void *>(in_f + offset)
                                                                : static_cast<void *>(in_c + offset);
-    auto *out_ptr = settings_.power ? power_scratch_.get() + offset : out_c + offset;
+    auto *out_ptr = spectrum_ ? reinterpret_cast<cuFloatComplex *>(outputs.front().data()) + offset
+                    : settings_.power ? power_scratch_.get() + offset
+                                      : out_c + offset;
     if (power_callback_)
       set_power_output<<<1, 1, 0, stream_>>>(d_store_info_.get(), out_f + offset);
     CUFFT_CHECK(cufftXtExec(plan_.get(), in_ptr, out_ptr,
                             settings_.inverse ? CUFFT_INVERSE : CUFFT_FORWARD));
   }
 
-  if (settings_.power && !power_callback_) {
+  if (post_) {
+    using namespace holoflow::core;
+    auto *raw =
+        spectrum_ ? outputs.front().data() : reinterpret_cast<std::byte *>(power_scratch_.get());
+    Storage storage{MemLoc::Device, idesc_.num_bytes(), raw};
+    TView   view{idesc_, &storage};
+    SyncCtx ctx{.inputs = std::span(&view, 1), .outputs = outputs};
+    if (post_->execute(ctx) != OpResult::Ok)
+      throw std::runtime_error("FFT post-map failed");
+  } else if (settings_.power && !power_callback_) {
     constexpr int block = 256;
     const auto    count = idesc_.num_elements();
     const auto    grid  = static_cast<unsigned int>((count + block - 1) / block);
@@ -331,12 +362,9 @@ holoflow::core::InferResult FFTFactory::infer(std::span<const holoflow::core::TD
 }
 
 std::unique_ptr<holoflow::core::ISyncTask>
-FFTFactory::create(std::span<const holoflow::core::TDesc> input_descs,
-                   const nlohmann::json                  &jsettings,
-                   const holoflow::core::SyncCreateCtx   &ctx) const {
-  (void)infer(input_descs, jsettings);
-  const auto settings = jsettings.get<FFTSettings>();
-
+create_fft(std::span<const holoflow::core::TDesc> input_descs, const FFTSettings &settings,
+           const holoflow::core::SyncCreateCtx &ctx, const fusion::ScalarChain *chain,
+           bool spectrum, bool force_fallback) {
   const auto &idesc = input_descs[0];
   const int   ndim  = static_cast<int>(idesc.shape.size());
 
@@ -424,10 +452,11 @@ FFTFactory::create(std::span<const holoflow::core::TDesc> input_descs,
   }
 
   const auto configure = [&](bool power_callback) {
-    const bool use_store = scale != 1.0f || power_callback;
+    const bool use_store = (scale != 1.0f && !chain) || power_callback;
     if (use_store)
-      store_lto =
-          power_callback ? store_power_lto(bin_map ? inner : 0) : store_scaled_complex_lto();
+      store_lto = power_callback ? (chain ? store_chain_lto(*chain, spectrum)
+                                          : store_power_lto(bin_map ? inner : 0))
+                                 : store_scaled_complex_lto();
     configure_callback_plan(plan, ctx.stream, {&load_lto, &store_lto}, [&] {
       if (idesc.dtype == holoflow::core::DType::F32) {
         CUFFT_CHECK(cufftXtSetJITCallback(plan.get(), "load_real_as_complex_callback",
@@ -446,12 +475,17 @@ FFTFactory::create(std::span<const holoflow::core::TDesc> input_descs,
                                       executiontype));
     });
   };
-  bool power_callback = settings.power;
+  bool power_callback = settings.power && !force_fallback;
   if (power_callback) {
     try {
       configure(true);
     } catch (const std::exception &error) {
-      spdlog::warn("[FFT] Power store callback unavailable, using power kernel: {}", error.what());
+      if (chain)
+        spdlog::warn("[FFT] Cooperative store callback unavailable, using separate map: {}",
+                     error.what());
+      else
+        spdlog::warn("[FFT] Power store callback unavailable, using power kernel: {}",
+                     error.what());
       power_callback = false;
       store_lto      = CachedLto{};
       plan           = curaii::CufftHandle{};
@@ -463,14 +497,41 @@ FFTFactory::create(std::span<const holoflow::core::TDesc> input_descs,
 
   // cuFFT can use the complex output buffer for intermediate steps before invoking the callback.
   DevPtr<cuFloatComplex> power_scratch;
-  if (settings.power)
+  if (settings.power && !spectrum)
     power_scratch =
         curaii::make_unique_device_ptr<cuFloatComplex>(idesc.num_elements(), ctx.stream);
 
-  return std::unique_ptr<holoflow::core::ISyncTask>(
-      new FFT(settings, idesc, std::move(plan), n_fft, exec_count, exec_stride, idesc.dtype,
-              ctx.stream, load_lto.take(), store_lto.take(), std::move(d_store_info),
-              std::move(power_scratch), std::move(bin_map), power_callback));
+  return std::unique_ptr<holoflow::core::ISyncTask>(new FFT(
+      settings, idesc, std::move(plan), n_fft, exec_count, exec_stride, idesc.dtype, ctx.stream,
+      load_lto.take(), store_lto.take(), std::move(d_store_info), std::move(power_scratch),
+      std::move(bin_map), power_callback, spectrum,
+      chain && !power_callback ? fusion::make_fft_post(*chain, scale, spectrum, ctx) : nullptr));
+}
+
+std::unique_ptr<holoflow::core::ISyncTask>
+FFTFactory::create(std::span<const holoflow::core::TDesc> inputs, const nlohmann::json &json,
+                   const holoflow::core::SyncCreateCtx &ctx) const {
+  (void)infer(inputs, json);
+  return create_fft(inputs, json.get<FFTSettings>(), ctx, nullptr, false, false);
+}
+
+std::string FFTFactory::decline(const fusion::ScalarChain &chain, const fusion::core::TDesc &input,
+                                const nlohmann::json &json, std::span<const int> exports) const {
+  const auto settings = json.get<FFTSettings>();
+  if (settings.inverse || settings.power || input.dtype != fusion::core::DType::CF32 ||
+      chain.stages.back().output != fusion::core::DType::F32)
+    return "FFT host requires forward CF32 input and F32 post-chain output";
+  if (exports.size() > 2 || (exports.size() == 2 && exports.front() != 0))
+    return "FFT host can export the spectrum and terminal value only";
+  return {};
+}
+std::unique_ptr<fusion::core::ISyncTask>
+FFTFactory::build(const fusion::ScalarChain &chain, const nlohmann::json &json,
+                  std::span<const int> exports, const fusion::core::SyncCreateCtx &ctx) const {
+  auto settings  = json.get<FFTSettings>();
+  settings.power = true;
+  return create_fft(std::span(&chain.input, 1), settings, ctx, &chain, exports.size() == 2,
+                    !json.value("allow_store_callback", true));
 }
 
 std::unique_ptr<holoflow::core::ISyncTask>

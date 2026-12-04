@@ -31,6 +31,13 @@ def sized_cases(case, l2, tiers):
     shape = primary["shape"]
     fft = x["graph"]["nodes"].get("fft")
     axis = 0
+    if case["family"] == "reduction":
+        reduced = {
+            a % len(shape)
+            for n in x["graph"]["nodes"].values()
+            for a in n["params"].get("axis", [])
+        }
+        axis = next(i for i in reversed(range(len(shape))) if i not in reduced)
     if fft:
         p = fft["params"]
         axes = p["axes"] if fft["type"] == "FFT2" else [p["axis"]]
@@ -117,7 +124,9 @@ def calibrate(gpu, l2, modes):
 
 
 def ring_count(x, oracle, l2):
-    dynamic = [k for k, d in x["inputs"].items() if d["values"] == "signed"]
+    dynamic = [
+        k for k, d in x["inputs"].items() if d["values"] in ("signed", "finite_signed", "camera")
+    ]
     # Count logical data actually touched. Stride holes and alignment padding
     # would overstate the reuse distance. Constants and scratch are shared.
     size = sum(oracle[k].nbytes for k in dynamic + x["outputs"])

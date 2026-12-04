@@ -10,4 +10,8 @@ target_compile_definitions(_fusion_gpu PRIVATE FUSION_CUFFTDX_VERSION="${cufftdx
 if(ENABLE_TESTING)
     add_test(NAME FusionCorpus COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_corpus.py")
     set_tests_properties(FusionCorpus PROPERTIES LABELS fast)
+    add_test(NAME FusionCooperativeHosts COMMAND Python3::Interpreter
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_hosts.py" "$<TARGET_FILE_DIR:_fusion_gpu>")
+    set_tests_properties(FusionCooperativeHosts PROPERTIES LABELS gpu TIMEOUT 180
+        RESOURCE_LOCK "${HOLOFLOW_GPU_RESOURCE_LOCKS}")
 endif()

@@ -483,6 +483,18 @@ class ITaskFactory {
 public:
   virtual ~ITaskFactory() = default;
 
+  /// An opt-in pure scalar implementation. The caller supplies one input value per
+  /// port at each output coordinate and may reuse or materialize the result.
+  struct ScalarFunction {
+    DType            output;
+    std::string_view entry;
+    std::string_view device_source;
+  };
+  using Pointwise = std::optional<ScalarFunction>;
+  virtual Pointwise pointwise(std::span<const TDesc>, const nlohmann::json &) const {
+    return std::nullopt;
+  }
+
   enum class FftFusionRole { None, Load, Transform, Magnitude, Mean };
   struct FftFusion {
     FftFusionRole    role = FftFusionRole::None;

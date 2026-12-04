@@ -267,6 +267,8 @@ std::unique_ptr<CompilerOutput> Compiler::Impl::run(const core::GraphSpec       
     lower(config_.lower_phase_tasks, "Fuse Phase Correction");
     lower(config_.lower_spatial_flatfield_tasks, "Fuse Spatial Flatfield");
 
+    lower(config_.lower_cooperative_tasks, "Cooperative Task Fusion");
+
     run_pass("Tensor IDs", [&] { assign_tensor_ids(); });
     run_pass("Storage Mapping", [&] { assign_storage_ids(); });
     run_pass("Buffer Consistency", [&] { verify_buffer_consistency(); });
