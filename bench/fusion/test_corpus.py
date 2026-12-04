@@ -165,6 +165,20 @@ class FusionCorpusTest(unittest.TestCase):
         self.assertEqual(case["x"]["accuracy"], {"rtol": 2e-3, "peak_atol": 2**-38})
         self.assertEqual(self.case("map-abs-power", "base")["x"]["accuracy"]["rtol"], 0)
 
+    def test_map_labels_show_singletons_casts_and_extra_branches(self):
+        from report import candidate_layout
+
+        half = self.case("map-abs-power", "half")
+        layouts = [candidate_layout(half, c) for c in half["candidates"]]
+        self.assertEqual(len(set(layouts)), 9)
+        self.assertEqual(layouts[3], "[Abs → FP16] [FP32 → Square]")
+        self.assertEqual(layouts[8], "[Abs → Square] · FP16 rounding skipped")
+        branch = self.case("map-power-chain", "branch")
+        self.assertEqual(
+            candidate_layout(branch, branch["candidates"][0]),
+            "[Add] [Abs] [Square] [branch = Square(m0)]",
+        )
+
     def test_branch_and_partitions(self):
         c = self.case("map-power-chain", "branch")
         self.assertEqual(len(c["candidates"]), 4)

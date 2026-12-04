@@ -43,6 +43,60 @@ def graph_listing(x):
     return "\n".join([*lines, "return " + ", ".join(x["outputs"])])
 
 
+def map_kernel_layout(row, candidate):
+    x = row["x"]
+    nodes = x["graph"]["nodes"]
+    groups = [region["nodes"] for region in candidate["regions"]]
+    covered = {name for group in groups for name in group}
+    elide_half = candidate["options"].get("elide_half")
+
+    def operation(name):
+        node = nodes[name]
+        if node["type"] == "Conversion":
+            target = node["params"]["target"]
+            return {"F16": "FP16", "F32": "FP32"}.get(target, target)
+        return node["type"]
+
+    kernels = []
+    for group in groups:
+        ops = [
+            operation(n)
+            for n in group
+            if not (elide_half and nodes[n]["type"] == "Conversion")
+        ]
+        kernels.append("[" + " → ".join(ops) + "]")
+    # A branch outside the candidate regions still runs as a standalone map.
+    for name in sorted(nodes.keys() - covered):
+        sources = [
+            e["from"]
+            for e in sorted(x["graph"]["edges"], key=lambda e: e["in"])
+            if e["to"] == name
+        ]
+        kernels.append(f"[{name} = {operation(name)}({', '.join(sources)})]")
+    layout = " ".join(kernels)
+    return layout + (" · FP16 rounding skipped" if elide_half else "")
+
+
+def candidate_layout(row, candidate, include_names=False):
+    if row["family"] == "map":
+        return map_kernel_layout(row, candidate)
+    nodes = row["x"]["graph"]["nodes"]
+    groups = [
+        " → ".join(
+            f"{n} ({nodes[n]['type']})" if include_names else nodes[n]["type"]
+            for n in region["nodes"]
+        )
+        for region in candidate["regions"]
+        if len(region["nodes"]) > 1
+    ]
+    desc = " · ".join(groups) or "Separate primitive operations"
+    if candidate["options"]:
+        desc += " · " + ", ".join(
+            f"{k}={json.dumps(v)}" for k, v in candidate["options"].items()
+        )
+    return desc
+
+
 def case_section(row):
     y = row["y"]
     rank = y["ranking"]
@@ -57,19 +111,7 @@ def case_section(row):
         us = median(samples) if samples else None
         timing = "—" if us is None else f"{us:.3f}"
         speed = f"{median(base_samples) / us:.2f}×" if base_samples and us else "—"
-        groups = [
-            " → ".join(
-                f"{n} ({row['x']['graph']['nodes'][n]['type']})"
-                for n in region["nodes"]
-            )
-            for region in c["regions"]
-            if len(region["nodes"]) > 1
-        ]
-        desc = " · ".join(groups) or "Separate primitive operations"
-        if c["options"]:
-            desc += " · " + ", ".join(
-                f"{k}={json.dumps(v)}" for k, v in c["options"].items()
-            )
+        desc = candidate_layout(row, c, include_names=True)
         backend = c["backend"]
         if result.get("observed_backend") and result["observed_backend"] != backend:
             backend += " → " + result["observed_backend"]
@@ -152,16 +194,7 @@ def matrix_section(cells):
         parts.append("</tr></thead><tbody>")
         for i, c in enumerate(row["candidates"], start=1):
             cid = c["id"]
-            groups = [
-                " → ".join(
-                    row["x"]["graph"]["nodes"][n]["type"] for n in group["nodes"]
-                )
-                for group in c["regions"]
-                if len(group["nodes"]) > 1
-            ]
-            desc = " · ".join(groups) or "Separate operations"
-            if c["options"]:
-                desc += " · " + ", ".join(c["options"])
+            desc = candidate_layout(row, c)
             parts.append(
                 f"<tr><td><strong>C{i} · {escape(c['backend'])}</strong><br>{escape(desc)}</td>"
             )
@@ -270,6 +303,8 @@ td details small{display:block;white-space:normal;min-width:9rem}
 nav{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:.3em}
 </style><main><h1>Fusion comparisons</h1>""" + (
         f"<p>{len(sections)} case evaluations · {candidates} candidate observations</p>"
+        "<p>For map candidates, each bracket is one workload kernel. Arrows join operations "
+        "inside that kernel. Adjacent brackets have an intermediate buffer between them on a chain.</p>"
         "<p>Speedup is relative to each graph’s primitive baseline. Lower median time is faster. "
         "Green rows show the benchmark’s retained candidates, including ties. Inconclusive timings "
         "and cases with no comparison leave the selection empty.</p>"
