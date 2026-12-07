@@ -32,6 +32,9 @@ class ImageRenderingWidget : public QGroupBox {
 
 public:
   explicit ImageRenderingWidget(QWidget *parent = nullptr);
+  void set_doppler_mode(bool enabled, bool clinical = false);
+  void set_lscsi_mode(bool enabled, int dimensions = 2);
+  int  get_lscsi_mode_dimensions() const;
 
   // Getters
   QString get_image_mode() const;
@@ -112,6 +115,7 @@ public:
 
   // Access to widgets for connection setup
   QComboBox       *image_combo();
+  QComboBox       *lscsi_mode_combo();
   QSpinBox        *time_stride_spin();
   QCheckBox       *filter_2d_check();
   QSpinBox        *filter_2d_inner_spin();
@@ -122,6 +126,8 @@ public:
   QSpinBox        *time_window_spin();
   QSpinBox        *lambda_spin();
   QSpinBox        *focus_spin();
+  QSpinBox        *doppler_z_spin();
+  QSpinBox        *doppler_z_width_spin();
   QSlider         *focus_slider();
   QCheckBox       *asp_padding_check();
   QSpinBox        *asp_padded_width_spin();
@@ -145,11 +151,14 @@ private:
   void        set_angular_spectrum_enabled(bool enabled);
   void        update_asp_padding_visibility();
   void        update_spatial_contrast_controls();
+  void        apply_lscsi_visibility();
   void        update_spatial_contrast_display_range();
   void        update_time_window_limits();
   void        update_pca_type_options();
 
   QComboBox       *image_combo_;
+  QComboBox       *lscsi_mode_combo_;
+  QLabel          *lscsi_mode_label_;
   QSpinBox        *time_stride_spin_;
   QCheckBox       *filter_2d_check_;
   QSpinBox        *filter_2d_inner_spin_;
@@ -162,6 +171,13 @@ private:
   QSpinBox        *lambda_spin_;
   QSpinBox        *focus_spin_;
   QSlider         *focus_slider_;
+  QSpinBox        *doppler_z_spin_;
+  QSpinBox        *doppler_z_width_spin_;
+  QLabel          *doppler_z_label_;
+  QWidget         *doppler_z_controls_;
+  bool             doppler_mode_          = false;
+  bool             lscsi_mode_active_     = false;
+  int              lscsi_mode_dimensions_ = 2;
   QCheckBox       *asp_padding_check_;
   QSpinBox        *asp_padded_width_spin_;
   QSpinBox        *asp_padded_height_spin_;

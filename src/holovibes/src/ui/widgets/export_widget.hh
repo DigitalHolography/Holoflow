@@ -50,6 +50,7 @@ public:
   void set_image_type(const QString &type);
   void set_resize_algorithm(const QString &algorithm);
   void setChecked(bool checked);
+  void set_clinical_mode(bool enabled);
 
   void set_camera_recording_enabled(bool enabled);
 
@@ -103,6 +104,11 @@ private:
   QLineEdit   *file_name_template_edit_;
   QPushButton *browse_button_;
   QComboBox   *tag_combo_;
+  int          format_row_    = 0;
+  int          file_name_row_ = 0;
+  int          path_row_      = 0;
+  int          tag_row_       = 0;
+  int          buttons_row_   = 0;
   QCheckBox   *frames_check_;
   QSpinBox    *frames_spin_;
   QPushButton *frames_lower_button_;

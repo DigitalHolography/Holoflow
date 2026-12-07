@@ -21,7 +21,9 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QGroupBox>
+#include <QHBoxLayout>
 #include <QLabel>
+#include <QPalette>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
@@ -31,7 +33,7 @@
 #include <algorithm>
 
 #include "pipeline/manager.hh"
-#include "ui/widgets/collapsible_section.hh"
+#include "ui/settings_browser_widget.hh"
 
 namespace holovibes::ui {
 
@@ -85,10 +87,30 @@ QComboBox *create_combo_box(QWidget *parent, const QStringList &items) {
 // Keep checkboxes separate from their labels so every interactive control shares the same edge.
 // For rows with multiple controls, order them label, action button, then selector.
 void add_control_row(QFormLayout *form, QWidget *control, const QString &text) {
-  auto *label = new QLabel(text, control->parentWidget());
-  label->setFixedWidth(280);
+  auto *row    = new QWidget(form->parentWidget());
+  auto *layout = new QHBoxLayout(row);
+  layout->setContentsMargins(0, 4, 0, 4);
+  auto *details        = new QWidget(row);
+  auto *details_layout = new QVBoxLayout(details);
+  details_layout->setContentsMargins(0, 0, 0, 0);
+  auto *label = new QLabel(text, details);
   label->setBuddy(control);
-  form->addRow(label, control);
+  details_layout->addWidget(label);
+  const QString description =
+      control->toolTip().isEmpty() ? QObject::tr("Description to be added.") : control->toolTip();
+  auto *explanation = new QLabel(description, details);
+  explanation->setWordWrap(true);
+  QFont small_font = explanation->font();
+  small_font.setPointSize(std::max(7, small_font.pointSize() - 1));
+  explanation->setFont(small_font);
+  explanation->setForegroundRole(QPalette::PlaceholderText);
+  details_layout->addWidget(explanation);
+  details->setMinimumWidth(220);
+  layout->addWidget(details, 1);
+  control->setMinimumWidth(180);
+  layout->addWidget(control);
+  row->setProperty("searchText", (text + ' ' + description).toLower());
+  form->addRow(row);
 }
 
 void add_checkbox_row(QFormLayout *form, QCheckBox *checkbox, const QString &text) {
@@ -152,18 +174,23 @@ public:
       : QDialog(parent), manager_(manager),
         on_auto_count_changed_(std::move(on_auto_count_changed)) {
     setWindowTitle(tr("Preferences"));
-    setMinimumWidth(400);
-    resize(600, 500);
+    setMinimumSize(640, 420);
+    resize(900, 620);
 
     auto *dialog_layout = new QVBoxLayout(this);
-    auto *scroll_area   = new QScrollArea(this);
-    scroll_area->setObjectName("preferencesScrollArea");
-    scroll_area->setWidgetResizable(true);
-    scroll_area->setFrameShape(QFrame::NoFrame);
-    scroll_area->viewport()->setObjectName("preferencesScrollViewport");
-    auto *sections = new QWidget(scroll_area);
-    sections->setObjectName("preferencesSections");
-    auto *sections_layout = new QVBoxLayout(sections);
+    auto *browser       = new SettingsBrowserWidget(tr("Search preferences"), this);
+    dialog_layout->addWidget(browser, 1);
+    const auto add_category = [browser](QGroupBox *group) {
+      auto *page = new QScrollArea(browser);
+      page->setWidgetResizable(true);
+      page->setFrameShape(QFrame::NoFrame);
+      auto *content = new QWidget(page);
+      auto *column  = new QVBoxLayout(content);
+      column->addWidget(group);
+      column->addStretch();
+      page->setWidget(content);
+      browser->add_page(group->title(), page);
+    };
 
     auto *import_group_box        = new QGroupBox(tr("Import"), this);
     auto *import_form             = new QFormLayout();
@@ -175,7 +202,7 @@ public:
            "opening a new .holo file. When off, load settings saved in the file if available."));
     add_checkbox_row(import_form, keep_current_config_checkbox_, tr("Always keep current config"));
     import_group_box->setLayout(import_form);
-    sections_layout->addWidget(import_group_box);
+    add_category(import_group_box);
 
     auto *recording_group_box = new QGroupBox(tr("Recording"), this);
     auto *recording_form      = new QFormLayout();
@@ -189,7 +216,7 @@ public:
     add_checkbox_row(recording_form, auto_processed_record_count_checkbox_,
                      tr("Set processed frame count automatically"));
     recording_group_box->setLayout(recording_form);
-    sections_layout->addWidget(recording_group_box);
+    add_category(recording_group_box);
 
     auto *layout_group_box         = new QGroupBox(tr("Layout"), this);
     auto *layout_form              = new QFormLayout();
@@ -201,16 +228,16 @@ public:
     add_checkbox_row(layout_form, save_controls_layout_checkbox_,
                      tr("Save controls layout on exit"));
     layout_group_box->setLayout(layout_form);
-    sections_layout->addWidget(layout_group_box);
+    add_category(layout_group_box);
 
     // Dump preferences
     auto *graph_spec_dump_group_box =
         setup_graph_spec_dump_preferences(manager_.get_graph_spec_dump_preferences());
-    sections_layout->addWidget(graph_spec_dump_group_box);
+    add_category(graph_spec_dump_group_box);
 
     auto *graph_compiled_dump_group_box =
         setup_graph_compiled_dump_preferences(manager_.get_graph_compiled_dump_preferences());
-    sections_layout->addWidget(graph_compiled_dump_group_box);
+    add_category(graph_compiled_dump_group_box);
 
     auto *runtime_failure_group_box = new QGroupBox(tr("Failure Diagnostics"), this);
     auto *runtime_failure_form      = new QFormLayout();
@@ -223,11 +250,7 @@ public:
     add_checkbox_row(runtime_failure_form, runtime_failure_graph_checkbox_,
                      tr("Dump graph on failure"));
     runtime_failure_group_box->setLayout(runtime_failure_form);
-    sections_layout->addWidget(runtime_failure_group_box);
-    sections_layout->addStretch();
-    scroll_area->setWidget(sections);
-    dialog_layout->addWidget(scroll_area);
-
+    add_category(runtime_failure_group_box);
     // Apply / Close
     auto *button_box = new QDialogButtonBox(QDialogButtonBox::Close, this);
     apply_button_    = button_box->addButton(tr("Apply"), QDialogButtonBox::ActionRole);
@@ -240,13 +263,9 @@ public:
   }
 
 private:
-  void make_collapsible(CollapsibleSection *group_box, QFormLayout *form) {
-    group_box->setContentForm(form);
-  }
-
   QGroupBox *
   setup_graph_spec_dump_preferences(const GraphSpecDumpPreferences &graph_spec_dump_preferences) {
-    auto *group_box  = new CollapsibleSection(tr("Graph Dump Spec"), this, false);
+    auto *group_box  = new QGroupBox(tr("Graph Dump Spec"), this);
     auto *input_form = new QFormLayout();
     input_form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
 
@@ -298,14 +317,14 @@ private:
     add_checkbox_row(input_form, graph_spec_dump_preferences_widgets_.edge_indices_checkbox_,
                      tr("Edge indices"));
 
-    make_collapsible(group_box, input_form);
+    group_box->setLayout(input_form);
     return group_box;
   }
 
   // TODO add compiled graph preferences args
   QGroupBox *setup_graph_compiled_dump_preferences(
       const GraphCompiledDumpPreferences &graph_compiled_dump_preferences) {
-    auto *group_box  = new CollapsibleSection(tr("Graph Compiled Spec"), this, false);
+    auto *group_box  = new QGroupBox(tr("Graph Compiled Spec"), this);
     auto *input_form = new QFormLayout();
     input_form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
 
@@ -415,7 +434,7 @@ private:
                      graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_,
                      tr("Resource info"));
 
-    make_collapsible(group_box, input_form);
+    group_box->setLayout(input_form);
     return group_box;
   }
 

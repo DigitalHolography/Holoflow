@@ -1,0 +1,179 @@
+// Copyright 2025 Digital Holography Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "ui/settings_constraints.hh"
+#include "ui/settings_file_service.hh"
+
+#include "settings_loader.hh"
+
+#include <QSettings>
+#include <QTemporaryDir>
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+
+using holovibes::ui::ApplicationMode;
+using holovibes::ui::parse_settings_file;
+using holovibes::ui::serialize_settings_file;
+using holovibes::ui::SettingsFileData;
+
+TEST(SettingsFileService, RestoresSavedModeAndUiValues) {
+  SettingsFileData source;
+  source.mode       = ApplicationMode::Lsci;
+  source.image_mode = QStringLiteral("Complex");
+  source.ui_settings.emplace();
+  source.ui_settings->insert(QStringLiteral("pipeline_queues/automatic"), false);
+
+  const auto restored = parse_settings_file(serialize_settings_file(source), source.processing);
+  EXPECT_EQ(restored.mode, ApplicationMode::Lsci);
+  EXPECT_EQ(restored.image_mode, source.image_mode);
+  ASSERT_TRUE(restored.ui_settings);
+  EXPECT_FALSE(restored.ui_settings->value(QStringLiteral("pipeline_queues/automatic")).toBool());
+}
+
+TEST(SettingsFileService, LegacyFileHasNoMode) {
+  const holovibes::pipeline::Settings defaults{};
+  const auto                          json = holovibes::pipeline::settings_to_old_json(defaults);
+  const auto restored = parse_settings_file(QByteArray::fromStdString(json.dump()), defaults);
+  EXPECT_FALSE(restored.mode);
+}
+
+TEST(SettingsFileService, RejectsInvalidUiValueBeforeApplication) {
+  const holovibes::pipeline::Settings defaults{};
+  auto                                json = holovibes::pipeline::settings_to_old_json(defaults);
+  json["holoflow_settings_file"]           = {
+      {"version", 1},
+      {"mode", "lsci"},
+      {"ui_settings", {{"pipeline_queues/manual_depths", {"invalid"}}}}};
+  EXPECT_THROW(parse_settings_file(QByteArray::fromStdString(json.dump()), defaults),
+               std::runtime_error);
+}
+
+TEST(SettingsFileService, RejectsOutOfRangeIntegerBeforeApplication) {
+  const holovibes::pipeline::Settings defaults{};
+  auto                                json = holovibes::pipeline::settings_to_old_json(defaults);
+  json["holoflow_settings_file"] = {{"version", 1},
+                                    {"ui_settings", {{"rendering/batch_size", 5000000000LL}}}};
+  EXPECT_THROW(parse_settings_file(QByteArray::fromStdString(json.dump()), defaults),
+               std::runtime_error);
+}
+
+TEST(SettingsFileService, RejectsTypeMismatchAgainstKnownProfile) {
+  holovibes::ui::SettingsFileUiState known;
+  known.insert(QStringLiteral("rendering/batch_size"), 32);
+  holovibes::ui::SettingsFileUiState candidate;
+  candidate.insert(QStringLiteral("rendering/batch_size"), QStringLiteral("invalid"));
+
+  EXPECT_THROW(holovibes::ui::validate_settings_file_ui_state(candidate, known),
+               std::runtime_error);
+}
+
+TEST(SettingsFileService, LoadingKeepsCurrentSourceAndDestination) {
+  SettingsFileData imported;
+  imported.mode                      = ApplicationMode::Lsci;
+  imported.processing.load_path      = "old.holo";
+  imported.processing.recording_path = "old-output.holo";
+  imported.ui_settings.emplace();
+  imported.ui_settings->insert(QStringLiteral("import/camera_mode"), true);
+  imported.ui_settings->insert(QStringLiteral("rendering/batch_size"), 64);
+
+  holovibes::pipeline::Settings current;
+  current.load_path      = "current.holo";
+  current.recording_path = "current-output.holo";
+  holovibes::ui::retain_session_paths(imported, current);
+
+  EXPECT_EQ(imported.mode, ApplicationMode::Lsci);
+  EXPECT_EQ(imported.processing.load_path, current.load_path);
+  EXPECT_EQ(imported.processing.recording_path, current.recording_path);
+  ASSERT_TRUE(imported.ui_settings);
+  EXPECT_FALSE(imported.ui_settings->contains(QStringLiteral("import/camera_mode")));
+  EXPECT_TRUE(imported.ui_settings->contains(QStringLiteral("rendering/batch_size")));
+}
+
+TEST(SettingsFileService, RejectsManualQueueDepthsThatWouldBeClamped) {
+  holovibes::ui::SettingsFileUiState known;
+  QVariantList                       defaults;
+  for (std::size_t index = 0; index < holovibes::pipeline::kManualQueueDepthCount; ++index)
+    defaults.append(2);
+  known.insert(QStringLiteral("pipeline_queues/manual_depths"), defaults);
+
+  auto candidate = known;
+  auto depths    = defaults;
+  depths[0]      = holovibes::ui::kManualQueueDepthMax + 1;
+  candidate.insert(QStringLiteral("pipeline_queues/manual_depths"), depths);
+  EXPECT_THROW(holovibes::ui::validate_settings_file_ui_state(candidate, known),
+               std::runtime_error);
+
+  depths.removeLast();
+  candidate.insert(QStringLiteral("pipeline_queues/manual_depths"), depths);
+  EXPECT_THROW(holovibes::ui::validate_settings_file_ui_state(candidate, known),
+               std::runtime_error);
+}
+
+TEST(SettingsFileService, RejectsQueuePercentageThatWouldBeClamped) {
+  holovibes::ui::SettingsFileUiState known;
+  known.insert(QStringLiteral("pipeline_queues/max_vram_percent"), 90);
+  auto candidate = known;
+  candidate.insert(QStringLiteral("pipeline_queues/max_vram_percent"),
+                   holovibes::ui::kQueueMemoryPercentMax + 1);
+  EXPECT_THROW(holovibes::ui::validate_settings_file_ui_state(candidate, known),
+               std::runtime_error);
+}
+
+TEST(SettingsFileService, ManualDepthsSurviveQSettingsAndJsonRoundTrip) {
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const QString path = directory.filePath(QStringLiteral("profile.ini"));
+  QVariantList  depths;
+  for (std::size_t index = 0; index < holovibes::pipeline::kManualQueueDepthCount; ++index)
+    depths.append(static_cast<int>(index + 1));
+  {
+    QSettings settings(path, QSettings::IniFormat);
+    settings.setValue(QStringLiteral("pipeline_queues/manual_depths"), depths);
+    settings.sync();
+    ASSERT_EQ(settings.status(), QSettings::NoError);
+  }
+
+  QSettings                          settings(path, QSettings::IniFormat);
+  holovibes::ui::SettingsFileUiState known;
+  known.insert(QStringLiteral("pipeline_queues/manual_depths"),
+               settings.value(QStringLiteral("pipeline_queues/manual_depths")));
+  const auto json      = holovibes::ui::serialize_settings_file_ui_state(known);
+  const auto candidate = holovibes::ui::parse_settings_file_ui_state(json);
+  EXPECT_NO_THROW(holovibes::ui::validate_settings_file_ui_state(candidate, known));
+}
+
+TEST(SettingsFileService, ManualDepthsAcceptQtStringListStorage) {
+  QStringList stored;
+  for (std::size_t index = 0; index < holovibes::pipeline::kManualQueueDepthCount; ++index) {
+    stored.append(QString::number(index + 1));
+  }
+  holovibes::ui::SettingsFileUiState known;
+  known.insert(QStringLiteral("pipeline_queues/manual_depths"), stored);
+  const auto json = holovibes::ui::serialize_settings_file_ui_state(known);
+  EXPECT_TRUE(json.at("pipeline_queues/manual_depths").is_array());
+  EXPECT_EQ(json.at("pipeline_queues/manual_depths").size(),
+            holovibes::pipeline::kManualQueueDepthCount);
+  EXPECT_EQ(json.at("pipeline_queues/manual_depths").at(0), 1);
+
+  const auto candidate = holovibes::ui::parse_settings_file_ui_state(json);
+  EXPECT_NO_THROW(holovibes::ui::validate_settings_file_ui_state(candidate, known));
+}
+
+TEST(SettingsFileService, SkipsLegacyStringifiedManualDepths) {
+  const nlohmann::json json   = {{"pipeline_queues/manual_depths", "Qt list representation"},
+                                 {"rendering/batch_size", 32}};
+  const auto           parsed = holovibes::ui::parse_settings_file_ui_state(json);
+  EXPECT_FALSE(parsed.contains(QStringLiteral("pipeline_queues/manual_depths")));
+  EXPECT_EQ(parsed.value(QStringLiteral("rendering/batch_size")).toInt(), 32);
+}

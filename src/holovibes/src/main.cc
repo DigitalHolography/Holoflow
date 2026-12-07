@@ -14,6 +14,7 @@
 
 #include <QApplication>
 #include <cstdlib>
+#include <optional>
 #include <string_view>
 
 #include "app_utils.hh"
@@ -25,6 +26,7 @@
 #include "logger.hh"
 #include "spdlog/common.h"
 #include "ui/main_window.hh"
+#include "ui/mode_selector_dialog.hh"
 #include "ui/theme.hh"
 #include "ui/widgets/quiver_widget.hh"
 
@@ -58,8 +60,25 @@ int main(int argc, char **argv) {
   QApplication app(argc, argv);
   holovibes::ui::apply_dark_clinical_theme(app);
 
-  holovibes::ui::MainWindow main_window;
   app.setWindowIcon(QIcon(":/resources/holovibes/assets/holovibes_logo.png"));
+  auto choose_mode = []() -> std::optional<holovibes::ui::ApplicationMode> {
+    holovibes::ui::ModeSelectorDialog mode_dialog;
+    mode_dialog.showMaximized();
+    if (mode_dialog.exec() != QDialog::Accepted)
+      return std::nullopt;
+    return mode_dialog.selected_mode();
+  };
+  const auto initial_mode = choose_mode();
+  if (!initial_mode) {
+    return EXIT_SUCCESS;
+  }
+  holovibes::ui::MainWindow main_window;
+  main_window.set_mode(*initial_mode);
   main_window.show();
+  QObject::connect(&main_window, &holovibes::ui::MainWindow::change_mode_requested, &main_window,
+                   [&] {
+                     if (const auto mode = choose_mode())
+                       main_window.set_mode(*mode);
+                   });
   return QApplication::exec();
 }

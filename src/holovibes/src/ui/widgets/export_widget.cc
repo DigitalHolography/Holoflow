@@ -87,6 +87,28 @@ void ExportWidget::setChecked(bool checked) {
   set_export_controls_enabled(checked);
 }
 
+void ExportWidget::set_clinical_mode(bool enabled) {
+  // Clinical is a presentation of the same Doppler profile, including export settings.
+  enable_check_->setVisible(true);
+  auto *layout = qobject_cast<QGridLayout *>(content_container_->layout());
+  for (int i = 0; i < layout->count(); ++i) {
+    int row, column, row_span, column_span;
+    layout->getItemPosition(i, &row, &column, &row_span, &column_span);
+    const bool visible = !enabled || row == format_row_ || row == file_name_row_ ||
+                         row == path_row_ || row == tag_row_ || row == buttons_row_;
+    if (auto *widget = layout->itemAt(i)->widget()) {
+      widget->setVisible(visible);
+    } else if (auto *child_layout = layout->itemAt(i)->layout()) {
+      for (int j = 0; j < child_layout->count(); ++j) {
+        if (auto *widget = child_layout->itemAt(j)->widget()) {
+          widget->setVisible(visible);
+        }
+      }
+    }
+  }
+  stop_fan_button_->setVisible(!enabled);
+}
+
 void ExportWidget::set_record_enabled(bool enabled) { record_button_->setEnabled(enabled); }
 void ExportWidget::set_stop_enabled(bool enabled) { stop_button_->setEnabled(enabled); }
 
@@ -130,6 +152,7 @@ void ExportWidget::setup_ui() {
   layout->addWidget(image_type_combo_, row, 0, 1, 2);
   ++row;
 
+  format_row_ = row;
   layout->addWidget(new QLabel("Format", content_container_), row, 0);
   format_combo_ = new QComboBox(content_container_);
   for (const auto &format : holotask::sinks::kFfmpegFormats) {
@@ -157,6 +180,7 @@ void ExportWidget::setup_ui() {
   layout->addWidget(resize_algorithm_combo_, row, 1);
   ++row;
 
+  file_name_row_ = row;
   layout->addWidget(new QLabel("File name", content_container_), row, 0);
   file_name_template_edit_ = new QLineEdit(content_container_);
   file_name_template_edit_->setText("{patient}_{eye}_{date}");
@@ -180,9 +204,11 @@ void ExportWidget::setup_ui() {
   browse_button_->setFixedWidth(30);
   path_layout->addWidget(browse_button_);
 
+  path_row_ = row;
   layout->addLayout(path_layout, row, 0, 1, 2);
   ++row;
 
+  tag_row_ = row;
   layout->addWidget(new QLabel("Tag", content_container_), row, 0);
   tag_combo_ = create_combo_box(content_container_, QStringList{"None", "Left Eye", "Right Eye"});
   layout->addWidget(tag_combo_, row, 1);
@@ -220,6 +246,7 @@ void ExportWidget::setup_ui() {
   button_layout->addWidget(record_button_);
   button_layout->addWidget(stop_button_);
   button_layout->addWidget(stop_fan_button_);
+  buttons_row_ = row;
   layout->addLayout(button_layout, row, 0, 1, 2);
   ++row;
 

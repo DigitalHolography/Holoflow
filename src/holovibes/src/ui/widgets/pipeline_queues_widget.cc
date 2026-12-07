@@ -21,14 +21,16 @@
 #include <QSignalBlocker>
 #include <QWidget>
 
+#include "ui/settings_constraints.hh"
 #include <algorithm>
+
 #include <limits>
 
 namespace holovibes::ui {
 namespace {
 QSpinBox *create_spin_box(QWidget *parent, int value) {
   auto *spin = new QSpinBox(parent);
-  spin->setRange(1, 4096);
+  spin->setRange(kManualQueueDepthMin, kManualQueueDepthMax);
   spin->setValue(value);
   return spin;
 }
@@ -75,9 +77,9 @@ PipelineQueuesWidget::PipelineQueuesWidget(QWidget *parent)
     connect(spin, qOverload<int>(&QSpinBox::valueChanged), this,
             &PipelineQueuesWidget::settings_changed);
   };
-  add_setting(tr("Maximum VRAM:"), max_vram_spin_, 0, 100, 90,
-              tr("Percent of total VRAM available to queues after subtracting current use."));
-  add_setting(tr("Maximum RAM:"), max_ram_spin_, 0, 100, 75,
+  add_setting(tr("Maximum VRAM:"), max_vram_spin_, kQueueMemoryPercentMin, kQueueMemoryPercentMax,
+              90, tr("Percent of total VRAM available to queues after subtracting current use."));
+  add_setting(tr("Maximum RAM:"), max_ram_spin_, kQueueMemoryPercentMin, kQueueMemoryPercentMax, 75,
               tr("Percent of total host RAM available to queues after current use and 256 MiB "
                  "minimum headroom."));
   max_vram_spin_->setSuffix(" %");
@@ -164,12 +166,12 @@ void PipelineQueuesWidget::set_manual_queue_depths(
     const std::array<int, pipeline::kManualQueueDepthCount> &depths) {
   for (std::size_t i = 0; i < depths.size(); ++i) {
     if (depths[i] > 0)
-      stored_manual_depths_[i] = std::clamp(depths[i], 1, 4096);
+      stored_manual_depths_[i] = std::clamp(depths[i], kManualQueueDepthMin, kManualQueueDepthMax);
   }
   if (!is_queue_sizing_auto()) {
     for (std::size_t i = 0; i < depths.size(); ++i) {
       const QSignalBlocker blocker(manual_queue_spins_[i]);
-      manual_queue_spins_[i]->setRange(1, 4096);
+      manual_queue_spins_[i]->setRange(kManualQueueDepthMin, kManualQueueDepthMax);
       manual_queue_spins_[i]->setSpecialValueText(QString());
       manual_queue_spins_[i]->setValue(stored_manual_depths_[i]);
       manual_queue_spins_[i]->setEnabled(true);
@@ -220,9 +222,9 @@ int PipelineQueuesWidget::apply_auto_values() {
     const QString name = item.left(separator);
     for (std::size_t i = 0; i < names.size(); ++i)
       if (names[i] == name) {
-        stored_manual_depths_[i] = std::clamp(depth, 1, 4096);
+        stored_manual_depths_[i] = std::clamp(depth, kManualQueueDepthMin, kManualQueueDepthMax);
         const QSignalBlocker blocker(manual_queue_spins_[i]);
-        manual_queue_spins_[i]->setRange(1, 4096);
+        manual_queue_spins_[i]->setRange(kManualQueueDepthMin, kManualQueueDepthMax);
         manual_queue_spins_[i]->setSpecialValueText(QString());
         manual_queue_spins_[i]->setValue(stored_manual_depths_[i]);
       }
@@ -269,13 +271,13 @@ void PipelineQueuesWidget::update_queue_size_visibility() {
         }
       }
       const QSignalBlocker blocker(spin);
-      spin->setRange(0, 4096);
+      spin->setRange(0, kManualQueueDepthMax);
       spin->setSpecialValueText(auto_target_frames_ <= 0 ? tr("Pending") : tr("Inactive"));
-      spin->setValue(depth > 0 ? std::clamp(depth, 1, 4096) : 0);
+      spin->setValue(depth > 0 ? std::clamp(depth, kManualQueueDepthMin, kManualQueueDepthMax) : 0);
       spin->setEnabled(false);
     } else {
       const QSignalBlocker blocker(spin);
-      spin->setRange(1, 4096);
+      spin->setRange(kManualQueueDepthMin, kManualQueueDepthMax);
       spin->setSpecialValueText(QString());
       spin->setValue(stored_manual_depths_[i]);
       spin->setEnabled(true);
