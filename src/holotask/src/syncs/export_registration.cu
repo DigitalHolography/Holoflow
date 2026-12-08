@@ -58,6 +58,8 @@ struct RegistrationTelemetry {
 
 inline constexpr int   kRotationCandidateCount = 41;
 inline constexpr float kRotationStepDegrees    = 0.25f;
+inline constexpr int   kPsrPeakExclusionRadius = 5;
+inline constexpr int   kPsrPeakExclusionSize   = 2 * kPsrPeakExclusionRadius + 1;
 // Real recordings have a much flatter Fourier-magnitude correlation than the
 // synthetic registration fixtures. Translation PSR and motion bounds remain
 // the primary rejection criteria; this threshold only rejects unusable angular
@@ -269,7 +271,8 @@ __global__ void psr_stats_kernel(const float *correlation, const int64_t *peak_i
   if (idx < width * height) {
     const int dx = abs(idx % width - px);
     const int dy = abs(idx / width - py);
-    if (min(dx, width - dx) > 5 || min(dy, height - dy) > 5)
+    if (min(dx, width - dx) > kPsrPeakExclusionRadius ||
+        min(dy, height - dy) > kPsrPeakExclusionRadius)
       value = correlation[idx];
   }
 
@@ -316,7 +319,8 @@ __global__ void finalize_estimate_kernel(RegistrationEstimate *estimate, const f
   const float source_dx = cosf(angle) * shift_x - sinf(angle) * shift_y;
   const float source_dy = sinf(angle) * shift_x + cosf(angle) * shift_y;
 
-  const int   sidelobe_count = width * height - min(width, 11) * min(height, 11);
+  const int   sidelobe_count =
+      width * height - min(width, kPsrPeakExclusionSize) * min(height, kPsrPeakExclusionSize);
   const float mean = sidelobe_count > 0 ? stats[0] / static_cast<float>(sidelobe_count) : 0.0f;
   const float variance =
       sidelobe_count > 0 ? fmaxf(0.0f, stats[1] / static_cast<float>(sidelobe_count) - mean * mean)
@@ -798,6 +802,14 @@ holoflow::core::InferResult
 ExportRegistrationFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
                                  const nlohmann::json                  &jsettings) const {
   auto inferred = RegistrationFactory{}.infer(input_descs, jsettings);
+  const auto &input_desc = input_descs[0];
+  const auto  height     = input_desc.shape[input_desc.rank() - 2];
+  const auto  width      = input_desc.shape[input_desc.rank() - 1];
+  if (width <= kPsrPeakExclusionSize && height <= kPsrPeakExclusionSize) {
+    throw std::invalid_argument(
+        "Export registration requires at least one image dimension greater than 11 pixels; "
+        "images up to 11x11 have no correlation sidelobes for registration.");
+  }
   inferred.output_descs[1] =
       holoflow::core::TDesc({1}, holoflow::core::DType::U8, holoflow::core::MemLoc::Device);
   return inferred;
