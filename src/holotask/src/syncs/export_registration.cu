@@ -202,6 +202,7 @@ __global__ void finalize_rotation_kernel(RegistrationEstimate *estimate, const f
     const float center      = scores[best];
     const float upper       = scores[best + 1];
     const float denominator = lower - 2.0f * center + upper;
+    // Skip sub-step interpolation when the peak is too flat for a stable fit.
     if (isfinite(denominator) && fabsf(denominator) > 1e-12f)
       offset = fminf(0.5f, fmaxf(-0.5f, 0.5f * (lower - upper) / denominator));
   }
