@@ -71,15 +71,10 @@ constexpr auto kTimeMethodConstraints                = std::to_array<const char 
     "contrast.",
 });
 constexpr auto kTimeWindowConstraints                = std::to_array<const char *>({
-    "Must be strictly positive.",
-    "Outside processed 3D LSCI, Time Stride must be a multiple of Time Window.",
+    "Must be at least 2 frames.",
 });
 constexpr auto kTimeStrideConstraints                = std::to_array<const char *>({
     "Must be strictly positive.",
-    "Outside processed 3D LSCI, must be a multiple of Time Window.",
-    "For 3D LSCI, a stride smaller than Time Window produces overlapping windows.",
-    "For holofile replay, windows stay within one pass through the selected frames.",
-    "For holofile import, must not exceed the selected frame range.",
 });
 constexpr auto kTimeZBeginConstraints                = std::to_array<const char *>({
     "Defines the start of the selected temporal-frequency range.",

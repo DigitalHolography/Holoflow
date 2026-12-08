@@ -87,10 +87,6 @@ inline constexpr std::size_t kManualQueueDepthCount =
 
 struct Settings {
   // Advanced
-  bool queue_sizing_auto       = false;
-  int  max_vram_percent        = 90;
-  int  max_ram_percent         = 75;
-  int  target_frames_per_batch = 0; // 0 selects the frame-size-derived default.
   std::array<int, kManualQueueDepthCount> manual_queue_depths{};
   int                                     time_accumulation;
 
