@@ -328,6 +328,8 @@ __global__ void finalize_estimate_kernel(RegistrationEstimate *estimate, const f
       sidelobe_count > 0 ? fmaxf(0.0f, stats[1] / static_cast<float>(sidelobe_count) - mean * mean)
                          : 0.0f;
   const float stddev   = sqrtf(variance);
+  // Avoid dividing by negligible sidelobe noise; accept only peaks at least 8 standard deviations
+  // above the sidelobe mean.
   const float psr      = stddev > 1e-12f ? (*peak_value - mean) / stddev : 0.0f;
   const bool  accepted = isfinite(shift_x) && isfinite(shift_y) && isfinite(psr) && psr >= 8.0f &&
                          isfinite(estimate->rotation_degrees) &&
