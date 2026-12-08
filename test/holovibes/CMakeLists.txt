@@ -27,7 +27,6 @@ set(SOURCES
     ../../src/holovibes/src/pipeline/validation.cc
     ../../src/holovibes/src/tasks/sinks/average_image.cc
     ../../src/holovibes/src/pipeline/settings.cc
-    ../../src/holovibes/src/pipeline/batch_planner.cc
     ../../src/holovibes/src/pipeline/graph_builder_tracer.cc
     ../../src/holovibes/src/pipeline/graph_builder.cc
     ../../src/holovibes/src/pipeline/graph_builder_tasks.cc
