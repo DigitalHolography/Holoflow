@@ -68,6 +68,11 @@
 #include <numeric>
 #include <optional>
 #include <utility>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <cuda_runtime.h>
+#include <windows.h>
 
 #include "bug.hh"
 #include "holocam/camera_info.hh"
@@ -1520,22 +1525,6 @@ void MainWindow::connect_manager_signals() {
   connect(pipeline_manager_, &pipeline::Manager::raw_record_flushing_finished, this,
           &MainWindow::on_raw_record_flushing_finished);
 
-  connect(
-      pipeline_manager_, &pipeline::Manager::auto_plan_updated, this,
-      [this](const QStringList &queues, qulonglong target, qulonglong source) {
-        pipeline_queues_widget_->set_auto_plan(queues, static_cast<int>(target),
-                                               static_cast<int>(source));
-      },
-      Qt::QueuedConnection);
-  connect(pipeline_queues_widget_, &PipelineQueuesWidget::copy_auto_values_requested, this,
-          [this]() {
-            const int batch = pipeline_queues_widget_->apply_auto_values();
-            if (batch > 0) {
-              const QSignalBlocker blocker(pipeline_queues_widget_->input_batch_size_spin());
-              pipeline_queues_widget_->set_input_batch_size(batch);
-            }
-            emit pipeline_queues_widget_->settings_changed();
-          });
   connect(pipeline_manager_, &pipeline::Manager::memory_metrics_updated, this,
           &MainWindow::on_memory_metrics_updated, Qt::QueuedConnection);
 
@@ -1580,10 +1569,27 @@ void MainWindow::connect_manager_signals() {
 }
 
 void MainWindow::connect_import_controls() {
-  pipeline_queues_widget_->set_input_batch_available(!import_widget_->is_camera_mode());
-  connect(import_widget_, &ImportWidget::settings_changed, this, [this]() {
+  auto update_source_batch = [this](bool validate) {
     pipeline_queues_widget_->set_input_batch_available(!import_widget_->is_camera_mode());
-  });
+    int parts = 1;
+    if (import_widget_->is_camera_mode()) {
+      try {
+        std::ifstream cfg(get_selected_camera_config_path());
+        const auto    root = nlohmann::json::parse(cfg).at(
+            camera_type_to_config_key.at(import_widget_->get_camera_type().toStdString()));
+        parts = root.at("BufferPartCount").get<int>();
+      } catch (...) {
+      }
+    }
+    pipeline_queues_widget_->set_camera_buffer_part_count(parts);
+    if (validate) {
+      validate_inputs();
+      update_queue_memory_estimate();
+    }
+  };
+  connect(import_widget_, &ImportWidget::settings_changed, this,
+          [update_source_batch]() { update_source_batch(true); });
+  update_source_batch(false);
   connect(import_widget_, &ImportWidget::start_clicked, this, &MainWindow::on_import_start_clicked);
   connect(import_widget_, &ImportWidget::stop_clicked, this, &MainWindow::on_import_stop_clicked);
   connect(import_widget_, &ImportWidget::browse_clicked, this, [=]() {
@@ -1737,7 +1743,7 @@ void MainWindow::open_dot_file() {
 
 void MainWindow::show_fft_frequency_tool() {
   const double sampling_frequency_hz = import_widget_->get_sampling_frequency_hz();
-  const int    window_size           = std::max(1, render_widget_->get_time_window());
+  const int    window_size           = (std::max)(1, render_widget_->get_time_window());
   const double bin_spacing_hz        = sampling_frequency_hz / static_cast<double>(window_size);
   const double start_frequency_hz    = view_widget_->get_z_origin() * bin_spacing_hz;
   const double end_frequency_hz =
@@ -1981,20 +1987,97 @@ void MainWindow::reset_pipeline_ui_after_stop() {
   record_widget_->reset(export_widget_->get_queue_count());
 }
 
+void MainWindow::update_queue_memory_estimate() {
+  QSize dims(0, 0);
+  int   bits = 16;
+  try {
+    dims = guess_source_dims();
+    if (!import_widget_->is_camera_mode())
+      bits =
+          holofile::Reader(import_widget_->get_file_path().toStdString()).header().bits_per_pixel;
+    else {
+      std::ifstream cfg(get_selected_camera_config_path());
+      const auto    root = nlohmann::json::parse(cfg).at(
+          camera_type_to_config_key.at(import_widget_->get_camera_type().toStdString()));
+      bits = root.value("PixelFormat", std::string("Mono16")) == "Mono8" ? 8 : 16;
+    }
+  } catch (...) {
+  }
+  const auto pixels    = static_cast<qulonglong>((std::max)(0, dims.width())) *
+                         static_cast<qulonglong>((std::max)(0, dims.height()));
+  const auto frame     = pixels * static_cast<qulonglong>((std::max)(1, bits / 8));
+  const auto f32_frame = pixels * sizeof(float);
+  const auto depths    = pipeline_queues_widget_->manual_queue_depths();
+  constexpr std::array<bool, pipeline::kManualQueueDepthCount> device{
+      false, true, true, true, true, false, false, true, true, true, false, false, true};
+  const auto       settings    = get_pipeline_settings();
+  const qulonglong input_batch = static_cast<qulonglong>((std::max)(1, settings.load_batch));
+  std::array<qulonglong, pipeline::kManualQueueDepthCount> estimates{};
+  const auto bytes_per_frame = static_cast<qulonglong>(frame);
+  const auto time_window =
+      static_cast<qulonglong>((std::max)(1, render_widget_->get_time_window()));
+  const auto time_stride =
+      static_cast<qulonglong>((std::max)(1, render_widget_->get_time_stride()));
+  const auto target = [&depths](std::size_t i) {
+    return static_cast<qulonglong>((std::max)(1, depths[i]));
+  };
+  const auto gcd = [](qulonglong a, qulonglong b) {
+    while (b != 0) {
+      const auto remainder = a % b;
+      a                    = b;
+      b                    = remainder;
+    }
+    return a;
+  };
+  const auto batch_queue_bytes = [&gcd](qulonglong input, qulonglong stride, qulonglong capacity,
+                                        qulonglong bytes_per_slot) {
+    const auto alignment  = input / gcd(input, stride) * stride;
+    const auto threshold  = (std::max)(capacity, stride) + input;
+    const auto slot_count = ((threshold + alignment - 1) / alignment) * alignment;
+    return slot_count * bytes_per_slot;
+  };
+  // BatchQueueFactory stores slots=LCM(input batch, stride, max(target, stride)+input batch).
+  estimates[static_cast<std::size_t>(pipeline::ManualQueueIndex::RawDisplay)] =
+      batch_queue_bytes(input_batch, 1, target(0), bytes_per_frame);
+  estimates[static_cast<std::size_t>(pipeline::ManualQueueIndex::GpuInput)] =
+      batch_queue_bytes(input_batch, time_stride, target(1), bytes_per_frame);
+  estimates[static_cast<std::size_t>(pipeline::ManualQueueIndex::TimeFrequencyInput)] =
+      batch_queue_bytes(1, 1, target(2), f32_frame * time_window);
+  const auto delay = (time_window - 1) / 2;
+  // DualReaderBatchQueueFactory aligns to the one-item transformed input batch, then
+  // includes the requested capacity, input batch, startup delay, and one guard slot.
+  const auto dual_slots = target(3) + 1 + delay + 1;
+  estimates[static_cast<std::size_t>(pipeline::ManualQueueIndex::TimingDualReader)] =
+      dual_slots * f32_frame * time_window;
+  for (std::size_t i = 4; i < estimates.size(); ++i)
+    estimates[i] = target(i) * bytes_per_frame;
+  estimates[static_cast<std::size_t>(pipeline::ManualQueueIndex::ProcessedRecording)] =
+      target(10) * bytes_per_frame;
+  estimates[static_cast<std::size_t>(pipeline::ManualQueueIndex::ProcessedDisplay)] =
+      target(11) * bytes_per_frame;
+  estimates[static_cast<std::size_t>(pipeline::ManualQueueIndex::SlidingAverage)] =
+      (target(12) + static_cast<qulonglong>((std::max)(1, settings.pp_accumulation))) *
+      bytes_per_frame;
+  qulonglong     ram_total = 0, vram_total = 0;
+  MEMORYSTATUSEX mem{};
+  mem.dwLength = static_cast<DWORD>(sizeof(mem));
+  if (GlobalMemoryStatusEx(&mem))
+    ram_total = mem.ullTotalPhys;
+  std::size_t free_bytes = 0, total_bytes = 0;
+  if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess)
+    vram_total = total_bytes;
+  pipeline_queues_widget_->set_memory_estimates(estimates, ram_total, vram_total);
+}
+
 void MainWindow::on_memory_metrics_updated(qulonglong used_vram, qulonglong total_vram,
-                                           qulonglong used_ram, qulonglong total_ram,
-                                           qulonglong frame_bytes,
-                                           qulonglong target_frames_per_batch) {
-  constexpr double gib = 1024.0 * 1024 * 1024;
-  monitor_widget_->set_vram_usage(QStringLiteral("%1 / %2 GiB")
-                                      .arg(static_cast<double>(used_vram) / gib, 0, 'f', 2)
-                                      .arg(static_cast<double>(total_vram) / gib, 0, 'f', 2));
-  monitor_widget_->set_ram_usage(QStringLiteral("%1 / %2 GiB")
-                                     .arg(static_cast<double>(used_ram) / gib, 0, 'f', 2)
-                                     .arg(static_cast<double>(total_ram) / gib, 0, 'f', 2));
-  const double batch_bytes =
-      static_cast<double>(frame_bytes) * static_cast<double>(target_frames_per_batch);
-  monitor_widget_->set_batch_info(batch_bytes, target_frames_per_batch);
+                                           qulonglong used_ram, qulonglong total_ram) {
+  constexpr double gb = 1'000'000'000.0;
+  monitor_widget_->set_vram_usage(QStringLiteral("%1 / %2 GB")
+                                      .arg(static_cast<double>(used_vram) / gb, 0, 'f', 2)
+                                      .arg(static_cast<double>(total_vram) / gb, 0, 'f', 2));
+  monitor_widget_->set_ram_usage(QStringLiteral("%1 / %2 GB")
+                                     .arg(static_cast<double>(used_ram) / gb, 0, 'f', 2)
+                                     .arg(static_cast<double>(total_ram) / gb, 0, 'f', 2));
 }
 
 void MainWindow::on_metrics_updated(double input_fps) {
@@ -2303,18 +2386,27 @@ bool MainWindow::validate_inputs() {
   export_widget_->clear_validation_styles();
   render_widget_->clear_validation_styles();
   pipeline_queues_widget_->clear_input_batch_validation();
+  pipeline_queues_widget_->clear_manual_queue_validation();
   view_widget_->clear_validation_styles();
   render_widget_->autofocus_widget()->clear_validation_styles();
   configure_unsupported_features();
 
+  pipeline::Settings settings     = get_pipeline_settings();
+  bool               queues_valid = true;
+  const auto         queue_depths = pipeline_queues_widget_->manual_queue_depths();
+  for (std::size_t i = 0; i < queue_depths.size(); ++i) {
+    if (queue_depths[i] < 1) {
+      pipeline_queues_widget_->mark_manual_queue_invalid(
+          i, tr("Queue capacity must be at least 1 frame."));
+      queues_valid = false;
+    }
+  }
   if (!import_widget_->is_source_valid()) {
     auto fp = import_widget_->get_file_path();
     logger()->error("[MainWindow::validate_inputs] source path is not valid: {}", fp.toStdString());
     show_pipeline_error_popup(tr("Invalid source file path:\n%1").arg(fp));
     return false;
   }
-
-  pipeline::Settings settings = get_pipeline_settings();
   export_widget_->set_frame_batch_size(
       settings.recording_method == pipeline::RecordingMethod::RAW ? settings.load_batch : 1);
   const auto context = build_validation_context(settings);
@@ -2343,7 +2435,7 @@ bool MainWindow::validate_inputs() {
   refresh_validation_tooltips(result);
   apply_validation_result(result);
   configure_unsupported_features();
-  return result.ok();
+  return result.ok() && queues_valid;
 }
 
 void MainWindow::apply_validation_result(const pipeline::ValidationResult &result) {
@@ -2368,7 +2460,7 @@ void MainWindow::apply_validation_result(const pipeline::ValidationResult &resul
         import_widget_->mark_end_index_invalid();
         break;
       case SettingsField::LoadBatch:
-        pipeline_queues_widget_->mark_input_batch_invalid();
+        pipeline_queues_widget_->mark_input_batch_invalid(QString::fromStdString(issue.message));
         break;
       case SettingsField::Filter2D:
         render_widget_->mark_filter_2d_invalid();
@@ -2546,14 +2638,14 @@ void MainWindow::setup_validation_connections() {
           [this](int) {
             if (render_widget_->is_local_pca_enabled()) {
               view_widget_->set_z_origin(0);
-              view_widget_->set_z_width(std::max(1, render_widget_->get_time_window()));
+              view_widget_->set_z_width((std::max)(1, render_widget_->get_time_window()));
             }
           });
   connect(render_widget_->pca_type_combo(), qOverload<int>(&QComboBox::activated), this,
           [this](int) {
             if (render_widget_->is_local_pca_enabled()) {
               view_widget_->set_z_origin(0);
-              view_widget_->set_z_width(std::max(1, render_widget_->get_time_window()));
+              view_widget_->set_z_width((std::max)(1, render_widget_->get_time_window()));
             }
           });
 
@@ -2562,6 +2654,12 @@ void MainWindow::setup_validation_connections() {
   connect(export_widget_, &ExportWidget::settings_changed, this, cb);
   connect(render_widget_, &ImageRenderingWidget::settings_changed, this, cb);
   connect(pipeline_queues_widget_, &PipelineQueuesWidget::settings_changed, this, cb);
+  connect(import_widget_, &ImportWidget::settings_changed, this,
+          &MainWindow::update_queue_memory_estimate);
+  connect(render_widget_, &ImageRenderingWidget::settings_changed, this,
+          &MainWindow::update_queue_memory_estimate);
+  connect(pipeline_queues_widget_, &PipelineQueuesWidget::settings_changed, this,
+          &MainWindow::update_queue_memory_estimate);
   connect(view_widget_, &ViewWidget::settings_changed, this, cb);
   connect(display_workspace_, &VisualizationWorkspace::visualization_preferences_changed, this, cb);
 
@@ -2588,9 +2686,16 @@ void MainWindow::setup_update_connections() {
   connect(export_widget_, &ExportWidget::settings_changed, this, cb);
   connect(export_widget_, &ExportWidget::settings_changed, this,
           [this]() { record_widget_->reset(export_widget_->get_queue_count()); });
+  update_queue_memory_estimate();
 
   connect(render_widget_, &ImageRenderingWidget::settings_changed, this, cb);
   connect(pipeline_queues_widget_, &PipelineQueuesWidget::settings_changed, this, cb);
+  connect(import_widget_, &ImportWidget::settings_changed, this,
+          &MainWindow::update_queue_memory_estimate);
+  connect(render_widget_, &ImageRenderingWidget::settings_changed, this,
+          &MainWindow::update_queue_memory_estimate);
+  connect(pipeline_queues_widget_, &PipelineQueuesWidget::settings_changed, this,
+          &MainWindow::update_queue_memory_estimate);
   connect(view_widget_, &ViewWidget::settings_changed, this, cb);
   connect(display_workspace_, &VisualizationWorkspace::visualization_preferences_changed, this, cb);
 
@@ -2711,11 +2816,7 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
 
   // Advanced Settings
   {
-    s.queue_sizing_auto       = pipeline_queues_widget_->is_queue_sizing_auto();
-    s.max_vram_percent        = pipeline_queues_widget_->max_vram_percent();
-    s.max_ram_percent         = pipeline_queues_widget_->max_ram_percent();
-    s.target_frames_per_batch = pipeline_queues_widget_->target_frames_per_batch();
-    s.manual_queue_depths     = pipeline_queues_widget_->manual_queue_depths();
+    s.manual_queue_depths = pipeline_queues_widget_->manual_queue_depths();
   }
 
   // Import Settings
@@ -2955,9 +3056,6 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
 
   // --- Advanced Settings ---
   {
-    pipeline_queues_widget_->set_queue_sizing_auto(s.queue_sizing_auto);
-    pipeline_queues_widget_->set_planner_settings(s.max_vram_percent, s.max_ram_percent,
-                                                  s.target_frames_per_batch);
     pipeline_queues_widget_->set_manual_queue_depths(s.manual_queue_depths);
   }
 

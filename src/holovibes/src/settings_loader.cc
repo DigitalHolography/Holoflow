@@ -99,11 +99,7 @@ using json = nlohmann::json;
 void write_advanced(json &j, const Settings &s) {
   auto &advanced = j["compute_settings"]["advanced"];
 
-  advanced["buffer_size"]["auto"]                    = s.queue_sizing_auto;
-  advanced["buffer_size"]["max_vram_percent"]        = s.max_vram_percent;
-  advanced["buffer_size"]["max_ram_percent"]         = s.max_ram_percent;
-  advanced["buffer_size"]["target_frames_per_batch"] = s.target_frames_per_batch;
-  advanced["buffer_size"]["manual_queue_depths"]     = s.manual_queue_depths;
+  advanced["buffer_size"]["manual_queue_depths"] = s.manual_queue_depths;
 
   advanced["filter2d_smooth"]["low"]  = s.filter_smooth_inner;
   advanced["filter2d_smooth"]["high"] = s.filter_smooth_outer;
@@ -207,11 +203,6 @@ void read_advanced(Settings &s, const json &advanced) {
   const auto &buffer_size = child_or_empty(advanced, "buffer_size");
   const auto &smooth      = child_or_empty(advanced, "filter2d_smooth");
 
-  s.queue_sizing_auto = val(buffer_size, "auto", s.queue_sizing_auto);
-  s.max_vram_percent  = val(buffer_size, "max_vram_percent", s.max_vram_percent);
-  s.max_ram_percent   = val(buffer_size, "max_ram_percent", s.max_ram_percent);
-  s.target_frames_per_batch =
-      val(buffer_size, "target_frames_per_batch", s.target_frames_per_batch);
   if (buffer_size.contains("manual_queue_depths") &&
       buffer_size.at("manual_queue_depths").is_array() &&
       buffer_size.at("manual_queue_depths").size() == s.manual_queue_depths.size())

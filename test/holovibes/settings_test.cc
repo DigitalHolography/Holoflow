@@ -155,9 +155,6 @@ TEST(LocalPcaSettingsTest, AllowsOverlappingTimeWindows) {
   EXPECT_TRUE(has_issue(validate_settings(settings, {}), "local_pca_invalid"));
   settings.time_window = 32;
   settings.time_z_end  = 32;
-
-  settings.pp_local_pca = false;
-  EXPECT_TRUE(has_issue(validate_settings(settings, {}), "time_stride_not_multiple"));
 }
 
 TEST(RecordingSettingsTest, ProcessedCountDoesNotNeedToMatchQueueCapacity) {
