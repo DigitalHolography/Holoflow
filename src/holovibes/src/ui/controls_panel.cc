@@ -40,8 +40,10 @@ constexpr std::array section_ids{"import",          "export",          "view",
 
 class ControlsColumnResizer final : public QObject {
 public:
-  ControlsColumnResizer(QBoxLayout *layout, QWidget *divider, QObject *parent)
-      : QObject(parent), layout_(layout), divider_(divider) {}
+  ControlsColumnResizer(QBoxLayout *layout, QWidget *divider, QWidget *processing_column,
+                        QObject *parent)
+      : QObject(parent), layout_(layout), divider_(divider), processing_column_(processing_column) {
+  }
 
 protected:
   bool eventFilter(QObject *watched, QEvent *event) override {
@@ -51,7 +53,7 @@ protected:
           layout_->direction() == QBoxLayout::TopToBottom ? kUnstackAboveWidth : kStackBelowWidth;
       const bool stacked = width < threshold;
       layout_->setDirection(stacked ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
-      divider_->setVisible(!stacked);
+      divider_->setVisible(!stacked && !processing_column_->isHidden());
     }
     return QObject::eventFilter(watched, event);
   }
@@ -59,6 +61,7 @@ protected:
 private:
   QBoxLayout *layout_;
   QWidget    *divider_;
+  QWidget    *processing_column_;
 };
 
 } // namespace
@@ -76,7 +79,8 @@ ControlsPanel::ControlsPanel(const ControlsPanelWidgets &widgets, QWidget *paren
   content_ = new QWidget();
   content_->setObjectName("controlsContent");
   content_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
-  auto *columns = new QHBoxLayout(content_);
+  auto *columns   = new QHBoxLayout(content_);
+  columns_layout_ = columns;
   columns->setContentsMargins(0, 0, 0, 0);
   columns->setSpacing(kColumnSpacing);
   columns->setSizeConstraint(QLayout::SetNoConstraint);
@@ -91,6 +95,7 @@ ControlsPanel::ControlsPanel(const ControlsPanelWidgets &widgets, QWidget *paren
   };
   auto [acquisition_column, acquisition_layout] = make_column(content_);
   auto [processing_column, processing_layout]   = make_column(content_);
+  processing_column_                            = processing_column;
 
   auto add_section = [this](ControlsSection id, const QString &title, QWidget *widget,
                             QVBoxLayout *layout, QWidget *parent) {
@@ -122,6 +127,7 @@ ControlsPanel::ControlsPanel(const ControlsPanelWidgets &widgets, QWidget *paren
   processing_layout->addStretch(1);
 
   auto *divider = new QFrame(content_);
+  divider_      = divider;
   divider->setObjectName("controlsColumnDivider");
   divider->setFixedWidth(1);
   divider->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
@@ -130,7 +136,8 @@ ControlsPanel::ControlsPanel(const ControlsPanelWidgets &widgets, QWidget *paren
   columns->addWidget(processing_column);
 
   setWidget(content_);
-  viewport()->installEventFilter(new ControlsColumnResizer(columns, divider, this));
+  viewport()->installEventFilter(
+      new ControlsColumnResizer(columns, divider, processing_column, this));
 }
 
 int ControlsPanel::preferred_width() const {
@@ -141,6 +148,13 @@ int ControlsPanel::preferred_width() const {
 
 void ControlsPanel::set_section_visible(ControlsSection section, bool visible) {
   sections_[static_cast<size_t>(section)]->setVisible(visible);
+  const bool processing_visible =
+      !sections_[static_cast<size_t>(ControlsSection::Rendering)]->isHidden() ||
+      !sections_[static_cast<size_t>(ControlsSection::Queues)]->isHidden() ||
+      !sections_[static_cast<size_t>(ControlsSection::Autofocus)]->isHidden();
+  processing_column_->setVisible(processing_visible);
+  divider_->setVisible(processing_visible &&
+                       columns_layout_->direction() == QBoxLayout::LeftToRight);
 }
 
 void ControlsPanel::save_expanded_state(QSettings &settings) const {

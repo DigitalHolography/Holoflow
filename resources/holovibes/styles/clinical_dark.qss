@@ -277,7 +277,7 @@ QGroupBox#displayPanel[selected="true"] {
 }
 
 QGroupBox#displayPanel::title {
-  color: @TEXT_MUTED@;
+  color: @DISPLAY_TEXT@;
   background-color: @DISPLAY@;
   border-left: none;
   font-weight: 600;

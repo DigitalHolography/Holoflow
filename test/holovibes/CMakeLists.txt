@@ -20,6 +20,7 @@ set(SOURCES
     clinical_export_widget_test.cc
     lscsi_rendering_visibility_test.cc
     mode_policy_test.cc
+    mode_profile_reset_test.cc
     recording_name_test.cc
     graph_builder_failure_test.cc
     graph_builder_timing_test.cc
@@ -30,6 +31,8 @@ set(SOURCES
     settings_test.cc
     settings_file_service_test.cc
     source_info_reader_test.cc
+    startup_preferences_test.cc
+    theme_test.cc
     update_checker_test.cc
     ../../src/holovibes/src/pipeline/validation.cc
     ../../src/holovibes/src/pipeline/settings.cc
@@ -40,6 +43,7 @@ set(SOURCES
     ../../src/holovibes/src/settings_loader.cc
     ../../src/holovibes/src/ui/application_mode.cc
     ../../src/holovibes/src/ui/mode_policy.cc
+    ../../src/holovibes/src/ui/mode_profile_defaults.cc
     ../../src/holovibes/src/ui/advanced_settings_dialog.cc
     ../../src/holovibes/src/ui/settings_browser_widget.cc
     ../../src/holovibes/src/ui/recording_name.cc
@@ -49,6 +53,8 @@ set(SOURCES
     ../../src/holovibes/src/ui/settings_file_service.cc
     ../../src/holovibes/src/ui/settings_file_ui_state.cc
     ../../src/holovibes/src/ui/source_info_reader.cc
+    ../../src/holovibes/src/ui/startup_preferences.cc
+    ../../src/holovibes/src/ui/theme.cc
     ../../src/holovibes/src/ui/update_checker.cc
     ../../src/holovibes/src/ui/widgets/signal_history.cc
     ../../src/holovibes/src/ui/widgets/signal_history_dispatcher.cc

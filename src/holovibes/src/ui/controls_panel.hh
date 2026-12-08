@@ -19,6 +19,7 @@
 #include <cstddef>
 
 class QSettings;
+class QBoxLayout;
 
 namespace holovibes::ui {
 
@@ -48,7 +49,10 @@ public:
 private:
   static constexpr size_t                          section_count_ = 7;
   std::array<CollapsibleSection *, section_count_> sections_{};
-  QWidget                                         *content_ = nullptr;
+  QWidget                                         *content_           = nullptr;
+  QWidget                                         *processing_column_ = nullptr;
+  QWidget                                         *divider_           = nullptr;
+  QBoxLayout                                      *columns_layout_    = nullptr;
 };
 
 } // namespace holovibes::ui

@@ -43,3 +43,28 @@ TEST(LsciRenderingVisibility, RestoringValuesKeepsOtherRowsHidden) {
   widget.set_doppler_mode(false);
   EXPECT_FALSE(widget.lscsi_mode_combo()->isVisible());
 }
+
+TEST(ImageRenderingWidget, PcaMethodsAreTimeTransforms) {
+  qputenv("QT_QPA_PLATFORM", "offscreen");
+  int          argc   = 1;
+  char         name[] = "holovibes_test";
+  char        *argv[] = {name, nullptr};
+  QApplication app(argc, argv);
+
+  holovibes::ui::ImageRenderingWidget widget;
+  auto                               *time_transform = widget.time_transform_combo();
+  EXPECT_GE(time_transform->findText(QStringLiteral("Local PCA")), 0);
+  EXPECT_LT(time_transform->findText(QStringLiteral("Global PCA")), 0);
+
+  widget.set_space_transform(QStringLiteral("Fresnel Diffraction"));
+  EXPECT_GE(time_transform->findText(QStringLiteral("Global PCA")), 0);
+  widget.set_time_transform(QStringLiteral("Global PCA"));
+  EXPECT_EQ(widget.get_time_transform(), QStringLiteral("Global PCA"));
+
+  widget.set_space_transform(QStringLiteral("None"));
+  EXPECT_LT(time_transform->findText(QStringLiteral("Global PCA")), 0);
+  EXPECT_EQ(widget.get_time_transform(), QStringLiteral("None"));
+  widget.set_time_transform(QStringLiteral("Local PCA"));
+  EXPECT_TRUE(widget.is_local_pca_enabled());
+  EXPECT_EQ(widget.time_window_spin()->minimum(), 2);
+}

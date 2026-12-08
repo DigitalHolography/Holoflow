@@ -13,6 +13,10 @@
 // limitations under the License.
 
 #include <QApplication>
+#include <QCheckBox>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QSettings>
 #include <cstdlib>
 #include <optional>
 #include <string_view>
@@ -27,6 +31,7 @@
 #include "spdlog/common.h"
 #include "ui/main_window.hh"
 #include "ui/mode_selector_dialog.hh"
+#include "ui/startup_preferences.hh"
 #include "ui/theme.hh"
 #include "ui/widgets/quiver_widget.hh"
 
@@ -58,7 +63,9 @@ int main(int argc, char **argv) {
   QCoreApplication::setApplicationVersion(HOLOVIBES_VERSION_SEMVER2);
   holovibes::utils::setupAppData();
   QApplication app(argc, argv);
-  holovibes::ui::apply_dark_clinical_theme(app);
+  QSettings    theme_settings;
+  holovibes::ui::migrate_legacy_themes(theme_settings);
+  holovibes::ui::apply_saved_theme(app, theme_settings);
 
   app.setWindowIcon(QIcon(":/resources/holovibes/assets/holovibes_logo.png"));
   auto choose_mode = []() -> std::optional<holovibes::ui::ApplicationMode> {
@@ -68,7 +75,9 @@ int main(int argc, char **argv) {
       return std::nullopt;
     return mode_dialog.selected_mode();
   };
-  const auto initial_mode = choose_mode();
+  const auto startup_preferences = holovibes::ui::load_startup_preferences(QSettings{});
+  const auto initial_mode =
+      startup_preferences.automatic_mode ? startup_preferences.automatic_mode : choose_mode();
   if (!initial_mode) {
     return EXIT_SUCCESS;
   }
@@ -80,5 +89,34 @@ int main(int argc, char **argv) {
                      if (const auto mode = choose_mode())
                        main_window.set_mode(*mode);
                    });
+  if (!startup_preferences.automatic_mode && startup_preferences.show_suggestion) {
+    QMessageBox prompt(&main_window);
+    prompt.setWindowTitle(QObject::tr("Fast startup"));
+    prompt.setIcon(QMessageBox::Question);
+    prompt.setText(QObject::tr("Always start Holovibes in %1?")
+                       .arg(holovibes::ui::mode_display_name(*initial_mode)));
+    // Keep the menu path together if the informative text wraps.
+    prompt.setInformativeText(QObject::tr(
+        "You can change this later in File\u00A0>\u00A0Preferences\u00A0>\u00A0Startup."));
+    auto *always_button =
+        prompt.addButton(QObject::tr("Always start in this mode"), QMessageBox::AcceptRole);
+    auto *choose_button =
+        prompt.addButton(QObject::tr("Keep choosing on startup"), QMessageBox::RejectRole);
+    prompt.setDefaultButton(choose_button);
+    auto *hide_checkbox = new QCheckBox(QObject::tr("Hide this popup on launch"), &prompt);
+    prompt.setCheckBox(hide_checkbox);
+    prompt.exec();
+
+    auto updated_preferences = startup_preferences;
+    if (prompt.clickedButton() == always_button)
+      updated_preferences.automatic_mode = *initial_mode;
+    if (hide_checkbox->isChecked())
+      updated_preferences.show_suggestion = false;
+    if (updated_preferences.automatic_mode || !updated_preferences.show_suggestion) {
+      QSettings settings;
+      holovibes::ui::save_startup_preferences(settings, updated_preferences);
+      settings.sync();
+    }
+  }
   return QApplication::exec();
 }

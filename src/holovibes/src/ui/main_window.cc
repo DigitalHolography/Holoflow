@@ -76,6 +76,7 @@
 #include "ui/controls_panel.hh"
 #include "ui/graph_visualizer_widget.hh"
 #include "ui/mode_policy.hh"
+#include "ui/mode_profile_defaults.hh"
 #include "ui/preferences_dialog.hh"
 #include "ui/recording_name.hh"
 #include "ui/settings_file_service.hh"
@@ -1552,14 +1553,15 @@ void MainWindow::configure_window() {
   auto *view_menu = menuBar()->addMenu(tr("&View"));
   display_workspace_->populate_view_menu(view_menu);
   view_menu->addSeparator();
-  auto *change_mode_action = view_menu->addAction(tr("Change Mode..."));
-  connect(change_mode_action, &QAction::triggered, this, &MainWindow::change_mode_requested);
-  view_menu->addSeparator();
   auto *debug_menu              = view_menu->addMenu(tr("Debug"));
   auto *graph_visualizer_action = debug_menu->addAction(tr("Open Pipeline Graph..."));
   connect(graph_visualizer_action, &QAction::triggered, this, &MainWindow::show_pipeline_graph);
   auto *open_dot_action = debug_menu->addAction(tr("Open DOT File..."));
   connect(open_dot_action, &QAction::triggered, this, &MainWindow::open_dot_file);
+
+  auto *modes_menu = menuBar()->addMenu(tr("&Modes"));
+  connect(modes_menu->addAction(tr("Change Mode...")), &QAction::triggered, this,
+          &MainWindow::change_mode_requested);
 
   auto *tools_menu      = menuBar()->addMenu(tr("&Tools"));
   auto *fft_tool_action = tools_menu->addAction(tr("FFT Frequency Range to Bins..."));
@@ -1600,21 +1602,11 @@ void MainWindow::set_mode(ApplicationMode mode) {
     settings.beginGroup(QStringLiteral("modes/%1").arg(current_profile_key_));
     const bool has_saved_profile = !settings.allKeys().isEmpty();
     settings.endGroup();
-    if (!has_saved_profile) {
-      settings.beginGroup(QStringLiteral("modes/__defaults"));
-      const QStringList       keys = settings.allKeys();
-      QMap<QString, QVariant> defaults;
-      for (const QString &key : keys) {
-        defaults.insert(key, settings.value(key));
-      }
-      settings.endGroup();
-      settings.beginGroup(QStringLiteral("modes/%1").arg(current_profile_key_));
-      for (auto it = defaults.cbegin(); it != defaults.cend(); ++it) {
-        settings.setValue(it.key(), it.value());
-      }
-      settings.endGroup();
-    }
+    if (!has_saved_profile)
+      initialize_mode_profile(settings, profile_id(mode));
     restore_persistent_state(true);
+    if (is_lscsi_mode())
+      lscsi_dimensions_ = render_widget_->get_spatial_contrast_dimensions();
   }
 
   apply_mode_presentation();
@@ -1633,7 +1625,8 @@ void MainWindow::apply_mode_presentation() {
   const bool lscsi    = is_lscsi_mode();
 
   controls_panel_->set_section_visible(ControlsSection::Queues, !clinical && !lscsi);
-  controls_panel_->set_section_visible(ControlsSection::View, !clinical && !lscsi);
+  controls_panel_->set_section_visible(ControlsSection::View, !doppler && !lscsi);
+  controls_panel_->set_section_visible(ControlsSection::Rendering, !clinical);
   controls_panel_->set_section_visible(ControlsSection::PostProcessing, !clinical && !lscsi);
   controls_panel_->set_section_visible(ControlsSection::Autofocus, !clinical && !lscsi);
   view_widget_->setVisible(!doppler && !lscsi);
@@ -1866,26 +1859,31 @@ void MainWindow::show_advanced_settings() {
        data_items(export_widget_->resize_algorithm_combo())},
       {QStringLiteral("export/tag"), items(export_widget_->tag_combo())},
   };
-  AdvancedSettingsDialog dialog(
-      *selected_mode_, choices,
-      [this](const AdvancedSettingsDialog::Values &values) {
-        QSettings settings;
-        settings.beginGroup(QStringLiteral("modes/%1").arg(current_profile_key_));
-        for (auto it = values.cbegin(); it != values.cend(); ++it) {
-          settings.setValue(it.key(), it.value());
-        }
-        settings.endGroup();
-        settings.sync();
-        {
-          const QScopedValueRollback<bool> loading(loading_holofile_, true);
-          restore_persistent_state(true);
-          apply_mode_presentation();
-        }
-        update_if_running();
-        validate_inputs();
-      },
-      this);
-  dialog.exec();
+  for (;;) {
+    AdvancedSettingsDialog dialog(
+        *selected_mode_, choices,
+        [this](const AdvancedSettingsDialog::Values &values) {
+          QSettings settings;
+          settings.beginGroup(QStringLiteral("modes/%1").arg(current_profile_key_));
+          for (auto it = values.cbegin(); it != values.cend(); ++it) {
+            settings.setValue(it.key(), it.value());
+          }
+          settings.endGroup();
+          settings.sync();
+          {
+            const QScopedValueRollback<bool> loading(loading_holofile_, true);
+            restore_persistent_state(true);
+            apply_mode_presentation();
+          }
+          update_if_running();
+          validate_inputs();
+        },
+        this);
+    if (dialog.exec() != AdvancedSettingsDialog::ResetRequested)
+      break;
+    if (!reset_profile(profile_id(*selected_mode_)))
+      QMessageBox::warning(this, tr("Reset failed"), tr("Factory defaults could not be restored."));
+  }
 }
 
 void MainWindow::show_preferences() {
@@ -1893,6 +1891,32 @@ void MainWindow::show_preferences() {
     update_processed_recording_frame_count();
     update_if_running();
   });
+}
+
+bool MainWindow::reset_profile(ProfileId profile) {
+  const bool active = selected_mode_ && profile_id(*selected_mode_) == profile;
+  if (active)
+    save_persistent_state(true);
+
+  QSettings settings;
+  if (!reset_mode_profile(settings, profile))
+    return false;
+
+  if (active) {
+    {
+      const QScopedValueRollback<bool> loading(loading_holofile_, true);
+      restore_persistent_state(true);
+      if (is_lscsi_mode())
+        lscsi_dimensions_ = render_widget_->get_spatial_contrast_dimensions();
+      apply_mode_presentation();
+    }
+    update_processed_recording_frame_count();
+    update_if_running();
+    validate_inputs();
+    refresh_visualization_availability();
+    refresh_command_bar();
+  }
+  return true;
 }
 
 void MainWindow::update_processed_recording_frame_count() {
@@ -2536,14 +2560,6 @@ void MainWindow::setup_validation_connections() {
               view_widget_->set_z_width(std::max(1, render_widget_->get_time_window()));
             }
           });
-  connect(render_widget_->pca_type_combo(), qOverload<int>(&QComboBox::activated), this,
-          [this](int) {
-            if (render_widget_->is_local_pca_enabled()) {
-              view_widget_->set_z_origin(0);
-              view_widget_->set_z_width(std::max(1, render_widget_->get_time_window()));
-            }
-          });
-
   // Connect to widget signals
   connect(import_widget_, &ImportWidget::settings_changed, this, cb);
   connect(export_widget_, &ExportWidget::settings_changed, this, cb);

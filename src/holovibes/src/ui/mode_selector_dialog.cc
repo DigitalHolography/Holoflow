@@ -30,8 +30,8 @@ ModeSelectorDialog::ModeSelectorDialog(QWidget *parent) : QDialog(parent) {
   grid->setRowStretch(1, 1);
   grid->setColumnStretch(0, 1);
   grid->setColumnStretch(1, 1);
-  constexpr std::array modes = {ApplicationMode::Doppler, ApplicationMode::DopplerClinical,
-                                ApplicationMode::Lsci, ApplicationMode::General};
+  constexpr std::array modes = {ApplicationMode::General, ApplicationMode::Doppler,
+                                ApplicationMode::DopplerClinical, ApplicationMode::Lsci};
   for (int i = 0; i < static_cast<int>(modes.size()); ++i) {
     auto *button = new QPushButton(mode_display_name(modes[i]), this);
     button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);

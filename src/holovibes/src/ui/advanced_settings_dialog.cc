@@ -595,6 +595,25 @@ AdvancedSettingsDialog::AdvancedSettingsDialog(ApplicationMode                  
   refresh_dependencies();
 
   auto *buttons = new QDialogButtonBox(QDialogButtonBox::Apply | QDialogButtonBox::Close, this);
+  if (mode != ApplicationMode::General) {
+    auto *reset_button = buttons->addButton(tr("Reset to defaults"), QDialogButtonBox::ResetRole);
+    reset_button->setObjectName(QStringLiteral("resetModeDefaultsButton"));
+    reset_button->setToolTip(tr("Restore the current mode's factory settings. Input and recording "
+                                "paths and session details are kept."));
+    connect(reset_button, &QPushButton::clicked, this, [this, mode]() {
+      const QString name   = profile_id(mode) == ProfileId::Doppler
+                                 ? tr("Doppler and Doppler Clinical")
+                                 : mode_display_name(mode);
+      const auto    answer = QMessageBox::question(
+          this, tr("Reset %1").arg(name),
+          tr("Reset %1 to factory settings? Input and recording paths and session details will be "
+             "kept. Unapplied changes in this dialog will be discarded.")
+              .arg(name),
+          QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+      if (answer == QMessageBox::Yes)
+        done(ResetRequested);
+    });
+  }
   root->addWidget(buttons);
   connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
   connect(buttons->button(QDialogButtonBox::Apply), &QPushButton::clicked, this,

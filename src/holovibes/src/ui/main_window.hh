@@ -133,6 +133,7 @@ private:
   void check_for_updates();
   void show_fft_frequency_tool();
   void show_preferences();
+  bool reset_profile(ProfileId profile);
   void show_advanced_settings();
   void save_settings_file();
   void load_settings_file();

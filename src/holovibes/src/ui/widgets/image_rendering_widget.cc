@@ -39,7 +39,6 @@ constexpr int  kLargeSpinMax = std::numeric_limits<int>::max();
 constexpr auto kLscsi2D      = "LSCI (2D)";
 constexpr auto kLscsi3D      = "LSCI (3D)";
 constexpr auto kLocalPca     = "Local PCA";
-constexpr auto kPca          = "PCA";
 constexpr auto kPrincipalPca = "Global PCA";
 
 QSpinBox *create_spin_box(QWidget *parent, int minimum, int maximum, int value) {
@@ -74,8 +73,7 @@ QString ImageRenderingWidget::get_space_transform() const {
   return space_transform_combo_->currentText();
 }
 QString ImageRenderingWidget::get_time_transform() const {
-  return time_transform_combo_->currentText() == kPca ? pca_type_combo_->currentText()
-                                                      : time_transform_combo_->currentText();
+  return time_transform_combo_->currentText();
 }
 int  ImageRenderingWidget::get_time_window() const { return time_window_spin_->value(); }
 int  ImageRenderingWidget::get_lambda() const { return lambda_spin_->value(); }
@@ -145,17 +143,11 @@ void ImageRenderingWidget::set_space_transform(const QString &method) {
   space_transform_combo_->setCurrentText(method);
 }
 void ImageRenderingWidget::set_time_transform(const QString &method) {
-  if (method == kLocalPca || method == kPrincipalPca) {
-    update_pca_type_options();
-    if (pca_type_combo_->findText(method) < 0) {
-      time_transform_combo_->setCurrentText("None");
-      return;
-    }
-    time_transform_combo_->setCurrentText(kPca);
-    pca_type_combo_->setCurrentText(method);
-  } else {
+  update_pca_transform_option();
+  if (method == kPrincipalPca && time_transform_combo_->findText(method) < 0)
+    time_transform_combo_->setCurrentText(QStringLiteral("None"));
+  else
     time_transform_combo_->setCurrentText(method);
-  }
 }
 void ImageRenderingWidget::set_time_window(int value) { time_window_spin_->setValue(value); }
 void ImageRenderingWidget::set_lambda(int value) { lambda_spin_->setValue(value); }
@@ -230,9 +222,6 @@ void ImageRenderingWidget::update_time_window_limits() {
                               temporal_lscsi ? max_temporal_lscsi_frames_ : kLargeSpinMax);
 }
 void ImageRenderingWidget::update_spatial_contrast_controls() {
-  const bool pca_selected = time_transform_combo_->currentText() == kPca;
-  pca_type_label_->setVisible(pca_selected);
-  pca_type_combo_->setVisible(pca_selected);
   const bool enabled     = is_spatial_contrast_enabled();
   const bool local_pca   = is_local_pca_enabled();
   const bool rectangular = local_pca && is_local_pca_rectangular();
@@ -272,20 +261,17 @@ void ImageRenderingWidget::update_spatial_contrast_display_range() {
   // LSCI uses a fixed-range U8 conversion before display; Raw and other views are U8/U16 too.
   emit spatial_contrast_display_range_changed(0.0f, 1.0f);
 }
-void ImageRenderingWidget::update_pca_type_options() {
+void ImageRenderingWidget::update_pca_transform_option() {
   const bool has_propagation = space_transform_combo_->currentText() != "None" &&
                                space_transform_combo_->currentText() != kLscsi2D;
-  const int  principal_index = pca_type_combo_->findText(kPrincipalPca);
+  const int  principal_index = time_transform_combo_->findText(kPrincipalPca);
   if (has_propagation && principal_index < 0) {
-    pca_type_combo_->addItem(kPrincipalPca);
+    time_transform_combo_->addItem(kPrincipalPca);
   } else if (!has_propagation && principal_index >= 0) {
-    const bool           principal_selected = get_time_transform() == kPrincipalPca;
-    const QSignalBlocker blocker(pca_type_combo_);
-    pca_type_combo_->removeItem(principal_index);
-    if (principal_selected) {
-      const QSignalBlocker time_blocker(time_transform_combo_);
+    const QSignalBlocker blocker(time_transform_combo_);
+    if (get_time_transform() == kPrincipalPca)
       time_transform_combo_->setCurrentText("None");
-    }
+    time_transform_combo_->removeItem(principal_index);
   }
 }
 void ImageRenderingWidget::set_spatial_contrast_method(const QString &method) {
@@ -348,7 +334,6 @@ QSpinBox  *ImageRenderingWidget::filter_2d_inner_spin() { return filter_2d_inner
 QSpinBox  *ImageRenderingWidget::filter_2d_outer_spin() { return filter_2d_outer_spin_; }
 QComboBox *ImageRenderingWidget::space_transform_combo() { return space_transform_combo_; }
 QComboBox *ImageRenderingWidget::time_transform_combo() { return time_transform_combo_; }
-QComboBox *ImageRenderingWidget::pca_type_combo() { return pca_type_combo_; }
 QSpinBox  *ImageRenderingWidget::time_window_spin() { return time_window_spin_; }
 QSpinBox  *ImageRenderingWidget::lambda_spin() { return lambda_spin_; }
 QSpinBox  *ImageRenderingWidget::focus_spin() { return focus_spin_; }
@@ -362,9 +347,9 @@ void ImageRenderingWidget::set_doppler_mode(bool enabled, bool clinical) {
   const QSet<int> visible_rows = {
       layout->indexOf(image_combo_),          layout->indexOf(time_stride_spin_),
       layout->indexOf(filter_2d_check_),      layout->indexOf(space_transform_combo_),
-      layout->indexOf(time_transform_combo_), layout->indexOf(pca_type_combo_),
-      layout->indexOf(time_window_spin_),     layout->indexOf(focus_spin_),
-      layout->indexOf(focus_slider_),         layout->indexOf(doppler_z_controls_)};
+      layout->indexOf(time_transform_combo_), layout->indexOf(time_window_spin_),
+      layout->indexOf(focus_spin_),           layout->indexOf(focus_slider_),
+      layout->indexOf(doppler_z_controls_)};
   QSet<int> rows;
   for (int index : visible_rows) {
     if (clinical && index != layout->indexOf(image_combo_)) {
@@ -391,8 +376,7 @@ void ImageRenderingWidget::set_doppler_mode(bool enabled, bool clinical) {
   }
   space_transform_combo_->setEnabled(!enabled);
   time_transform_combo_->setEnabled(!enabled);
-  pca_type_combo_->setEnabled(!enabled);
-  for (auto *combo : {space_transform_combo_, time_transform_combo_, pca_type_combo_}) {
+  for (auto *combo : {space_transform_combo_, time_transform_combo_}) {
     int row, column, row_span, column_span;
     layout->getItemPosition(layout->indexOf(combo), &row, &column, &row_span, &column_span);
     if (auto *label = layout->itemAtPosition(row, 0)->widget()) {
@@ -535,19 +519,11 @@ void ImageRenderingWidget::setup_ui() {
   layout->addWidget(asp_padding_controls_, row, 1);
   ++row;
 
-  auto time_transforms = QStringList{"None", "RFFT", "FFT", kLscsi3D, kPca};
+  auto time_transforms = QStringList{"None", "RFFT", "FFT", kLscsi3D, kLocalPca};
   add_combo_row("Time Transform:", time_transform_combo_, time_transforms);
   time_transform_combo_->setToolTip(
       tr("Select a temporal transform, or LSCI (3D) to calculate local contrast across a sliding "
          "time window and spatial neighborhood."));
-
-  pca_type_label_ = new QLabel("PCA type:", this);
-  layout->addWidget(pca_type_label_, row, 0);
-  pca_type_combo_ = create_combo_box(this, QStringList{kLocalPca});
-  layout->addWidget(pca_type_combo_, row, 1);
-  pca_type_label_->hide();
-  pca_type_combo_->hide();
-  ++row;
 
   spatial_contrast_window_label_ = new QLabel("LSCI Window (px):", this);
   layout->addWidget(spatial_contrast_window_label_, row, 0);
@@ -718,7 +694,7 @@ void ImageRenderingWidget::connect_signals() {
   connect(filter_2d_outer_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
           &ImageRenderingWidget::settings_changed);
   connect(space_transform_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
-    update_pca_type_options();
+    update_pca_transform_option();
     if (space_transform_combo_->currentText() == kLscsi2D ||
         time_transform_combo_->currentText() == kLscsi3D) {
       const QSignalBlocker blocker(time_transform_combo_);
@@ -737,23 +713,12 @@ void ImageRenderingWidget::connect_signals() {
   connect(asp_padded_height_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
           &ImageRenderingWidget::settings_changed);
   connect(time_transform_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
-    if (time_transform_combo_->currentText() == kPca &&
-        pca_type_combo_->findText(kPrincipalPca) >= 0) {
-      const QSignalBlocker blocker(pca_type_combo_);
-      pca_type_combo_->setCurrentText(kPrincipalPca);
-    }
     if (time_transform_combo_->currentText() == kLscsi3D ||
         space_transform_combo_->currentText() == kLscsi2D) {
       const QSignalBlocker blocker(space_transform_combo_);
       space_transform_combo_->setCurrentText("None");
       update_asp_padding_visibility();
     }
-    update_spatial_contrast_controls();
-    emit settings_changed();
-  });
-  connect(pca_type_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
-    if (time_transform_combo_->currentText() != kPca)
-      return;
     update_spatial_contrast_controls();
     emit settings_changed();
   });

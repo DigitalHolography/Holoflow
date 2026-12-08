@@ -26,7 +26,8 @@ namespace holovibes::ui {
 
 class AdvancedSettingsDialog : public QDialog {
 public:
-  using Values = QMap<QString, QVariant>;
+  using Values                        = QMap<QString, QVariant>;
+  static constexpr int ResetRequested = QDialog::Accepted + 1;
   AdvancedSettingsDialog(ApplicationMode mode, const QMap<QString, QStringList> &choices,
                          std::function<void(const Values &)> apply, QWidget *parent = nullptr);
 };

@@ -39,7 +39,7 @@ QString mode_display_name(ApplicationMode mode) {
   case ApplicationMode::Lsci:
     return QObject::tr("LSCI");
   case ApplicationMode::General:
-    return QObject::tr("Advanced Settings");
+    return QObject::tr("Power User");
   }
   return {};
 }

@@ -43,3 +43,9 @@ TEST(ApplicationMode, ProfileStorageDoesNotDependOnDisplayName) {
   EXPECT_EQ(profile_storage_key(ProfileId::Lsci), QStringLiteral("lsci"));
   EXPECT_EQ(profile_storage_key(ProfileId::General), QStringLiteral("general"));
 }
+
+TEST(ApplicationMode, GeneralModeIsDisplayedAsPowerUser) {
+  EXPECT_EQ(holovibes::ui::mode_display_name(ApplicationMode::General),
+            QStringLiteral("Power User"));
+  EXPECT_EQ(mode_file_id(ApplicationMode::General), QStringLiteral("general"));
+}

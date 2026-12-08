@@ -56,3 +56,26 @@ TEST(AdvancedSettingsDialog, ApplyingOneFieldDoesNotClampOtherNumbers) {
   EXPECT_EQ(applied.size(), 1);
   EXPECT_TRUE(applied.value(QStringLiteral("import/camera_mode")).toBool());
 }
+
+TEST(AdvancedSettingsDialog, ResetActionIsAvailableOnlyForResettableModes) {
+  qputenv("QT_QPA_PLATFORM", "offscreen");
+  int          argc   = 1;
+  char         name[] = "holovibes_test";
+  char        *argv[] = {name, nullptr};
+  QApplication app(argc, argv);
+
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  QSettings::setDefaultFormat(QSettings::IniFormat);
+  QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());
+  QCoreApplication::setOrganizationName(QStringLiteral("AdvancedSettingsDialogTest"));
+  QCoreApplication::setApplicationName(QStringLiteral("ResetModes"));
+
+  for (const auto mode :
+       {holovibes::ui::ApplicationMode::Doppler, holovibes::ui::ApplicationMode::DopplerClinical,
+        holovibes::ui::ApplicationMode::Lsci, holovibes::ui::ApplicationMode::General}) {
+    holovibes::ui::AdvancedSettingsDialog dialog(mode, {}, [](const auto &) {});
+    const auto *button = dialog.findChild<QPushButton *>(QStringLiteral("resetModeDefaultsButton"));
+    EXPECT_EQ(button != nullptr, mode != holovibes::ui::ApplicationMode::General);
+  }
+}
