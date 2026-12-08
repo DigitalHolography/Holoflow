@@ -13,6 +13,7 @@
 #include <limits>
 #include <numbers>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include <spdlog/spdlog.h>
@@ -187,6 +188,15 @@ private:
   holoflow_event::Router::NodeHandles        handles_;
   std::unique_ptr<holoflow::core::ISyncTask> task_;
 };
+
+TEST(RegistrationTest, ExportRejectsImagesWithoutCorrelationSidelobes) {
+  const TDesc                                 desc({1, 11, 11}, DType::F32, MemLoc::Device);
+  const std::array                            input_descs{desc};
+  const holotask::syncs::RegistrationSettings settings{.radius = 1.0f};
+  holotask::syncs::ExportRegistrationFactory  factory;
+
+  EXPECT_THROW((void)factory.infer(input_descs, settings), std::invalid_argument);
+}
 
 TEST(RegistrationTest, AlignsKnownIntegerTranslationsOnNonSquareImages) {
   constexpr size_t height    = 80;

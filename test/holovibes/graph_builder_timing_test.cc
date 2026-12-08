@@ -42,7 +42,8 @@ namespace {
 // Only the file reader and UI display are replaced; all processing inference is real.
 class SourceFactory final : public holoflow::core::ISyncTaskFactory {
 public:
-  explicit SourceFactory(holoflow::core::DType dtype) : dtype_(dtype) {}
+  explicit SourceFactory(holoflow::core::DType dtype, std::size_t width = 4, std::size_t height = 4)
+      : dtype_(dtype), width_(width), height_(height) {}
 
   holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc>,
                                     const nlohmann::json &settings) const override {
@@ -52,13 +53,13 @@ public:
         source.load_kind == holotask::sources::HolofileSettings::LoadKind::GPUCached
             ? MemLoc::Device
             : MemLoc::Host;
-    return {
-        .input_descs   = {},
-        .output_descs  = {TDesc({static_cast<size_t>(source.batch_size), 4, 4}, dtype_, location)},
-        .in_place      = {},
-        .owned_inputs  = {},
-        .owned_outputs = {false},
-        .kind          = TaskKind::Sync};
+    return {.input_descs   = {},
+            .output_descs  = {TDesc({static_cast<size_t>(source.batch_size), height_, width_},
+                                    dtype_, location)},
+            .in_place      = {},
+            .owned_inputs  = {},
+            .owned_outputs = {false},
+            .kind          = TaskKind::Sync};
   }
   std::unique_ptr<holoflow::core::ISyncTask>
   create(std::span<const holoflow::core::TDesc>, const nlohmann::json &,
@@ -68,6 +69,8 @@ public:
 
 private:
   holoflow::core::DType dtype_;
+  std::size_t           width_;
+  std::size_t           height_;
 };
 
 class DiscardDisplay final : public holoflow::core::ISyncTask {
@@ -206,7 +209,8 @@ TEST(GraphBuilderTest, SelectsNativeOrNumpyFresnelForProcessedImages) {
 }
 
 TEST(GraphBuilderTest, LiveRegistrationDisplaysCorrelationDuringCompensatedExport) {
-  auto registry                          = graph_registry();
+  auto registry =
+      graph_registry(std::make_unique<SourceFactory>(holoflow::core::DType::U8, 16, 16));
   auto settings                          = processed_settings();
   settings.pp_registration               = true;
   settings.pp_registration_radius        = 0.7f;
@@ -227,7 +231,8 @@ TEST(GraphBuilderTest, LiveRegistrationDisplaysCorrelationDuringCompensatedExpor
 }
 
 TEST(GraphBuilderTest, CompensatedProcessedRecordingUsesPreviewPercentiles) {
-  auto registry = graph_registry();
+  auto registry =
+      graph_registry(std::make_unique<SourceFactory>(holoflow::core::DType::U8, 16, 16));
   auto settings = processed_settings();
   settings.pp_pctclip = true;
   settings.pp_pctclip_radius = 0.9f;
@@ -246,7 +251,8 @@ TEST(GraphBuilderTest, CompensatedProcessedRecordingUsesPreviewPercentiles) {
 }
 
 TEST(GraphBuilderTest, RawImagesUseSensorRangeWithAndWithoutMotionCompensation) {
-  auto registry = graph_registry(std::make_unique<SourceFactory>(holoflow::core::DType::U16));
+  auto registry =
+      graph_registry(std::make_unique<SourceFactory>(holoflow::core::DType::U16, 16, 16));
   auto settings = processed_settings();
   settings.recording_method = RecordingMethod::RAW;
   settings.view_type        = ViewType::RAW;
@@ -268,7 +274,8 @@ TEST(GraphBuilderTest, RawImagesUseSensorRangeWithAndWithoutMotionCompensation) 
 }
 
 TEST(GraphBuilderTest, AveragedSpatialContrastUsesPreviewRangeAfterAveraging) {
-  auto registry                               = graph_registry();
+  auto registry =
+      graph_registry(std::make_unique<SourceFactory>(holoflow::core::DType::U8, 16, 16));
   auto settings                               = processed_settings();
   settings.pp_spatial_contrast                = true;
   settings.pp_spatial_contrast_window_size    = 3;
