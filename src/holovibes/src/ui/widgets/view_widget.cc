@@ -269,6 +269,7 @@ void ViewWidget::connect_signals() {
 void ViewWidget::clear_validation_styles() {
   clear_validation_error(z_spin_);
   clear_validation_error(z_width_spin_);
+  clear_validation_error(accumulation_spin_);
   clear_validation_error(flatfield_cutoff_period_um_);
   clear_validation_error(registration_check_);
 }
