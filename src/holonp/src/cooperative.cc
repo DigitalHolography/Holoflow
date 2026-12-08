@@ -1,6 +1,7 @@
 // Copyright 2026 Digital Holography Foundation
 // SPDX-License-Identifier: Apache-2.0
 #include "holonp/cooperative.hh"
+#include "cooperative_tiles.hh"
 #include "holoflow/runtime/detail/ptx_kernel.hh"
 #include "holonp/mean.hh"
 #include "holonp/sum.hh"
@@ -9,7 +10,15 @@
 
 namespace holonp::fusion {
 using namespace holoflow::runtime::detail;
-namespace {
+bool compact_device(const core::TDesc &d) {
+  if (d.mem_loc != core::MemLoc::Device || d.offset || !d.num_elements())
+    return false;
+  // Rank-zero reduction outputs carry their allocation size in the single stride slot.
+  if (d.shape.empty())
+    return d.strides == std::vector<size_t>{core::size_of(d.dtype)};
+  return d.strides == core::TDesc(d.shape, d.dtype, d.mem_loc).strides;
+}
+
 std::string cuda_type(core::DType type) {
   switch (type) {
   case core::DType::U8:
@@ -27,6 +36,7 @@ std::string cuda_type(core::DType type) {
   }
 }
 
+namespace {
 struct Recipe {
   ScalarChain              chain;
   const Host              *host{};
@@ -46,12 +56,8 @@ Recipe resolve(const core::Registry &registry, std::span<const core::TDesc> inpu
   if (!stages.is_array() || stages.size() < 2 || anchor < -1 ||
       anchor >= static_cast<int>(stages.size()))
     throw std::invalid_argument("Invalid cooperative recipe");
-  auto value   = inputs.front();
-  auto compact = [](const core::TDesc &d) {
-    return d.mem_loc == core::MemLoc::Device && d.offset == 0 && d.num_elements() > 0 &&
-           d.strides == core::TDesc(d.shape, d.dtype, d.mem_loc).strides;
-  };
-  if (!std::ranges::all_of(inputs, compact))
+  auto value = inputs.front();
+  if (!std::ranges::all_of(inputs, compact_device))
     throw std::invalid_argument("Requires contiguous device input");
   const Host *anchor_host =
       anchor < 0 ? nullptr
@@ -59,7 +65,7 @@ Recipe resolve(const core::Registry &registry, std::span<const core::TDesc> inpu
   if (anchor >= 0 && !anchor_host)
     throw std::invalid_argument("Anchor has no host contract");
   const bool two_sided = anchor_host && anchor_host->position() == Host::Position::Both;
-  if (two_sided && anchor > 0)
+  if (two_sided && (anchor > 0 || dynamic_cast<const core::fusion::Reduction *>(anchor_host)))
     r.chain.field = value;
   for (int i = 0; i < static_cast<int>(stages.size()); ++i) {
     const auto              &stage    = stages[i];
@@ -80,7 +86,7 @@ Recipe resolve(const core::Registry &registry, std::span<const core::TDesc> inpu
       r.chain.side = operand;
     }
     auto inferred = factory.infer(args, settings);
-    if (inferred.output_descs.size() != 1 || !compact(inferred.output_descs[0]))
+    if (inferred.output_descs.size() != 1 || !compact_device(inferred.output_descs[0]))
       throw std::invalid_argument("Requires one contiguous output per primitive");
     const auto &output = inferred.output_descs[0];
     if (i == anchor) {
@@ -240,16 +246,32 @@ std::unique_ptr<core::ISyncTask> make_fft_post(const ScalarChain &chain, float s
 
 static std::unique_ptr<core::ISyncTask> make_reduction(const ScalarChain &chain, int axis,
                                                        bool mean, const core::SyncCreateCtx &ctx) {
-  const auto &shape = chain.input.shape;
+  // Direct callers can still supply the original prologue-only ScalarChain.
+  if (!chain.field) {
+    ScalarChain two_sided{.input = chain.input, .field = chain.input};
+    for (auto op : chain.stages)
+      two_sided.load.push_back({op, false});
+    return make_reduction(two_sided, axis, mean, ctx);
+  }
+  const auto &field = *chain.field;
+  const auto &shape = field.shape;
   if (axis < 0)
     axis += static_cast<int>(shape.size());
   const auto extent = shape.at(axis);
   const auto stride =
       std::accumulate(shape.begin() + axis + 1, shape.end(), size_t{1}, std::multiplies<>{});
-  const auto count = chain.input.num_elements() / extent;
-  auto       source =
-      scalar_definitions(chain) + std::format(R"(
-extern "C" __global__ void map_kernel(const {}* input, float* output) {{
+  const auto  count    = field.num_elements() / extent;
+  std::string prologue = scalar_definitions(chain);
+  std::string sample   = "input[base+j*stride]";
+  for (size_t i = 0; i < chain.load.size(); ++i) {
+    auto &op = chain.load[i].scalar;
+    prologue += std::format("namespace pre{} {{ {} }}\n", i, op.device_source);
+    sample = std::format("pre{}::{}({})", i, op.entry, sample);
+  }
+  auto source =
+      prologue +
+      std::format(R"(
+extern "C" __global__ void map_kernel(const {}* input, {}* output) {{
   size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if(i>={}ULL) return;
   const size_t stride={}ULL, extent={}ULL;
@@ -258,9 +280,10 @@ extern "C" __global__ void map_kernel(const {}* input, float* output) {{
   for(size_t j=0;j<extent;++j) sum += {};
   output[i]={};
 }})",
-                                              cuda_type(chain.input.dtype), count, stride, extent,
-                                              scalar_expression(chain, "input[base+j*stride]"),
-                                              mean ? "sum / float(extent)" : "sum");
+                  cuda_type(field.dtype),
+                  cuda_type(chain.stages.empty() ? core::DType::F32 : chain.stages.back().output),
+                  count, stride, extent, sample,
+                  scalar_expression(chain, mean ? "(sum / float(extent))" : "sum"));
   return std::make_unique<KernelTask>(source, count, ctx.stream,
                                       mean ? "cuda-transform-mean" : "cuda-transform-sum");
 }
@@ -272,6 +295,8 @@ std::unique_ptr<core::ISyncTask> make_sum(const ScalarChain &chain, int axis,
 
 core::InferResult Factory::infer(std::span<const core::TDesc> inputs,
                                  const nlohmann::json        &settings) const {
+  if (settings.value("host", "") == "tile")
+    return infer_tile(registry_, inputs, settings);
   auto r = resolve(registry_, inputs, settings);
   return {{inputs.begin(), inputs.end()},
           r.outputs,
@@ -283,6 +308,8 @@ core::InferResult Factory::infer(std::span<const core::TDesc> inputs,
 std::unique_ptr<core::ISyncTask> Factory::create(std::span<const core::TDesc> inputs,
                                                  const nlohmann::json        &settings,
                                                  const core::SyncCreateCtx   &ctx) const {
+  if (settings.value("host", "") == "tile")
+    return build_tile(registry_, inputs, settings, ctx);
   auto r = resolve(registry_, inputs, settings);
   if (r.host)
     return r.host->build(r.chain, r.settings, r.exports, ctx);
@@ -291,12 +318,11 @@ std::unique_ptr<core::ISyncTask> Factory::create(std::span<const core::TDesc> in
 } // namespace holonp::fusion
 
 namespace holonp {
-std::string SumFactory::decline(const fusion::ScalarChain &chain, const fusion::core::TDesc &,
+std::string SumFactory::decline(const fusion::ScalarChain &chain, const fusion::core::TDesc &input,
                                 const nlohmann::json &json, std::span<const int> exports) const {
   auto settings = json.get<SumSettings>();
-  if (settings.keepdims || settings.axis.size() != 1 ||
-      chain.input.dtype != fusion::core::DType::F32)
-    return "Sum requires one axis, contiguous F32, and keepdims=false";
+  if (settings.axis.size() != 1 || input.dtype != fusion::core::DType::F32 || chain.side)
+    return "Sum requires one reduction axis and unary F32 contributions";
   if (exports.size() != 1)
     return "Sum cannot export a traversed intermediate";
   return {};
@@ -307,9 +333,10 @@ SumFactory::build(const fusion::ScalarChain &chain, const nlohmann::json  &json,
   return fusion::make_sum(chain, json.get<SumSettings>().axis.front(), ctx);
 }
 
-std::string MeanFactory::decline(const fusion::ScalarChain &, const fusion::core::TDesc &input,
+std::string MeanFactory::decline(const fusion::ScalarChain &chain, const fusion::core::TDesc &input,
                                  const nlohmann::json &json, std::span<const int> exports) const {
-  if (json.get<MeanSettings>().axis.size() != 1 || input.dtype != fusion::core::DType::F32)
+  if (json.get<MeanSettings>().axis.size() != 1 || input.dtype != fusion::core::DType::F32 ||
+      chain.side)
     return "Mean requires one reduction axis and F32 transformed samples";
   if (exports.size() != 1)
     return "Mean cannot export a traversed intermediate";

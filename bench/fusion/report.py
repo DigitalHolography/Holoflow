@@ -20,6 +20,9 @@ import json
 from statistics import median
 
 from cooperative import boundary, is_chain
+from corpus import decomposed_id
+from python_decomposition import python_decomposition, stencil_decomposition
+from reduction_samples import EXPRESSIONS, seeds as reduction_seeds
 
 
 def graph_listing(x):
@@ -96,19 +99,84 @@ def region_layout(row, candidate):
     return layout + (" · FP16 rounding skipped" if elide_half else "")
 
 
+def doppler_layout(x, backend):
+    # The catalog graph names upstream result ports. The stage boundaries
+    # below describe the measured schedules in doppler_kernels and doppler_spatial.
+    if x["doppler"] == "directional-flatfield":
+        background = "[Combine bands]"
+        if x["variant"] == "gaussian":
+            background += " [Gaussian Y] [Gaussian X]"
+        if backend == "primitive":
+            return (f"[Sum positive band] [Sum negative band] {background} "
+                    "2 × [Flatten channel] 4 × [Spatial tile sum] [Combine partial sums] [Rescale channels]")
+        return (f"[Sum positive + negative bands] {background} "
+                "[Flatten → joint spatial tile sums] [Combine partial sums] [Flatten → rescale channels]")
+    schedules = {
+        "negentropy": ("[Band magnitude × log] [Sum]", "[Band magnitude × log → Sum]"),
+        "gaussian-width": ("[Total power] 4 × ([Lag component weight] [Sum]) [Guarded width]",
+                           "[Total power + both complex lag sums] [Guarded width]"),
+        "cumulative-frequency": ("[Fold bins] [Prefix sum] [First crossing]",
+                                 "[Fold bins → total and validity → scan to first crossing]"),
+        "band-ratio": ("[First band sum] [Last band sum] [Means → ratio]",
+                       "[First + last band sums] [Means → ratio]"),
+        "joint-moments": ("3 × ([Weight moment] [Sum])", "[Accumulate M0 + M1 + M2]"),
+        "welch-average": ("[Pack windows] [FFT] [Power] [Average]",
+                          "[Pack windows] [FFT] [Power → Average]"),
+        "histogram-stretch": ("[Quantize] [Clear histogram] [Count bins] [Tile counts] "
+                              "[Scan tile counts] [Full CDF] [Find limits] [Stretch]",
+                              "[Clear histogram] [Quantize → count bins] [Tile counts] "
+                              "[Scan tile counts] [Find limits in tiles] [Stretch]"),
+        "masked-mean": ("[Mask] [NaN-aware mean] [Divide]", "[Mask → NaN-aware mean] [Divide]"),
+        "nyquist-score": ("[Weight power] [Sum weighted power] [Sum power] [Score → threshold]",
+                          "[Weighted + total power sums] [Score → threshold]"),
+        "pca-rank": ("[Positive energy] [Sum] [Probabilities] [Rank]",
+                     "[Positive energy → total → normalized rank]"),
+        "peak-refinement": ("[Argmax] [Interpolate neighbors]", "[Argmax → interpolate neighbors]"),
+        "weighted-rows": ("3 × ([Gather row term] [Sum]) [Add diagonal epsilon]",
+                          "[Diagonal + both weighted row sums] [Add diagonal epsilon]"),
+    }
+    return schedules[x["doppler"]][backend == "doppler-fused"]
+
+
 def candidate_layout(row, candidate, include_names=False):
+    if "profile_layout" in candidate:
+        return candidate["profile_layout"]
+    if candidate["backend"] == "cub-min-max-mean":
+        return "[Device-wide min + max + sum → finalize mean] → {min, max, mean}"
+    if candidate["backend"] in ("cub-transform-reduce", "cub-transform-iterator-max"):
+        return "[Abs → device-wide Max]"
+    if "doppler" in row["x"]:
+        if candidate["backend"] in ("doppler-block-mean", "doppler-block-normalize"):
+            return candidate["options"]["layout"]
+        return doppler_layout(row["x"], candidate["backend"])
+    if row["lineage"] == "pctclip-display":
+        if candidate["backend"] == "pctclip-decomposed":
+            return "[Gather ellipse] [Sort] [Read ranks] [Lower clamp] [Upper clamp] [Min] [Max] [Scale → round → U8]"
+        if candidate["backend"] in ("pctclip-fused-u8", "pctclip-tail-u8"):
+            ranks = ("[Gather ellipse] [Sort all samples]" if candidate["backend"] == "pctclip-fused-u8"
+                     else "[Gather ellipse → retain block tails] [Sort retained samples]")
+            ports = ", ".join(row["x"]["outputs"])
+            return f"{ranks} [Read ranks → clamp → scale → round → U8] → {{{ports}}}"
+        if candidate["backend"] == "primitive":
+            return "[PctClip] [Scaled U8 conversion]"
+    if candidate["backend"] in ("study-separate-moments", "study-separate-reductions"):
+        return f"{len(candidate['regions'])} specialized kernels · " + region_layout(row, candidate)
     if offer := candidate.get("host_offer"):
         recipe = offer["recipe"]
         nodes = row["x"]["graph"]["nodes"]
-        units = [
-            "[" + " → ".join(nodes[n]["type"] for n in r["nodes"]) + "]"
-            for r in candidate["regions"]
-        ]
+        if recipe["host"] == "tile":
+            layout = region_layout(row, candidate)
+        else:
+            layout = " ".join(
+                "[" + " → ".join(nodes[n]["type"] for n in r["nodes"]) + "]"
+                for r in candidate["regions"]
+            )
         ports = ", ".join(
             f"{recipe['absorbed'][i]} → {p}" for p, i in enumerate(recipe["exports"])
         )
-        return " ".join(units) + " · host ports " + ports
-    if row["family"] == "map" or (row.get("pipeline_sites") and row["lineage"] != "fresnel-diffraction"):
+        return layout + " · host ports " + ports
+    if (row["family"] == "map" or candidate["backend"].startswith("study-")
+            or (row.get("pipeline_sites") and row["lineage"] != "fresnel-diffraction")):
         return region_layout(row, candidate)
     if row["family"] == "reduction":
         nodes = row["x"]["graph"]["nodes"]
@@ -117,7 +185,7 @@ def candidate_layout(row, candidate, include_names=False):
             ops = [
                 nodes[n]["type"]
                 + (
-                    f"(axis={nodes[n]['params']['axis'][0]})"
+                    f"(axis={','.join(map(str, nodes[n]['params']['axis']))})"
                     if "axis" in nodes[n]["params"]
                     else ""
                 )
@@ -136,14 +204,13 @@ def candidate_layout(row, candidate, include_names=False):
             for region in candidate["regions"]
         )
     groups = [
-        " → ".join(
+        "[" + " → ".join(
             f"{n} ({nodes[n]['type']})" if include_names else nodes[n]["type"]
             for n in region["nodes"]
-        )
+        ) + "]"
         for region in candidate["regions"]
-        if len(region["nodes"]) > 1
     ]
-    desc = " · ".join(groups) or "Separate primitive operations"
+    desc = " ".join(groups)
     if candidate["options"]:
         desc += " · " + ", ".join(
             f"{k}={json.dumps(v)}" for k, v in candidate["options"].items()
@@ -155,10 +222,14 @@ HERE = Path(__file__).resolve().parent
 
 
 def fusion_kinds(row, candidate):
+    if candidate["backend"] in ("study-separate-moments", "study-separate-reductions"):
+        return ["Separate specialized reductions"]
+    if candidate["backend"] == "primitive" and row.get("lineage") == "pctclip-display":
+        return ["Production PctClip"]
     if candidate.get("fusion_kinds"):
         return candidate["fusion_kinds"]
     if candidate["backend"] == "primitive":
-        return ["Primitive baseline"]
+        return ["Decomposed reference"]
     nodes = row["x"]["graph"]["nodes"]
     kinds = []
     for region in candidate["regions"]:
@@ -200,10 +271,101 @@ def lost_values(x, candidate):
     return witnesses
 
 
+def operation_families(x):
+    if "doppler" in x:
+        return ["Reductions", "FFTs"] if x["doppler"] == "welch-average" else ["Reductions"]
+    ops = {node["type"] for node in x["graph"]["nodes"].values()}
+    families = []
+    for family, members in (
+        ("Elementwise", {"Abs", "Square", "Sqrt", "Multiply", "Add", "Subtract", "Divide",
+                         "Maximum", "Minimum", "Conversion", "Real", "Conj", "PctClip"}),
+        ("Reductions", {"Min", "Max", "Mean", "Sum", "Percentile", "PctClip"}),
+        ("Stencils", {"Correlate1d", "Convolve1d"}), ("FFTs", {"FFT", "FFT2"}),
+        ("Matrix products", {"Matmul"}), ("Array operations", {"Slice", "Concatenate", "Transpose"}),
+    ):
+        if ops & members:
+            families.append(family)
+    return families or ["Other operations"]
+
+
+def compiler_support(row, candidate, result, checks):
+    backend = candidate["backend"]
+    if "profile_layout" in candidate:
+        return "Study fusion", "Measured by the absolute-reduction benchmark."
+    if "doppler" in row.get("x", {}):
+        return ("Decomposed reference" if backend == "primitive" else "Study fusion",
+                "Handwritten GPU study schedule for the upstream function.")
+    if backend == "pctclip-decomposed":
+        return "Decomposed reference", "Explicit benchmark stages from resident F32 to display bytes."
+    if backend in ("study-separate-moments", "study-separate-reductions"):
+        return "Separate reductions", "Runs the specialized reductions separately."
+    if row.get("lineage") == "pctclip-display" and backend == "primitive":
+        return "Production PctClip", "Production PctClip followed by scaled U8 conversion."
+    if backend == "primitive":
+        disabled = checks.get("false", checks.get("decomposed", {}))
+        if "witness" in disabled and disabled["witness"] is None:
+            return "Decomposed reference", "Compiled and validated with fusion disabled."
+        return "Decomposed reference", "Separate operations in the benchmark."
+    valid = {mode: entry for mode, entry in checks.items() if isinstance(entry, dict)
+             and "witness" in entry and not entry["witness"] and not entry.get("missing_selected_hosts")}
+    offer = candidate.get("host_offer", {})
+    if offer and not offer["rejection"]:
+        recipe = offer["recipe"]
+        names = row["x"]["graph"]["nodes"]
+        for mode, entry in valid.items():
+            for name, absorbed in entry.get("absorbed", {}).items():
+                path = entry.get("host_paths", {}).get(name)
+                if ([n for n in absorbed if n in names] == recipe["absorbed"] and path
+                        and path == result.get("observed_backend") and result.get("status") == "validated"):
+                    config = "Cooperative fusion enabled" if mode == "cooperative" else mode
+                    return "Selected", f"{config} · {path} · {', '.join(recipe['absorbed'])}"
+        if not offer["selected"]:
+            return "Available, unselected", "Native discovery accepted this region and selected a different schedule."
+        return "Unverified", "Discovery selected the region. Matching execution evidence is unavailable or fell back."
+    if result.get("status") == "validated" and result.get("observed_backend") == backend:
+        markers = set(valid.get("true", {}).get("compiled_markers", []))
+        if backend == "fresnel-compiled" and "FusedFFT2" in valid.get("compiled", {}).get("compiled_markers", []):
+            return "Selected", "Specialized FFT compilation · FusedFFT2"
+        if backend == "task-FusedMatmul" and "FusedMatmul" in markers:
+            return "Selected", "Default fusion · FusedMatmul"
+        if backend == "cufft-callback":
+            required = {
+                "fft-power": {"cuFFT power store callback"},
+                "fft-bands": {"cuFFT power store callback", "power_bands"},
+                "ifft-real": {"cuFFT inverse projection store callback"},
+                "ifft-magnitude": {"cuFFT inverse projection store callback"},
+            }.get(row["lineage"])
+            if required and required <= markers:
+                return "Selected", "Default fusion · " + ", ".join(sorted(required))
+    # A recorded negative is meaningful only for a probe which checked this schedule.
+    if {"true", "false", "cooperative"} <= valid.keys() and valid["cooperative"].get("study_reduction_probe"):
+        groups = [r for r in candidate["regions"] if len(r["nodes"]) > 1]
+        matching_offer = None
+        for other in row["candidates"]:
+            native = other.get("host_offer", {})
+            if len(groups) != 1 or not native or native["rejection"]:
+                continue
+            recipe = native["recipe"]
+            if (set(groups[0]["nodes"]) == set(recipe["absorbed"])
+                    and set(groups[0]["outputs"]) == {recipe["absorbed"][i] for i in recipe["exports"]}
+                    and not backend.startswith("study-separate")):
+                native_result = row["y"]["results"][other["id"]]
+                status, detail = compiler_support(row, other, native_result, checks)
+                if status == "Selected":
+                    different = result.get("observed_backend") and result["observed_backend"] != native_result["observed_backend"]
+                    label = "Same region, different implementation" if different else "Matching compiler region"
+                    return label, f"Timed candidate {backend} · verified compiler path for this region · {detail}"
+                matching_offer = ("Matching discovery region", f"Timed candidate {backend} · native offer {status} · {detail}")
+        if matching_offer:
+            return matching_offer
+        return "No matching fusion", "Production and cooperative compilation did not select this benchmark implementation."
+    return "Unverified", "No conclusive compiler evidence for this candidate at this shape."
+
+
 def dashboard_data(rows):
     seeds = {
         (s["name"], s["source"]): s["provenance"]
-        for s in json.loads((HERE / "seeds.json").read_text(encoding="utf-8"))
+        for s in [*json.loads((HERE / "seeds.json").read_text(encoding="utf-8")), *reduction_seeds()]
         if "provenance" in s
     }
     runs = {}
@@ -232,7 +394,11 @@ def dashboard_data(rows):
                 "id": parent,
                 "lineage": row["lineage"],
                 "variation": variation,
+                "abs_profile": row.get("abs_profile", False),
                 "family": row["family"],
+                "families": operation_families(row["x"]),
+                "operations": sorted({n["type"] for n in row["x"]["graph"]["nodes"].values()}),
+                "expression": EXPRESSIONS.get(row["lineage"].removeprefix("reduce-"), ""),
                 "split": row.get("split"),
                 "reference": row["source"],
                 "pipeline_sites": row.get("pipeline_sites", []),
@@ -273,24 +439,29 @@ def dashboard_data(rows):
                 shape=row["x"]["inputs"]["x"]["shape"],
                 bytes=row.get("size", {}).get("primary_bytes"),
                 graph=graph_listing(row["x"]),
+                python=python_decomposition(row["x"]),
+                reference_id=decomposed_id(row),
                 tasks=row.get("pointwise", {}),
                 ablations=row.get("ablations", []),
                 candidates=candidates,
                 conditions=[],
             )
         size = sizes[row["id"]]
-        base = next(c["id"] for c in size["candidates"] if c["backend"] == "primitive")
-        base_samples = y["results"][base]["samples_us"]
+        base = y["results"].get(size["reference_id"], {})
+        base_samples = base.get("samples_us", []) if base.get("status") == "validated" else []
         observations = []
-        for c in size["candidates"]:
+        for c, candidate in zip(size["candidates"], row["candidates"], strict=True):
             result = y["results"][c["id"]]
             samples = result["samples_us"]
             us = median(samples) if samples else None
             observations.append(
                 dict(
                     result=result,
+                    support=compiler_support(row, candidate, result, y.get("compiler", {})),
                     us=us,
-                    speed=median(base_samples) / us if base_samples and us else None,
+                    speed=median(base_samples) / us if base_samples and us and result["status"] == "validated" else None,
+                    paired_wins=sum(a < b for a, b in zip(samples, base_samples))
+                    if base_samples and len(samples) == len(base_samples) and result["status"] == "validated" else None,
                     kept=c["id"] in y["ranking"]["candidates"],
                 )
             )
@@ -307,9 +478,16 @@ def dashboard_data(rows):
     return runs
 
 
-def render(rows):
+def render(rows, tiles=(), catalog_ids=()):
+    runs = dashboard_data(rows)
+    if tiles:
+        for run in runs.values():
+            if any(c["lineage"] == "pctclip-lsci" for c in run["cases"].values()):
+                run["stencil_study"] = [dict(t, python=stencil_decomposition(t["workload"])) for t in tiles if "workload" in t]
+                run["stencil_metadata"] = next((t for t in tiles if "replays" in t), {})
+                run["shipping"] = next((t for t in run["stencil_study"] if t["workload"] == "shipping"), None)
     data = json.dumps(
-        dashboard_data(rows), ensure_ascii=True, separators=(",", ":"), allow_nan=False
+        runs, ensure_ascii=True, separators=(",", ":"), allow_nan=False
     )
     template = (HERE / "dashboard.html").read_text(encoding="utf-8")
     return (
@@ -319,5 +497,6 @@ def render(rows):
         .replace(
             "/* DASHBOARD_JS */", (HERE / "dashboard.js").read_text(encoding="utf-8")
         )
+        .replace("/* CATALOG_IDS */ []", json.dumps(list(catalog_ids)).replace("<", "\\u003c"))
         .replace("<!-- DASHBOARD_DATA -->", data.replace("<", "\\u003c"))
     )

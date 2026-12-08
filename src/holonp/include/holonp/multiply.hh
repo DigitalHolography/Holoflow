@@ -41,7 +41,12 @@ public:
   Pointwise pointwise(std::span<const holoflow::core::TDesc> inputs,
                       const nlohmann::json                  &settings) const override {
     using holoflow::core::DType;
-    if (!settings.empty() || inputs.size() != 2 || inputs[1].dtype != DType::CF32)
+    if (!settings.empty() || inputs.size() != 2)
+      return std::nullopt;
+    if (inputs[0].dtype == DType::F32 && inputs[1].dtype == DType::F32)
+      return ScalarFunction{DType::F32, "eval",
+                            "__device__ float eval(float a,float b){ return a*b; }"};
+    if (inputs[1].dtype != DType::CF32)
       return std::nullopt;
     if (inputs[0].dtype == DType::CF32)
       return ScalarFunction{DType::CF32, "fused_multiply", fft_fusion().device_source};

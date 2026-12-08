@@ -15,6 +15,7 @@
 #include "curaii/cuda.hh"
 #include "holonp/clip.hh"
 #include "holonp/math_unary.hh"
+#include "utils/tensor_common.hh"
 #include <cmath>
 #include <cuComplex.h>
 #include <stdexcept>
@@ -136,12 +137,11 @@ holoflow::core::InferResult inf(std::span<const holoflow::core::TDesc> i, Op o,
     throw std::invalid_argument("holonp log: complex input is not supported");
   if (o == Op::Clip)
     (void)j.get<ClipSettings>();
+  const auto dtype = o == Op::Sqrt && i[0].dtype == holoflow::core::DType::CF32
+                         ? holoflow::core::DType::CF32
+                         : holoflow::core::DType::F32;
   return {.input_descs   = {i[0]},
-          .output_descs  = {{i[0].shape,
-                             o == Op::Sqrt && i[0].dtype == holoflow::core::DType::CF32
-                                 ? holoflow::core::DType::CF32
-                                 : holoflow::core::DType::F32,
-                             holoflow::core::MemLoc::Device}},
+          .output_descs  = {utils::make_contiguous_desc(i[0].shape, dtype, i[0].mem_loc)},
           .owned_inputs  = {false},
           .owned_outputs = {false},
           .kind          = holoflow::core::TaskKind::Sync};

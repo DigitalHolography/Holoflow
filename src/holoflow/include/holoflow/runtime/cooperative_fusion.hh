@@ -22,6 +22,11 @@ struct Offer {
   std::string         rejection;
 };
 
+void discover_tiles(const Graph &, const core::Registry &, std::span<const Vertex>,
+                    std::vector<Offer> &);
+
+void prioritize_tiles(const Graph &, const core::Registry &, std::vector<Offer> &);
+
 inline std::vector<Offer> discover(const Graph &graph, const core::Registry &registry) {
   const auto         &factory = registry.get_sync("CooperativeFusion");
   std::vector<Offer>  offers;
@@ -137,6 +142,7 @@ inline std::vector<Offer> discover(const Graph &graph, const core::Registry &reg
     };
     visit(visit, start, host_start ? 0 : -1, graph[start].infer.input_descs.size() == 2);
   }
+  discover_tiles(graph, registry, order, offers);
   std::map<Vertex, size_t> rank;
   for (size_t i = 0; i < order.size(); ++i)
     rank[order[i]] = i;
@@ -148,6 +154,7 @@ inline std::vector<Offer> discover(const Graph &graph, const core::Registry &reg
     return std::tie(a.replacement.settings.at("host"), a.nodes) <
            std::tie(b.replacement.settings.at("host"), b.nodes);
   });
+  prioritize_tiles(graph, registry, offers);
   return offers;
 }
 
@@ -201,6 +208,7 @@ inline core::GraphSpec contract(const Graph &graph, const std::vector<const Offe
         mapped[member] = fused;
     }
   }
+  std::set<Port> connected_inputs;
   for (auto e : boost::make_iterator_range(edges(graph))) {
     auto from = source(e, graph), to = target(e, graph);
     auto ports = graph[e].spec;
@@ -210,6 +218,8 @@ inline core::GraphSpec contract(const Graph &graph, const std::vector<const Offe
       ports.out_idx = owner.at(from)->outputs.at({from, ports.out_idx});
     if (owner.contains(to)) {
       ports.in_idx = owner.at(to)->bindings.at({to, ports.in_idx});
+      if (!connected_inputs.emplace(mapped.at(to), ports.in_idx).second)
+        continue;
     }
     add_edge(mapped.at(from), mapped.at(to), ports, result);
   }

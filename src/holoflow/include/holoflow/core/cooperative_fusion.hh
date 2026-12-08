@@ -4,6 +4,29 @@
 #include "holoflow/core/tasks.hh"
 
 namespace holoflow::core::fusion {
+// Axis reductions and spatial gathers can independently declare their iteration and arithmetic.
+struct BoxFootprint {
+  int   axis, radius;
+  float weight;
+  bool  symmetric; // Otherwise zero outside the input.
+};
+class Stencil {
+public:
+  virtual ~Stencil()                                                          = default;
+  virtual std::optional<BoxFootprint> footprint(std::span<const TDesc>,
+                                                const nlohmann::json &) const = 0;
+};
+
+struct AdditiveReduction {
+  std::vector<int> axes;
+  bool             mean, keepdims;
+};
+class Reduction {
+public:
+  virtual ~Reduction()                                              = default;
+  virtual AdditiveReduction reduction(const nlohmann::json &) const = 0;
+};
+
 // A load stage consumes the preceding value at port zero. A binary stage also
 // reads a contiguous trailing-shape operand at the same output coordinate.
 struct LoadStage {

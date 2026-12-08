@@ -13,19 +13,9 @@
 // limitations under the License.
 
 #include "holonp/max.hh"
-#include "utils/tensor_common.hh"
-
-#include <algorithm>
-#include <cuComplex.h>
-#include <cub/cub.cuh>
-#include <numeric>
+#include "reduce/extrema.hh"
 
 namespace holonp {
-
-// -----------------------------------------------------------------------------
-// JSON Serialization
-// -----------------------------------------------------------------------------
-
 void to_json(nlohmann::json &j, const MaxSettings &s) {
   j["keepdims"] = s.keepdims;
   if (s.axis.empty())
@@ -57,214 +47,11 @@ void from_json(const nlohmann::json &j, MaxSettings &s) {
 }
 
 namespace {
-
-template <typename T> using DevPtr = curaii::unique_device_ptr<T>;
-
-// -------------------------------------------------------------------------------------------------
-// Helpers & Utilities
-// -------------------------------------------------------------------------------------------------
-
 inline void check(bool cond, const std::string &msg) {
   if (!cond)
     throw std::invalid_argument("Max: " + msg);
 }
-
-// -------------------------------------------------------------------------------------------------
-// Device Kernels & Functors
-// -------------------------------------------------------------------------------------------------
-
-template <typename T> struct MaxOp {
-  __device__ __forceinline__ T operator()(const T &a, const T &b) const { return (a > b) ? a : b; }
-};
-
-template <> struct MaxOp<cuFloatComplex> {
-  __device__ __forceinline__ cuFloatComplex operator()(const cuFloatComplex &a,
-                                                       const cuFloatComplex &b) const {
-    if (a.x != b.x)
-      return a.x > b.x ? a : b;
-    return a.y > b.y ? a : b;
-  }
-};
-
-// Fast-path kernel: No modulo divisions, pure coalesced memory loading.
-template <typename T, int BLOCK_SIZE>
-__global__ void max_kernel_contiguous(const T *__restrict__ in, T *__restrict__ out,
-                                      size_t total_out, size_t total_red, int out_ndim,
-                                      const size_t *__restrict__ out_strides,
-                                      const int *__restrict__ out_to_in_map,
-                                      const size_t *__restrict__ in_strides) {
-
-  const size_t out_idx = blockIdx.x;
-  if (out_idx >= total_out)
-    return;
-
-  size_t in_base_offset = 0;
-  size_t temp           = out_idx;
-  for (int i = 0; i < out_ndim; ++i) {
-    size_t coord = temp / out_strides[i];
-    temp %= out_strides[i];
-    in_base_offset += coord * in_strides[out_to_in_map[i]];
-  }
-
-  const T *in_ptr = in + in_base_offset;
-
-  // Idempotent initialization: everyone starts with the 0-th element to safely feed CUB
-  T best_val = in_ptr[0];
-
-  for (size_t r = threadIdx.x; r < total_red; r += BLOCK_SIZE) {
-    best_val = MaxOp<T>()(best_val, in_ptr[r]);
-  }
-
-  using BlockReduce = cub::BlockReduce<T, BLOCK_SIZE>;
-  __shared__ typename BlockReduce::TempStorage temp_storage;
-
-  T block_best = BlockReduce(temp_storage).Reduce(best_val, MaxOp<T>());
-
-  if (threadIdx.x == 0) {
-    out[out_idx] = block_best;
-  }
-}
-
-// Fallback kernel: Arbitrary multidimensional striding.
-template <typename T, int BLOCK_SIZE>
-__global__ void
-max_kernel_strided(const T *__restrict__ in, T *__restrict__ out, size_t total_out,
-                   size_t total_red, int out_ndim, int red_ndim,
-                   const size_t *__restrict__ out_strides, const int *__restrict__ out_to_in_map,
-                   const size_t *__restrict__ in_strides, const size_t *__restrict__ red_strides,
-                   const int *__restrict__ red_axes_map) {
-
-  const size_t out_idx = blockIdx.x;
-  if (out_idx >= total_out)
-    return;
-
-  size_t in_base_offset = 0;
-  size_t temp           = out_idx;
-  for (int i = 0; i < out_ndim; ++i) {
-    size_t coord = temp / out_strides[i];
-    temp %= out_strides[i];
-    in_base_offset += coord * in_strides[out_to_in_map[i]];
-  }
-
-  T best_val = in[in_base_offset];
-
-  for (size_t r = threadIdx.x; r < total_red; r += BLOCK_SIZE) {
-    size_t in_offset = in_base_offset;
-    size_t temp_r    = r;
-    for (int i = 0; i < red_ndim; ++i) {
-      size_t coord = temp_r / red_strides[i];
-      temp_r %= red_strides[i];
-      in_offset += coord * in_strides[red_axes_map[i]];
-    }
-    best_val = MaxOp<T>()(best_val, in[in_offset]);
-  }
-
-  using BlockReduce = cub::BlockReduce<T, BLOCK_SIZE>;
-  __shared__ typename BlockReduce::TempStorage temp_storage;
-
-  T block_best = BlockReduce(temp_storage).Reduce(best_val, MaxOp<T>());
-
-  if (threadIdx.x == 0) {
-    out[out_idx] = block_best;
-  }
-}
-
-// -------------------------------------------------------------------------------------------------
-// Task implementation
-// -------------------------------------------------------------------------------------------------
-
-class Max : public holoflow::core::ISyncTask {
-public:
-  Max(MaxSettings settings, holoflow::core::TDesc idesc, cudaStream_t stream, size_t total_out,
-      size_t total_red, int out_ndim, int red_ndim, bool is_red_contiguous,
-      DevPtr<size_t> in_strides, DevPtr<size_t> out_strides, DevPtr<int> out_to_in_map,
-      DevPtr<size_t> red_strides, DevPtr<int> red_axes_map)
-      : settings_(std::move(settings)), idesc_(std::move(idesc)), stream_(stream),
-        total_out_(total_out), total_red_(total_red), out_ndim_(out_ndim), red_ndim_(red_ndim),
-        is_red_contiguous_(is_red_contiguous), d_in_strides_(std::move(in_strides)),
-        d_out_strides_(std::move(out_strides)), d_out_to_in_map_(std::move(out_to_in_map)),
-        d_red_strides_(std::move(red_strides)), d_red_axes_map_(std::move(red_axes_map)) {}
-
-  holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override;
-
-  const MaxSettings           &settings() const { return settings_; }
-  const holoflow::core::TDesc &idesc() const { return idesc_; }
-  void                         update_stream(cudaStream_t stream) { stream_ = stream; }
-
-private:
-  MaxSettings           settings_;
-  holoflow::core::TDesc idesc_;
-  cudaStream_t          stream_;
-  size_t                total_out_;
-  size_t                total_red_;
-  int                   out_ndim_;
-  int                   red_ndim_;
-  bool                  is_red_contiguous_;
-  DevPtr<size_t>        d_in_strides_;
-  DevPtr<size_t>        d_out_strides_;
-  DevPtr<int>           d_out_to_in_map_;
-  DevPtr<size_t>        d_red_strides_;
-  DevPtr<int>           d_red_axes_map_;
-};
-
 } // namespace
-
-// -------------------------------------------------------------------------------------------------
-// Max Task Implementation
-// -------------------------------------------------------------------------------------------------
-
-holoflow::core::OpResult Max::execute(holoflow::core::SyncCtx &ctx) {
-  if (total_out_ == 0 || total_red_ == 0)
-    return holoflow::core::OpResult::Ok;
-
-  const auto &idesc = ctx.inputs[0].desc;
-  auto       *idata = ctx.inputs[0].data();
-  auto       *odata = ctx.outputs[0].data();
-
-  // 1 Block directly handles 1 output element map
-  constexpr int block_size = 256;
-  const int     grid_size  = static_cast<int>(total_out_);
-
-#define LAUNCH_MAX_KERNEL(Type)                                                                    \
-  if (is_red_contiguous_) {                                                                        \
-    max_kernel_contiguous<Type, block_size><<<grid_size, block_size, 0, stream_>>>(                \
-        reinterpret_cast<const Type *>(idata), reinterpret_cast<Type *>(odata), total_out_,        \
-        total_red_, out_ndim_, d_out_strides_.get(), d_out_to_in_map_.get(), d_in_strides_.get()); \
-  } else {                                                                                         \
-    max_kernel_strided<Type, block_size><<<grid_size, block_size, 0, stream_>>>(                   \
-        reinterpret_cast<const Type *>(idata), reinterpret_cast<Type *>(odata), total_out_,        \
-        total_red_, out_ndim_, red_ndim_, d_out_strides_.get(), d_out_to_in_map_.get(),            \
-        d_in_strides_.get(), d_red_strides_.get(), d_red_axes_map_.get());                         \
-  }
-
-  switch (idesc.dtype) {
-  case holoflow::core::DType::U8:
-    LAUNCH_MAX_KERNEL(std::uint8_t);
-    break;
-  case holoflow::core::DType::U16:
-    LAUNCH_MAX_KERNEL(std::uint16_t);
-    break;
-  case holoflow::core::DType::F32:
-    LAUNCH_MAX_KERNEL(float);
-    break;
-  case holoflow::core::DType::CF32:
-    LAUNCH_MAX_KERNEL(cuFloatComplex);
-    break;
-  default:
-    logger()->error("[Max::execute] unsupported dtype");
-    std::abort();
-  }
-
-#undef LAUNCH_MAX_KERNEL
-
-  CUDA_CHECK(cudaGetLastError());
-  return holoflow::core::OpResult::Ok;
-}
-
-// -------------------------------------------------------------------------------------------------
-// Factory Implementation
-// -------------------------------------------------------------------------------------------------
-
 holoflow::core::InferResult MaxFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
                                               const nlohmann::json &jsettings) const {
   check(input_descs.size() == 1, "expected exactly 1 input");
@@ -273,27 +60,9 @@ holoflow::core::InferResult MaxFactory::infer(std::span<const holoflow::core::TD
 
   check(idesc.mem_loc == holoflow::core::MemLoc::Device, "input must be on Device");
 
-  const int  ndim = static_cast<int>(idesc.shape.size());
-  const auto axes = utils::normalize_axes(settings.axis, ndim);
-
-  std::vector<bool> is_reduced(ndim, false);
-  for (int a : axes)
-    is_reduced[a] = true;
-
-  std::vector<size_t> out_shape;
-  if (settings.keepdims) {
-    out_shape = std::vector<size_t>(idesc.shape.begin(), idesc.shape.end());
-    for (int a : axes)
-      out_shape[a] = 1;
-  } else {
-    out_shape.reserve(ndim - axes.size());
-    for (int i = 0; i < ndim; ++i) {
-      if (!is_reduced[i])
-        out_shape.push_back(idesc.shape[i]);
-    }
-  }
-
-  const auto odesc = utils::make_contiguous_desc(out_shape, idesc.dtype, idesc.mem_loc);
+  const auto  geometry  = reduce::plan(idesc, settings.axis, settings.keepdims);
+  const auto &out_shape = geometry.shape;
+  const auto  odesc     = utils::make_contiguous_desc(out_shape, idesc.dtype, idesc.mem_loc);
 
   return {.input_descs   = {idesc},
           .output_descs  = {odesc},
@@ -304,118 +73,32 @@ holoflow::core::InferResult MaxFactory::infer(std::span<const holoflow::core::TD
 }
 
 std::unique_ptr<holoflow::core::ISyncTask>
-MaxFactory::create(std::span<const holoflow::core::TDesc> input_descs,
-                   const nlohmann::json                  &jsettings,
-                   const holoflow::core::SyncCreateCtx   &ctx) const {
-  (void)infer(input_descs, jsettings);
-
-  const auto  settings = jsettings.get<MaxSettings>();
-  const auto &idesc    = input_descs[0];
-  const int   ndim     = static_cast<int>(idesc.shape.size());
-  const int   itemsize = static_cast<int>(holoflow::core::size_of(idesc.dtype));
-
-  const auto        reduce_axes = utils::normalize_axes(settings.axis, ndim);
-  std::vector<bool> is_reduced(ndim, false);
-  for (int a : reduce_axes)
-    is_reduced[a] = true;
-
-  // 1. Output Shape & Map
-  std::vector<size_t> out_shape;
-  std::vector<int>    out_to_in_map;
-
-  if (settings.keepdims) {
-    out_shape = std::vector<size_t>(idesc.shape.begin(), idesc.shape.end());
-    out_to_in_map.resize(ndim);
-    std::iota(out_to_in_map.begin(), out_to_in_map.end(), 0);
-    for (int a : reduce_axes)
-      out_shape[a] = 1;
-  } else {
-    for (int i = 0; i < ndim; ++i) {
-      if (!is_reduced[i]) {
-        out_shape.push_back(idesc.shape[i]);
-        out_to_in_map.push_back(i);
-      }
-    }
-  }
-
-  // 2. Strides Setup
-  std::vector<size_t> in_strides_elem;
-  if (idesc.strides.empty()) {
-    in_strides_elem = utils::compact_strides(idesc.shape);
-  } else {
-    in_strides_elem = utils::bytes_to_elements(idesc.strides, itemsize);
-  }
-
-  auto out_strides_elem = utils::compact_strides(out_shape);
-
-  std::vector<size_t> red_dims_shape;
-  for (int a : reduce_axes)
-    red_dims_shape.push_back(idesc.shape[a]);
-  auto red_strides_elem = utils::compact_strides(red_dims_shape);
-
-  size_t total_out = 1;
-  for (auto d : out_shape)
-    total_out *= d;
-  size_t total_red = 1;
-  for (auto d : red_dims_shape)
-    total_red *= d;
-
-  // 3. Fast-Path Contiguous Detection
-  bool is_red_contiguous = true;
-  if (!red_dims_shape.empty()) {
-    size_t expected_stride = 1;
-    for (int i = static_cast<int>(reduce_axes.size()) - 1; i >= 0; --i) {
-      int axis = reduce_axes[i];
-      if (in_strides_elem[axis] != expected_stride) {
-        is_red_contiguous = false;
-        break;
-      }
-      expected_stride *= idesc.shape[axis];
-    }
-  }
-
-  // 4. Upload
-  auto upload = [&]<typename T>(const std::vector<T> &host_vec) -> DevPtr<T> {
-    if (host_vec.empty())
-      return nullptr;
-    auto d_ptr = curaii::make_unique_device_ptr<T>(host_vec.size());
-    CUDA_CHECK(cudaMemcpyAsync(d_ptr.get(), host_vec.data(), host_vec.size() * sizeof(T),
-                               cudaMemcpyHostToDevice, ctx.stream));
-    return d_ptr;
+MaxFactory::create(std::span<const holoflow::core::TDesc> inputs, const nlohmann::json &json,
+                   const holoflow::core::SyncCreateCtx &ctx) const {
+  (void)infer(inputs, json);
+  const auto  settings = json.get<MaxSettings>();
+  const auto &desc     = inputs[0];
+  auto        make     = [&]<class T>() -> std::unique_ptr<holoflow::core::ISyncTask> {
+    return reduce::make(reduce::Extreme<T, false>{}, "Max", desc, settings, ctx.stream);
   };
-
-  auto d_in_strides  = upload(in_strides_elem);
-  auto d_out_strides = upload(out_strides_elem);
-  auto d_out_to_in   = upload(out_to_in_map);
-  auto d_red_strides = upload(red_strides_elem);
-  auto d_red_axes    = upload(reduce_axes);
-
-  CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
-
-  return std::make_unique<Max>(
-      settings, idesc, ctx.stream, total_out, total_red, static_cast<int>(out_shape.size()),
-      static_cast<int>(reduce_axes.size()), is_red_contiguous, std::move(d_in_strides),
-      std::move(d_out_strides), std::move(d_out_to_in), std::move(d_red_strides),
-      std::move(d_red_axes));
+  switch (desc.dtype) {
+  case holoflow::core::DType::U8:
+    return make.template operator()<uint8_t>();
+  case holoflow::core::DType::U16:
+    return make.template operator()<uint16_t>();
+  case holoflow::core::DType::F32:
+    return make.template operator()<float>();
+  case holoflow::core::DType::CF32:
+    return make.template operator()<float2>();
+  default:
+    throw std::invalid_argument("Max: unsupported input dtype");
+  }
 }
 
 std::unique_ptr<holoflow::core::ISyncTask>
-MaxFactory::update(std::unique_ptr<holoflow::core::ISyncTask> old_task,
-                   std::span<const holoflow::core::TDesc>     input_descs,
-                   const nlohmann::json                      &jsettings,
-                   const holoflow::core::SyncCreateCtx       &ctx) const {
-  (void)infer(input_descs, jsettings);
-
-  auto *old_max = dynamic_cast<Max *>(old_task.get());
-  if (old_max != nullptr && input_descs.size() == 1) {
-    const auto settings = jsettings.get<MaxSettings>();
-    if (settings == old_max->settings() && utils::same_desc(input_descs[0], old_max->idesc())) {
-      old_max->update_stream(ctx.stream);
-      return old_task;
-    }
-  }
-
-  return create(input_descs, jsettings, ctx);
+MaxFactory::update(std::unique_ptr<holoflow::core::ISyncTask> old,
+                   std::span<const holoflow::core::TDesc> inputs, const nlohmann::json &json,
+                   const holoflow::core::SyncCreateCtx &ctx) const {
+  return reduce::update<MaxSettings>(*this, std::move(old), inputs, json, ctx, "Max");
 }
-
 } // namespace holonp

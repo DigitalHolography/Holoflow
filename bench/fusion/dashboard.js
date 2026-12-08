@@ -3,6 +3,9 @@
 "use strict";
 
 const runs = JSON.parse(document.getElementById("data").textContent);
+const catalogIds = /* CATALOG_IDS */ [];
+const overviewId = "All catalog cases";
+const caseRuns = new Map();
 const $ = id => document.getElementById(id);
 const esc = value =>
     String(value ?? "")
@@ -18,6 +21,9 @@ const modeNames = {
   historical: "Historical batch replay"
 };
 const facets = {
+  operation: "Operation",
+  families: "Operation family",
+  support: "Compiler fusion",
   source: "Source",
   relation: "Seed provenance",
   construction: "Construction",
@@ -41,7 +47,7 @@ function median(values) {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 const state = {
-  view: "Cases",
+  view: "Patterns",
   run: "",
   filters: {},
   search: "",
@@ -53,6 +59,12 @@ const state = {
 let records = [], choices = {};
 function values(r, key) {
   switch (key) {
+    case "operation":
+      return r.c.operations;
+    case "families":
+      return r.c.families;
+    case "support":
+      return [r.o.support[0]];
     case "source":
       return [r.c.origin.source];
     case "relation":
@@ -108,7 +120,8 @@ function selectRun(id) {
           const search = [
             c.lineage, c.variation, c.family, c.reference, ...(c.pipeline_sites || []),
             c.id, v.id, v.layout, v.backend, "C" + (index + 1),
-            ...v.kinds, ...reasons, ...v.witnesses.flat()
+            ...c.operations, c.operations.includes("PctClip") ? "percentile clipping" : "",
+            ...c.families, ...o.support, ...v.kinds, ...reasons, ...v.witnesses.flat()
           ].join(" ").toLowerCase();
           records.push({c, s, d, v, o, index, reasons, search, id: records.length});
         });
@@ -119,12 +132,23 @@ function selectRun(id) {
     choices[key] = unique(records.flatMap(r => values(r, key)));
     if (key === "construction") choices[key] = unique([...choices[key], "Seeded fuzz variation"]);
   }
+  if (id === overviewId) {
+    $("context").textContent = caseRuns.size + " of " + catalogIds.length + " catalog cases measured across " +
+        new Set(caseRuns.values()).size + " runs. Each case shows its latest saved run.";
+    render();
+    return;
+  }
   const meta = runs[id].metadata, target = meta.target || {};
   const info = [
     target.gpu, target.l2_bytes && (target.l2_bytes / 2 ** 20 + " MiB L2"),
     meta.timing || "CUDA events around a batch of graph launches"
   ].filter(Boolean);
   const cache = meta.cache_control, checks = [];
+  if (meta.ci_window) {
+    const w = meta.ci_window;
+    checks.push("Local CI worker · " + (w.overlap ? "overlap observed" : "no overlap observed") +
+        " · " + w.started_utc + " to " + w.ended_utc + (w.poll_ms ? " · polled every " + w.poll_ms + " ms" : ""));
+  }
   if (cache?.warm_us?.length && cache?.post_sweep_us?.length) {
     checks.push(
         "Read probe (" + cache.probe_bytes / 2 ** 20 + " MiB) · " + median(cache.warm_us).toFixed(2) +
@@ -154,7 +178,8 @@ function matching() {
   const active = Object.keys(facets).map(key => [key, selected(key)]).filter(([, v]) => v.length);
   const words = state.search.toLowerCase().trim().split(/\s+/).filter(Boolean);
   return records.filter(
-      r => words.every(w => r.search.includes(w)) &&
+      r => words.every(w => choices.operation.some(op => op.toLowerCase() === w)
+                                ? r.c.operations.some(op => op.toLowerCase() === w) : r.search.includes(w)) &&
           active.every(([key, vals]) => values(r, key).some(v => vals.includes(v))));
 }
 function renderFilters() {
@@ -193,16 +218,55 @@ function group(rows, key) {
   return groups;
 }
 const caseName = r => r.c.lineage + " / " + r.c.variation;
-const label = r => "C" + (r.index + 1) + " · " + r.v.backend + (r.v.cooperative_pick ? " · cooperative pick" : r.v.compiler_selected ? " · compiler pick" : "");
+const displaySchedules = {
+  primitive: "Current PctClip + scaled U8",
+  "pctclip-decomposed": "Decomposed F32 to U8",
+  "pctclip-fused-u8": "Full ROI sort + fused U8",
+  "pctclip-tail-u8": "Block tails + fused U8"
+};
+const label = r => "C" + (r.index + 1) + " · " +
+    (r.v.backend === "study-minmax-separate-mean" ? "Fused min and max + separate specialized mean" :
+     r.v.backend === "study-block-abs-max" ? "Fused abs and max · 256 threads per output" :
+     r.v.backend === "cub-transform-reduce" ? "CUB TransformReduce · cuda::maximum" :
+     r.v.backend === "cub-transform-fmax" ? "CUB TransformReduce · fmaxf" :
+     r.c.abs_profile && r.v.backend === "primitive" && r.c.lineage === "reduce-abs-max" ? "Decomposed Abs + Max · fmaxf" :
+     r.v.backend === "cub-min-max-mean" ? "CUB TransformReduce · min, max and mean" :
+     r.v.backend === "cub-transform-iterator-max" ? "CUB DeviceReduce::Max with transform iterator" :
+     r.v.backend === "study-reduction" && r.c.lineage === "reduce-abs-max" ? "Fused abs and max · one thread per output" :
+     r.v.backend === "study-separate-reductions" ? "Separate specialized reductions" :
+     r.v.backend === "study-reduction" && r.c.lineage === "reduce-min-max-mean" ? "Fused min, max and mean" :
+     r.v.backend === "doppler-block-mean" ? "Block mean + parallel divide" :
+     r.v.backend === "doppler-block-normalize" ? "Block mean and divide in one kernel" :
+     r.c.lineage.startsWith("doppler-") ? (r.v.backend === "primitive" ? "Decomposed GPU schedule" : "Fused GPU schedule") :
+    ((r.c.lineage === "pctclip-display" && displaySchedules[r.v.backend]) ||
+     (r.v.backend === "primitive" ? "Decomposed GPU schedule" : r.v.backend)));
 const condition = r => r.s.tiers.join(" / ") + " · " + pretty("mode", r.d.mode);
+const isReference = r => r.v.id === r.s.reference_id;
+const isFusion = r => !isReference(r) && !r.v.backend.startsWith("study-separate");
+function timeChange(speed) {
+  const change = 100 * (1 - 1 / speed);
+  return Math.abs(change) < 0.05 ? "Same median time" :
+      Math.abs(change).toFixed(1) + "% " + (change > 0 ? "less" : "more") + " GPU time";
+}
 const jump = (r, text, cls = "open") =>
     '<button class="' + cls + '" data-jump="' + r.id + '">' + esc(text) + '</button>';
 function casesView(rows) {
   const tr = [...group(rows, r => r.c).values()]
                  .map(items => {
                    const r = items[0];
+                   const sizes = [...group(items, r => r.s).values()];
+                   const size = sizes.find(g => g[0].s.tiers.includes("original")) || sizes[0];
+                   const conditions = [...group(size, r => r.d).values()];
+                   const compared = conditions.find(g => g[0].d.mode === "rotating") || conditions[0];
+                   const fastest = compared.filter(row => isFusion(row) && row.o.speed > 0)
+                       .sort((a,b) => a.o.us - b.o.us)[0];
+                   const ref = compared[0].s.candidates.findIndex(v => v.id === compared[0].s.reference_id);
+                   const gain = fastest ? '<strong>' + fastest.o.speed.toFixed(2) + '×</strong> · ' +
+                       timeChange(fastest.o.speed) + '<br><small>C' + (fastest.index + 1) + ' vs C' + (ref + 1) +
+                       ' · ' + esc(condition(fastest)) + ' · case ranking: ' + esc(fastest.d.ranking) + '</small>' :
+                       'No measured fusion comparison';
                    return '<tr><td>' + jump(r, caseName(r)) + '<br><small>' + esc(r.c.family) +
-                       '</small></td><td>' + tag(r.c.origin.source) + '<br><small>' +
+                       '</small></td><td>' + gain + '</td><td>' + tag(r.c.origin.source) + '<br><small>' +
                        esc(r.c.origin.relation) + '</small></td><td>' + esc(r.c.construction) +
                        '</td><td class="num">' + unique(items.map(pairKey)).length + '</td></tr>';
                  })
@@ -210,15 +274,15 @@ function casesView(rows) {
   return panel(
       '<div class="section-head"><h2>Case index</h2></div>' +
       (tr ?
-           '<div class="scroll"><table><thead><tr><th>Case</th><th>Seed source</th><th>Construction</th><th>Matching candidates</th></tr></thead><tbody>' +
+           '<div class="scroll"><table><thead><tr><th>Case</th><th>Fastest matching fusion vs decomposed</th><th>Seed source</th><th>Construction</th><th>Matching candidates</th></tr></thead><tbody>' +
                tr + '</tbody></table></div>' :
            empty("No cases match these filters.")));
 }
 function evidence(r) {
   const result = r.o.result;
   const lines = [r.v.id, "Status · " + result.status];
-  if (r.v.cooperative_pick) lines.push("Selected by the cooperative planner");
-  else if (r.v.compiler_selected) lines.push("Selected by the compiler");
+  lines.push("Compiler fusion · " + r.o.support.join(" · "));
+  if (r.v.cooperative_pick) lines.push("Selected during cooperative discovery");
   const contract = result.contract;
   lines.push("Contract verdict · " + (contract?.verdict || "Not assessed"));
   if (contract?.evidence) lines.push(contract.evidence);
@@ -231,15 +295,14 @@ function evidence(r) {
     for (const [value, uses] of Object.entries(group)) lines.push(value + " → " + uses.join(", "));
   if (result.counterexample) lines.push("Independent counterexample · " + JSON.stringify(result.counterexample));
   if (result.validation) lines.push("Numerical validation · " + result.validation);
+  if (result.all_nan_output != null) lines.push("All-NaN input · " + result.all_nan_output);
   if (result.observed_backend) lines.push("Observed backend · " + result.observed_backend);
   if (result.semantics) lines.push(result.semantics.eligibility + " · " + result.semantics.reason);
   if (result.samples_us.length)
     lines.push("Rounds (µs) · " + result.samples_us.map(t => t.toFixed(3)).join(", "));
   if (result.repetitions) lines.push("Replays per round · " + result.repetitions.join(", "));
-  if (result.paired_wins_vs_primitive != null && r.v.backend !== "primitive")
-    lines.push(
-        "Faster than primitive · " + result.paired_wins_vs_primitive + "/" + result.samples_us.length +
-        " rounds");
+  if (r.o.paired_wins != null && !isReference(r))
+    lines.push("Faster than decomposed · " + r.o.paired_wins + "/" + result.samples_us.length + " rounds");
   if (result.sweep_us)
     lines.push("Sweep per round (µs, excluded) · " + result.sweep_us.map(t => t.toFixed(2)).join(", "));
   if (result.status === "invalid") lines.push(...r.v.witnesses.map(w => w.join(" · ")));
@@ -250,10 +313,11 @@ function evidence(r) {
 function cell(r, matched) {
   if (!r) return '<td>—</td>';
   const {us, speed, kept, result} = r.o;
-  const timing = us == null ? result.status :
-                              us.toFixed(2) + " µs" + (speed == null ? "" : " · " + speed.toFixed(2) + "×");
+  const timing = us == null ? result.status : us.toFixed(r.c.abs_profile ? 3 : 2) + " µs";
+  const comparison = isReference(r) ? "Decomposed reference" : speed > 0 ?
+      speed.toFixed(2) + "× vs decomposed · " + timeChange(speed) : "";
   return '<td tabindex="-1" id="obs-' + r.id + '" class="measure ' + (kept ? "kept " : "") +
-      (state.focus === r.id ? "focus-cell" : "") + '">' + esc(timing) +
+      (state.focus === r.id ? "focus-cell" : "") + '">' + esc(timing) + (comparison ? '<br><strong>' + esc(comparison) + '</strong>' : '') +
       (us != null && result.status !== "validated" ? '<br>' + esc(result.status) : '') +
       (kept ? '<br><b>Retained</b>' : '') + (!matched ? '<br><small>Context</small>' : '') + evidence(r) +
       '</td>';
@@ -294,9 +358,27 @@ function detailView(rows) {
       esc(c.lineage + " / " + c.variation) + '</h2><p>' +
       [c.origin.source, c.origin.relation, c.construction, c.family, c.eligibility, ...(c.unknowns === "Has unknown candidates" ? [c.unknowns] : [])].map(tag).join("") +
       '</p><p class="note">' + esc(c.origin.note) + '</p><p class="source">' +
-      unique([c.reference, ...(c.pipeline_sites || [])]).map(esc).join('<br>') +
-      '</p><small>' + esc([c.id, c.split].filter(Boolean).join(" · ")) + '</small>');
+      unique([c.reference, ...(c.pipeline_sites || [])]).map(site =>
+          site?.startsWith("https://github.com/DigitalHolography/HoloDoppler/blob/") ?
+              '<a href="' + esc(site) + '">HoloDoppler source at the measured function</a>' : esc(site)).join('<br>') +
+      '</p><small>' + esc([c.id, c.split, state.run === overviewId && "Evaluation run " + caseRuns.get(c.id)]
+          .filter(Boolean).join(" · ")) + '</small>');
+  const size = matches[0]?.s || Object.values(c.sizes)[0];
+  const precision = c.lineage === "doppler-masked-mean" ?
+      '<p class="note">The GPU schedules accumulate the masked sum in F64. On large finite F32 inputs the Python sum can overflow and produce a different normalized value.</p>' : '';
+  html += panel('<h3>Decomposed reference · Python</h3><pre>' + esc(size.python) +
+      '</pre><p class="note">Speedup = decomposed GPU median / candidate GPU median, at the same size and buffer mode.</p>' +
+      (c.abs_profile ? '<p class="note">Absolute-reduction study · seven unprofiled timing rounds. Compiler selection was checked in the earlier corpus run.</p>' : '') +
+      precision);
   if (!matches.length) return html + panel(empty("This case has no observations matching the filters."));
+  if (c.lineage === "pctclip-lsci") {
+    html += panel("<h3>Whole-image percentile clip</h3><p>Resident F32 contrast ratio → sort all samples → interpolate the 1st and 99th percentiles → clamp every pixel. Timing starts at the ratio plane and ends at the clipped F32 image.</p>" +
+        (runs[state.run].shipping ? '<a href="#shipping-measurement">View full LSCI pipeline measurement</a>' : ""));
+  } else if (c.lineage === "pctclip-display") {
+    html += panel("<h3>Display percentile clip</h3><p>Timings start at resident F32 planes and end at U8 display bytes. The base case also exports the clipped F32 image. " +
+        "The ellipse bounds are actual input samples. After clipping they are the image extrema, so the fused kernel can use them directly for scaling.</p>");
+  }
+  html += '<p class="note"><code>[A] [B]</code> shows separate stages. <code>[A → B]</code> groups operations in one stage. A library stage such as FFT can launch several kernels.</p>';
   html += '<label><input type="checkbox" id="all-candidates"' + (state.all ? " checked" : "") +
       '> Show all candidates in matching comparisons</label>';
   const context = records.filter(r => r.c === c && conditions.has(r.d));
@@ -315,15 +397,16 @@ function detailView(rows) {
         '</tr></thead><tbody>';
     for (const items of group(sizeRows, r => r.index).values()) {
       const r = items[0];
-      if (!state.all && r.v.backend !== "primitive" && !items.some(x => visible.has(x))) continue;
+      if (!state.all && !isReference(r) && !items.some(x => visible.has(x))) continue;
       const verdict = r.v.backend === "primitive" ? "" :
           '<div><small>Contract · ' + esc(r.o.result.contract?.verdict || "Not assessed") + '</small></div>';
       table += '<tr><td><strong>' + esc(label(r)) + '</strong><div class="layout">' + esc(r.v.layout) +
-          '</div>' + r.v.kinds.map(tag).join("") + verdict + '</td>' +
+          '</div>' + r.v.kinds.map(tag).join("") + '<div>Compiler fusion · ' +
+          esc(unique(items.map(item => item.o.support[0])).join(" / ")) + '</div>' + verdict + '</td>' +
           ds.map(d => {
               const obs = items.find(x => x.d === d);
               return cell(
-                  obs && (state.all || visible.has(obs) || obs.v.backend === "primitive") ? obs : null,
+                  obs && (state.all || visible.has(obs) || isReference(obs)) ? obs : null,
                   visible.has(obs));
             }).join("") +
           '</tr>';
@@ -331,18 +414,74 @@ function detailView(rows) {
     const compiler = ds.find(d => Object.keys(d.compiler).length)?.compiler;
     html += panel(
         '<h3>' + esc(s.tiers.join(" / ")) + '</h3><p class="note">' + esc(desc.join(" · ")) +
-        '</p><details><summary>Primitive graph</summary><pre>' + esc(s.graph) + '</pre></details>' +
+        '</p><details><summary>' + (c.lineage.startsWith("doppler-") ? 'Upstream function outputs' : 'Primitive graph') + '</summary><pre>' + esc(s.graph) + '</pre></details>' +
         (compiler ? '<details><summary>Compiler evidence</summary><pre>' +
                  esc(JSON.stringify(compiler, null, 2)) + '</pre></details>' :
                     '') +
         table + '</tbody></table></div>' + cooperativeView(s, ds));
   }
+  html += timingView(matches);
+  if (c.lineage === "pctclip-lsci" && runs[state.run].shipping) {
+    const full = runs[state.run].shipping;
+    const meta = runs[state.run].stencil_metadata;
+    const provenance = [meta.target?.gpu, meta.replays && meta.replays + " fixed-buffer replays",
+        meta.revision && "checkout " + meta.revision.slice(0,8) + (meta.modified_checkout ? " (modified)" : "")].filter(Boolean);
+    html += '<section id="shipping-measurement" class="panel"><h3>Full LSCI pipeline measurement</h3><p>' +
+        esc(full.shape.join(" × ")) + ' · resident input through STD, MEAN and percentile-clipped RATIO</p><p>' +
+        esc(provenance.join(" · ")) + '</p>' +
+        stencilTimings(full) +
+        '</section>';
+  }
   return html;
 }
 
+function stencilTimings(t) {
+  const base = t.results.primitive?.median_us;
+  return '<h4>Decomposed reference · Python</h4><pre>' + esc(t.python) + '</pre>' +
+      Object.entries(t.results).map(([name,v]) => {
+        const role = name === "primitive" ? "Decomposed reference" : name;
+        const ratio = base > 0 && name !== "primitive" ? base / v.median_us : null;
+        return '<div>' + esc(role) + ' · ' + v.median_us.toFixed(2) + ' µs' +
+            (ratio ? ' · ' + ratio.toFixed(2) + '× vs decomposed · ' + timeChange(ratio) : '') +
+            (name === t.compiler ? ' · Selected' : '') + '</div>';
+      }).join("") + (base ? '' : '<small>Decomposed reference timing unavailable in this run.</small>');
+}
 function patternsView(rows) {
-  let html = panel(
-      '<h2>Fusion patterns</h2><p class="note">Each point is a validated fusion candidate. The dashed line marks its primitive baseline at 1×. Multi-kind candidates appear in each applicable group.</p>');
+  const active = selected("families");
+  const tiles = runs[state.run].stencil_study || [];
+  const families = ["Elementwise", "Reductions", "Stencils", "FFTs", ...choices.families]
+      .filter(f => choices.families.includes(f) || (f === "Stencils" && tiles.length));
+  const filter = (name, value) => '<button class="outcome" data-family="' + esc(value) +
+      '" aria-pressed="' + (value ? active.includes(value) : !active.length) + '">' + esc(name) + '</button>';
+  let html = panel('<h2>Patterns by operation family</h2><div class="breakdown">' +
+      [filter("All families", ""), ...unique(families).map(f => filter(f, f))].join("") + '</div>' +
+      (active.includes("FFTs") ? '<p class="note">FFT and FFT2 combine samples across an axis. Elementwise input and output stages can run in FFT load and store callbacks.</p>' : ''));
+  if (tiles.length && active.includes("Stencils")) {
+    const subset = tiles.filter(t => (t.workload + " stencil " + t.shape.join(" × ")).toLowerCase()
+        .includes(state.search.toLowerCase().trim()));
+    const timings = subset.map(t => '<details class="group"><summary>' + esc(t.workload + ' · ' + t.shape.join(' × ')) +
+        '</summary>' + stencilTimings(t) + '</details>');
+    html += panel('<h3>Focused stencil study</h3><p class="note">' + subset.length +
+        ' workloads from the separate fixed-buffer study. Times are µs per map.</p>' +
+        (timings.join("") || empty("No matching stencil workloads.")));
+    if (!rows.length) return html;
+  }
+  if (!rows.length) return html + panel(empty("No cases match these filters."));
+  const patterns = [...group(rows, r => r.c.lineage)].sort(([a],[b]) => a.localeCompare(b));
+  let list = "";
+  for (const [name, items] of patterns) {
+    const cases = [...group(items, r => r.c).values()];
+    const expression = items[0].c.expression;
+    list += '<div class="entry"><strong>' + esc(expression || name) + '</strong> · ' +
+        (expression ? '<small>' + esc(name) + '</small> · ' : '') + items[0].c.families.map(tag).join("") +
+        '<div>' + cases.map(g => '<button class="open" data-case="' + g[0].id + '" aria-label="' + esc(caseName(g[0])) + '">' +
+            esc(g[0].c.variation) + '</button>').join(" · ") + '</div></div>';
+  }
+  return html + panel('<h3>' + patterns.length + ' matching patterns</h3>' + list);
+}
+
+function timingView(rows) {
+  let html = "";
   if (!rows.length) return html + panel(empty("No comparisons match these filters."));
   const panels = new Map();
   for (const r of rows) {
@@ -354,7 +493,7 @@ function patternsView(rows) {
   }
   for (const [title, items] of panels) {
     const points =
-        items.filter(r => r.v.backend !== "primitive" && r.o.result.status === "validated" && r.o.speed > 0);
+        items.filter(r => isFusion(r) && r.o.speed > 0);
     const limit = points.reduce((max, r) => Math.max(max, r.o.speed), 1.25) * 1.04;
     const comparisons = [...group(items, r => r.d).values()].map(g => g[0]);
     let charts = '<h3>Recorded decisions</h3><div class="breakdown">';
@@ -373,8 +512,8 @@ function patternsView(rows) {
                             '</div>')
                       .join("");
     }
-    charts += '<h3>Speedup by fusion kind</h3>';
-    if (!points.length) charts += empty("No validated fusion with a measured primitive baseline.");
+    charts += '<h3>Speedup vs decomposed</h3>';
+    if (!points.length) charts += empty("No validated fusion with a measured decomposed reference.");
     for (const kind of unique(points.flatMap(r => r.v.kinds))) {
       if (selected("kind").length && !selected("kind").includes(kind)) continue;
       const groupPoints = points.filter(r => r.v.kinds.includes(kind)).sort((a, b) => a.o.speed - b.o.speed);
@@ -389,9 +528,7 @@ function patternsView(rows) {
       }
       charts += '</div></details>';
     }
-    html += panel(
-        '<h2>' + esc(title) + '</h2><p class="note">' + comparisons.length +
-        ' size-and-buffer comparisons · ' + points.length + ' validated fusion observations</p>' + charts);
+    html += panel('<details><summary>Timing plot · ' + esc(title) + '</summary>' + charts + '</details>');
   }
   return html;
 }
@@ -479,14 +616,16 @@ function render() {
   renderFilters();
   const rows = matching();
   const counts = [
-    [unique(rows.map(r => r.c)).length, "Original cases"],
-    [unique(rows.map(pairKey)).length, "Case–candidate pairs"],
+    [unique(rows.map(r => r.c.lineage)).length, "Patterns"],
+    [unique(rows.map(r => r.c)).length, "Cases"],
     [unique(rows.map(r => r.d)).length, "Size-and-buffer comparisons"],
     [rows.length, "Candidate observations"]
   ];
   $("metrics").innerHTML =
       counts.map(([n, unit]) => '<div class="metric"><b>' + n.toLocaleString() + '</b>' + unit + '</div>')
           .join("");
+  $("metrics").style.display = !rows.length && state.view === "Patterns" && selected("families").includes("Stencils") &&
+      runs[state.run].stencil_study?.length ? "none" : "";
   document.querySelectorAll("nav button").forEach(el => {
     if (el.dataset.view === state.view)
       el.setAttribute("aria-current", "page");
@@ -534,6 +673,15 @@ document.addEventListener("click", event => {
     state.view = b.dataset.view;
     state.detail = null;
     state.decision = null;
+  } else if ("family" in b.dataset) {
+    state.filters.families = b.dataset.family ? [b.dataset.family] : [];
+  } else if ("case" in b.dataset) {
+    state.detail = records[Number(b.dataset.case)].c.id;
+    state.focus = null;
+    state.all = false;
+    render();
+    $("content").scrollIntoView({block: "start"});
+    return;
   } else if (b.id === "reset") {
     Object.assign(state, {filters: {}, detail: null, search: "", decision: null});
     $("search").value = "";
@@ -572,5 +720,28 @@ document.addEventListener("click", event => {
   render();
 });
 const runIds = Object.keys(runs).sort().reverse();
-$("run").innerHTML = runIds.map(id => '<option>' + esc(id) + '</option>').join("");
+if (catalogIds.length && runIds.length > 1) {
+  const cases = {};
+  for (const id of catalogIds) {
+    const source = runIds.find(run => Object.hasOwn(runs[run].cases, id));
+    if (source) {
+      cases[id] = runs[source].cases[id];
+      caseRuns.set(id, source);
+    }
+  }
+  if (caseRuns.size) {
+    const stencilCase = Object.values(cases).find(c => c.lineage === "pctclip-lsci");
+    const stencilRun = stencilCase && runs[caseRuns.get(stencilCase.id)];
+    runs[overviewId] = {cases, stencil_study: stencilRun?.stencil_study,
+      stencil_metadata: stencilRun?.stencil_metadata, shipping: stencilRun?.shipping};
+    runIds.unshift(overviewId);
+  }
+}
+$("run").innerHTML = runIds.map(id => {
+  if (id === overviewId) return '<option value="' + overviewId + '">' + overviewId + ' · ' + caseRuns.size + '</option>';
+  const cases = Object.values(runs[id].cases), patterns = unique(cases.map(c => c.lineage));
+  const scope = patterns.length === 1 ? patterns[0] : patterns.length + " patterns";
+  return '<option value="' + esc(id) + '">' + esc(scope + " · " + cases.length +
+      (cases.length === 1 ? " case · " : " cases · ") + id) + '</option>';
+}).join("");
 if (runIds.length) selectRun(runIds[0]);

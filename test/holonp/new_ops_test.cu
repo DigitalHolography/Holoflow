@@ -1,3 +1,17 @@
+// Copyright 2026 Digital Holography Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -129,6 +143,42 @@ TEST(NewReductionTest, AxisAndKeepdimsMatchOracle) {
   expect_oracle(standard, "std", input, data, {{"axis", 1}});
   holonp::VarFactory variance;
   expect_oracle(variance, "var", input, data, {{"axis", 0}, {"keepdims", true}});
+}
+
+TEST(NewReductionTest, AlternatingAxesUseLogicalOffsetsAtHighRank) {
+  const std::vector<size_t> shape{2, 3, 2, 3, 2, 3, 2, 3};
+  const TDesc               input = desc(shape);
+  std::vector<float>        values(input.num_elements());
+  for (size_t i = 0; i < values.size(); ++i)
+    values[i] = static_cast<float>(static_cast<int>(i % 37) - 18);
+  holonp::SumFactory sum;
+  expect_oracle(sum, "sum", input, bytes(values), {{"axis", {0, 2, 4, -2}}, {"keepdims", true}});
+}
+
+TEST(NewReductionTest, MergeCenteredMomentsAcrossTiles) {
+  constexpr size_t   length = 8192;
+  std::vector<float> values(length, 1000000.0f);
+  // Each tile is constant. The variance comes entirely from the difference between tiles.
+  std::fill(values.begin() + length / 2, values.end(), 1000000.125f);
+  holonp::VarFactory                        variance;
+  holonp::StdFactory                        deviation;
+  const std::vector<TDesc>                  inputs{desc({length})};
+  const std::vector<std::vector<std::byte>> storage{bytes(values)};
+  const nlohmann::json                      settings{{"axis", 0}};
+  auto var    = holonp_test::run_sync_factory(variance, inputs, storage, settings);
+  auto stddev = holonp_test::run_sync_factory(deviation, inputs, storage, settings);
+  EXPECT_FLOAT_EQ(*reinterpret_cast<const float *>(var.output_bytes[0].data()), 0.00390625f);
+  EXPECT_FLOAT_EQ(*reinterpret_cast<const float *>(stddev.output_bytes[0].data()), 0.0625f);
+}
+
+TEST(NewReductionTest, ArgminSelectsFirstTieAcrossTiles) {
+  std::vector<float> values(9001, 5);
+  values[4095] = values[8192] = -9;
+  holonp::ArgminFactory                     argmin;
+  const std::vector<TDesc>                  inputs{desc({1, values.size()})};
+  const std::vector<std::vector<std::byte>> storage{bytes(values)};
+  auto result = holonp_test::run_sync_factory(argmin, inputs, storage, {{"axis", -1}});
+  EXPECT_EQ(*reinterpret_cast<const uint16_t *>(result.output_bytes[0].data()), 4095);
 }
 
 TEST(NewReductionTest, RejectsHostMemoryInputs) {

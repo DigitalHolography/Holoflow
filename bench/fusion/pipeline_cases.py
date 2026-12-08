@@ -110,8 +110,7 @@ def pipeline_case(seed):
         second = g.op("second", "Mean", square, **settings)
         outputs = [first, second]
         variants.append(candidate(g, outputs, "cuda-transform-mean", [[first], [square, second]]))
-        proposed("Accumulate the first and second moments of the same shifted samples in one "
-                 "traversal and export both means.", "Combined reductions", "Reduction input fusion")
+
     else:
         raise ValueError(f"Unknown pipeline fixture {recipe}")
 

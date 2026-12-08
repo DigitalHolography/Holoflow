@@ -22,7 +22,7 @@ import random
 
 HERE = Path(__file__).resolve().parent
 VERSION = 2
-SIZES = {"U8": 1, "U16": 2, "F32": 4, "CF32": 8, "F16": 2}
+SIZES = {"U8": 1, "U16": 2, "F32": 4, "CF32": 8, "F16": 2, "F64": 8}
 
 
 def canonical(value):
@@ -61,6 +61,11 @@ class Graph:
         for port, source in enumerate(sources):
             self.edges.append({"from": source, "out": 0, "to": name, "in": port})
         return name
+
+
+def decomposed_id(case):
+    backend = "pctclip-decomposed" if case.get("lineage") == "pctclip-display" else "primitive"
+    return next((c["id"] for c in case["candidates"] if c["backend"] == backend), None)
 
 
 def candidate(
@@ -293,6 +298,16 @@ def reduction_case(seed, variant):
 
 
 def variations(seed, rng, extra):
+    if seed.get("reduction_sample") and not seed.get("pipeline_sites"):
+        yield from (("leading", {"axis": [0]}), ("trailing", {"axis": [-1]}),
+                    ("whole", {"axis": [0, 1, 2]}))
+        return
+    if seed.get("reduction_sample"):
+        yield "base", {}
+        if seed["name"] == "pctclip-display":
+            yield "u8-only", {"display_only": True}
+            yield "1080p-u8", {"display_only": True, "shape": [1, 1080, 1920]}
+        return
     if seed.get("pipeline_fixture"):
         yield "base", {}
         return
@@ -359,11 +374,15 @@ def variations(seed, rng, extra):
 def generate(seed_value=17, extra=0):
     if extra < 0:
         raise ValueError("extra must be nonnegative")
-    seeds = json.loads((HERE / "seeds.json").read_text())
+    from reduction_samples import sample_case, seeds as reduction_seeds
+
+    seeds = [*json.loads((HERE / "seeds.json").read_text()), *reduction_seeds()]
     for seed in seeds:
         rng = random.Random(f"{seed_value}/{seed['name']}")
         for variation, settings in variations(seed, rng, extra):
-            if seed.get("pipeline_fixture"):
+            if seed.get("reduction_sample"):
+                g, outputs, candidates = sample_case(seed, settings)
+            elif seed.get("pipeline_fixture"):
                 from pipeline_cases import pipeline_case
                 g, outputs, candidates = pipeline_case(seed)
             elif seed.get("recipe") in ("diamond", "two-taps"):
@@ -408,3 +427,5 @@ def generate(seed_value=17, extra=0):
                     candidates, key=lambda c: c["backend"] != "primitive"
                 ),
             )
+    from doppler_cases import cases as doppler_cases
+    yield from doppler_cases(seed_value)

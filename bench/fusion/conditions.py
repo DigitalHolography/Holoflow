@@ -37,7 +37,12 @@ def sized_cases(case, l2, tiers):
             for n in x["graph"]["nodes"].values()
             for a in n["params"].get("axis", [])
         }
-        axis = next(i for i in reversed(range(len(shape))) if i not in reduced)
+        if any(node["type"] == "PctClip" for node in x["graph"]["nodes"].values()):
+            reduced.update(range(len(shape)))
+        axis = next((i for i in reversed(range(len(shape))) if i not in reduced), None)
+    if "doppler" in x:
+        # Preserve source geometry (frequency bins, windows, masks and row selection).
+        axis = None
     if fft:
         p = fft["params"]
         axes = p["axes"] if fft["type"] == "FFT2" else [p["axis"]]
@@ -46,7 +51,7 @@ def sized_cases(case, l2, tiers):
     cells = {}
     for tier in tiers:
         target = TIERS[tier]
-        # A rank-two registration callback requires one image at its original FFT geometry.
+        # Whole-input reductions and rank-two FFTs have no independent dimension to scale.
         n = shape[axis] if axis is not None else None
         if target is not None:
             if axis is None:
@@ -130,7 +135,7 @@ def calibrate(gpu, l2, modes):
 def ring_count(x, oracle, l2):
     dynamic = [
         k for k, d in x["inputs"].items()
-        if d["values"] in ("signed", "finite_signed", "camera", "roi_mean", "translation_ramp")
+        if d["values"] in ("signed", "finite_signed", "camera", "roi_mean", "translation_ramp", "clip_samples", "doppler")
     ]
     # Count logical data actually touched. Stride holes and alignment padding
     # would overstate the reuse distance. Constants and scratch are shared.

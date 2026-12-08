@@ -4,7 +4,9 @@
 #include "holonp/abs.hh"
 #include "holonp/cooperative.hh"
 #include "holonp/fft.hh"
+#include "holonp/mean.hh"
 #include "holonp/square.hh"
+#include "holonp/window_ops.hh"
 #include <gtest/gtest.h>
 
 namespace {
@@ -54,6 +56,43 @@ TEST(CooperativePlanner, PreservesProducerPortsAndEverySpectrumConsumer) {
   offer       = *chosen.front();
   offer.nodes = {1, 3};
   EXPECT_TRUE(planner::select(graph, {offer}).empty());
+}
+
+TEST(CooperativePlanner, TappedTemporalMeanFeedsBothConsumersFromOneMaterializedPort) {
+  core::Registry registry;
+  registry.register_sync("Mean", std::make_unique<holonp::MeanFactory>());
+  registry.register_sync("Square", std::make_unique<holonp::SquareFactory>());
+  registry.register_sync("Correlate1d", std::make_unique<holonp::Correlate1dFactory>());
+  registry.register_sync("CooperativeFusion", std::make_unique<holonp::fusion::Factory>(registry));
+  planner::Graph graph(10);
+  graph[0].infer.output_descs = {{{16, 3, 7}, core::DType::F32, core::MemLoc::Device}};
+  auto stage = [&](int v, int from, std::string name, std::string kind, nlohmann::json settings) {
+    graph[v].spec  = {name, kind, settings};
+    graph[v].infer = registry.get_sync(kind).infer(graph[from].infer.output_descs, settings);
+    add_edge(from, v, {.spec = {0, 0}}, graph);
+  };
+  nlohmann::json mean = {{"axis", 0}, {"keepdims", false}};
+  stage(1, 0, "first", "Mean", mean);
+  stage(2, 0, "square", "Square", nlohmann::json::object());
+  stage(3, 2, "second", "Mean", mean);
+  nlohmann::json box = {{"weights", {1., 1., 1.}}, {"mode", "constant"}, {"axis", 0}};
+  stage(4, 1, "vertical", "Correlate1d", box);
+  box["axis"] = 1;
+  stage(5, 4, "horizontal", "Correlate1d", box);
+  for (auto [v, from] : {std::pair{6, 1}, {7, 1}, {8, 3}, {9, 5}}) {
+    graph[v].spec.name = "sink" + std::to_string(v);
+    add_edge(from, v, {.spec = {0, 0}}, graph);
+  }
+  auto offers   = planner::discover(graph, registry);
+  auto selected = planner::select(graph, offers);
+  ASSERT_EQ(selected.size(), 2u);
+  auto                                 result = planner::contract(graph, selected);
+  std::map<std::string, planner::Port> sinks;
+  for (auto edge : boost::make_iterator_range(edges(result)))
+    sinks[result[target(edge, result)].name] = {source(edge, result), result[edge].out_idx};
+  EXPECT_EQ(sinks.at("sink6"), sinks.at("sink7"));
+  EXPECT_EQ(sinks.at("sink6").first, sinks.at("sink8").first);
+  EXPECT_NE(sinks.at("sink6").second, sinks.at("sink8").second);
 }
 
 TEST(CooperativePlanner, StridedSourceCannotEnterContiguousHost) {

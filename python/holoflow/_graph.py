@@ -399,7 +399,7 @@ class Graph:
 
     def compile(self, log_dir=None, *, capture=True, fuse_tasks=True,
                 cooperative_fusion=False, fuse_specialized_fft=True) -> Executable:
-        """Compile the graph. Enable cooperative_fusion to allow typed scalar host offers.
+        """Compile the graph. Enable cooperative_fusion for compatible scalar, reduction, and stencil regions.
 
         fuse_tasks=False disables every fusion pass. cooperative_paths on the executable
         records the implementation built for each cooperative replacement.

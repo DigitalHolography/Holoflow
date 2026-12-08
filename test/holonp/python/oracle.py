@@ -95,29 +95,25 @@ def _op_add(inputs, settings):
     return [inputs[0] + inputs[1]]
 
 
+def _arg_extreme(x, settings, operation, dtype):
+    axes = _reduction_axis(settings)
+    if axes is None:
+        axes = tuple(range(x.ndim))
+    elif isinstance(axes, int):
+        axes = (axes,)
+    axes = sorted(axis + x.ndim if axis < 0 else axis for axis in axes)
+    kept = [d for d in range(x.ndim) if d not in axes]
+    length = int(np.prod([x.shape[d] for d in axes], dtype=np.intp))
+    rows = x.transpose([*kept, *axes]).reshape(-1, length)
+    shape = [x.shape[d] for d in kept]
+    if settings.get("keepdims", False):
+        shape = [1 if d in axes else n for d, n in enumerate(x.shape)]
+    return [operation(rows, axis=1).reshape(shape).astype(dtype)]
+
+
 def _op_argmax(inputs, settings):
-    x = inputs[0]
-    raw_axis = settings.get("axis")   # None (JSON null), int, or list
-    keepdims = settings.get("keepdims", False)
-
-    if raw_axis is None:
-        # Global argmax: return flat index of the maximum element.
-        flat_idx = int(np.argmax(x.ravel()))
-        if keepdims:
-            result = np.full([1] * x.ndim, flat_idx, dtype=np.uint16)
-        else:
-            result = np.array(flat_idx, dtype=np.uint16)
-    elif isinstance(raw_axis, int):
-        axis = raw_axis if raw_axis >= 0 else raw_axis + x.ndim
-        idx = np.argmax(x, axis=axis)
-        if keepdims:
-            result = np.expand_dims(idx, axis=axis).astype(np.uint16)
-        else:
-            result = idx.astype(np.uint16)
-    else:
-        raise NotImplementedError(f"Multi-axis argmax oracle not supported (axis={raw_axis!r})")
-
-    return [result]
+    dtype = np.uint32 if settings.get("wide_indices", False) else np.uint16
+    return _arg_extreme(inputs[0], settings, np.argmax, dtype)
 
 
 def _arange_len(start, stop, step):
@@ -313,23 +309,30 @@ def _op_where(inputs, settings):
     cond, x, y = inputs
     return [np.where(cond != 0, x, y)]
 
+def _reduction_axis(settings):
+    axes = settings.get("axis")
+    if isinstance(axes, list):
+        return tuple(axes) if axes else None
+    return axes
+
+
 def _op_min(inputs, settings):
     x = inputs[0]
-    axis = settings.get("axis", None)
+    axis = _reduction_axis(settings)
     keepdims = settings.get("keepdims", False)
     return [np.min(x, axis=axis, keepdims=keepdims)]
 
 
 def _op_max(inputs, settings):
     x = inputs[0]
-    axis = settings.get("axis", None)
+    axis = _reduction_axis(settings)
     keepdims = settings.get("keepdims", False)
     return [np.max(x, axis=axis, keepdims=keepdims)]
 
 
 def _op_mean(inputs, settings):
     x = inputs[0]
-    axis = settings.get("axis", None)
+    axis = _reduction_axis(settings)
     keepdims = settings.get("keepdims", False)
     result = np.mean(x, axis=axis, keepdims=keepdims)
     if x.dtype == np.complex64:
@@ -359,22 +362,18 @@ def _op_slice(inputs, settings):
 
 def _op_sum(inputs, settings):
     x = inputs[0]
-    return [np.sum(x, axis=settings.get("axis"), keepdims=settings.get("keepdims", False)).astype(np.float32)]
+    return [np.sum(x, axis=_reduction_axis(settings), keepdims=settings.get("keepdims", False)).astype(np.float32)]
 
 def _op_std(inputs, settings):
     x = inputs[0]
-    return [np.std(x, axis=settings.get("axis"), keepdims=settings.get("keepdims", False)).astype(np.float32)]
+    return [np.std(x, axis=_reduction_axis(settings), keepdims=settings.get("keepdims", False)).astype(np.float32)]
 
 def _op_var(inputs, settings):
     x = inputs[0]
-    return [np.var(x, axis=settings.get("axis"), keepdims=settings.get("keepdims", False)).astype(np.float32)]
+    return [np.var(x, axis=_reduction_axis(settings), keepdims=settings.get("keepdims", False)).astype(np.float32)]
 
 def _op_argmin(inputs, settings):
-    x = inputs[0]
-    result = np.array(np.argmin(x), dtype=np.uint16)
-    if settings.get("keepdims", False):
-        result = np.full([1] * x.ndim, result, dtype=np.uint16)
-    return [result]
+    return _arg_extreme(inputs[0], settings, np.argmin, np.uint16)
 
 def _op_quantile(inputs, settings):
     x = inputs[0]

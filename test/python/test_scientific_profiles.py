@@ -110,6 +110,25 @@ class ScientificProfiles(unittest.TestCase):
                 device, _ = self.trace(config, fuse_tasks=True)
                 self.assert_products_close(device, expected, tolerance=5e-4)
 
+    def test_cooperative_lsci_reflected_shipping_profile(self):
+        config = self.config("lsci", time={"window_frames": 32, "stride_frames": 32},
+                             input={"end_frame": 32}, lsci={"pixel_window": 5, "boundary": "reflect"})
+        expected, _ = _run_host(config)
+        plain, _ = self.trace(config)
+        graph = hf.trace(scientific_pipeline, config)
+        with graph.compile(self.directory / "lsci", cooperative_fusion=True) as run:
+            hosts = [name for name, path in run.cooperative_paths.items() if path == "cuda-temporal-box"]
+            self.assertEqual(len(hosts), 1)
+            kinds = {name: n["type"] for name, n in graph.to_json()["nodes"].items()}
+            absorbed = [kinds[n] for n in run.cooperative_stages[hosts[0]]]
+            self.assertEqual(absorbed.count("Mean"), 2)
+            self.assertEqual(absorbed.count("Correlate1d"), 4)
+            run.start()
+            fused = run.result()
+        self.assertEqual(set(fused), {"MEAN", "STD", "RATIO"})
+        self.assert_products_close(fused, plain)
+        self.assert_products_close(fused, expected)
+
     def test_lsci_overlap_gap_and_skip(self):
         for stride in (4, 17):
             with self.subTest(stride=stride):

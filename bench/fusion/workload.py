@@ -20,11 +20,17 @@ from math import prod
 
 import numpy as np
 
-NP = {"U8": np.uint8, "U16": np.uint16, "F32": np.float32, "F16": np.float16, "CF32": np.complex64}
+from python_decomposition import ellipse_clip, scaled_u8
+
+NP = {"U8": np.uint8, "U16": np.uint16, "U32": np.uint32, "F32": np.float32, "F16": np.float16, "CF32": np.complex64}
 CUDA = {"U8": "unsigned char", "U16": "unsigned short", "F32": "float", "F16": "__half", "CF32": "float2"}
 
 
 def inputs_for(x):
+    if "doppler" in x:
+        from doppler_reference import inputs
+        arrays = inputs(x)
+        return arrays, arrays.copy()
     rng = np.random.default_rng(x["input_seed"])
     physical, logical = {}, {}
     for name, desc in sorted(x["inputs"].items()):
@@ -85,6 +91,10 @@ def inputs_for(x):
                 values = np.square(values)
         elif desc["values"] == "hann_periodic":
             values = np.hanning(shape[0] + 1)[:-1].astype(dtype)
+        elif desc["values"] == "clip_samples":
+            values = rng.uniform(0, 4, shape).astype(dtype)
+            values[:, ::7, ::9] = 1.5
+            values[:, 0, 0], values[:, -1, -1] = -100, 100
         elif desc["values"] == "zero":
             values = np.zeros(n, dtype)
         elif desc["values"] == "unit_phase":
@@ -132,6 +142,9 @@ def topological(x):
 
 
 def reference(x, inputs):
+    if "doppler" in x:
+        from doppler_reference import reference as doppler_reference
+        return doppler_reference(x, inputs)
     values = inputs.copy()
     unary = {"Abs": np.abs, "Sqrt": np.sqrt, "Square": np.square, "Real": np.real, "Conj": np.conj}
     binary = {"Maximum": np.fmax, "Multiply": np.multiply, "Add": np.add,
@@ -147,7 +160,17 @@ def reference(x, inputs):
         elif kind == "Transpose":
             v = args[0].transpose(p["axes"])
         elif kind == "Conversion":
-            v = args[0].astype(NP[p["target"]])
+            if p.get("strategy") == "Scaled" and p["target"] == "U8":
+                v = scaled_u8(args[0])
+            else:
+                v = args[0].astype(NP[p["target"]])
+        elif kind == "PctClip":
+            a = args[0]
+            if p.get("whole_image"):
+                bounds = np.percentile(a, [p["min_pct"], p["max_pct"]])
+                v = np.clip(a, *bounds).astype(np.float32)
+            else:
+                v = ellipse_clip(a, p["min_pct"], p["max_pct"], p["roi"])
         elif kind in ("Min", "Max", "Mean", "Sum"):
             reduce = {"Min": np.min, "Max": np.max, "Mean": np.mean, "Sum": np.sum}[
                 kind
@@ -352,13 +375,37 @@ def prepare(gpu, case, candidate, inputs, oracle):
     x = case["x"]
     nodes = x["graph"]["nodes"]
     program = gpu.Program()
+    if "doppler" in x:
+        from doppler_kernels import execute
+        outputs = execute(gpu, program, x, inputs, candidate["backend"])
+        program.prepare()
+        return program, outputs
     buffers = inputs.copy()
     for group, exports in region_schedule(x, candidate["regions"]):
         key = group[-1]
         node = nodes[key]
         sources = operands(x, key)
         backend = candidate["backend"]
-        if len(group) > 1 and "host_offer" in candidate:
+        if backend in ("pctclip-decomposed", "pctclip-fused-u8", "pctclip-tail-u8"):
+            from pctclip_display import display_outputs
+            buffers.update(display_outputs(gpu, program, inputs["x"], nodes["clipped"]["params"],
+                                           exports, backend))
+        elif backend in ("cub-transform-reduce", "cub-transform-iterator-max"):
+            buffers[key] = program.cub_abs_max(inputs["x"], backend == "cub-transform-iterator-max")
+        elif backend == "cub-min-max-mean":
+            buffers.update(zip(("min", "max", "mean"), program.cub_min_max_mean(inputs["x"]), strict=True))
+        elif backend == "study-block-abs-max":
+            from reduction_samples import block_abs_max
+            buffers[key] = block_abs_max(gpu, program, inputs["x"], node["params"]["axis"], oracle[key].shape)
+        elif backend in ("study-reduction", "study-separate-reductions", "study-minmax-separate-mean"):
+            from reduction_samples import specialized
+            buffers.update(specialized(program, x, group, exports, inputs["x"], oracle,
+                                       candidate["options"].get("pattern")))
+        elif backend == "study-separate-moments":
+            recipe = candidate["options"]["recipe"]
+            port = recipe["absorbed"].index(exports[0])
+            (buffers[exports[0]],) = program.host(json.dumps({**recipe, "exports": [port]}), [inputs["x"]])
+        elif len(group) > 1 and "host_offer" in candidate:
             sources = candidate["host_offer"]["inputs"]
             recipe = candidate["host_offer"]["recipe"]
             result = program.host(json.dumps(recipe), [buffers[n] for n in sources])
@@ -416,10 +463,16 @@ def prepare(gpu, case, candidate, inputs, oracle):
     return program, {name: buffers[name] for name in x["outputs"]}
 
 
-def download(buffer):
-    return np.frombuffer(buffer.download(), dtype=NP[buffer.dtype]).reshape(
-        buffer.shape
-    )
+def decode(buffer, data, kind=None):
+    if kind == "F64" and buffer.dtype == "CF32":
+        return np.frombuffer(data, dtype=np.float64).reshape(buffer.shape)
+    if kind is not None and kind != buffer.dtype:
+        raise ValueError(f"Expected {kind} output, received {buffer.dtype}")
+    return np.frombuffer(data, dtype=NP[buffer.dtype]).reshape(buffer.shape)
+
+
+def download(buffer, kind=None):
+    return decode(buffer, buffer.download(), kind)
 
 
 def mismatch(actual, expected, accuracy, signed_zero):

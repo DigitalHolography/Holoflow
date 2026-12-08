@@ -6,9 +6,14 @@
 #include "holoflow/runtime/cooperative_fusion.hh"
 #include "holoflow/runtime/detail/ptx_kernel.hh"
 #include "holonp/abs.hh"
+#include "holonp/add.hh"
+#include "holonp/argmax.hh"
+#include "holonp/argmin.hh"
 #include "holonp/concatenate.hh"
 #include "holonp/conj.hh"
 #include "holonp/cooperative.hh"
+#include "holonp/divide.hh"
+#include "holonp/elementwise_minmax.hh"
 #include "holonp/fft.hh"
 #include "holonp/fft2.hh"
 #include "holonp/math_unary.hh"
@@ -17,23 +22,38 @@
 #include "holonp/mean.hh"
 #include "holonp/min.hh"
 #include "holonp/multiply.hh"
+#include "holonp/norm.hh"
 #include "holonp/real.hh"
 #include "holonp/slice.hh"
 #include "holonp/square.hh"
+#include "holonp/std.hh"
 #include "holonp/subtract.hh"
 #include "holonp/sum.hh"
 #include "holonp/transpose.hh"
+#include "holonp/var.hh"
+#include "holonp/window_ops.hh"
 #include "holotask/syncs/angular_spectrum.hh"
 #include "holotask/syncs/conversion.hh"
 #include "holotask/syncs/mean_abs.hh"
 #include "holotask/syncs/pca.hh"
+#include "holotask/syncs/pct_clip.hh"
 #include <cuda.h>
 #include <cufft.h>
+#include <optional>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 #include <sstream>
+
+void   launch_direct_contrast(const void *, void *, void *, int, int, int, int, cudaStream_t);
+size_t sort_pctclip_samples(void *, size_t, const float *, float *, int, cudaStream_t);
+size_t reduce_abs_max(void *, size_t, const float *, float *, size_t, bool, bool, cudaStream_t);
+size_t reduce_min_max_mean(void *, size_t, const float *, float *, float *, float *, size_t,
+                           cudaStream_t);
+int    pctclip_tail_count(int, int, int);
+void   launch_pctclip_tails(const float *, const unsigned *, float *, int, int, int, int, int,
+                            cudaStream_t);
 
 namespace py   = pybind11;
 namespace core = holoflow::core;
@@ -54,8 +74,10 @@ using holoflow::runtime::detail::compile_map;
 using Module = holoflow::runtime::detail::PtxKernel;
 
 static Buffer allocate(const std::vector<size_t> &shape, const std::string &type) {
-  return std::make_shared<core::Tensor>(
-      core::TDesc(shape, Json(type).get<core::DType>(), core::MemLoc::Device));
+  auto desc = core::TDesc(shape, Json(type).get<core::DType>(), core::MemLoc::Device);
+  if (shape.empty())
+    desc.strides = {core::size_of(desc.dtype)};
+  return std::make_shared<core::Tensor>(desc);
 }
 
 static py::bytes download_bytes(const void *source, size_t size) {
@@ -67,6 +89,7 @@ static py::bytes download_bytes(const void *source, size_t size) {
 }
 
 #include "cache_study.hh"
+#include "min_schedules.hh"
 
 using Graph = ht::detail::FresnelCudaGraph;
 using Rings = std::vector<std::shared_ptr<Ring>>;
@@ -124,9 +147,21 @@ static const core::Registry &host_registry() {
     r->register_sync("FFT", std::make_unique<holonp::FFTFactory>());
     r->register_sync("Sum", std::make_unique<holonp::SumFactory>());
     r->register_sync("Mean", std::make_unique<holonp::MeanFactory>());
+    r->register_sync("Min", std::make_unique<holonp::MinFactory>());
+    r->register_sync("Argmin", std::make_unique<holonp::ArgminFactory>());
+    r->register_sync("Argmax", std::make_unique<holonp::ArgmaxFactory>());
+    r->register_sync("Norm", std::make_unique<holonp::NormFactory>());
+    r->register_sync("Std", std::make_unique<holonp::StdFactory>());
+    r->register_sync("Var", std::make_unique<holonp::VarFactory>());
+    r->register_sync("Max", std::make_unique<holonp::MaxFactory>());
+    r->register_sync("PctClip", std::make_unique<ht::PctClipFactory>());
     r->register_sync("Real", std::make_unique<holonp::RealFactory>());
     r->register_sync("Conj", std::make_unique<holonp::ConjFactory>());
     r->register_sync("Subtract", std::make_unique<holonp::SubtractFactory>());
+    r->register_sync("Correlate1d", std::make_unique<holonp::Correlate1dFactory>());
+    r->register_sync("Add", std::make_unique<holonp::AddFactory>());
+    r->register_sync("Divide", std::make_unique<holonp::DivideFactory>());
+    r->register_sync("Maximum", std::make_unique<holonp::MaximumFactory>());
     r->register_sync("Slice", std::make_unique<holonp::SliceFactory>());
     r->register_sync("Concatenate", std::make_unique<holonp::ConcatenateFactory>());
     r->register_sync("Transpose", std::make_unique<holonp::TransposeFactory>());
@@ -227,9 +262,17 @@ public:
     Buffers outputs;
     for (const auto &type : types)
       outputs.push_back(allocate(shape, type));
+    map_into(source, inputs, outputs, outputs.front()->desc().num_elements());
+    return outputs;
+  }
+
+  void map_into(const std::string &source, const Buffers &inputs, const Buffers &outputs,
+                size_t count) {
+    if (outputs.empty() || !count)
+      throw std::invalid_argument("A generated kernel needs work and output storage");
     auto module = compile_map(source);
     auto stream = stream_.get();
-    steps_.push_back([this, inputs, outputs, module, stream]() {
+    steps_.push_back([this, inputs, outputs, module, stream, count]() {
       std::vector<void *> values;
       for (const auto &buffer : inputs)
         values.push_back(view(buffer).data());
@@ -238,15 +281,198 @@ public:
       std::vector<void *> args;
       for (auto &value : values)
         args.push_back(&value);
-      auto blocks = (outputs.front()->desc().num_elements() + 255) / 256;
+      auto blocks = (count + 255) / 256;
       driver(cuLaunchKernel(module->kernel, static_cast<unsigned>(blocks), 1, 1, 256, 1, 1, 0,
                             stream, args.data(), nullptr));
     });
-    return outputs;
+  }
+
+  Buffer direct_contrast(const Buffer &input, int window) {
+    auto &d = input->desc();
+    if (d.rank() != 3 || d.dtype != core::DType::U8 || window < 1 || window % 2 == 0)
+      throw std::invalid_argument("Direct contrast needs a U8 frame group and an odd window");
+    auto sums   = allocate(d.shape, "CF32");
+    auto output = allocate({d.shape[1], d.shape[2]}, "F32");
+    steps_.push_back([this, input, sums, output, window] {
+      const auto &s = input->desc().shape;
+      launch_direct_contrast(view(input).data(), view(sums).data(), view(output).data(),
+                             static_cast<int>(s[2]), static_cast<int>(s[1]), static_cast<int>(s[0]),
+                             window, stream_.get());
+      CUDA_CHECK(cudaGetLastError());
+    });
+    return output;
   }
 
   std::string observed_host;
-  Buffers     host(const std::string &settings, const Buffers &inputs) {
+  std::pair<Buffer, std::optional<size_t>>
+  min_schedule(const Buffer &backing, std::vector<size_t> shape, std::vector<size_t> strides,
+               size_t offset, std::vector<int> axes, bool keep, const std::string &name,
+               const std::string &operation, const std::string &settings) {
+    using namespace min_study;
+    auto dtype    = backing->desc().dtype;
+    auto item     = core::size_of(dtype);
+    auto capacity = backing->desc().num_bytes();
+    if (shape.empty() || shape.size() > 3 || strides.size() != shape.size() || offset % item ||
+        offset >= capacity || capacity / item > INT_MAX / 2)
+      throw std::invalid_argument("Invalid Min study view");
+    core::TDesc       desc(shape, dtype, core::MemLoc::Device, strides, offset);
+    std::vector<bool> reduced(shape.size(), axes.empty());
+    for (auto axis : axes) {
+      if (axis < 0)
+        axis += static_cast<int>(shape.size());
+      if (axis < 0 || size_t(axis) >= shape.size() || reduced[axis])
+        throw std::invalid_argument("Invalid Min study axes");
+      reduced[axis] = true;
+    }
+    Geometry g;
+    size_t   available = capacity - offset - item;
+    for (int d = static_cast<int>(shape.size()) - 1; d >= 0; --d) {
+      if (!shape[d] || !strides[d] || strides[d] % item || shape[d] - 1 > available / strides[d] ||
+          shape[d] > INT_MAX / 2 / g.outputs / g.length || strides[d] / item > INT_MAX / 2)
+        throw std::invalid_argument("Min study view exceeds backing or index range");
+      available -= (shape[d] - 1) * strides[d];
+      auto &map    = reduced[d] ? g.reduced : g.output;
+      auto &count  = reduced[d] ? g.length : g.outputs;
+      int   stride = static_cast<int>(strides[d] / item);
+      if (shape[d] == 1)
+        continue;
+      count *= static_cast<int>(shape[d]);
+      if (map.rank && int64_t(map.extent[map.rank - 1]) * map.stride[map.rank - 1] == stride)
+        map.extent[map.rank - 1] *= static_cast<int>(shape[d]);
+      else {
+        map.stride[map.rank]   = stride;
+        map.extent[map.rank++] = static_cast<int>(shape[d]);
+      }
+    }
+    Json params        = Json::parse(settings);
+    params["axis"]     = axes;
+    params["keepdims"] = keep;
+    auto &factory      = host_registry().get_sync(operation);
+    auto  descriptors  = std::array{desc};
+    auto  inferred     = factory.infer(descriptors, params).output_descs.at(0);
+    auto  output       = allocate(inferred.shape, Json(inferred.dtype).get<std::string>());
+    if (name == "factory") {
+      std::shared_ptr<core::ISyncTask> task =
+          factory.create(descriptors, params, {.stream = stream_.get()});
+      steps_.push_back([this, backing, output, task, desc] {
+        std::array in{view(backing)}, out{view(output)};
+        in[0].desc = desc;
+        core::SyncCtx call{in, out, &cancelled_, nullptr, nullptr};
+        if (task->execute(call) != core::OpResult::Ok)
+          throw std::runtime_error("Reduction factory failed");
+      });
+      return {output, std::nullopt}; // Internal factory workspace is opaque to this harness.
+    }
+    if (operation != "Min")
+      throw std::invalid_argument("Min-specific candidate requested for another operation");
+    static const std::map<std::string, Schedule> schedules{
+        {"device", Schedule::device},     {"segmented", Schedule::segmented},
+        {"offsets", Schedule::offsets},   {"iterator", Schedule::iterator},
+        {"adjacent", Schedule::adjacent}, {"split", Schedule::split}};
+    static const std::map<core::DType, Type> types{{core::DType::U8, Type::u8},
+                                                   {core::DType::U16, Type::u16},
+                                                   {core::DType::F32, Type::f32},
+                                                   {core::DType::CF32, Type::cf32}};
+    auto                                     schedule = schedules.at(name);
+    bool contiguous = g.length == 1 || (g.reduced.rank == 1 && g.reduced.stride[0] == 1);
+    // A dense permutation is also valid for an order-independent global minimum.
+    auto dims = std::vector<std::pair<size_t, size_t>>{};
+    for (size_t d = 0; d < shape.size(); ++d)
+      if (shape[d] > 1)
+        dims.emplace_back(strides[d], shape[d]);
+    std::ranges::sort(dims);
+    size_t expected = item;
+    bool   dense    = true;
+    for (auto [stride, extent] : dims) {
+      dense &= stride == expected;
+      expected *= extent;
+    }
+    if ((schedule == Schedule::device && (g.outputs != 1 || !dense)) ||
+        (schedule == Schedule::offsets && !contiguous) ||
+        (schedule == Schedule::segmented &&
+         (!contiguous ||
+          (g.outputs > 1 && (g.output.rank != 1 || g.output.stride[0] != g.length)))))
+      throw std::invalid_argument("Incompatible Min schedule geometry");
+    auto   type    = types.at(dtype);
+    size_t bytes   = run(schedule, type, g, nullptr, nullptr, nullptr, 0, stream_.get());
+    auto   scratch = allocate({std::max<size_t>(bytes, 1)}, "U8");
+    steps_.push_back([=, this] {
+      run(schedule, type, g, view(backing).data() + offset, view(output).data(), scratch->data(),
+          bytes, stream_.get());
+      CUDA_CHECK(cudaGetLastError());
+    });
+    return {output, bytes};
+  }
+  Buffer pctclip_tails(const Buffer &image, const Buffer &indices, int low, int high) {
+    const auto &d   = image->desc();
+    const auto &idx = indices->desc();
+    if (d.rank() != 3 || d.dtype != core::DType::F32 || idx.rank() != 1 ||
+        idx.dtype != core::DType::U32 || !idx.shape[0] || idx.shape[0] > d.shape[1] * d.shape[2] ||
+        d.num_elements() > INT_MAX / 2)
+      throw std::invalid_argument("Invalid ellipse sample geometry");
+    int roi = static_cast<int>(idx.shape[0]), count = static_cast<int>(d.shape[0]) * roi;
+    if (low < 0 || high < low || high >= count)
+      throw std::invalid_argument("Invalid display percentile ranks");
+    int  lower = low + 1, upper = count - high, plane = static_cast<int>(d.shape[1] * d.shape[2]);
+    auto kept = allocate({static_cast<size_t>(pctclip_tail_count(count, lower, upper))}, "F32");
+    steps_.push_back([this, image, indices, kept, plane, roi, count, lower, upper] {
+      launch_pctclip_tails(reinterpret_cast<const float *>(view(image).data()),
+                           reinterpret_cast<const unsigned *>(view(indices).data()),
+                           reinterpret_cast<float *>(view(kept).data()), plane, roi, count, lower,
+                           upper, stream_.get());
+    });
+    return kept;
+  }
+  Buffer sort_samples(const Buffer &input) {
+    const auto &d = input->desc();
+    if (d.dtype != core::DType::F32 || d.rank() != 1 || d.shape[0] == 0 || d.shape[0] > INT_MAX)
+      throw std::invalid_argument("Expected a nonempty F32 sample vector");
+    const auto count   = static_cast<int>(d.shape[0]);
+    auto       output  = allocate(d.shape, "F32");
+    auto       bytes   = sort_pctclip_samples(nullptr, 0, nullptr, nullptr, count, stream_.get());
+    auto       scratch = allocate({bytes}, "U8");
+    steps_.push_back([this, input, output, scratch, bytes, count] {
+      sort_pctclip_samples(scratch->data(), bytes,
+                           reinterpret_cast<const float *>(view(input).data()),
+                           reinterpret_cast<float *>(view(output).data()), count, stream_.get());
+    });
+    return output;
+  }
+  Buffer cub_abs_max(const Buffer &input, bool use_iterator, bool use_fmax) {
+    const auto &d     = input->desc();
+    const auto  count = d.num_elements();
+    if (d.dtype != core::DType::F32 || !count || d.num_bytes() != count * sizeof(float))
+      throw std::invalid_argument("Expected nonempty compact F32 input for abs-max");
+    auto output = allocate({}, "F32");
+    auto bytes =
+        reduce_abs_max(nullptr, 0, nullptr, nullptr, count, use_iterator, use_fmax, stream_.get());
+    auto scratch = allocate({bytes}, "U8");
+    steps_.push_back([this, input, output, scratch, bytes, count, use_iterator, use_fmax] {
+      reduce_abs_max(scratch->data(), bytes, reinterpret_cast<const float *>(view(input).data()),
+                     reinterpret_cast<float *>(view(output).data()), count, use_iterator, use_fmax,
+                     stream_.get());
+    });
+    return output;
+  }
+  Buffers cub_min_max_mean(const Buffer &input) {
+    const auto &d     = input->desc();
+    const auto  count = d.num_elements();
+    if (d.dtype != core::DType::F32 || !count || d.num_bytes() != count * sizeof(float))
+      throw std::invalid_argument("Expected nonempty compact F32 input for min-max-mean");
+    Buffers outputs{allocate({}, "F32"), allocate({}, "F32"), allocate({}, "F32")};
+    auto    bytes =
+        reduce_min_max_mean(nullptr, 0, nullptr, nullptr, nullptr, nullptr, count, stream_.get());
+    auto scratch = allocate({bytes}, "U8");
+    steps_.push_back([this, input, outputs, scratch, bytes, count] {
+      reduce_min_max_mean(scratch->data(), bytes,
+                          reinterpret_cast<const float *>(view(input).data()),
+                          reinterpret_cast<float *>(view(outputs[0]).data()),
+                          reinterpret_cast<float *>(view(outputs[1]).data()),
+                          reinterpret_cast<float *>(view(outputs[2]).data()), count, stream_.get());
+    });
+    return outputs;
+  }
+  Buffers host(const std::string &settings, const Buffers &inputs) {
     holonp::fusion::Factory  factory(host_registry());
     auto                     recipe = Json::parse(settings);
     std::vector<core::TDesc> desc;
@@ -257,6 +483,8 @@ public:
       outputs.push_back(std::make_shared<core::Tensor>(d));
     std::shared_ptr<core::ISyncTask> task = factory.create(desc, recipe, {.stream = stream_.get()});
     observed_host = dynamic_cast<const holonp::fusion::ExecutionPath &>(*task).execution_path();
+    if (observed_host == "tile-primitive-fallback")
+      fallback = "Tile setup fell back to the original primitive tasks";
     if (observed_host == "fft-separate-map" || observed_host == "fft2-separate-map")
       fallback = "FFT scalar operations executed as separate maps";
     steps_.push_back([this, inputs, outputs, task]() {
@@ -310,7 +538,14 @@ public:
           output = std::make_shared<core::Tensor>(factory.infer(desc, params).output_descs.at(0));
           task   = factory.create(desc, params, ctx);
         };
-        if (kind == "FresnelDiffraction")
+        if (kind == "PctClipImage") {
+          // The shipping graph views one F32 plane as [1,H,W] for PctClip.
+          auto s = desc.at(0).shape;
+          if (s.size() != 2)
+            throw std::invalid_argument("Expected a single image");
+          desc[0] = core::TDesc({1, s[0], s[1]}, core::DType::F32, core::MemLoc::Device);
+          build(ht::PctClipFactory{});
+        } else if (kind == "FresnelDiffraction")
           build(ht::FresnelDiffractionFactory{});
         else if (kind == "AngularSpectrum")
           build(ht::AngularSpectrumFactory{});
@@ -324,7 +559,8 @@ public:
           build(holonp::ConjFactory{});
         else if (kind == "Subtract")
           build(holonp::SubtractFactory{});
-        else if (kind == "Conversion")
+        else if (kind == "PctClip" || kind == "Conversion" || kind == "Correlate1d" ||
+                 kind == "Maximum" || kind == "Divide" || kind == "Add")
           build(host_registry().get_sync(kind));
         else if (kind == "FFT")
           build(holonp::FFTFactory{});
@@ -408,6 +644,18 @@ public:
     CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
   }
 
+  // Legacy Norm allocates in execute and cannot be captured. Time eager calls for both builds.
+  double eager_us(const std::shared_ptr<CacheSweep> &sweep) {
+    if (sweep)
+      sweep->launch(stream_.get());
+    timer_.record(stream_.get(), 0, 1);
+    for (auto &step : steps_)
+      step();
+    timer_.record(stream_.get(), 0, 2);
+    timer_.collect(stream_.get());
+    return (timer_.host[0][2] - timer_.host[0][1]) * 0.001;
+  }
+
   void prepare_ring(const Rings &rings) {
     if (!graph_ || rings.empty() || !ring_graphs_.empty())
       throw std::invalid_argument("Expected prepared program and fresh ring bindings");
@@ -481,6 +729,15 @@ public:
 
 PYBIND11_MODULE(_fusion_gpu, m) {
   py::class_<core::Tensor, Buffer>(m, "Buffer")
+      .def("overwrite",
+           [](core::Tensor &t, py::buffer source) {
+             auto b = source.request();
+             if (b.ndim != 1 || b.strides[0] != b.itemsize ||
+                 static_cast<size_t>(b.size * b.itemsize) != t.desc().num_bytes())
+               throw std::invalid_argument(
+                   "Expected contiguous backing allocation of matching size");
+             CUDA_CHECK(cudaMemcpy(t.data(), b.ptr, t.desc().num_bytes(), cudaMemcpyHostToDevice));
+           })
       .def_property_readonly("shape", [](const core::Tensor &t) { return t.desc().shape; })
       .def_property_readonly(
           "dtype", [](const core::Tensor &t) { return Json(t.desc().dtype).get<std::string>(); })
@@ -536,10 +793,21 @@ PYBIND11_MODULE(_fusion_gpu, m) {
   py::class_<Program>(m, "Program")
       .def(py::init<>())
       .def("task", &Program::task)
+      .def("direct_contrast", &Program::direct_contrast)
+      .def("sort_samples", &Program::sort_samples)
+      .def("cub_abs_max", &Program::cub_abs_max, py::arg("input"), py::arg("use_iterator"),
+           py::arg("use_fmax") = false)
+      .def("min_schedule", &Program::min_schedule, py::arg("backing"), py::arg("shape"),
+           py::arg("strides"), py::arg("offset"), py::arg("axes"), py::arg("keepdims"),
+           py::arg("schedule"), py::arg("operation") = "Min", py::arg("settings") = "{}")
+      .def("eager_us", &Program::eager_us)
+      .def("cub_min_max_mean", &Program::cub_min_max_mean)
+      .def("pctclip_tails", &Program::pctclip_tails)
       .def("host", &Program::host)
       .def_readonly("observed_host", &Program::observed_host)
       .def("map", &Program::map)
       .def("map_outputs", &Program::map_outputs)
+      .def("map_into", &Program::map_into)
       .def("pack", &Program::pack, py::arg("source"), py::arg("ranges"), py::arg("axis") = 0)
       .def("prepare", &Program::prepare)
       .def("prepare_ring", &Program::prepare_ring)

@@ -31,10 +31,16 @@ void to_json(nlohmann::json &, const SumSettings &);
 
 void from_json(const nlohmann::json &, SumSettings &);
 
-class SumFactory : public holoflow::core::ISyncTaskFactory, public fusion::Host {
+class SumFactory : public holoflow::core::ISyncTaskFactory,
+                   public fusion::Host,
+                   public holoflow::core::fusion::Reduction {
 
 public:
-  Position    position() const override { return Position::Last; }
+  Position                                  position() const override { return Position::Both; }
+  holoflow::core::fusion::AdditiveReduction reduction(const nlohmann::json &json) const override {
+    auto s = json.get<SumSettings>();
+    return {s.axis, false, s.keepdims};
+  }
   std::string decline(const fusion::ScalarChain &, const holoflow::core::TDesc &,
                       const nlohmann::json &, std::span<const int>) const override;
   std::unique_ptr<holoflow::core::ISyncTask>

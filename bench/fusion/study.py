@@ -26,7 +26,7 @@ import sys
 import tempfile
 from uuid import uuid4
 
-from corpus import Graph, HERE, VERSION, candidate, canonical, generate, identifier
+from corpus import Graph, HERE, VERSION, candidate, canonical, decomposed_id, generate, identifier
 from contracts import observation
 from cooperative import POLICIES, enrich
 
@@ -58,7 +58,9 @@ def read_lines(path):
 
 def selected(case, args):
     return (
-        (not getattr(args, "hosts_only", False) or has_host_fixture(case))
+        (not getattr(args, "doppler", False) or "doppler" in case["x"])
+        and (not getattr(args, "policy", None) or "doppler" not in case["x"])
+        and (not getattr(args, "hosts_only", False) or has_host_fixture(case))
         and (not getattr(args, "pipeline_audit", False) or bool(case.get("pipeline_sites")))
         and (not getattr(args, "lineage", None) or case["lineage"] == args.lineage)
         and (args.family is None or case["family"] == args.family)
@@ -104,7 +106,7 @@ def provenance(gpu):
     sources = {
         p.name: sha256(p.read_bytes()).hexdigest()
         for p in sorted(HERE.iterdir())
-        if p.suffix in (".cc", ".hh", ".py", ".json") and p.is_file()
+        if p.suffix in (".cc", ".cu", ".hh", ".py", ".json") and p.is_file()
     }
     return dict(
         target=target,
@@ -204,8 +206,24 @@ def add_host_offers(gpu, case):
                 "Sum": "Reduction input fusion",
                 "Mean": "Reduction input fusion",
                 "cuda-map": "Pointwise chain",
+                "tile": "Reduction and stencil fusion",
             }[recipe["host"]]
         ]
+        if recipe["host"] == "tile":
+            phases = [stage["phase"] for stage in recipe["stages"]]
+            row["fusion_kinds"] = []
+            if phases.count("temporal") == 2:
+                row["fusion_kinds"].append("Combined reductions")
+            if "vertical" in phases:
+                row["fusion_kinds"].append("Stencil fusion")
+            if "global" in phases:
+                row["fusion_kinds"].append("Block partial reduction")
+        if recipe["host"] in ("Sum", "Mean"):
+            row["fusion_kinds"] = []
+            if recipe["anchor"] > 0:
+                row["fusion_kinds"].append("Reduction input fusion")
+            if recipe["anchor"] + 1 < len(group):
+                row["fusion_kinds"].append("Reduction output fusion")
         if recipe["host"] == "FFT2":
             row["fusion_kinds"] = []
             if recipe["anchor"] > 0:
@@ -213,6 +231,11 @@ def add_host_offers(gpu, case):
             if recipe["anchor"] + 1 < len(group):
                 row["fusion_kinds"].append("FFT output fusion")
         case["candidates"].append(row)
+        if case["lineage"] == "lsci-paired-moments" and recipe["host"] == "tile" and not offer["rejection"]:
+            split = candidate(graph, x["outputs"], "study-separate-moments",
+                              [["first"], ["squared", "second"]], recipe=recipe)
+            split["id"] = identifier("candidate", [case["id"], split["backend"], split["regions"], recipe])
+            case["candidates"].append(split)
     if case["lineage"] == "fresnel-diffraction":
         next(c for c in case["candidates"] if c["backend"] == "fresnel-compiled")["compiler_selected"] = True
     elif offers and not any(o["selected"] for o in offers):
@@ -222,7 +245,7 @@ def add_host_offers(gpu, case):
 def evaluate_case(gpu, case, modes, l2, sweep):
     from conditions import ring_count, time_programs
     from workload import (
-        NP,
+        decode,
         download,
         inputs_for,
         mismatch,
@@ -230,13 +253,12 @@ def evaluate_case(gpu, case, modes, l2, sweep):
         prepare,
         reference,
     )
-    import numpy as np
-
     x = case["x"]
 
     def upload(name, array):
+        kind = x["inputs"][name]["dtype"]
         return gpu.upload(
-            list(array.shape), x["inputs"][name]["dtype"], array.tobytes()
+            list(array.shape), "CF32" if kind == "F64" else kind, array.tobytes()
         )
 
     physical, logical = inputs_for(x)
@@ -310,7 +332,7 @@ def evaluate_case(gpu, case, modes, l2, sweep):
                 )
             else:
                 program, outputs = prepare(gpu, case, candidate, inputs, oracle)
-                actual = {k: download(b) for k, b in outputs.items()}
+                actual = {k: download(b, x.get("output_dtypes", {}).get(k)) for k, b in outputs.items()}
                 failure = check(actual, expected, primitive, logical)
                 row.update(
                     observed_backend=program.observed_host
@@ -351,9 +373,7 @@ def evaluate_case(gpu, case, modes, l2, sweep):
                 program.prepare_ring([*input_rings, *out_rings.values()])
                 for slot in (1, 0):
                     values = {
-                        k: np.frombuffer(
-                            bank.download(slot), dtype=NP[outputs[k].dtype]
-                        ).reshape(outputs[k].shape)
+                        k: decode(outputs[k], bank.download(slot), x.get("output_dtypes", {}).get(k))
                         for k, bank in out_rings.items()
                     }
                     failure = check(
@@ -376,7 +396,7 @@ def evaluate_case(gpu, case, modes, l2, sweep):
                     status="execution-error", validation="unmeasured", reason=str(err)
                 )
     compiler = {}
-    if (case["family"] in ("fft", "matmul") or has_host_fixture(case)) and "original" in case[
+    if "doppler" not in x and (case["family"] in ("fft", "matmul", "reduction") or has_host_fixture(case)) and "original" in case[
         "size"
     ]["tiers"]:
         from compiler_check import check_compiler
@@ -402,7 +422,7 @@ def ranking(case, results):
         for key, r in results.items()
         if r["status"] == "validated" and r["samples_us"]
     }
-    baseline = next(c["id"] for c in case["candidates"] if c["backend"] == "primitive")
+    baseline = decomposed_id(case)
     if baseline not in times or len(times) < 2:
         return dict(status="no comparison", candidates=[])
     median = {key: statistics.median(v) for key, v in times.items()}
@@ -454,14 +474,18 @@ def run(args):
         modes = tuple(dict.fromkeys(args.mode or MODES))
         cases = [cell for c in cases for cell in sized_cases(c, l2, args.size or TIERS)]
         if not cases:
-            raise ValueError("No matching sizes. Fixed two-dimensional FFTs support the original size only.")
+            raise ValueError("No matching sizes. Cases without an independent dimension support the original size only.")
         policy = dict(
             zip(("primitive", "linear", "exports", "graph"), POLICIES, strict=True)
         ).get(args.policy)
         meta["policies"] = [policy] if policy else list(POLICIES)
         for case in cases:
+            if "doppler" in case["x"]:
+                # These upstream function boundaries are benchmark CUDA schedules.
+                case["pointwise"] = {}
+                continue
             enrich(case, native_pointwise, policy)
-            if not policy and has_host_fixture(case):
+            if not policy and (has_host_fixture(case) or case["family"] == "reduction"):
                 add_host_offers(gpu, case)
         sweep, meta["cache_control"] = calibrate(gpu, l2, modes)
         meta["timing"] = (
@@ -507,11 +531,11 @@ def run(args):
                     for c in case["candidates"]
                 }
                 for mode, results in conditions.items():
-                    base = results[case["candidates"][0]["id"]]["samples_us"]
+                    base = results.get(decomposed_id(case), {}).get("samples_us", [])
                     for cid, result in results.items():
                         result["contract"] = predictions[cid]
                         if base and result["samples_us"]:
-                            result["paired_wins_vs_primitive"] = sum(
+                            result["paired_wins_vs_decomposed"] = sum(
                                 a < b
                                 for a, b in zip(result["samples_us"], base, strict=True)
                             )
@@ -537,7 +561,7 @@ def run(args):
                         results=results,
                         compiler=compiler,
                         ranking=label,
-                        policies=policy_rankings(case, results, meta["policies"]),
+                        policies={} if "doppler" in case["x"] else policy_rankings(case, results, meta["policies"]),
                     )
 
         write_lines(path, evaluate())
@@ -557,7 +581,11 @@ def run(args):
         catalogs = {}
         matched = False
         for path in paths:
+            window_path = args.out / (path.stem + "-ci-window.json")
+            window = json.loads(window_path.read_text(encoding="utf-8-sig")) if window_path.exists() else None
             for y in read_lines(path):
+                if window and y.get("run_id") == path.stem:
+                    y["metadata"]["ci_window"] = window
                 catalog = y["catalog"]
                 if catalog not in catalogs:
                     catalogs[catalog] = {
@@ -574,6 +602,10 @@ def run(args):
                     raise ValueError(
                         f"Candidate catalog changed for {case['id']}. Regenerate the matching corpus."
                     )
+                # Archived PctClip runs recorded ratios against the production node.
+                # Derive the report from the saved rounds using today's reference.
+                if case["lineage"] == "pctclip-display":
+                    y["ranking"] = ranking(case, y["results"])
                 rank = y["ranking"]
                 labels = [
                     f"{c['backend']} ({rank['median_us'][c['id']]:.2f} us, "
@@ -612,7 +644,10 @@ def run(args):
     from report import render
 
     view = args.out / "report.html"
-    view.write_text(render(read_lines(args.out / "xy.jsonl")), encoding="utf-8")
+    tile_log = ROOT / "build/fusion-tile-results.jsonl"
+    tiles = list(read_lines(tile_log)) if tile_log.exists() else []
+    catalog_ids = [c["id"] for c in read_lines(corpus) if selected(c, args)] if corpus.exists() and not args.run else []
+    view.write_text(render(read_lines(args.out / "xy.jsonl"), tiles, catalog_ids), encoding="utf-8")
     print(view.resolve())
 
 
@@ -623,6 +658,7 @@ def main():
         p = sub.add_parser(command)
         p.add_argument("--out", type=Path, default=DEFAULT)
         p.add_argument("--family", choices=("map", "fft", "reduction", "matmul"))
+        p.add_argument("--doppler", action="store_true", help="Select upstream HoloDoppler reduction fixtures")
         p.add_argument("--pipeline-audit", action="store_true", help="Select source-audited pipeline fixtures")
         p.add_argument("--lineage", help="Case lineage, for example fresnel-diffraction")
         p.add_argument("--case", help="Stable case ID")

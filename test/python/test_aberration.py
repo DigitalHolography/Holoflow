@@ -688,13 +688,21 @@ class HolographyDemoTest(unittest.TestCase):
                     if fft:
                         self.assertIn("(IRFFT2)", dot)
                 x, native, actual = results[1]
-                np.testing.assert_array_equal(actual, results[0][2])
+                decomposed = results[0][2]
                 if fft:
+                    np.testing.assert_array_equal(actual, decomposed)
                     fx = np.fft.rfftfreq(width)
                     fy = np.fft.fftfreq(height)[:, None]
                     gain = 1 - np.exp(-2 * np.pi**2 * ((sx * fx)**2 + (sy * fy)**2))
                     expected = np.fft.irfft2(np.fft.rfft2(x) * gain, s=(height, width), axes=(-2, -1))
                 else:
+                    # The spatial fusion sums rounded products serially. The primitive Sum can
+                    # merge them in a tree. Subtracting the background can leave a near-zero
+                    # result, so measure their difference in units of each input frame's scale.
+                    for frame, fused, separate in zip(x, actual, decomposed, strict=True):
+                        eps = np.finfo(np.float32).eps
+                        np.testing.assert_allclose(fused, separate, rtol=0,
+                                                   atol=4 * eps * np.max(np.abs(frame)))
                     background = x.astype(np.float64)
                     for axis, sigma in ((-1, sx), (-2, sy)):
                         radius = int(np.ceil(3 * sigma))
@@ -705,6 +713,7 @@ class HolographyDemoTest(unittest.TestCase):
                             axis, background)
                     expected = x - background
                 np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=0.004)
+                np.testing.assert_allclose(decomposed, expected, rtol=2e-4, atol=0.004)
                 np.testing.assert_allclose(actual, native, rtol=2e-4, atol=0.004)
 
     def test_spatial_flatfield_fusion_keeps_shared_horizontal_output(self):

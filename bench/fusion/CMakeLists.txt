@@ -3,7 +3,7 @@
 find_package(CUDAToolkit REQUIRED)
 find_package(cufftdx REQUIRED CONFIG PATHS "${mathdx_DIR}/../cufftdx")
 find_package(Python3 3.14 COMPONENTS Interpreter Development.Module REQUIRED)
-pybind11_add_module(_fusion_gpu MODULE gpu.cc)
+pybind11_add_module(_fusion_gpu MODULE gpu.cc spatial_contrast_reference.cu pctclip_sort.cu abs_max.cu min_max_mean.cu min_schedules.cu)
 target_link_libraries(_fusion_gpu PRIVATE holonp holotask CUDA::cuda_driver)
 target_include_directories(_fusion_gpu PRIVATE ${PROJECT_SOURCE_DIR}/src/holotask/src/syncs)
 target_compile_definitions(_fusion_gpu PRIVATE FUSION_CUFFTDX_VERSION="${cufftdx_VERSION}")

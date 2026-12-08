@@ -40,9 +40,15 @@ void from_json(const nlohmann::json &j, MeanSettings &s);
 // Factory
 // -------------------------------------------------------------------------------------------------
 
-class MeanFactory : public holoflow::core::ISyncTaskFactory, public fusion::Host {
+class MeanFactory : public holoflow::core::ISyncTaskFactory,
+                    public fusion::Host,
+                    public holoflow::core::fusion::Reduction {
 public:
-  Position    position() const override { return Position::Last; }
+  Position                                  position() const override { return Position::Both; }
+  holoflow::core::fusion::AdditiveReduction reduction(const nlohmann::json &json) const override {
+    auto s = json.get<MeanSettings>();
+    return {s.axis, true, s.keepdims};
+  }
   std::string decline(const fusion::ScalarChain &, const holoflow::core::TDesc &,
                       const nlohmann::json &, std::span<const int>) const override;
   std::unique_ptr<holoflow::core::ISyncTask>

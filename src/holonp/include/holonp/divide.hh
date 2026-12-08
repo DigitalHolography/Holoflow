@@ -38,6 +38,17 @@ void from_json(const nlohmann::json &j, DivideSettings &s);
 
 class DivideFactory : public holoflow::core::ISyncTaskFactory {
 public:
+  Pointwise pointwise(std::span<const holoflow::core::TDesc> inputs,
+                      const nlohmann::json                  &settings) const override {
+    using holoflow::core::DType;
+    if (inputs.size() != 2 || inputs[0].dtype != DType::F32 || inputs[1].dtype != DType::F32)
+      return std::nullopt;
+    if (settings.value("positive_only", false))
+      return ScalarFunction{DType::F32, "eval",
+                            "__device__ float eval(float a,float b){ return b > 0 ? a / b : 0; }"};
+    return ScalarFunction{DType::F32, "eval",
+                          "__device__ float eval(float a,float b){ return a / b; }"};
+  }
   holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc> input_descs,
                                     const nlohmann::json &jsettings) const override;
 

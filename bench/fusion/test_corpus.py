@@ -43,10 +43,10 @@ class FusionCorpusTest(unittest.TestCase):
 
         audited = [c for c in self.cases if c.get("pipeline_sites")]
         proposals = {"xy-moment-1", "xy-moment-2", "temporal-complex-bands",
-                     "lsci-paired-moments", "welch-window-power"}
+                     "welch-window-power"}
         implemented = {"fresnel-diffraction", "angular-spectrum", "xy-moment-0",
                        "registration-center-roi", "registration-conj-product",
-                       "registration-phase-multiply", "pca-gram"}
+                       "registration-phase-multiply", "pca-gram", "lsci-paired-moments"}
         self.assertLessEqual(proposals | implemented, {c["lineage"] for c in audited})
         for case in audited:
             with self.subTest(case=case["lineage"]):
@@ -82,6 +82,95 @@ class FusionCorpusTest(unittest.TestCase):
             cells = sized_cases(by_name[name], 1 << 20, TIERS)
             self.assertEqual([c["size"]["tiers"] for c in cells], [["original"]])
             self.assertEqual(cells[0]["id"], by_name[name]["id"])
+
+    def test_reduction_matrix_and_mixed_family_index(self):
+        from reduction_samples import PATTERNS
+        from report import operation_families
+
+        matrix = [c for c in self.cases if c["lineage"] in {"reduce-" + p for p in PATTERNS}]
+        self.assertEqual(len(matrix), 24)
+        for pattern in PATTERNS:
+            samples = [c for c in matrix if c["lineage"] == "reduce-" + pattern]
+            self.assertEqual([c["variation"] for c in samples], ["leading", "trailing", "whole"])
+            self.assertTrue(all("Reductions" in operation_families(c["x"]) for c in samples))
+            self.assertEqual([s["size"]["tiers"] for s in sized_cases(samples[-1], 1024, TIERS)], [["original"]])
+        self.assertEqual(operation_families(self.case("fft-power", "base")["x"]), ["Elementwise", "FFTs"])
+        self.assertEqual(operation_families(self.case("pctclip-display", "base")["x"]), ["Elementwise", "Reductions"])
+        for variant in ("leading", "trailing", "whole"):
+            separate, hybrid = self.case("reduce-min-max-mean", variant)["candidates"][2:4]
+            self.assertEqual(hybrid["backend"], "study-minmax-separate-mean")
+            extrema, mean = hybrid["regions"]
+            self.assertEqual(extrema["nodes"], ["min", "max"])
+            self.assertEqual(extrema["outputs"], ["min", "max"])
+            self.assertEqual(mean, separate["regions"][-1])
+
+    def test_support_uses_validated_compiler_evidence(self):
+        from report import compiler_support
+
+        case = self.case("lsci-paired-moments", "base")
+        offer = {"recipe": {"absorbed": ["squared", "second", "first"]}, "rejection": "", "selected": True}
+        candidate = {"backend": "host-tile", "host_offer": offer}
+        result = {"observed_backend": "cuda-paired-reduction", "status": "validated"}
+        check = {"absorbed": {"first": ["clock", "squared", "second", "first"]},
+                 "host_paths": {"first": "cuda-paired-reduction"}, "witness": None}
+        def support(checks):
+            return compiler_support(case, candidate, result, checks)[0]
+        self.assertEqual(support({"cooperative": check}), "Selected")
+        self.assertEqual(support({"cooperative": {**check, "witness": {"output": "first"}}}), "Unverified")
+        self.assertEqual(support({"cooperative": {**check, "host_paths": {"first": "tile-primitive-fallback"}}}), "Unverified")
+        self.assertEqual(support({}), "Unverified")
+        offer["selected"] = False
+        self.assertEqual(support({"cooperative": {**check, "absorbed": {}}}), "Available, unselected")
+        study = self.case("reduce-range", "whole")
+        candidate = study["candidates"][1]
+        completed = {"witness": None, "host_paths": {}, "absorbed": {}}
+        checks = {"false": completed, "true": completed, "cooperative": dict(completed, study_reduction_probe=True)}
+        self.assertEqual(compiler_support(study, candidate, {}, checks)[0], "No matching fusion")
+        self.assertEqual(compiler_support(study, candidate, {}, {"error": "probe failed"})[0], "Unverified")
+
+    def test_matching_region_does_not_inherit_selected_implementation(self):
+        from report import compiler_support
+
+        case = self.case("xy-moment-0", "base")
+        manual = next(c for c in case["candidates"] if c["backend"] == "task-MeanAbs")
+        group = manual["regions"][0]
+        nodes = group["nodes"]
+        native = {"id": "native", "backend": "host-Mean", "host_offer": {
+            "rejection": "", "selected": True,
+            "recipe": {"absorbed": nodes, "exports": [nodes.index(n) for n in group["outputs"]]}}}
+        observed = {"status": "validated", "observed_backend": "cuda-transform-mean"}
+        row = {**case, "candidates": [manual, native], "y": {"results": {"native": observed}}}
+        checks = {"false": {"witness": None}, "true": {"witness": None}, "cooperative": {
+            "witness": None, "study_reduction_probe": True, "absorbed": {"mean": nodes},
+            "host_paths": {"mean": "cuda-transform-mean"}}}
+        self.assertEqual(compiler_support(row, native, observed, checks)[0], "Selected")
+        self.assertEqual(compiler_support(row, manual, {**observed, "observed_backend": "task-MeanAbs"},
+                                          checks)[0], "Same region, different implementation")
+
+    def test_pctclip_report_uses_decomposed_rounds(self):
+        from report import dashboard_data
+
+        case = self.case("pctclip-display", "base")
+        results = {c["id"]: {"status": "validated", "samples_us": [time] * 7}
+                   for c, time in zip(case["candidates"], (50, 100, 25, 125), strict=True)}
+        row = {**case, "y": {"run_id": "test", "results": results, "ranking": ranking(case, results)}}
+        size = dashboard_data([row])["test"]["cases"][case["id"]]["sizes"][case["id"]]
+        observed = size["conditions"][0]["observations"]
+        self.assertEqual([o["speed"] for o in observed], [2, 1, 4, .8])
+        self.assertEqual([o["paired_wins"] for o in observed], [7, 0, 7, 0])
+        self.assertEqual(size["reference_id"], case["candidates"][1]["id"])
+        results[size["reference_id"]]["status"] = "validation-failed"
+        size = dashboard_data([row])["test"]["cases"][case["id"]]["sizes"][case["id"]]
+        self.assertTrue(all(o["speed"] is None for o in size["conditions"][0]["observations"]))
+
+    def test_python_decompositions_compile(self):
+        from python_decomposition import python_decomposition, stencil_decomposition
+
+        for case in generate(17, 0):
+            with self.subTest(case=case["lineage"], variant=case["variation"]):
+                compile(python_decomposition(case["x"]), case["id"], "exec")
+        for workload in ("clipped", "shipping", "rms", "rms-observed"):
+            compile(stencil_decomposition(workload), workload, "exec")
 
     def test_discovery_against_independent_partitions(self):
         from itertools import permutations
@@ -399,7 +488,7 @@ class FusionCorpusTest(unittest.TestCase):
         self.assertEqual(
             [fusion_kinds(bands, c) for c in bands["candidates"]],
             [
-                ["Primitive baseline"],
+                ["Decomposed reference"],
                 ["Pointwise chain"],
                 ["FFT output fusion", "Band packing"],
             ],
@@ -620,6 +709,33 @@ class FusionCorpusTest(unittest.TestCase):
             candidate_layout(branch, branch["candidates"][0]),
             "[Add] [Abs] [Square] [branch = Square(m0)]",
         )
+
+    def test_study_layouts_show_fusion_boundaries(self):
+        from report import candidate_layout
+
+        for case in self.cases:
+            for candidate in case["candidates"]:
+                with self.subTest(case=case["lineage"], backend=candidate["backend"]):
+                    layout = candidate_layout(case, candidate)
+                    self.assertRegex(layout, r"\[[^\]]+\]")
+
+        welch = self.case("doppler-welch-average", "hann")
+        self.assertEqual([candidate_layout(welch, c) for c in welch["candidates"]], [
+            "[Pack windows] [FFT] [Power] [Average]",
+            "[Pack windows] [FFT] [Power → Average]",
+        ])
+        for variant in ("base", "gaussian"):
+            case = self.case("doppler-directional-flatfield", variant)
+            for candidate in case["candidates"]:
+                self.assertEqual("[Gaussian Y] [Gaussian X]" in candidate_layout(case, candidate),
+                                 variant == "gaussian")
+        masked = self.case("doppler-masked-mean", "base")
+        self.assertEqual([candidate_layout(masked, c) for c in masked["candidates"]], [
+            "[Mask] [NaN-aware mean] [Divide]",
+            "[Mask → NaN-aware mean] [Divide]",
+            "[Block masked sum + valid count → mean] [Divide]",
+            "[Block masked sum + valid count → mean → divide]",
+        ])
 
     def test_branch_and_partitions(self):
         c = self.case("map-power-chain", "branch")

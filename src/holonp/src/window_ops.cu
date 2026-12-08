@@ -473,6 +473,22 @@ SlidingWindowViewFactory::create(std::span<const TDesc> inputs, const nlohmann::
   return std::make_unique<WindowView>();
 }
 
+std::optional<holoflow::core::fusion::BoxFootprint>
+Correlate1dFactory::footprint(std::span<const TDesc> inputs, const nlohmann::json &settings) const {
+  if (inputs.size() != 1 || inputs[0].rank() != 2 || settings.value("positive_divide", false))
+    return {};
+  const auto layout = correlation_layout(inputs, settings);
+  if ((layout.count != 3 && layout.count != 5) || layout.start != -(layout.count / 2) ||
+      (layout.mode != PadMode::Symmetric && (layout.mode != PadMode::Constant || layout.cval != 0)))
+    return {};
+  const auto weights = settings.at("weights").get<std::vector<float>>();
+  if (!std::ranges::all_of(weights,
+                           [&](float w) { return w == weights.front() && std::isfinite(w); }))
+    return {};
+  return holoflow::core::fusion::BoxFootprint{static_cast<int>(layout.axis), layout.count / 2,
+                                              weights.front(), layout.mode == PadMode::Symmetric};
+}
+
 InferResult Correlate1dFactory::infer(std::span<const TDesc> inputs,
                                       const nlohmann::json  &settings) const {
   const bool normalize = settings.value("positive_divide", false);

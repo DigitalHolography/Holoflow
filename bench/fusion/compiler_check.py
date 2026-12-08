@@ -135,13 +135,15 @@ def check_compiler(case, inputs, expected):
                     node_id=name,
                 )
             return tuple(
-                hf.sinks.numpy(values[k], length=expected[k].shape[0]) for k in x["outputs"]
+                hf.sinks.numpy(values[k] if expected[k].ndim else values[k].reshape((1,), copy=False),
+                               length=expected[k].shape[0] if expected[k].ndim else 1)
+                for k in x["outputs"]
             )
 
         graph = hf.trace(pipeline)
         evidence = {}
         modes = [("false", False, False), ("true", True, False)]
-        if case.get("pipeline_sites") or any(c.get("host_offer") for c in case["candidates"]):
+        if case.get("pipeline_sites") or case["family"] == "reduction" or any(c.get("host_offer") for c in case["candidates"]):
             modes[0] = ("false", False, True)
             modes.append(("cooperative", True, True))
         for label, enabled, cooperative in modes:
@@ -170,7 +172,7 @@ def check_compiler(case, inputs, expected):
                 "host_paths": run.cooperative_paths,
                 "absorbed": run.cooperative_stages,
                 "witness": mismatch(
-                    dict(zip(x["outputs"], arrays, strict=True)),
+                    {k: a if expected[k].ndim else a.reshape(()) for k, a in zip(x["outputs"], arrays, strict=True)},
                     expected,
                     x["accuracy"],
                     False,
@@ -188,4 +190,6 @@ def check_compiler(case, inputs, expected):
                     if m in dot
                 ],
             }
+    if case["family"] == "reduction" and "cooperative" in evidence:
+        evidence["cooperative"]["study_reduction_probe"] = True
     return evidence
