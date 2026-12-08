@@ -415,8 +415,10 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_preprocessing(TDesc H) {
 
   if (H.mem_loc != MemLoc::Device) {
     H = memcpy(H, {Device});
-    H = manual_batch_queue("GPU input", H, 16, s_.time_window, s_.time_stride);
   }
+  // Always queue this stage, including GPU-cached sources, so input batching and
+  // temporal stride scheduling stay identical for every load method.
+  H = manual_batch_queue("GPU input", H, 16, s_.time_window, s_.time_stride);
 
   return convert(H, {Target::F32, Strat::Real});
 }
