@@ -254,6 +254,7 @@ __global__ void phase_cross_power_kernel(cuFloatComplex *current, const cuFloatC
   const float ny                = 2.0f * static_cast<float>(ky) / static_cast<float>(height);
   const float normalized_radius = sqrtf(nx * nx + ny * ny);
   const float cycles            = sqrtf(static_cast<float>(kx * kx + ky * ky));
+  // Exclude the outer 10% of normalized frequency space, where high-frequency bins are less reliable.
   if (cycles < 2.0f || normalized_radius > 0.9f) {
     current[idx] = make_cuFloatComplex(0.0f, 0.0f);
     return;
