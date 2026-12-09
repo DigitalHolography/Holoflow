@@ -24,7 +24,11 @@ EXPERIMENTS = {"max": ("cub-transform-fmax", "two-pass", "last-block"),
 
 
 def mean_kernel(program, source, output, schedule):
-    batches, freq, height, width = source.shape
+    if len(source.shape) == 3:
+        freq, height, width = source.shape
+        batches = 1
+    else:
+        batches, freq, height, width = source.shape
     pixels = height * width
     lanes = 256 if schedule == "pixel" else int(schedule.split("-")[1])
     groups = 256 // lanes
@@ -57,6 +61,7 @@ def mean_kernel(program, source, output, schedule):
         {finish}
     }}'''
     program.map_into(code, [source], [output], 256 * batches * tiles)
+    return code
 
 
 BLOCK_MAX = """

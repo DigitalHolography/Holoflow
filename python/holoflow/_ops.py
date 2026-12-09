@@ -238,8 +238,10 @@ def argmax(x, axis, keepdims=False):
 
 
 def take(x, indices, axis=0):
+    if axis is None:
+        return operation("Take", (x, indices), {"axis": None})
     if axis != 0:
-        raise ValueError("take supports axis 0")
+        raise ValueError("take supports axis 0 or None")
     return operation("Take", (x, indices), {})
 
 

@@ -6,6 +6,8 @@
 
 #include <cmath>
 #include <cstring>
+#include <cub/device/device_radix_sort.cuh>
+#include <cuda_fp16.h>
 #include <limits>
 #include <variant>
 
@@ -65,6 +67,19 @@ __global__ void greater_than(const float *input, uint8_t *output, float value, s
   const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < count)
     output[i] = input[i] > value;
+}
+
+__global__ void round_to_u8(const float *input, uint8_t *output, size_t count) {
+  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count)
+    output[i] = static_cast<uint8_t>(__fadd_rn(fminf(255.f, fmaxf(0.f, input[i])), 0.5f));
+}
+
+template <typename In, typename Out>
+__global__ void cast_values(const In *input, Out *output, size_t count) {
+  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count)
+    output[i] = static_cast<Out>(static_cast<float>(input[i]));
 }
 
 // Small dense solves on the unfused path. The CUDA workspace is private to the task.
@@ -129,6 +144,13 @@ public:
         literal_ = values.get<std::vector<uint32_t>>();
       else
         literal_ = values.get<std::vector<uint8_t>>();
+    } else if (operation_ == Operation::Take) {
+      flatten_ = settings.contains("axis") && settings.at("axis").is_null();
+    } else if (operation_ == Operation::SortFlattened && count_) {
+      CUDA_CHECK(cub::DeviceRadixSort::SortKeys(
+          nullptr, sort_bytes_, static_cast<const float *>(nullptr), static_cast<float *>(nullptr),
+          static_cast<int>(count_), 0, 32, stream_));
+      scratch_ = curaii::make_unique_device_ptr<uint8_t>(std::max<size_t>(1, sort_bytes_), stream_);
     } else if (operation_ == Operation::Roll) {
       const auto normalize = [](int64_t amount, size_t size) {
         const auto modulus   = static_cast<int64_t>(size);
@@ -180,7 +202,7 @@ public:
       break;
     case Operation::Take: {
       const auto &desc    = ctx.inputs[0].desc;
-      const auto  rows    = desc.shape[0];
+      const auto  rows    = flatten_ ? desc.num_elements() : desc.shape[0];
       const auto  width   = desc.num_elements() / rows;
       const auto *indices = reinterpret_cast<const uint32_t *>(input(1));
       if (desc.dtype == DType::CF32)
@@ -218,6 +240,27 @@ public:
                                                         reinterpret_cast<uint8_t *>(output),
                                                         scalar_, count_);
       break;
+    case Operation::SortFlattened:
+      CUDA_CHECK(cub::DeviceRadixSort::SortKeys(
+          scratch_.get(), sort_bytes_, reinterpret_cast<const float *>(input(0)),
+          reinterpret_cast<float *>(output), static_cast<int>(count_), 0, 32, stream_));
+      break;
+    case Operation::RoundToU8:
+      round_to_u8<<<grid(count_), block, 0, stream_>>>(reinterpret_cast<const float *>(input(0)),
+                                                       reinterpret_cast<uint8_t *>(output), count_);
+      break;
+    case Operation::Cast:
+      if (ctx.outputs[0].desc.dtype == DType::F32)
+        cast_values<<<grid(count_), block, 0, stream_>>>(
+            reinterpret_cast<const uint8_t *>(input(0)), reinterpret_cast<float *>(output), count_);
+      else if (ctx.inputs[0].desc.dtype == DType::U8)
+        cast_values<<<grid(count_), block, 0, stream_>>>(
+            reinterpret_cast<const uint8_t *>(input(0)), reinterpret_cast<__half *>(output),
+            count_);
+      else
+        cast_values<<<grid(count_), block, 0, stream_>>>(
+            reinterpret_cast<const float *>(input(0)), reinterpret_cast<__half *>(output), count_);
+      break;
     case Operation::Solve: {
       CUDA_CHECK(cudaMemcpyAsync(matrix_.get(), input(0), count_ * count_ * sizeof(float),
                                  cudaMemcpyDeviceToDevice, stream_));
@@ -241,14 +284,17 @@ public:
   }
 
 private:
-  Operation                        operation_;
-  cudaStream_t                     stream_;
-  size_t                           count_, shift_y_ = 0, shift_x_ = 0;
-  Literal                          literal_;
-  float                            scalar_           = 0.0f;
-  bool                             zero_on_singular_ = false;
-  curaii::unique_device_ptr<float> matrix_, rhs_;
-  curaii::unique_device_ptr<int>   info_;
+  Operation                          operation_;
+  cudaStream_t                       stream_;
+  size_t                             count_, shift_y_ = 0, shift_x_ = 0;
+  Literal                            literal_;
+  bool                               flatten_    = false;
+  size_t                             sort_bytes_ = 0;
+  curaii::unique_device_ptr<uint8_t> scratch_;
+  float                              scalar_           = 0.0f;
+  bool                               zero_on_singular_ = false;
+  curaii::unique_device_ptr<float>   matrix_, rhs_;
+  curaii::unique_device_ptr<int>     info_;
 };
 
 } // namespace
@@ -283,7 +329,10 @@ core::InferResult ArrayOperationFactory::infer(std::span<const core::TDesc> inpu
               inputs[0].shape[0] > 0 && inputs[1].dtype == DType::U32,
           "Take: expected F32 or CF32 array and U32 indices");
     shape = inputs[1].shape;
-    shape.insert(shape.end(), inputs[0].shape.begin() + 1, inputs[0].shape.end());
+    if (!settings.contains("axis") || !settings.at("axis").is_null())
+      shape.insert(shape.end(), inputs[0].shape.begin() + 1, inputs[0].shape.end());
+    else
+      check(inputs[0].num_elements() > 0, "Take: cannot select from an empty flat array");
     break;
   case Operation::TakeAlongAxis:
     require(2);
@@ -316,6 +365,27 @@ core::InferResult ArrayOperationFactory::infer(std::span<const core::TDesc> inpu
           "Greater: expected F32 input and finite scalar");
     shape = inputs[0].shape;
     dtype = DType::U8;
+    break;
+  case Operation::SortFlattened:
+    require(1);
+    check(inputs[0].dtype == DType::F32 &&
+              inputs[0].num_elements() <= std::numeric_limits<int>::max(),
+          "SortFlattened: expected a contiguous F32 array with at most INT_MAX elements");
+    shape = {inputs[0].num_elements()};
+    break;
+  case Operation::RoundToU8:
+    require(1);
+    check(inputs[0].dtype == DType::F32, "RoundToU8: expected F32 input");
+    shape = inputs[0].shape;
+    dtype = DType::U8;
+    break;
+  case Operation::Cast:
+    require(1);
+    dtype = settings.at("target").get<DType>();
+    check((inputs[0].dtype == DType::U8 && (dtype == DType::F32 || dtype == DType::F16)) ||
+              (inputs[0].dtype == DType::F32 && dtype == DType::F16),
+          "Cast: supported conversions are U8 to F32 or F16, and F32 to F16");
+    shape = inputs[0].shape;
     break;
   case Operation::Solve:
     require(2);

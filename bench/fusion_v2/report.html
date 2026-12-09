@@ -1,0 +1,44 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>$title · Fusion study v2</title>
+<style>
+body{font:16px/1.5 Inter,Arial,sans-serif;color:#1b2c37;background:#fafbf9;margin:0}main{max-width:1220px;margin:auto;padding:28px}
+h1,h2{line-height:1.2}section{margin:28px 0}pre{white-space:pre-wrap;background:#eef2f1;padding:12px;overflow-wrap:anywhere}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;background:white}td,th{padding:7px 10px;text-align:right;border-bottom:1px solid #d8dedc}th{font-size:.87em}td:first-child,th:first-child{text-align:left}select,button{font:inherit}button{background:white;border:1px solid #acbdbb;border-radius:4px;color:#245a54;cursor:pointer}.scroll{overflow-x:auto}small{color:#485b62}
+</style>
+<main><nav><a href="../../index.html">All fusion experiments</a> $profile_link</nav><h1>$title</h1><p>$gpu · $coverage measurements · <small>$run</small></p>
+$lens_note<pre>$python</pre><label>Buffer condition <select id="mode">$options</select></label>
+<section>$chart</section>$strategy_table<h2>Compiler and local schedules</h2>
+<div class="scroll"><table><thead><tr><th>Input shape ($axes)</th><th>Decomposed µs</th><th>Compiler µs</th><th>Compiler speedup</th><th>Compiler path</th><th>Fastest local µs</th><th>Local speedup</th><th>Local schedule</th></tr></thead><tbody id="table"></tbody></table></div>
+<section><h2>Measurement details</h2><p>Select a chart point or a compiler time to inspect its seven rounds.</p><pre id="details"></pre></section>
+<details><summary>Timing protocol</summary><p>$protocol</p></details></main>
+<script id="records" type="application/json">$data</script><script>
+const data=JSON.parse(document.getElementById("records").textContent);
+const plot=document.getElementById("plot"), mode=document.getElementById("mode"), table=document.getElementById("table");
+function detail(id){
+  const p=data.points[id];
+  const {cuda_source,...evidence}=p.evidence;
+  document.getElementById("details").textContent=[p.label+" · "+p.shape.join(" × ")+" ($axes) · "+p.mode,
+    p.us.toFixed(3)+" µs · "+p.speed.toFixed(3)+"× vs decomposed",p.source,
+    "Round means (µs)   "+p.rounds.map(r=>r[0].toFixed(3)).join("   "),
+    "Replays per round   "+p.rounds.map(r=>r[1]).join("   "),JSON.stringify(evidence,null,2),cuda_source].filter(Boolean).join("\n");
+}
+function show(){
+  const rows=data.comparison.filter(r=>r.mode===mode.value);
+  table.replaceChildren();
+  for(const r of rows){
+    const tr=table.insertRow();
+    for(const text of [data.points[r.point].shape.join(" × "),r.ref.toFixed(3)])tr.insertCell().textContent=text;
+    const button=document.createElement("button");button.textContent=r.auto.toFixed(3);button.onclick=()=>detail(r.point);tr.insertCell().append(button);
+    for(const text of [(r.ref/r.auto).toFixed(2)+"×",r.backend,r.local.toFixed(3),(r.ref/r.local).toFixed(2)+"×",r.best])tr.insertCell().textContent=text;
+  }
+  if(rows.length)detail(rows[0].point);else document.getElementById("details").textContent="No complete comparisons for this condition.";
+}
+mode.value="rotating";show();
+mode.onchange=()=>{Plotly.restyle(plot,{visible:data.modes.map(m=>m===mode.value)});show()};
+plot.on("plotly_click",e=>detail(e.points[0].customdata));
+function openComparison(){
+  const query=new URLSearchParams(location.hash.slice(1));
+  const row=data.comparison.find(r=>r.mode===query.get("mode") && data.points[r.point].shape.join("x")===query.get("shape"));
+  if(row){mode.value=row.mode;mode.onchange();detail(row.point);}
+}
+openComparison();window.addEventListener("hashchange",openComparison);
+</script></html>

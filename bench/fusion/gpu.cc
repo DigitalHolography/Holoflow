@@ -88,6 +88,9 @@ static py::bytes download_bytes(const void *source, size_t size) {
   return bytes;
 }
 
+#include "../fusion_v2/compiled_region.hh"
+#include "../fusion_v2/fresnel_atomic.hh"
+#include "../fusion_v2/fresnel_dx.hh"
 #include "cache_study.hh"
 #include "min_schedules.hh"
 
@@ -249,6 +252,30 @@ class Program {
   }
 
 public:
+  std::pair<Buffer, std::string> compiled_region(const Buffer &input, const std::string &stages,
+                                                 bool cooperative) {
+    return compiled_graph({{"input", input}}, stages, cooperative, {});
+  }
+  std::pair<Buffer, std::string> compiled_graph(const std::map<std::string, Buffer> &inputs,
+                                                const std::string &stages, bool cooperative,
+                                                const std::set<std::string> &constants) {
+    if (!steps_.empty() || graph_)
+      throw std::logic_error("Compiled region requires a fresh program");
+    std::map<std::string, core::TDesc> descs;
+    for (const auto &[name, buffer] : inputs)
+      descs.emplace(name, buffer->desc());
+    auto region = std::make_shared<fusion_study::CompiledRegion>(descs, Json::parse(stages),
+                                                                 cooperative, constants);
+    stream_     = region->take_stream();
+    auto output = std::make_shared<core::Tensor>(region->output_desc());
+    steps_.push_back([this, region, inputs, output] {
+      std::map<std::string, core::TView> views;
+      for (const auto &[name, buffer] : inputs)
+        views.emplace(name, view(buffer));
+      region->enqueue(views, view(output), cancelled_);
+    });
+    return {output, region->evidence.dump()};
+  }
   std::string fallback;
   Buffer map(const std::string &source, const Buffers &inputs, const std::vector<size_t> &shape,
              const std::string &type) {
@@ -287,6 +314,48 @@ public:
     });
   }
 
+  Buffer fresnel_mean(const Buffer &field, const Buffer &lens, int strategy) {
+    const auto &d = field->desc();
+    const auto &l = lens->desc();
+    if (d.rank() != 3 || (d.dtype != core::DType::CF32 && d.dtype != core::DType::F32) ||
+        l.dtype != core::DType::CF32 || l.shape != std::vector<size_t>{d.shape[1], d.shape[2]} ||
+        !d.num_elements() || d.num_elements() > INT_MAX)
+      throw std::invalid_argument(
+          "Expected a float32 or complex64 volume and matching complex64 spatial lens");
+    const bool real_field = d.dtype == core::DType::F32;
+    if (strategy < 2 || strategy > 5)
+      throw std::invalid_argument("Expected a Fresnel study strategy S2 through S5");
+    const auto &s      = d.shape;
+    auto        output = allocate({1, s[1], s[2]}, "F32");
+    if (strategy == 2) {
+      auto sums    = allocate(output->desc().shape, "F32");
+      auto nominal = allocate(s, "CF32");
+      int  pixels = int(s[1] * s[2]), depth = int(s[0]);
+      auto plan = fusion_study::atomic_fresnel_plan(depth, int(s[1]), int(s[2]), real_field,
+                                                    lens->data(), sums->data(), stream_.get());
+      steps_.push_back([this, field, lens, plan, sums, nominal, output, pixels, depth] {
+        if (view(lens).data() != lens->data())
+          throw std::invalid_argument("The atomic callback requires a resident lens");
+        CUDA_CHECK(cudaMemsetAsync(sums->data(), 0, pixels * sizeof(float), stream_.get()));
+        CUFFT_CHECK(cufftExecC2C(plan->get(), reinterpret_cast<cufftComplex *>(view(field).data()),
+                                 reinterpret_cast<cufftComplex *>(nominal->data()), CUFFT_FORWARD));
+        fusion_study::normalize_fresnel_sum(reinterpret_cast<const float *>(sums->data()),
+                                            reinterpret_cast<float *>(view(output).data()), pixels,
+                                            depth, stream_.get());
+      });
+      return output;
+    }
+    auto launch = fusion_study::make_fresnel_mean_launch(int(s[0]), int(s[1]), int(s[2]), strategy,
+                                                         real_field, stream_.get());
+    auto rows   = allocate(s, "CF32");
+    auto groups = 1 + (s[0] - 1) / fusion_study::fresnel_group_size(int(s[0]), strategy);
+    auto partials = groups == 1 ? output : allocate({groups, s[1], s[2]}, "F32");
+    steps_.push_back([this, field, lens, rows, partials, output, launch] {
+      launch(view(field).data(), view(lens).data(), rows->data(), partials->data(),
+             view(output).data());
+    });
+    return output;
+  }
   Buffer direct_contrast(const Buffer &input, int window) {
     auto &d = input->desc();
     if (d.rank() != 3 || d.dtype != core::DType::U8 || window < 1 || window % 2 == 0)
@@ -562,6 +631,10 @@ public:
         else if (kind == "PctClip" || kind == "Conversion" || kind == "Correlate1d" ||
                  kind == "Maximum" || kind == "Divide" || kind == "Add")
           build(host_registry().get_sync(kind));
+        else if (kind == "SortFlattened" || kind == "Take")
+          build(holonp::ArrayOperationFactory{kind == "Take"
+                                                  ? holonp::ArrayOperation::Take
+                                                  : holonp::ArrayOperation::SortFlattened});
         else if (kind == "FFT")
           build(holonp::FFTFactory{});
         else if (kind == "FFT2")
@@ -793,6 +866,9 @@ PYBIND11_MODULE(_fusion_gpu, m) {
   py::class_<Program>(m, "Program")
       .def(py::init<>())
       .def("task", &Program::task)
+      .def("compiled_region", &Program::compiled_region)
+      .def("compiled_graph", &Program::compiled_graph)
+      .def("fresnel_mean", &Program::fresnel_mean)
       .def("direct_contrast", &Program::direct_contrast)
       .def("sort_samples", &Program::sort_samples)
       .def("cub_abs_max", &Program::cub_abs_max, py::arg("input"), py::arg("use_iterator"),

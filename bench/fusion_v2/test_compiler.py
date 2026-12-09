@@ -1,0 +1,282 @@
+# Copyright 2026 Digital Holography Foundation
+# SPDX-License-Identifier: Apache-2.0
+"""Verify compiler pass isolation and resident replay of the emitted task instances."""
+import json
+import itertools
+import sys
+from pathlib import Path
+import unittest
+
+import numpy as np
+
+import mean_abs
+import map_display
+from percentile_clip import PercentileClip
+from imaging_recipes import PhaseCorrection, Projection
+import fresnel_const
+import fresnel_mean_abs
+import fresnel_recomputed
+import fresnel_const_phase
+import fresnel_recomputed_phase
+import square_abs
+from volume import V1
+sys.path.insert(0, str(V1))
+from study import load_gpu
+
+
+class CompilerTest(unittest.TestCase):
+    def test_phase_views_follow_coefficient_updates_on_replay(self):
+        recipe = PhaseCorrection()
+        shape = (2, 5, 7)
+        field = np.full(shape, 2-3j, np.complex64)
+        arrays = recipe.prepare_inputs(shape)
+        source = gpu.upload(shape, "CF32", field.tobytes())
+        for candidate in recipe.CANDIDATES:
+            with self.subTest(candidate=candidate["id"]):
+                arrays["coefficients"][:] = [0.75, -1.25, 0.4]
+                params = {k: gpu.upload(v.shape, "CF32" if np.iscomplexobj(v) else "F32", v.tobytes())
+                          for k, v in arrays.items()}
+                p = gpu.Program()
+                if candidate["role"] == "local":
+                    out, _ = recipe.local_program(p, source, params)
+                else:
+                    out, _ = p.compiled_graph(dict(input=source, **params), json.dumps(recipe.STAGES),
+                                              candidate["role"] == "compiler", recipe.CONSTANT_INPUTS)
+                p.prepare()
+                arrays["coefficients"][:] = [-0.5, 0.25, 1.]
+                params["coefficients"].overwrite(arrays["coefficients"].tobytes())
+                self.assertEqual(params["coefficients"].download(), arrays["coefficients"].tobytes())
+                p.sample(2)
+                actual = np.frombuffer(out.download(), np.complex64).reshape(shape)
+                np.testing.assert_allclose(actual, recipe.python_reference(field, **arrays), rtol=2e-5, atol=2e-5)
+
+    def test_projection_reference_selects_columns_after_cast(self):
+        frames = np.ones((1, 32, 7), np.uint8)
+        vectors = np.zeros((1, 32, 32), np.float32)
+        vectors[0, 3, 1:7] = [100, 1.5, 2, -3, 4, 200]
+        p = gpu.Program()
+        source = gpu.upload(frames.shape, "U8", frames.tobytes())
+        coeff = gpu.upload(vectors.shape, "F32", vectors.tobytes())
+        out, _ = p.compiled_graph(dict(input=source, vectors=coeff), json.dumps(Projection.STAGES), False, set())
+        p.prepare()
+        self.assertEqual(out.dtype, "F16")
+        expected = np.broadcast_to(np.array([1.5, 2, -3, 4], np.float16)[None, :, None], (1, 4, 7))
+        np.testing.assert_array_equal(np.frombuffer(out.download(), np.float16).reshape(out.shape), expected)
+
+    def test_percentile_clipping_applies_roi_bounds_to_every_pixel(self):
+        shape = (1, 9, 13)
+        y, x = np.indices(shape[1:])
+        inside = ((x - 6) / (13 * 0.45))**2 + ((y - 4) / (9 * 0.45))**2 <= 1
+        image = np.where(inside, 10 * (x % 2), 20 * (2 * (x % 2) - 1)).astype(np.float32)[None]
+        image[0, 0, 0] = 5  # Outside the ellipse, halfway between its two bounds.
+        for ellipse in (False, True):
+            experiment = PercentileClip(ellipse)
+            arrays = experiment.prepare_inputs(shape)
+            if ellipse:
+                np.testing.assert_array_equal(arrays["roi_indices"], np.flatnonzero(inside))
+            oracle = experiment.python_reference(image, **arrays)
+            self.assertEqual(oracle[0, 0, 0], 128 if ellipse else 159)
+            inputs = {k: gpu.upload(v.shape, "U32" if v.dtype == np.uint32 else "F32", v.tobytes())
+                      for k, v in arrays.items()}
+            for candidate in experiment.CANDIDATES:
+                with self.subTest(ellipse=ellipse, candidate=candidate["id"]):
+                    source = gpu.upload(shape, "F32", image.tobytes())
+                    p = gpu.Program()
+                    if candidate["role"] == "local":
+                        out, _ = experiment.local_program(p, source, inputs)
+                    else:
+                        out, _ = p.compiled_graph(dict(input=source, **inputs), json.dumps(experiment.STAGES),
+                                                  candidate["role"] == "compiler", experiment.CONSTANT_INPUTS)
+                    self.assertEqual(out.dtype, "U8")
+                    self.assertEqual(tuple(out.shape), shape)
+                    p.prepare()
+                    np.testing.assert_array_equal(np.frombuffer(out.download(), np.uint8).reshape(shape), oracle)
+                    # Equal percentile bounds, even if pixels outside the ROI have different values.
+                    flat = image.copy()
+                    if ellipse:
+                        flat[0, inside] = 5
+                    else:
+                        flat.fill(5)
+                    source.overwrite(flat.tobytes())
+                    self.assertEqual(source.download(), flat.tobytes())
+                    p.sample(2)
+                    self.assertEqual(out.download(), bytes(image.size))
+
+    def test_map_display_threshold_midpoint_and_saturation(self):
+        # Choose magnitudes for which the amplified signal is 1, giving log(2)/log(4).
+        delta = (0.35 + np.sqrt(1 / 2.5)) ** 2
+        x = (0.125 + np.array([-9, -delta, -0.01, 0, 0.01, delta, 9], np.float32)).reshape(1, 1, 7)
+        expected = np.array([1, np.sqrt(0.5), 0, 0, 0, np.sqrt(0.5), 1])
+        scalars = map_display.prepare_inputs(x.shape)
+        np.testing.assert_allclose(map_display.python_reference(x, **scalars).ravel(), expected, atol=2e-6)
+        source = gpu.upload(x.shape, "F32", x.tobytes())
+        params = {k: gpu.upload(v.shape, "F32", v.tobytes()) for k, v in scalars.items()}
+        for candidate in map_display.CANDIDATES:
+            with self.subTest(candidate=candidate["id"]):
+                p = gpu.Program()
+                if candidate["role"] == "local":
+                    output, _ = map_display.local_program(p, source, params)
+                else:
+                    output, raw = p.compiled_graph(dict(input=source, **params), json.dumps(map_display.STAGES),
+                                                   candidate["role"] == "compiler", map_display.CONSTANT_INPUTS)
+                    if candidate["role"] == "reference":
+                        self.assertEqual(len(json.loads(raw)["stages"]), 12)
+                p.prepare()
+                self.assertEqual(tuple(output.shape), x.shape)
+                np.testing.assert_allclose(np.frombuffer(output.download(), np.float32), expected, atol=2e-6)
+
+    def test_fresnel_depth_reduction_tail_and_replay(self):
+        # Opposite phases cancel if the kernels reduce before taking magnitudes.
+        for depth, dtype in itertools.product((7, 9), (np.float32, np.complex64)):
+            shape = (depth, 24, 32)
+            field = np.zeros(shape, dtype)
+            unit = 1j if dtype == np.complex64 else 1
+            field[:, 3, 5] = [1, -1, 2*unit, -2*unit, 3, -3, 0, 4*unit, -4*unit][:depth]
+            expected = np.abs(field[:, 3, 5]).mean()
+            lens = fresnel_mean_abs.prepare_inputs(shape)["lens"]
+            resident = {"lens": gpu.upload(lens.shape, "CF32", lens.tobytes())}
+            for candidate in fresnel_mean_abs.CANDIDATES:
+                with self.subTest(depth=depth, dtype=dtype, strategy=candidate["id"]):
+                    source = gpu.upload(shape, "CF32" if np.iscomplexobj(field) else "F32", field.tobytes())
+                    program = gpu.Program()
+                    if candidate["role"] == "local":
+                        try:
+                            output, _ = fresnel_mean_abs.local_candidate(program, source, resident, candidate["id"])
+                        except ValueError as error:
+                            if "Reconfigure FRESNEL_BENCH_CUDA_ARCH" in str(error):
+                                self.skipTest(str(error))
+                            raise
+                    else:
+                        output, _ = program.compiled_graph(dict(input=source, **resident),
+                            json.dumps(fresnel_mean_abs.STAGES), candidate["role"] == "compiler", {"lens"})
+                    self.assertEqual(tuple(output.shape), (1, 24, 32))
+                    self.assertEqual(output.dtype, "F32")
+                    program.prepare()
+                    np.testing.assert_allclose(np.frombuffer(output.download(), np.float32), expected, rtol=2e-5)
+                    payload = (field * 3).tobytes()
+                    source.overwrite(payload)
+                    self.assertEqual(source.download(), payload)
+                    program.sample(3)
+                    np.testing.assert_allclose(np.frombuffer(output.download(), np.float32), 3 * expected, rtol=2e-5)
+
+    def test_fresnel_lens_lifetime_on_graph_replay(self):
+        rng = np.random.default_rng(42)
+        shape = (2, 15, 17)
+        field = rng.standard_normal(shape + (2,), dtype=np.float32).view(np.complex64).reshape(shape)
+        for samples in (field, field.real.copy()):
+            with self.subTest(dtype=samples.dtype):
+                self.check_fresnel_lens_replay(samples)
+
+    def check_fresnel_lens_replay(self, field):
+        shape = field.shape
+        lens = fresnel_const.prepare_inputs(shape)["lens"]
+        initial = fresnel_const.python_reference(field, lens)
+        shifted = initial * lens
+        self.assertGreater(np.max(np.abs(initial - shifted)), 0.1)
+        for experiment in (fresnel_const, fresnel_recomputed, fresnel_const_phase, fresnel_recomputed_phase):
+            reference = shifted if experiment.METADATA.get("output_phase") else initial
+            for candidate in experiment.CANDIDATES:
+                with self.subTest(lens=experiment.ID, candidate=candidate["id"]):
+                    program = gpu.Program()
+                    source = gpu.upload(shape, "CF32" if np.iscomplexobj(field) else "F32", field.tobytes())
+                    aux = experiment.prepare_inputs(shape)
+                    buffers = {k: gpu.upload(v.shape, "CF32" if np.iscomplexobj(v) else "F32", v.tobytes())
+                               for k, v in aux.items()}
+                    if candidate["role"] == "local":
+                        output, _ = experiment.local_program(program, source, buffers)
+                    else:
+                        output, raw = program.compiled_graph(dict(input=source, **buffers),
+                                json.dumps(experiment.STAGES), candidate["role"] == "compiler",
+                                experiment.CONSTANT_INPUTS)
+                        info = json.loads(raw)
+                        self.assertEqual(set(info["constant_inputs"]), experiment.CONSTANT_INPUTS)
+                        if candidate["role"] == "reference":
+                            self.assertCountEqual([s["name"] for s in info["stages"]],
+                                                  [s["name"] for s in experiment.STAGES])
+                    self.assertEqual(tuple(output.shape), shape)
+                    self.assertEqual(output.dtype, "CF32")
+                    program.prepare()
+                    np.testing.assert_allclose(np.frombuffer(output.download(), np.complex64).reshape(shape),
+                                               reference, rtol=2e-5, atol=2e-4)
+                    if "x_m" in aux:
+                        # A cached lens would incorrectly reproduce the first result.
+                        aux["x_m"] *= 5
+                        payload = aux["x_m"].tobytes()
+                        buffers["x_m"].overwrite(payload)
+                        self.assertEqual(buffers["x_m"].download(), payload)
+                        expected = experiment.python_reference(field, **aux)
+                        self.assertGreater(float(np.max(np.abs(expected - reference))), 0.1)
+                        program.sample(1)
+                        np.testing.assert_allclose(np.frombuffer(output.download(), np.complex64).reshape(shape),
+                                                   expected, rtol=2e-5, atol=2e-4)
+
+    def test_paired_mean_handles_odd_planes_and_partial_warps(self):
+        rng = np.random.default_rng(42)
+        for shape in [(9, 3, 5), (9, 7, 10)]:
+            x = rng.standard_normal(shape + (2,), dtype=np.float32).view(np.complex64).reshape(shape)
+            expected = mean_abs.python_reference(x)
+            for schedule in ("pair", "pair-z4"):
+                with self.subTest(shape=shape, schedule=schedule):
+                    source = gpu.upload(shape, "CF32", x.tobytes())
+                    output = gpu.upload(expected.shape, "F32", bytes(expected.nbytes))
+                    program = gpu.Program()
+                    mean_abs.local_kernel(program, source, output, schedule)
+                    program.prepare()
+                    actual = np.frombuffer(output.download(), np.float32).reshape(output.shape)
+                    np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-5)
+
+    def test_square_abs_graph_preserves_volume(self):
+        x = np.array([3+4j, -4+3j, -2j, 0j, -1-1j, 1j], np.complex64).reshape(1, 2, 3)
+        expected = np.array([25, 25, 4, 0, 2, 1], np.float32).reshape(x.shape)
+        for coop in (False, True):
+            p = gpu.Program()
+            source = gpu.upload(x.shape, "CF32", x.tobytes())
+            output, details = p.compiled_region(source, json.dumps(square_abs.STAGES), coop)
+            info = json.loads(details)
+            self.assertEqual(info["enabled_rewrites"], ["cooperative"] if coop else [])
+            if not coop:
+                self.assertEqual([s["kind"] for s in info["stages"]], ["Abs", "Square"])
+            self.assertEqual(tuple(output.shape), x.shape)
+            self.assertEqual(output.dtype, "F32")
+            p.prepare()
+            p.sample(2)
+            np.testing.assert_allclose(np.frombuffer(output.download(), np.float32).reshape(x.shape), expected)
+
+    def test_only_cooperative_or_no_rewrites(self):
+        x = np.arange(33 * 3 * 5, dtype=np.float32).reshape(33, 3, 5)
+        x = (1j * x).astype(np.complex64)
+        for coop in (False, True):
+            p = gpu.Program()
+            source = gpu.upload(x.shape, "CF32", x.tobytes())
+            output, encoded = p.compiled_region(source, json.dumps(mean_abs.STAGES), coop)
+            info = json.loads(encoded)
+            self.assertEqual(info["enabled_rewrites"], ["cooperative"] if coop else [])
+            self.assertEqual(info["cooperative_pass_calls"], int(coop))
+            self.assertEqual(info["input_graph"], mean_abs.STAGES)
+            if info["cooperative_region_selected"]:
+                self.assertTrue(coop)
+                self.assertEqual([s["kind"] for s in info["stages"]], ["CooperativeFusion"])
+                self.assertEqual(info["stages"][0]["settings"]["absorbed"], ["magnitude", "moment"])
+                self.assertTrue(info["stages"][0]["backend"])
+            else:
+                self.assertEqual([s["kind"] for s in info["stages"]], ["Abs", "Mean"])
+            p.prepare()
+            p.sample(2)
+            self.assertEqual(output.dtype, "F32")
+            self.assertEqual(tuple(output.shape), (1, 3, 5))
+            np.testing.assert_allclose(np.frombuffer(output.download(), np.float32).reshape(output.shape),
+                                       np.abs(x).mean(axis=0, keepdims=True))
+
+    def test_no_offer_preserves_primitive(self):
+        p = gpu.Program()
+        values = np.array([3 + 4j, -1j], dtype=np.complex64)
+        source = gpu.upload(values.shape, "CF32", values.tobytes())
+        output, encoded = p.compiled_region(source, json.dumps(mean_abs.STAGES[:1]), True)
+        self.assertEqual([s["kind"] for s in json.loads(encoded)["stages"]], ["Abs"])
+        p.prepare()
+        np.testing.assert_array_equal(np.frombuffer(output.download(), np.float32), [5, 1])
+
+
+if __name__ == "__main__":
+    gpu = load_gpu(Path(sys.argv.pop(1)))
+    unittest.main()

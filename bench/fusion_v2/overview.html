@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fusion study · Archive overview</title>
+<style>
+:root{color-scheme:light;--ink:#172b34;--muted:#4e626a;--line:#cbd9d9;--teal:#08665c;--paper:#fff}
+*{box-sizing:border-box}body{margin:0;background:#f5f8f7;color:var(--ink);font:16px/1.5 "Inter",Arial,sans-serif}
+main{max-width:1320px;margin:auto;padding:32px clamp(16px,3vw,48px) 48px}header,.section-title,.pager{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1,h2,p{margin:0}h1{font-size:clamp(28px,4vw,43px);letter-spacing:-.04em}h2{font-size:23px}
+a,button.link{color:var(--teal);text-underline-offset:3px}label,dt,.muted,summary{color:var(--muted)}
+.filters{display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin:24px 0 16px}.filters label{display:grid;gap:3px;font-size:13px;font-weight:600}
+select,button{font:inherit;border:1px solid #aebfbd;border-radius:5px;background:white;padding:5px 9px;color:var(--ink)}button,a{cursor:pointer}button:disabled{opacity:.45;cursor:default}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:0}.metrics div,.panel{background:var(--paper);border:1px solid var(--line);border-radius:8px}.metrics div{padding:14px 18px}.metrics dd{margin:0;font:600 27px/1.3 "Inter",Arial,sans-serif;font-variant-numeric:tabular-nums}.metrics dt{font-size:14px}
+.panel{padding:18px;margin:20px 0}.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;margin:10px 0}
+th,td{text-align:right;border-bottom:1px solid var(--line);padding:8px 10px;white-space:nowrap}th{font-size:13px;color:var(--muted)}td:first-child,th:first-child{text-align:left}
+.link{border:0;background:none;text-decoration:underline;padding:0}.bar{display:inline-block;width:42px;height:5px;background:#dce7e5;margin-right:8px;vertical-align:middle}.bar i{display:block;height:100%;background:var(--teal)}
+.pager{justify-content:flex-end;font-size:14px}summary{cursor:pointer}details p{max-width:90ch;margin:8px 0}footer{margin-top:24px;font-size:14px}
+</style></head>
+<body><main><header><h1>Fusion study</h1><span id="inventory" class="muted"></span></header>
+<form class="filters" id="filters" aria-label="Archive filters"></form>
+<dl class="metrics" aria-live="polite">
+<div><dt>Measured / planned</dt><dd id="completed"></dd></div>
+<div><dt>Fully fused</dt><dd id="coverage"></dd></div>
+<div><dt>Faster than decomposed</dt><dd id="wins"></dd></div>
+<div><dt>Avg. best fusion speedup</dt><dd id="bestSpeed"></dd></div>
+<div><dt>Avg. Holoflow speedup</dt><dd id="speed"></dd></div>
+<div><dt>Share of best throughput</dt><dd id="attainment"></dd></div>
+</dl>
+<section class="panel"><h2>Average performance by experiment</h2>
+<p class="muted">Speedups show average throughput relative to decomposed. The signed percentage is the throughput gain or loss.</p>
+<div class="scroll"><table><thead><tr><th>Experiment</th><th>Measured / planned</th><th>Best fusion speedup</th><th>Holoflow speedup</th><th>Share of best throughput</th><th>Fully fused</th><th>Faster than decomposed</th></tr></thead><tbody id="patterns"></tbody></table></div>
+<details><summary>How the metrics are calculated</summary>
+<p>Each run, input shape and buffer condition counts as one comparison. Measured comparisons contain validated timings for all candidates. Planned counts come from run manifests and include pending comparisons. Repeated runs count separately.</p>
+<p>Full coverage requires one cooperative stage whose recorded fused backend absorbs the entire pattern. Partial means a fused region covers part of the graph. Fallback means a cooperative region executed a fallback path. Unknown marks missing evidence. The denominator for coverage and wins is all measured comparisons in the filter.</p>
+<p>Best fusion selects the fastest validated local fusion or a fully or partially fused Holoflow execution for each comparison. Holoflow speedup uses the automatic compiler result for every measured comparison, including fallbacks and slowdowns. Both columns average the paired speedups (decomposed time divided by candidate time) with equal weight. The time beneath each speedup is the average median time in µs.</p>
+<p>Share of best throughput averages best fusion time divided by Holoflow time for each comparison with a measured fusion. A value of 100% indicates parity on average. Holoflow can exceed 100% when its primitive execution beats the available fusions.</p></details></section>
+<section class="panel"><div class="section-title"><h2>Compiler support by operation</h2>
+<label>Group by <select id="grouping"><option value="tag">Operation tag</option><option value="combination">Exact tag combination</option></select></label></div>
+<p class="muted">A missed speedup means a fusion beat decomposition while the compiler tied or lost. Each tag counts the full experiments that contain it. Exact combinations separate map-only from map + reduction.</p>
+<div class="scroll"><table><thead><tr><th>Operation</th><th>Experiments</th><th>Measured / planned</th><th>Fully fused</th><th>Partial</th><th>Fallback</th><th>Unfused</th><th>Unknown</th><th>Missed speedups</th><th>Best fusion speedup</th><th>Holoflow speedup</th><th>Share of best throughput</th></tr></thead><tbody id="operations"></tbody></table></div></section>
+<section class="panel"><div class="section-title"><h2>Comparisons</h2><span class="muted" id="range"></span></div>
+<div class="scroll"><table><thead><tr><th>Experiment</th><th>Input shape</th><th>Buffers</th><th>Compiler coverage</th><th>Compiler path</th><th>Decomposed µs</th><th>Best fusion</th><th>Best µs</th><th>Best speedup</th><th>Compiler µs</th><th>Compiler speedup</th><th>Run details</th></tr></thead><tbody id="comparisons"></tbody></table></div>
+<div class="pager"><button id="prev" type="button">Previous</button><button id="next" type="button">Next</button></div></section>
+<footer><!--V1--></footer></main>
+<script type="application/json" id="records"><!--CASES--></script>
+<script>
+"use strict";
+const cases=JSON.parse(document.getElementById("records").textContent);
+for(const c of cases){
+  if(c.status==="Pending")c.outcome="Pending";
+  else if(c.speed>1)c.outcome="Compiler faster";
+  else if(c.best!=null && c.best<c.ref)c.outcome="Missed speedup";
+  else c.outcome="No measured speedup";
+}
+const byId=id=>document.getElementById(id);
+const fields={pattern:"Experiment",tags:"Operation tag",dtype:"Input dtype",rank:"Input rank",shape:"Input shape",mode:"Buffer condition",gpu:"GPU",run:"Run",status:"Compiler coverage",outcome:"Performance outcome"};
+const inputs={};
+let page=0;
+const pageSize=20;
+for(const [field,title] of Object.entries(fields)){
+  const label=document.createElement("label");
+  label.textContent=title;
+  const select=document.createElement("select");
+  select.id="filter-"+field;
+  select.add(new Option("All",""));
+  const values=[...new Set(cases.flatMap(c=>c[field]))].sort((a,b)=>a.localeCompare(b,undefined,{numeric:true}));
+  for(const value of values)select.add(new Option(value,value));
+  select.onchange=()=>{page=0;render()};
+  inputs[field]=select;label.append(select);byId("filters").append(label);
+}
+const reset=document.createElement("button");
+reset.type="button";reset.textContent="Reset filters";
+reset.onclick=()=>{byId("filters").reset();page=0;render()};
+byId("filters").append(reset);
+byId("filters").onsubmit=e=>e.preventDefault();
+function average(rows,value){
+  return rows.length?rows.reduce((sum,c)=>sum+value(c),0)/rows.length:null;
+}
+function summarize(rows){
+  const measured=rows.filter(c=>c.status!=="Pending");
+  const fused=measured.filter(c=>c.best!=null);
+  return {total:rows.length,n:measured.length,full:measured.filter(c=>c.status==="Full").length,
+    wins:measured.filter(c=>c.speed>1).length,auto:average(measured,c=>c.auto),
+    best:average(fused,c=>c.best),speed:average(measured,c=>c.speed),bestSpeed:average(fused,c=>c.ref/c.best),
+    attainment:average(fused,c=>c.best/c.auto)};
+}
+const rate=(n,d)=>d?(100*n/d).toFixed(0)+"%":"—";
+const ratio=v=>v==null?"—":v.toFixed(2)+"×";
+const us=v=>v==null?"—":v.toFixed(2);
+const percent=v=>v==null?"—":(100*v).toFixed(1)+"%";
+const signedPercent=new Intl.NumberFormat("en",{style:"percent",signDisplay:"exceptZero",minimumFractionDigits:1,maximumFractionDigits:1});
+const speedupWithChange=v=>v==null?"—":ratio(v)+" ("+signedPercent.format(v-1)+")";
+function subtext(cell,text){
+  const sub=document.createElement("small");sub.className="muted";sub.textContent=text;
+  cell.append(document.createElement("br"),sub);
+}
+function performance(cell,speed,time){
+  cell.textContent=speedupWithChange(speed);
+  if(time!=null)subtext(cell,us(time)+" µs");
+}
+function fraction(cell,n,d){
+  if(d){const bar=document.createElement("span"),fill=document.createElement("i");
+    bar.className="bar";fill.style.width=(100*n/d)+"%";bar.append(fill);cell.append(bar);}
+  cell.append(rate(n,d)+" ("+n+"/"+d+")");
+}
+function empty(body,cols){
+  const cell=body.insertRow().insertCell();cell.colSpan=cols;cell.textContent="No comparisons match these filters.";
+}
+function render(){
+  const rows=cases.filter(c=>Object.entries(inputs).every(([f,select])=>
+    !select.value||(f==="tags"?c.tags.includes(select.value):c[f]===select.value)));
+  const stats=summarize(rows);
+  byId("inventory").textContent=new Set(rows.map(c=>c.pattern)).size+" experiments · "+new Set(rows.map(c=>c.run)).size+" runs";
+  byId("completed").textContent=stats.n+" / "+stats.total;
+  byId("coverage").textContent=rate(stats.full,stats.n);
+  byId("wins").textContent=rate(stats.wins,stats.n);
+  byId("speed").textContent=ratio(stats.speed);
+  byId("bestSpeed").textContent=ratio(stats.bestSpeed);
+  byId("attainment").textContent=percent(stats.attainment);
+  const patterns=byId("patterns");patterns.replaceChildren();
+  const names=[...new Set(rows.map(c=>c.pattern))].sort();
+  for(const name of names){
+    const group=rows.filter(c=>c.pattern===name), s=summarize(group), tr=patterns.insertRow();
+    const button=document.createElement("button");button.className="link";button.textContent=name;
+    button.onclick=()=>{inputs.pattern.value=name;page=0;render()};
+    const label=tr.insertCell();label.append(button);subtext(label,group[0].tags.join(" + "));
+    const full=group.find(c=>c.full_grid); // Archive order is newest run first.
+    if(full){
+      const link=document.createElement("a");link.textContent="Full 3D size grid";
+      link.href="runs/"+encodeURIComponent(full.run)+"/report.html";
+      label.append(document.createElement("br"),link);
+    }
+    tr.insertCell().textContent=s.n+" / "+s.total;
+    performance(tr.insertCell(),s.bestSpeed,s.best);performance(tr.insertCell(),s.speed,s.auto);
+    tr.insertCell().textContent=percent(s.attainment);
+    fraction(tr.insertCell(),s.full,s.n);fraction(tr.insertCell(),s.wins,s.n);
+  }
+  if(!names.length)empty(patterns,7);
+  const operations=byId("operations");operations.replaceChildren();
+  const groups=new Map();
+  for(const c of rows){
+    const keys=byId("grouping").value==="combination"?[c.tags.join(" + ")]:c.tags;
+    for(const key of keys){
+      if(!groups.has(key))groups.set(key,[]);
+      groups.get(key).push(c);
+    }
+  }
+  for(const key of [...groups.keys()].sort()){
+    const group=groups.get(key),s=summarize(group),tr=operations.insertRow();
+    tr.insertCell().textContent=key;tr.insertCell().textContent=new Set(group.map(c=>c.pattern)).size;
+    tr.insertCell().textContent=s.n+" / "+s.total;fraction(tr.insertCell(),s.full,s.n);
+    for(const status of ["Partial","Fallback","Unfused","Unknown"])tr.insertCell().textContent=group.filter(c=>c.status===status).length;
+    tr.insertCell().textContent=group.filter(c=>c.outcome==="Missed speedup").length;
+    for(const text of [speedupWithChange(s.bestSpeed),speedupWithChange(s.speed),percent(s.attainment)])tr.insertCell().textContent=text;
+  }
+  if(!groups.size)empty(operations,12);
+  const table=byId("comparisons");table.replaceChildren();
+  const start=page*pageSize,end=Math.min(start+pageSize,rows.length);
+  for(const c of rows.slice(start,end)){
+    const tr=table.insertRow();
+    for(const value of [c.pattern,c.shape,c.mode,c.status,c.backend||"—",us(c.ref),c.winner||"—",us(c.best),
+                        ratio(c.best==null?null:c.ref/c.best),us(c.auto),ratio(c.speed)])tr.insertCell().textContent=value;
+    const link=document.createElement("a");
+    const hash=new URLSearchParams({mode:c.mode,shape:c.shape.split(" × ").join("x")});
+    link.href="runs/"+encodeURIComponent(c.run)+"/report.html"+(c.status==="Pending"?"":"#"+hash);
+    link.textContent=c.run;tr.insertCell().append(link);
+  }
+  if(!rows.length)empty(table,12);
+  byId("range").textContent=rows.length?(start+1)+"–"+end+" of "+rows.length:"0 results";
+  byId("prev").disabled=page===0;byId("next").disabled=end>=rows.length;
+}
+byId("prev").onclick=()=>{page--;render()};byId("next").onclick=()=>{page++;render()};
+byId("grouping").onchange=render;
+render();
+</script></body></html>

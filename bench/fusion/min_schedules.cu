@@ -122,18 +122,23 @@ size_t launch(Schedule s, Geometry g, const T *in, T *out, void *tmp, size_t byt
 } // namespace
 size_t run(Schedule s, Type type, Geometry g, const void *in, void *out, void *tmp, size_t bytes,
            cudaStream_t stream) {
-  auto typed = [&]<class T>() {
-    return launch(s, g, static_cast<const T *>(in), static_cast<T *>(out), tmp, bytes, stream);
+  auto typed = [&]<Type dtype, class T>() -> size_t {
+#ifdef FUSION_MIN_DEV_DTYPE
+    if constexpr (dtype != Type::FUSION_MIN_DEV_DTYPE)
+      throw std::invalid_argument("Min dtype disabled in this focused study build");
+    else
+#endif
+      return launch(s, g, static_cast<const T *>(in), static_cast<T *>(out), tmp, bytes, stream);
   };
   switch (type) {
   case Type::u8:
-    return typed.template operator()<unsigned char>();
+    return typed.template operator()<Type::u8, unsigned char>();
   case Type::u16:
-    return typed.template operator()<unsigned short>();
+    return typed.template operator()<Type::u16, unsigned short>();
   case Type::f32:
-    return typed.template operator()<float>();
+    return typed.template operator()<Type::f32, float>();
   case Type::cf32:
-    return typed.template operator()<float2>();
+    return typed.template operator()<Type::cf32, float2>();
   }
   throw std::invalid_argument("Unknown Min study dtype");
 }

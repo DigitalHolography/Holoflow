@@ -1,0 +1,22 @@
+{
+  "matmul-gram": ["matmul", "cast", "view"],
+  "matmul-projection": ["matmul", "cast", "view"],
+  "phase-correction": ["map"],
+  "spatial-flatfield": ["stencil", "map"],
+  "filter2d-bandpass": ["fft", "map"],
+  "pctclip-full-image": ["map", "reduction"],
+  "pctclip-ellipse": ["map", "reduction", "gather"],
+  "map-display-12": ["map"],
+  "fresnel-mean-abs-f32": ["fft", "map", "reduction"],
+  "fresnel-constant-lens-phase-offset-f32": ["fft", "map"],
+  "fresnel-recomputed-lens-phase-offset-f32": ["fft", "map"],
+  "fresnel-constant-lens-f32": ["fft", "map"],
+  "fresnel-recomputed-lens-f32": ["fft", "map"],
+  "fresnel-mean-abs": ["fft", "map", "reduction"],
+  "fresnel-constant-lens-phase-offset": ["fft", "map"],
+  "fresnel-recomputed-lens-phase-offset": ["fft", "map"],
+  "fresnel-constant-lens": ["fft", "map"],
+  "fresnel-recomputed-lens": ["fft", "map"],
+  "mean-abs-frequency": ["map", "reduction"],
+  "square-abs": ["map"]
+}

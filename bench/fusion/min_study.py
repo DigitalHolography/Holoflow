@@ -177,10 +177,10 @@ def measure(gpu, f, dtype, sweep, l2, seed):
                 ring_slots=slots, factory_kernel="private factory dispatch")
 
 
-def correctness(gpu):
+def correctness(gpu, dtypes=TYPES):
     evidence = []
-    for dtype, code in TYPES.items():
-        dt = np.dtype(code)
+    for dtype in dtypes:
+        dt = np.dtype(TYPES[dtype])
         # Include first/last winners, ties and a split boundary within each row.
         x = np.full((2, 1, 4101), 8, dtype=dt)
         x[0, 0, 0] = 2
@@ -224,10 +224,16 @@ def correctness(gpu):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--out", type=Path)
+    action.add_argument("--check", choices=TYPES, metavar="DTYPE", help="Run the correctness fixtures for one dtype")
     parser.add_argument("--binary-dir", type=Path, default=Path("build/msvc-multi/bench/fusion/Release"))
     args = parser.parse_args()
     gpu = load_gpu(args.binary_dir)
+    if args.check:
+        correctness(gpu, [args.check])
+        print(f"{args.check} Min correctness checks passed using {gpu.__file__}")
+        return
     target = gpu.target()
     l2 = target["l2_bytes"]
     with args.out.open("x", encoding="utf-8") as file:

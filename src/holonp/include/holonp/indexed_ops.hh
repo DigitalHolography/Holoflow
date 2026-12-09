@@ -6,7 +6,18 @@
 
 namespace holonp {
 
-enum class ArrayOperation { Literal, Take, TakeAlongAxis, Roll, AddAt, Greater, Solve };
+enum class ArrayOperation {
+  Literal,
+  Take,
+  TakeAlongAxis,
+  Roll,
+  AddAt,
+  Greater,
+  Solve,
+  SortFlattened,
+  RoundToU8,
+  Cast
+};
 
 class ArrayOperationFactory final : public holoflow::core::ISyncTaskFactory {
 public:

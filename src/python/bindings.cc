@@ -185,6 +185,9 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
   for (const auto &[name, operation] : {
            std::pair{"ArrayLiteral", ArrayOperation::Literal},
            std::pair{"Take", ArrayOperation::Take},
+           std::pair{"SortFlattened", ArrayOperation::SortFlattened},
+           std::pair{"RoundToU8", ArrayOperation::RoundToU8},
+           std::pair{"Cast", ArrayOperation::Cast},
            std::pair{"TakeAlongAxis", ArrayOperation::TakeAlongAxis},
            std::pair{"Roll", ArrayOperation::Roll},
            std::pair{"AddAt", ArrayOperation::AddAt},
