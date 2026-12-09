@@ -235,10 +235,10 @@ __global__ void rotate_image_kernel(float *output, const float *input,
   }
   const float fx        = sx - static_cast<float>(x0);
   const float fy        = sy - static_cast<float>(y0);
-  output[y * width + x] = (1.0f - fx) * (1.0f - fy) * input[y0 * width + x0] +
-                          fx * (1.0f - fy) * input[y0 * width + x0 + 1] +
-                          (1.0f - fx) * fy * input[(y0 + 1) * width + x0] +
-                          fx * fy * input[(y0 + 1) * width + x0 + 1];
+  const float top    = (1.0f - fx) * input[y0 * width + x0] + fx * input[y0 * width + x0 + 1];
+  const float bottom = (1.0f - fx) * input[(y0 + 1) * width + x0] +
+                       fx * input[(y0 + 1) * width + x0 + 1];
+  output[y * width + x] = (1.0f - fy) * top + fy * bottom;
 }
 
 __global__ void phase_cross_power_kernel(cuFloatComplex *current, const cuFloatComplex *reference,

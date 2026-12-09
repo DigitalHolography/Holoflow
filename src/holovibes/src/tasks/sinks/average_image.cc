@@ -48,6 +48,11 @@ void validate_strides(const holoflow::core::TDesc &desc) {
         "tensor offset exceeds addressable size");
 }
 
+bool same_desc(const holoflow::core::TDesc &a, const holoflow::core::TDesc &b) {
+  return a.shape == b.shape && a.strides == b.strides && a.dtype == b.dtype &&
+         a.mem_loc == b.mem_loc && a.offset == b.offset;
+}
+
 void validate(const AverageImageSettings &settings, const holoflow::core::TDesc &input) {
   check(settings.count > 0, "count must be positive");
   check(settings.format == "png" || settings.format == "jpg", "format must be png or jpg");
@@ -85,9 +90,14 @@ std::uint8_t map_fixed_range(double value, double maximum, bool invert) {
 
 class AverageImageTask final : public holoflow::core::ISyncTask {
 public:
-  AverageImageTask(AverageImageSettings settings, holoflow::core::TDesc input, cudaStream_t stream)
-      : settings_(std::move(settings)), input_(std::move(input)), stream_(stream),
-        sum_(input_.shape[1] * input_.shape[2], 0.0) {}
+  AverageImageTask(AverageImageSettings settings,
+                   std::span<const holoflow::core::TDesc> inputs, cudaStream_t stream)
+      : settings_(std::move(settings)), input_descs_(inputs.begin(), inputs.end()), stream_(stream),
+        sum_(input_descs_[0].shape[1] * input_descs_[0].shape[2], 0.0) {}
+
+  const AverageImageSettings &settings() const { return settings_; }
+  const std::vector<holoflow::core::TDesc> &input_descs() const { return input_descs_; }
+  void update_stream(cudaStream_t stream) { stream_ = stream; }
 
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
     handle_events(ctx);
@@ -182,8 +192,8 @@ private:
   }
 
   void write_image() const {
-    const auto width  = static_cast<int>(input_.shape[2]);
-    const auto height = static_cast<int>(input_.shape[1]);
+    const auto width  = static_cast<int>(input_descs_[0].shape[2]);
+    const auto height = static_cast<int>(input_descs_[0].shape[1]);
     const bool jpg    = settings_.format == "jpg";
     QImage     image(
         width, height,
@@ -193,7 +203,8 @@ private:
       throw std::runtime_error("failed to allocate image");
     const double divisor    = static_cast<double>(settings_.count);
     const bool   auto_scale = settings_.intensity_mapping == IntensityMapping::Legacy &&
-                              input_.dtype == holoflow::core::DType::F32 && !settings_.output_16bit;
+                              input_descs_[0].dtype == holoflow::core::DType::F32 &&
+                              !settings_.output_16bit;
     double       min_value  = 0.0;
     double       max_value  = 255.0;
     if (auto_scale) {
@@ -284,7 +295,7 @@ private:
   }
 
   AverageImageSettings                  settings_;
-  holoflow::core::TDesc                 input_;
+  std::vector<holoflow::core::TDesc>    input_descs_;
   cudaStream_t                          stream_;
   std::vector<double>                   sum_;
   int                                   frames_seen_   = 0;
@@ -358,7 +369,7 @@ AverageImageFactory::create(std::span<const holoflow::core::TDesc> inputs,
                             const nlohmann::json                  &jsettings,
                             const holoflow::core::SyncCreateCtx   &ctx) const {
   infer(inputs, jsettings);
-  return std::make_unique<AverageImageTask>(jsettings.get<AverageImageSettings>(), inputs[0],
+  return std::make_unique<AverageImageTask>(jsettings.get<AverageImageSettings>(), inputs,
                                             ctx.stream);
 }
 
@@ -367,7 +378,20 @@ AverageImageFactory::update(std::unique_ptr<holoflow::core::ISyncTask> old_task,
                             std::span<const holoflow::core::TDesc>     inputs,
                             const nlohmann::json                      &jsettings,
                             const holoflow::core::SyncCreateCtx       &ctx) const {
-  (void)old_task;
+  auto *old = dynamic_cast<AverageImageTask *>(old_task.get());
+  if (old == nullptr)
+    return create(inputs, jsettings, ctx);
+
+  infer(inputs, jsettings);
+  const auto settings = jsettings.get<AverageImageSettings>();
+  const auto &old_inputs = old->input_descs();
+  const bool same_inputs = inputs.size() == old_inputs.size() &&
+                           std::equal(inputs.begin(), inputs.end(), old_inputs.begin(), same_desc);
+  if (settings == old->settings() && same_inputs) {
+    old->update_stream(ctx.stream);
+    return old_task;
+  }
+
   return create(inputs, jsettings, ctx);
 }
 
