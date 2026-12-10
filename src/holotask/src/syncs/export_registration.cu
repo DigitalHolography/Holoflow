@@ -21,8 +21,6 @@
 #include <array>
 #include <chrono>
 #include <cmath>
-#include <cstddef>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -59,114 +57,6 @@ struct RegistrationTelemetry {
 };
 
 inline constexpr int   kRotationCandidateCount = 41;
-
-template <typename T>
-size_t reserve_buffer_region(size_t &size, size_t count, size_t alignment = alignof(T)) {
-  const auto remainder = size % alignment;
-  const auto padding   = remainder == 0 ? 0 : alignment - remainder;
-  if (size > std::numeric_limits<size_t>::max() - padding)
-    throw std::length_error("registration workspace size overflow");
-  size += padding;
-  const auto offset = size;
-  if (count > (std::numeric_limits<size_t>::max() - size) / sizeof(T))
-    throw std::length_error("registration workspace size overflow");
-  size += count * sizeof(T);
-  return offset;
-}
-
-struct RegistrationDeviceBufferLayout {
-  size_t frequency1;
-  size_t frequency2;
-  size_t max_index;
-  size_t mean_centered;
-  size_t xcorr;
-  size_t sum;
-  size_t max_value;
-  size_t psr_stats;
-  size_t rotated;
-  size_t reference_magnitude;
-  size_t current_magnitude;
-  size_t rotation_scores;
-  size_t select_count;
-  size_t estimate;
-  size_t select_roi;
-  size_t amax_temp;
-  size_t total_bytes;
-
-  RegistrationDeviceBufferLayout(size_t pixels, size_t frequency_size, size_t amax_temp_bytes) {
-    // Keep higher-alignment regions first; reserve_buffer_region aligns every typed view.
-    size_t size         = 0;
-    frequency1          = reserve_buffer_region<cuFloatComplex>(size, frequency_size);
-    frequency2          = reserve_buffer_region<cuFloatComplex>(size, frequency_size);
-    max_index           = reserve_buffer_region<int64_t>(size, 1);
-    mean_centered       = reserve_buffer_region<float>(size, pixels);
-    xcorr               = reserve_buffer_region<float>(size, pixels);
-    sum                 = reserve_buffer_region<float>(size, 1);
-    max_value           = reserve_buffer_region<float>(size, 1);
-    psr_stats           = reserve_buffer_region<float>(size, 2);
-    rotated             = reserve_buffer_region<float>(size, pixels);
-    reference_magnitude = reserve_buffer_region<float>(size, pixels);
-    current_magnitude   = reserve_buffer_region<float>(size, pixels);
-    rotation_scores     = reserve_buffer_region<float>(size, kRotationCandidateCount);
-    select_count        = reserve_buffer_region<int>(size, 1);
-    estimate            = reserve_buffer_region<RegistrationEstimate>(size, 1);
-    select_roi          = reserve_buffer_region<uint8_t>(size, pixels);
-    amax_temp   = reserve_buffer_region<uint8_t>(size, amax_temp_bytes, alignof(std::max_align_t));
-    total_bytes = size;
-  }
-};
-
-struct RegistrationDeviceBuffers {
-  RegistrationDeviceBuffers(size_t pixels, size_t frequency_size, size_t amax_temp_bytes)
-      : layout(pixels, frequency_size, amax_temp_bytes),
-        storage(make_unique_device_ptr<uint8_t>(layout.total_bytes)) {
-    auto *base          = storage.get();
-    frequency1          = reinterpret_cast<cuFloatComplex *>(base + layout.frequency1);
-    frequency2          = reinterpret_cast<cuFloatComplex *>(base + layout.frequency2);
-    max_index           = reinterpret_cast<int64_t *>(base + layout.max_index);
-    mean_centered       = reinterpret_cast<float *>(base + layout.mean_centered);
-    xcorr               = reinterpret_cast<float *>(base + layout.xcorr);
-    sum                 = reinterpret_cast<float *>(base + layout.sum);
-    max_value           = reinterpret_cast<float *>(base + layout.max_value);
-    select_count        = reinterpret_cast<int *>(base + layout.select_count);
-    select_roi          = base + layout.select_roi;
-    psr_stats           = reinterpret_cast<float *>(base + layout.psr_stats);
-    estimate            = reinterpret_cast<RegistrationEstimate *>(base + layout.estimate);
-    rotated             = reinterpret_cast<float *>(base + layout.rotated);
-    reference_magnitude = reinterpret_cast<float *>(base + layout.reference_magnitude);
-    current_magnitude   = reinterpret_cast<float *>(base + layout.current_magnitude);
-    rotation_scores     = reinterpret_cast<float *>(base + layout.rotation_scores);
-    amax_temp           = base + layout.amax_temp;
-  }
-
-  RegistrationDeviceBufferLayout layout;
-  DevPtr<uint8_t>                storage;
-  cuFloatComplex                *frequency1          = nullptr;
-  cuFloatComplex                *frequency2          = nullptr;
-  int64_t                       *max_index           = nullptr;
-  float                         *mean_centered       = nullptr;
-  float                         *xcorr               = nullptr;
-  float                         *sum                 = nullptr;
-  float                         *max_value           = nullptr;
-  float                         *psr_stats           = nullptr;
-  float                         *rotated             = nullptr;
-  float                         *reference_magnitude = nullptr;
-  float                         *current_magnitude   = nullptr;
-  float                         *rotation_scores     = nullptr;
-  int                           *select_count        = nullptr;
-  RegistrationEstimate          *estimate            = nullptr;
-  uint8_t                       *select_roi          = nullptr;
-  uint8_t                       *amax_temp           = nullptr;
-};
-
-size_t query_amax_temp_bytes(size_t pixels, cudaStream_t stream) {
-  size_t bytes = 0;
-  CUDA_CHECK(cub::DeviceReduce::ArgMax(nullptr, bytes, static_cast<float *>(nullptr),
-                                       static_cast<float *>(nullptr),
-                                       static_cast<int64_t *>(nullptr), pixels, stream));
-  return bytes;
-}
-
 inline constexpr float kRotationStepDegrees    = 0.25f;
 inline constexpr int   kPsrPeakExclusionRadius = 5;
 inline constexpr int   kPsrPeakExclusionSize   = 2 * kPsrPeakExclusionRadius + 1;
@@ -588,15 +478,26 @@ class ExportRegistration : public holoflow::core::ISyncTask {
 public:
   ExportRegistration(RegistrationSettings settings, holoflow::core::TDesc input_desc,
                      cudaStream_t stream)
-      : settings_(settings), input_desc_(std::move(input_desc)), stream_(stream),
-        freq_size_(input_desc_.shape[input_desc_.shape.size() - 2] *
-                   (input_desc_.shape.back() / 2 + 1)),
-        amax_tmp_bytes_(query_amax_temp_bytes(
-            input_desc_.shape.back() * input_desc_.shape[input_desc_.shape.size() - 2], stream_)),
-        device_buffers_(input_desc_.shape.back() * input_desc_.shape[input_desc_.shape.size() - 2],
-                        freq_size_, amax_tmp_bytes_) {
-    const auto width  = input_desc_.shape.back();
-    const auto height = input_desc_.shape[input_desc_.shape.size() - 2];
+      : settings_(settings), input_desc_(std::move(input_desc)), stream_(stream) {
+    const auto width       = input_desc_.shape.back();
+    const auto height      = input_desc_.shape[input_desc_.shape.size() - 2];
+    const auto pixels      = height * width;
+    freq_size_             = height * (width / 2 + 1);
+    d_mean_centered_       = make_unique_device_ptr<float>(pixels);
+    d_xcorr_               = make_unique_device_ptr<float>(pixels);
+    d_freq1_               = make_unique_device_ptr<cuFloatComplex>(freq_size_);
+    d_freq2_               = make_unique_device_ptr<cuFloatComplex>(freq_size_);
+    d_sum_                 = make_unique_device_ptr<float>(1);
+    d_max_                 = make_unique_device_ptr<float>(1);
+    d_max_idx_             = make_unique_device_ptr<int64_t>(1);
+    d_select_count_        = make_unique_device_ptr<int>(1);
+    d_select_roi_          = make_unique_device_ptr<uint8_t>(pixels);
+    d_psr_stats_           = make_unique_device_ptr<float>(2);
+    d_estimate_            = make_unique_device_ptr<RegistrationEstimate>(1);
+    d_rotated_             = make_unique_device_ptr<float>(pixels);
+    d_reference_magnitude_ = make_unique_device_ptr<float>(pixels);
+    d_current_magnitude_   = make_unique_device_ptr<float>(pixels);
+    d_rotation_scores_     = make_unique_device_ptr<float>(kRotationCandidateCount);
 
     size_t work_size;
     CUFFT_CHECK(cufftMakePlan2d(r2c_handle_.get(), static_cast<int>(height),
@@ -604,12 +505,15 @@ public:
     CUFFT_CHECK(cufftMakePlan2d(c2r_handle_.get(), static_cast<int>(height),
                                 static_cast<int>(width), CUFFT_C2R, &work_size));
     update_stream(stream);
-    CUDA_CHECK(cudaMemsetAsync(device_buffers_.select_count, 0, sizeof(int), stream_));
+    CUDA_CHECK(cub::DeviceReduce::ArgMax(nullptr, amax_tmp_bytes_, d_xcorr_.get(), d_max_.get(),
+                                         d_max_idx_.get(), pixels, stream_));
+    d_amax_tmp_ = make_unique_device_ptr<uint8_t>(amax_tmp_bytes_);
+    CUDA_CHECK(cudaMemsetAsync(d_select_count_.get(), 0, sizeof(int), stream_));
     const dim3 block_size(16, 16);
     const dim3 grid_size(static_cast<unsigned int>((width + block_size.x - 1) / block_size.x),
                          static_cast<unsigned int>((height + block_size.y - 1) / block_size.y));
     ellipse_mask_kernel<<<grid_size, block_size, 0, stream_>>>(
-        device_buffers_.select_roi, device_buffers_.select_count, static_cast<int>(width),
+        d_select_roi_.get(), d_select_count_.get(), static_cast<int>(width),
         static_cast<int>(height), settings_.radius);
     CUDA_CHECK(cudaGetLastError());
     for (auto &slot : telemetry_) {
@@ -655,39 +559,36 @@ public:
     const auto height = input_desc_.shape[input_desc_.shape.size() - 2];
     const auto batch  = input_desc_.rank() == 3 ? input_desc_.shape[0] : 1;
 
-    center_mean(device_buffers_.mean_centered, input_data, batch, height, width);
+    center_mean(d_mean_centered_.get(), input_data, batch, height, width);
 
     if (!ref_initialized_) {
-      CUDA_CHECK(
-          cudaMemsetAsync(device_buffers_.estimate, 0, sizeof(RegistrationEstimate), stream_));
+      CUDA_CHECK(cudaMemsetAsync(d_estimate_.get(), 0, sizeof(RegistrationEstimate), stream_));
       CUDA_CHECK(cudaMemcpyAsync(output_data, input_data, input_desc_.num_bytes(),
                                  cudaMemcpyDeviceToDevice, stream_));
-      CUFFT_CHECK(cufftExecR2C(r2c_handle_.get(), device_buffers_.mean_centered,
-                               device_buffers_.frequency2));
+      CUFFT_CHECK(cufftExecR2C(r2c_handle_.get(), d_mean_centered_.get(), d_freq2_.get()));
       // Require a usable autocorrelation peak before adopting a recording reference.
       // An unusable candidate is excluded from recording and the next frame is tried.
-      CUDA_CHECK(cudaMemcpyAsync(device_buffers_.frequency1, device_buffers_.frequency2,
+      CUDA_CHECK(cudaMemcpyAsync(d_freq1_.get(), d_freq2_.get(),
                                  freq_size_ * sizeof(cuFloatComplex), cudaMemcpyDeviceToDevice,
                                  stream_));
-      inverse_cross_power(device_buffers_.xcorr);
+      inverse_cross_power(d_xcorr_.get());
       estimate_shift(width, height);
       int accepted = 0;
-      CUDA_CHECK(cudaMemcpyAsync(&accepted, &device_buffers_.estimate->accepted, sizeof(accepted),
+      CUDA_CHECK(cudaMemcpyAsync(&accepted, &d_estimate_.get()->accepted, sizeof(accepted),
                                  cudaMemcpyDeviceToHost, stream_));
       CUDA_CHECK(cudaStreamSynchronize(stream_));
       ref_initialized_ = accepted != 0;
       CUDA_CHECK(cudaMemsetAsync(valid_data, ref_initialized_ ? 1 : 0, sizeof(uint8_t), stream_));
       if (ref_initialized_)
-        build_spectrum_magnitude(device_buffers_.reference_magnitude, device_buffers_.frequency2,
-                                 width, height);
+        build_spectrum_magnitude(d_reference_magnitude_.get(), d_freq2_.get(), width, height);
       logger()->debug("[ExportRegistration] Frame {}: reference candidate accepted={}",
                       frame_index_++, ref_initialized_);
       return holoflow::core::OpResult::Ok;
     }
 
-    estimate_rotation(device_buffers_.mean_centered, width, height);
-    rotate_for_correlation(device_buffers_.rotated, device_buffers_.mean_centered, width, height);
-    xcorr(device_buffers_.xcorr, device_buffers_.rotated);
+    estimate_rotation(d_mean_centered_.get(), width, height);
+    rotate_for_correlation(d_rotated_.get(), d_mean_centered_.get(), width, height);
+    xcorr(d_xcorr_.get(), d_rotated_.get());
     estimate_shift(width, height);
     apply_shifts(output_data, valid_data, input_data, batch, height, width);
     CUDA_CHECK(cudaGetLastError());
@@ -738,8 +639,8 @@ private:
         return;
       slot.frame_index = frame_index_;
       slot.pending     = true;
-      CUDA_CHECK(cudaMemcpyAsync(slot.estimate.get(), device_buffers_.estimate,
-                                 sizeof(*slot.estimate), cudaMemcpyDeviceToHost, stream_));
+      CUDA_CHECK(cudaMemcpyAsync(slot.estimate.get(), d_estimate_.get(), sizeof(*slot.estimate),
+                                 cudaMemcpyDeviceToHost, stream_));
       CUDA_CHECK(cudaEventRecord(slot.ready, stream_));
       return;
     }
@@ -756,14 +657,12 @@ private:
         ref_initialized_ = false;
         recording_       = true;
         frame_index_     = 0;
-        CUDA_CHECK(
-            cudaMemsetAsync(device_buffers_.estimate, 0, sizeof(RegistrationEstimate), stream_));
+        CUDA_CHECK(cudaMemsetAsync(d_estimate_.get(), 0, sizeof(RegistrationEstimate), stream_));
         logger()->debug("[ExportRegistration] Received start_recording; reference reset");
       } else if (type == "stop_recording") {
         ref_initialized_ = false;
         recording_       = false;
-        CUDA_CHECK(
-            cudaMemsetAsync(device_buffers_.estimate, 0, sizeof(RegistrationEstimate), stream_));
+        CUDA_CHECK(cudaMemsetAsync(d_estimate_.get(), 0, sizeof(RegistrationEstimate), stream_));
         logger()->debug("[ExportRegistration] Received stop_recording; reference reset");
       }
     }
@@ -771,7 +670,7 @@ private:
 
   void xcorr(float *odata, const float *idata) {
     auto *idata_nc = const_cast<float *>(idata);
-    CUFFT_CHECK(cufftExecR2C(r2c_handle_.get(), idata_nc, device_buffers_.frequency1));
+    CUFFT_CHECK(cufftExecR2C(r2c_handle_.get(), idata_nc, d_freq1_.get()));
     inverse_cross_power(odata);
   }
 
@@ -782,11 +681,11 @@ private:
     const auto width           = static_cast<int>(input_desc_.shape.back());
     const auto height          = static_cast<int>(input_desc_.shape[input_desc_.shape.size() - 2]);
     const auto frequency_width = width / 2 + 1;
-    phase_cross_power_kernel<<<grid_size, block_size, 0, stream_>>>(
-        device_buffers_.frequency1, device_buffers_.frequency2, frequency_width, width, height,
-        static_cast<int>(freq_size_));
+    phase_cross_power_kernel<<<grid_size, block_size, 0, stream_>>>(d_freq1_.get(), d_freq2_.get(),
+                                                                    frequency_width, width, height,
+                                                                    static_cast<int>(freq_size_));
 
-    CUFFT_CHECK(cufftExecC2R(c2r_handle_.get(), device_buffers_.frequency1, odata));
+    CUFFT_CHECK(cufftExecC2R(c2r_handle_.get(), d_freq1_.get(), odata));
     CUDA_CHECK(cudaGetLastError());
   }
 
@@ -801,14 +700,12 @@ private:
 
   void estimate_rotation(const float *input, std::size_t width, std::size_t height) {
     auto *input_nc = const_cast<float *>(input);
-    CUFFT_CHECK(cufftExecR2C(r2c_handle_.get(), input_nc, device_buffers_.frequency1));
-    build_spectrum_magnitude(device_buffers_.current_magnitude, device_buffers_.frequency1, width,
-                             height);
+    CUFFT_CHECK(cufftExecR2C(r2c_handle_.get(), input_nc, d_freq1_.get()));
+    build_spectrum_magnitude(d_current_magnitude_.get(), d_freq1_.get(), width, height);
     rotation_scores_kernel<<<kRotationCandidateCount, 256, 0, stream_>>>(
-        device_buffers_.rotation_scores, device_buffers_.current_magnitude,
-        device_buffers_.reference_magnitude, static_cast<int>(width), static_cast<int>(height));
-    finalize_rotation_kernel<<<1, 1, 0, stream_>>>(device_buffers_.estimate,
-                                                   device_buffers_.rotation_scores);
+        d_rotation_scores_.get(), d_current_magnitude_.get(), d_reference_magnitude_.get(),
+        static_cast<int>(width), static_cast<int>(height));
+    finalize_rotation_kernel<<<1, 1, 0, stream_>>>(d_estimate_.get(), d_rotation_scores_.get());
     CUDA_CHECK(cudaGetLastError());
   }
 
@@ -818,25 +715,23 @@ private:
     const dim3 grid_size(static_cast<unsigned int>((width + block_size.x - 1) / block_size.x),
                          static_cast<unsigned int>((height + block_size.y - 1) / block_size.y));
     rotate_image_kernel<<<grid_size, block_size, 0, stream_>>>(
-        output, input, device_buffers_.estimate, static_cast<int>(width), static_cast<int>(height));
+        output, input, d_estimate_.get(), static_cast<int>(width), static_cast<int>(height));
   }
 
   void estimate_shift(std::size_t width, std::size_t height) {
-    CUDA_CHECK(cub::DeviceReduce::ArgMax(device_buffers_.amax_temp, amax_tmp_bytes_,
-                                         device_buffers_.xcorr, device_buffers_.max_value,
-                                         device_buffers_.max_index, width * height, stream_));
-    CUDA_CHECK(cudaMemsetAsync(device_buffers_.psr_stats, 0, 2 * sizeof(float), stream_));
+    CUDA_CHECK(cub::DeviceReduce::ArgMax(d_amax_tmp_.get(), amax_tmp_bytes_, d_xcorr_.get(),
+                                         d_max_.get(), d_max_idx_.get(), width * height, stream_));
+    CUDA_CHECK(cudaMemsetAsync(d_psr_stats_.get(), 0, 2 * sizeof(float), stream_));
     constexpr int block_size = 256;
     const int     grid_size  = (static_cast<int>(width * height) + block_size - 1) / block_size;
     psr_stats_kernel<<<grid_size, block_size, 0, stream_>>>(
-        device_buffers_.xcorr, device_buffers_.max_index, device_buffers_.psr_stats,
-        static_cast<int>(width), static_cast<int>(height));
+        d_xcorr_.get(), d_max_idx_.get(), d_psr_stats_.get(), static_cast<int>(width),
+        static_cast<int>(height));
     const float max_translation =
         settings_.max_shift_fraction * static_cast<float>(std::min(width, height));
     finalize_estimate_kernel<<<1, 1, 0, stream_>>>(
-        device_buffers_.estimate, device_buffers_.xcorr, device_buffers_.max_value,
-        device_buffers_.max_index, device_buffers_.psr_stats, device_buffers_.sum,
-        static_cast<int>(width), static_cast<int>(height), max_translation);
+        d_estimate_.get(), d_xcorr_.get(), d_max_.get(), d_max_idx_.get(), d_psr_stats_.get(),
+        d_sum_.get(), static_cast<int>(width), static_cast<int>(height), max_translation);
     CUDA_CHECK(cudaGetLastError());
   }
 
@@ -849,13 +744,13 @@ private:
     constexpr int block_dim  = 256;
     const size_t  grid_dim   = (num_pixels + block_dim - 1) / block_dim;
 
-    CUDA_CHECK(cudaMemsetAsync(device_buffers_.sum, 0, sizeof(float), stream_));
+    CUDA_CHECK(cudaMemsetAsync(d_sum_.get(), 0, sizeof(float), stream_));
     roi_sum_kernel<<<static_cast<unsigned int>(grid_dim), block_dim, 0, stream_>>>(
-        idata, device_buffers_.select_roi, device_buffers_.sum, static_cast<int>(num_pixels),
+        idata, d_select_roi_.get(), d_sum_.get(), static_cast<int>(num_pixels),
         static_cast<int>((h / 2) * w + w / 2));
     f32_center_mask_kernel<<<static_cast<unsigned int>(grid_dim), block_dim, 0, stream_>>>(
-        odata, idata, device_buffers_.select_roi, static_cast<int>(w), static_cast<int>(h),
-        settings_.radius, device_buffers_.sum, device_buffers_.select_count);
+        odata, idata, d_select_roi_.get(), static_cast<int>(w), static_cast<int>(h),
+        settings_.radius, d_sum_.get(), d_select_count_.get());
     CUDA_CHECK(cudaGetLastError());
   }
 
@@ -869,20 +764,35 @@ private:
     dim3 grid_size(static_cast<unsigned int>((w + block_size.x - 1) / block_size.x),
                    static_cast<unsigned int>((h + block_size.y - 1) / block_size.y));
     f32_shift_subpixel_kernel<<<grid_size, block_size, 0, stream_>>>(
-        odata, valid, idata, device_buffers_.estimate, static_cast<int>(w), static_cast<int>(h));
+        odata, valid, idata, d_estimate_.get(), static_cast<int>(w), static_cast<int>(h));
     CUDA_CHECK(cudaGetLastError());
   }
 
   RegistrationSettings                  settings_;
   holoflow::core::TDesc                 input_desc_;
   cudaStream_t                          stream_;
-  size_t                                freq_size_;
-  size_t                                amax_tmp_bytes_ = 0;
-  RegistrationDeviceBuffers             device_buffers_;
+  DevPtr<float>                         d_mean_centered_;
   bool                                  ref_initialized_ = false;
   bool                                  recording_       = false;
+  size_t                                freq_size_;
   curaii::CufftHandle                   r2c_handle_;
   curaii::CufftHandle                   c2r_handle_;
+  DevPtr<float>                         d_xcorr_;
+  DevPtr<cuFloatComplex>                d_freq1_;
+  DevPtr<cuFloatComplex>                d_freq2_;
+  DevPtr<float>                         d_sum_;
+  size_t                                amax_tmp_bytes_ = 0;
+  DevPtr<uint8_t>                       d_amax_tmp_;
+  DevPtr<float>                         d_max_;
+  DevPtr<int64_t>                       d_max_idx_;
+  DevPtr<int>                           d_select_count_;
+  DevPtr<uint8_t>                       d_select_roi_;
+  DevPtr<float>                         d_psr_stats_;
+  DevPtr<RegistrationEstimate>          d_estimate_;
+  DevPtr<float>                         d_rotated_;
+  DevPtr<float>                         d_reference_magnitude_;
+  DevPtr<float>                         d_current_magnitude_;
+  DevPtr<float>                         d_rotation_scores_;
   std::array<RegistrationTelemetry, 16> telemetry_;
   std::chrono::steady_clock::time_point last_telemetry_time_{};
   size_t                                frame_index_ = 0;
