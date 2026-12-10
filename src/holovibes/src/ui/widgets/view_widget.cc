@@ -140,28 +140,6 @@ QDoubleSpinBox *ViewWidget::reticle_radius() { return reticle_radius_; }
 QCheckBox      *ViewWidget::pct_check() { return pct_check_; }
 QDoubleSpinBox *ViewWidget::pct_radius() { return pct_radius_; }
 
-void ViewWidget::set_doppler_mode(bool enabled) {
-  auto *layout = qobject_cast<QGridLayout *>(post_processing_group_->layout());
-  for (int i = 0; i < layout->count(); ++i) {
-    int row, column, row_span, column_span;
-    layout->getItemPosition(i, &row, &column, &row_span, &column_span);
-    if (auto *widget = layout->itemAt(i)->widget(); widget && row >= 2) {
-      widget->setVisible(!enabled);
-    }
-  }
-}
-
-void ViewWidget::set_lscsi_mode(bool enabled) {
-  auto *layout = qobject_cast<QGridLayout *>(post_processing_group_->layout());
-  for (int i = 0; i < layout->count(); ++i) {
-    int row, column, row_span, column_span;
-    layout->getItemPosition(i, &row, &column, &row_span, &column_span);
-    if (auto *widget = layout->itemAt(i)->widget(); widget && row >= 1) {
-      widget->setVisible(!enabled);
-    }
-  }
-}
-
 void ViewWidget::setup_ui() {
   auto *layout = new QGridLayout(this);
   layout->setContentsMargins(0, 0, 0, 0);

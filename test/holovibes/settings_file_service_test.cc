@@ -22,39 +22,42 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
-using holovibes::ui::ApplicationMode;
 using holovibes::ui::parse_settings_file;
 using holovibes::ui::serialize_settings_file;
 using holovibes::ui::SettingsFileData;
 
-TEST(SettingsFileService, RestoresSavedModeAndUiValues) {
+TEST(SettingsFileService, RestoresUiValuesWithoutMode) {
   SettingsFileData source;
-  source.mode       = ApplicationMode::Lsci;
   source.image_mode = QStringLiteral("Complex");
   source.ui_settings.emplace();
   source.ui_settings->insert(QStringLiteral("pipeline_queues/automatic"), false);
 
   const auto restored = parse_settings_file(serialize_settings_file(source), source.processing);
-  EXPECT_EQ(restored.mode, ApplicationMode::Lsci);
   EXPECT_EQ(restored.image_mode, source.image_mode);
   ASSERT_TRUE(restored.ui_settings);
   EXPECT_FALSE(restored.ui_settings->value(QStringLiteral("pipeline_queues/automatic")).toBool());
 }
 
-TEST(SettingsFileService, LegacyFileHasNoMode) {
+TEST(SettingsFileService, LoadsUnmarkedLegacyFile) {
   const holovibes::pipeline::Settings defaults{};
   const auto                          json = holovibes::pipeline::settings_to_old_json(defaults);
   const auto restored = parse_settings_file(QByteArray::fromStdString(json.dump()), defaults);
-  EXPECT_FALSE(restored.mode);
+  EXPECT_TRUE(restored.image_mode.isEmpty());
+}
+
+TEST(SettingsFileService, RejectsModeMarkedFile) {
+  const holovibes::pipeline::Settings defaults{};
+  auto                                json = holovibes::pipeline::settings_to_old_json(defaults);
+  json["holoflow_settings_file"]           = {{"version", 1}, {"mode", "general"}};
+  EXPECT_THROW(parse_settings_file(QByteArray::fromStdString(json.dump()), defaults),
+               std::runtime_error);
 }
 
 TEST(SettingsFileService, RejectsInvalidUiValueBeforeApplication) {
   const holovibes::pipeline::Settings defaults{};
   auto                                json = holovibes::pipeline::settings_to_old_json(defaults);
   json["holoflow_settings_file"]           = {
-      {"version", 1},
-      {"mode", "lsci"},
-      {"ui_settings", {{"pipeline_queues/manual_depths", {"invalid"}}}}};
+      {"version", 1}, {"ui_settings", {{"pipeline_queues/manual_depths", {"invalid"}}}}};
   EXPECT_THROW(parse_settings_file(QByteArray::fromStdString(json.dump()), defaults),
                std::runtime_error);
 }
@@ -68,7 +71,7 @@ TEST(SettingsFileService, RejectsOutOfRangeIntegerBeforeApplication) {
                std::runtime_error);
 }
 
-TEST(SettingsFileService, RejectsTypeMismatchAgainstKnownProfile) {
+TEST(SettingsFileService, RejectsTypeMismatchAgainstKnownSettings) {
   holovibes::ui::SettingsFileUiState known;
   known.insert(QStringLiteral("rendering/batch_size"), 32);
   holovibes::ui::SettingsFileUiState candidate;
@@ -80,7 +83,6 @@ TEST(SettingsFileService, RejectsTypeMismatchAgainstKnownProfile) {
 
 TEST(SettingsFileService, LoadingKeepsCurrentSourceAndDestination) {
   SettingsFileData imported;
-  imported.mode                      = ApplicationMode::Lsci;
   imported.processing.load_path      = "old.holo";
   imported.processing.recording_path = "old-output.holo";
   imported.ui_settings.emplace();
@@ -92,7 +94,6 @@ TEST(SettingsFileService, LoadingKeepsCurrentSourceAndDestination) {
   current.recording_path = "current-output.holo";
   holovibes::ui::retain_session_paths(imported, current);
 
-  EXPECT_EQ(imported.mode, ApplicationMode::Lsci);
   EXPECT_EQ(imported.processing.load_path, current.load_path);
   EXPECT_EQ(imported.processing.recording_path, current.recording_path);
   ASSERT_TRUE(imported.ui_settings);

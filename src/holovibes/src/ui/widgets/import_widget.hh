@@ -56,7 +56,6 @@ public:
   void set_load_method(const QString &method);
   void set_camera_type(const QString &type);
   void set_camera_mode(bool enabled);
-  void set_clinical_mode(bool enabled);
 
   // Control button state
   void set_start_enabled(bool enabled);
@@ -107,8 +106,6 @@ private:
 
   QDoubleSpinBox *sampling_frequency_spin_;
   QDoubleSpinBox *pixel_space_size_spin_;
-  QWidget        *sampling_frequency_row_ = nullptr;
-  QWidget        *pixel_space_size_row_   = nullptr;
 
   // File mode widgets
   QLineEdit   *file_line_edit_;

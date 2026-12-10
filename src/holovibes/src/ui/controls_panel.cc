@@ -146,17 +146,6 @@ int ControlsPanel::preferred_width() const {
                   kPreferredPanelWidth);
 }
 
-void ControlsPanel::set_section_visible(ControlsSection section, bool visible) {
-  sections_[static_cast<size_t>(section)]->setVisible(visible);
-  const bool processing_visible =
-      !sections_[static_cast<size_t>(ControlsSection::Rendering)]->isHidden() ||
-      !sections_[static_cast<size_t>(ControlsSection::Queues)]->isHidden() ||
-      !sections_[static_cast<size_t>(ControlsSection::Autofocus)]->isHidden();
-  processing_column_->setVisible(processing_visible);
-  divider_->setVisible(processing_visible &&
-                       columns_layout_->direction() == QBoxLayout::LeftToRight);
-}
-
 void ControlsPanel::save_expanded_state(QSettings &settings) const {
   for (size_t i = 0; i < sections_.size(); ++i) {
     settings.setValue(QStringLiteral("expanded/%1").arg(QLatin1String(section_ids[i])),

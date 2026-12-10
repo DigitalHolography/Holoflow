@@ -22,11 +22,11 @@
 namespace holovibes::ui {
 
 using SettingsFileUiState = QMap<QString, QVariant>;
-SettingsFileUiState read_settings_file_ui_state(const QString &mode);
+SettingsFileUiState read_settings_file_ui_state(const QString &group);
 nlohmann::json      serialize_settings_file_ui_state(const SettingsFileUiState &state);
 SettingsFileUiState parse_settings_file_ui_state(const nlohmann::json &state);
 void                validate_settings_file_ui_state(const SettingsFileUiState &candidate,
                                                     const SettingsFileUiState &known_values);
-void apply_settings_file_ui_state(const QString &mode, const SettingsFileUiState &state);
+void apply_settings_file_ui_state(const QString &group, const SettingsFileUiState &state);
 
 } // namespace holovibes::ui

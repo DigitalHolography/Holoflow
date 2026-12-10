@@ -22,7 +22,6 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListView>
-#include <QSet>
 #include <QSignalBlocker>
 #include <QSpacerItem>
 #include <QStandardItemModel>
@@ -62,9 +61,6 @@ ImageRenderingWidget::ImageRenderingWidget(QWidget *parent) : QGroupBox("IMAGE R
 }
 
 QString ImageRenderingWidget::get_image_mode() const { return image_combo_->currentText(); }
-int     ImageRenderingWidget::get_lscsi_mode_dimensions() const {
-  return lscsi_mode_combo_->currentIndex() == 0 ? 2 : 3;
-}
 int     ImageRenderingWidget::get_time_stride() const { return time_stride_spin_->value(); }
 bool    ImageRenderingWidget::is_filter_2d_enabled() const { return filter_2d_check_->isChecked(); }
 int     ImageRenderingWidget::get_filter_inner() const { return filter_2d_inner_spin_->value(); }
@@ -252,8 +248,6 @@ void ImageRenderingWidget::update_spatial_contrast_controls() {
   spatial_contrast_invert_display_->setVisible(enabled);
   spatial_contrast_invert_display_->setEnabled(enabled && !spatial_contrast_appearance_locked_);
   update_time_window_limits();
-  if (lscsi_mode_active_)
-    apply_lscsi_visibility();
   emit spatial_contrast_enabled_changed(enabled);
   update_spatial_contrast_display_range();
 }
@@ -327,7 +321,6 @@ void ImageRenderingWidget::mark_spatial_contrast_method_invalid() {
 }
 
 QComboBox *ImageRenderingWidget::image_combo() { return image_combo_; }
-QComboBox *ImageRenderingWidget::lscsi_mode_combo() { return lscsi_mode_combo_; }
 QSpinBox  *ImageRenderingWidget::time_stride_spin() { return time_stride_spin_; }
 QCheckBox *ImageRenderingWidget::filter_2d_check() { return filter_2d_check_; }
 QSpinBox  *ImageRenderingWidget::filter_2d_inner_spin() { return filter_2d_inner_spin_; }
@@ -337,107 +330,7 @@ QComboBox *ImageRenderingWidget::time_transform_combo() { return time_transform_
 QSpinBox  *ImageRenderingWidget::time_window_spin() { return time_window_spin_; }
 QSpinBox  *ImageRenderingWidget::lambda_spin() { return lambda_spin_; }
 QSpinBox  *ImageRenderingWidget::focus_spin() { return focus_spin_; }
-QSpinBox  *ImageRenderingWidget::doppler_z_spin() { return doppler_z_spin_; }
-QSpinBox  *ImageRenderingWidget::doppler_z_width_spin() { return doppler_z_width_spin_; }
 QSlider   *ImageRenderingWidget::focus_slider() { return focus_slider_; }
-
-void ImageRenderingWidget::set_doppler_mode(bool enabled, bool clinical) {
-  doppler_mode_                = enabled;
-  auto           *layout       = qobject_cast<QGridLayout *>(this->layout());
-  const QSet<int> visible_rows = {
-      layout->indexOf(image_combo_),          layout->indexOf(time_stride_spin_),
-      layout->indexOf(filter_2d_check_),      layout->indexOf(space_transform_combo_),
-      layout->indexOf(time_transform_combo_), layout->indexOf(time_window_spin_),
-      layout->indexOf(focus_spin_),           layout->indexOf(focus_slider_),
-      layout->indexOf(doppler_z_controls_)};
-  QSet<int> rows;
-  for (int index : visible_rows) {
-    if (clinical && index != layout->indexOf(image_combo_)) {
-      continue;
-    }
-    int row, column, row_span, column_span;
-    layout->getItemPosition(index, &row, &column, &row_span, &column_span);
-    rows.insert(row);
-  }
-  for (int i = 0; i < layout->count(); ++i) {
-    int row, column, row_span, column_span;
-    layout->getItemPosition(i, &row, &column, &row_span, &column_span);
-    if (auto *widget = layout->itemAt(i)->widget()) {
-      widget->setVisible(!enabled || rows.contains(row));
-    }
-  }
-  doppler_z_label_->setVisible(enabled && !clinical);
-  doppler_z_controls_->setVisible(enabled && !clinical);
-  if (!enabled) {
-    lscsi_mode_label_->setVisible(lscsi_mode_active_);
-    lscsi_mode_combo_->setVisible(lscsi_mode_active_);
-    update_asp_padding_visibility();
-    update_spatial_contrast_controls();
-  }
-  space_transform_combo_->setEnabled(!enabled);
-  time_transform_combo_->setEnabled(!enabled);
-  for (auto *combo : {space_transform_combo_, time_transform_combo_}) {
-    int row, column, row_span, column_span;
-    layout->getItemPosition(layout->indexOf(combo), &row, &column, &row_span, &column_span);
-    if (auto *label = layout->itemAtPosition(row, 0)->widget()) {
-      label->setEnabled(!enabled);
-    }
-  }
-}
-
-void ImageRenderingWidget::set_lscsi_mode(bool enabled, int dimensions) {
-  lscsi_mode_active_     = enabled;
-  lscsi_mode_dimensions_ = dimensions;
-  if (enabled) {
-    const QSignalBlocker blocker(lscsi_mode_combo_);
-    lscsi_mode_combo_->setCurrentIndex(dimensions == 3 ? 1 : 0);
-    set_spatial_contrast_mode(true, dimensions);
-  }
-  if (enabled) {
-    apply_lscsi_visibility();
-  } else {
-    auto *layout = qobject_cast<QGridLayout *>(this->layout());
-    for (int i = 0; i < layout->count(); ++i) {
-      if (auto *widget = layout->itemAt(i)->widget())
-        widget->show();
-    }
-    lscsi_mode_label_->hide();
-    lscsi_mode_combo_->hide();
-    doppler_z_label_->hide();
-    doppler_z_controls_->hide();
-    update_asp_padding_visibility();
-    update_spatial_contrast_controls();
-  }
-}
-
-void ImageRenderingWidget::apply_lscsi_visibility() {
-  auto           *layout        = qobject_cast<QGridLayout *>(this->layout());
-  const QSet<int> visible_items = {layout->indexOf(image_combo_),
-                                   layout->indexOf(lscsi_mode_combo_),
-                                   layout->indexOf(time_stride_spin_),
-                                   layout->indexOf(time_window_spin_),
-                                   layout->indexOf(spatial_contrast_window_size_),
-                                   layout->indexOf(spatial_contrast_method_),
-                                   layout->indexOf(spatial_contrast_display_max_),
-                                   layout->indexOf(spatial_contrast_invert_display_)};
-  QSet<int>       rows;
-  for (int index : visible_items) {
-    if (lscsi_mode_dimensions_ == 2 && (index == layout->indexOf(time_stride_spin_) ||
-                                        index == layout->indexOf(time_window_spin_))) {
-      continue;
-    }
-    int row, column, row_span, column_span;
-    layout->getItemPosition(index, &row, &column, &row_span, &column_span);
-    rows.insert(row);
-  }
-  for (int i = 0; i < layout->count(); ++i) {
-    int row, column, row_span, column_span;
-    layout->getItemPosition(i, &row, &column, &row_span, &column_span);
-    if (auto *widget = layout->itemAt(i)->widget()) {
-      widget->setVisible(rows.contains(row));
-    }
-  }
-}
 QCheckBox *ImageRenderingWidget::asp_padding_check() { return asp_padding_check_; }
 QSpinBox  *ImageRenderingWidget::asp_padded_width_spin() { return asp_padded_width_spin_; }
 QSpinBox  *ImageRenderingWidget::asp_padded_height_spin() { return asp_padded_height_spin_; }
@@ -477,12 +370,6 @@ void ImageRenderingWidget::setup_ui() {
 
   add_combo_row("Image:", image_combo_, QStringList{"Raw", "Processed"});
   add_spin_row("Time Stride:", time_stride_spin_, 1, kLargeSpinMax, 32);
-  lscsi_mode_label_ = new QLabel("LSCI Mode:", this);
-  layout->addWidget(lscsi_mode_label_, row, 0);
-  lscsi_mode_combo_ = create_combo_box(this, QStringList{"2D", "3D"});
-  layout->addWidget(lscsi_mode_combo_, row++, 1);
-  lscsi_mode_label_->hide();
-  lscsi_mode_combo_->hide();
   image_combo_->setCurrentText("Processed");
 
   filter_2d_check_ = new QCheckBox("Filter 2D", this);
@@ -628,20 +515,6 @@ void ImageRenderingWidget::setup_ui() {
   layout->addWidget(focus_slider_, row, 0, 1, 2);
   ++row;
 
-  doppler_z_label_ = new QLabel("Z:", this);
-  layout->addWidget(doppler_z_label_, row, 0);
-  doppler_z_controls_ = new QWidget(this);
-  auto *z_layout      = new QHBoxLayout(doppler_z_controls_);
-  z_layout->setContentsMargins(0, 0, 0, 0);
-  doppler_z_spin_ = create_spin_box(doppler_z_controls_, 0, kLargeSpinMax, 0);
-  z_layout->addWidget(doppler_z_spin_);
-  z_layout->addWidget(new QLabel("Width:", doppler_z_controls_));
-  doppler_z_width_spin_ = create_spin_box(doppler_z_controls_, 1, kLargeSpinMax, 1);
-  z_layout->addWidget(doppler_z_width_spin_);
-  layout->addWidget(doppler_z_controls_, row++, 1);
-  doppler_z_label_->hide();
-  doppler_z_controls_->hide();
-
   autofocus_widget_ = new AutoFocusWidget(this);
 
   layout->addWidget(new QLabel("Convolution:", this), row, 0, 1, 2);
@@ -659,11 +532,6 @@ void ImageRenderingWidget::setup_ui() {
 }
 
 void ImageRenderingWidget::connect_signals() {
-  connect(lscsi_mode_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
-          [this](int index) {
-            set_lscsi_mode(true, index == 0 ? 2 : 3);
-            emit settings_changed();
-          });
   // Synchronize focus spin and slider
   connect(focus_spin_, &QSpinBox::valueChanged, this, [this](int value) {
     if (focus_slider_->value() != value) {
@@ -769,8 +637,6 @@ void ImageRenderingWidget::update_asp_padding_visibility() {
   asp_padding_check_->setVisible(visible);
   asp_padding_controls_->setVisible(visible);
   asp_padding_controls_->setEnabled(asp_padding_check_->isChecked());
-  if (lscsi_mode_active_)
-    apply_lscsi_visibility();
 }
 
 void ImageRenderingWidget::set_angular_spectrum_enabled(bool enabled) {

@@ -98,11 +98,6 @@ void ImportWidget::set_camera_type(const QString &type) {
   update_source();
 }
 void ImportWidget::set_camera_mode(bool enabled) { cam_check_->setChecked(enabled); }
-void ImportWidget::set_clinical_mode(bool enabled) {
-  sampling_frequency_row_->setVisible(!enabled);
-  pixel_space_size_row_->setVisible(!enabled);
-}
-
 void ImportWidget::set_start_enabled(bool enabled) { start_button_->setEnabled(enabled); }
 void ImportWidget::set_stop_enabled(bool enabled) { stop_button_->setEnabled(enabled); }
 bool ImportWidget::is_stop_enabled() const { return stop_button_->isEnabled(); }
@@ -160,8 +155,8 @@ void ImportWidget::setup_ui() {
   stack_->addWidget(create_file_page());
   stack_->addWidget(create_camera_page());
 
-  sampling_frequency_row_ = new QWidget(this);
-  auto *frequency_layout  = new QHBoxLayout(sampling_frequency_row_);
+  auto *sampling_frequency_row = new QWidget(this);
+  auto *frequency_layout       = new QHBoxLayout(sampling_frequency_row);
   frequency_layout->setContentsMargins(0, 0, 0, 0);
   frequency_layout->addWidget(new QLabel("Input sampling frequency", this));
   sampling_frequency_spin_ = new QDoubleSpinBox(this);
@@ -170,10 +165,10 @@ void ImportWidget::setup_ui() {
   sampling_frequency_spin_->setValue(1.0e6 / 27.0);
   sampling_frequency_spin_->setSuffix(" Hz");
   frequency_layout->addWidget(sampling_frequency_spin_);
-  main_layout->addWidget(sampling_frequency_row_);
+  main_layout->addWidget(sampling_frequency_row);
 
-  pixel_space_size_row_    = new QWidget(this);
-  auto *pixel_pitch_layout = new QHBoxLayout(pixel_space_size_row_);
+  auto *pixel_space_size_row = new QWidget(this);
+  auto *pixel_pitch_layout   = new QHBoxLayout(pixel_space_size_row);
   pixel_pitch_layout->setContentsMargins(0, 0, 0, 0);
   pixel_pitch_layout->addWidget(new QLabel("Pixel space size", this));
   pixel_space_size_spin_ = new QDoubleSpinBox(this);
@@ -182,7 +177,7 @@ void ImportWidget::setup_ui() {
   pixel_space_size_spin_->setValue(20);
   pixel_space_size_spin_->setSuffix(" um");
   pixel_pitch_layout->addWidget(pixel_space_size_spin_);
-  main_layout->addWidget(pixel_space_size_row_);
+  main_layout->addWidget(pixel_space_size_row);
 
   auto *button_layout = new QHBoxLayout();
   start_button_       = new QPushButton("Start", this);

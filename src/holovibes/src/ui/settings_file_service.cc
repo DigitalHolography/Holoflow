@@ -47,8 +47,6 @@ QByteArray serialize_settings_file(const SettingsFileData &data) {
                    {"recording_codec", data.processing.recording_codec},
                    {"recording_resize_algorithm", data.processing.recording_resize_algorithm},
                    {"load_method", data.load_method.toStdString()}};
-  if (data.mode)
-    options["mode"] = mode_file_id(*data.mode).toStdString();
   if (data.ui_settings)
     options["ui_settings"] = serialize_settings_file_ui_state(*data.ui_settings);
   return QByteArray::fromStdString(json.dump(2));
@@ -68,12 +66,8 @@ SettingsFileData parse_settings_file(const QByteArray         &contents,
   }
 
   SettingsFileData result;
-  if (options.contains("mode")) {
-    const auto id = optional_text(options, "mode");
-    result.mode   = mode_from_file_id(id);
-    if (!result.mode)
-      throw std::runtime_error("Unknown mode in Holoflow settings file");
-  }
+  if (options.contains("mode"))
+    throw std::runtime_error("Mode-specific settings files are no longer supported");
   if (options.contains("ui_settings"))
     result.ui_settings = parse_settings_file_ui_state(options.at("ui_settings"));
 

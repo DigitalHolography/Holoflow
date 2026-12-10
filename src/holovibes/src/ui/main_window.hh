@@ -34,7 +34,6 @@
 #include "pipeline/manager.hh"
 #include "pipeline/settings.hh"
 #include "pipeline/validation.hh"
-#include "ui/application_mode.hh"
 #include "ui/source_info_reader.hh"
 #include "ui/widgets/export_widget.hh"
 #include "ui/widgets/image_rendering_widget.hh"
@@ -60,10 +59,6 @@ class MainWindow : public QMainWindow {
 public:
   explicit MainWindow(QWidget *parent = nullptr);
   ~MainWindow() override = default;
-  void set_mode(ApplicationMode mode);
-
-signals:
-  void change_mode_requested();
 
 protected:
   void closeEvent(QCloseEvent *event) override;
@@ -121,7 +116,6 @@ private:
   QSize              processed_display_dims(QSize source_dims) const;
   pipeline::Settings get_pipeline_settings();
   void               set_pipeline_settings(const pipeline::Settings &s);
-  void               apply_mode_presentation();
 
   void setup_main_layout();
   void initialize_display_widgets();
@@ -133,8 +127,7 @@ private:
   void check_for_updates();
   void show_fft_frequency_tool();
   void show_preferences();
-  bool reset_profile(ProfileId profile);
-  void show_advanced_settings();
+  void reload_settings_file();
   void save_settings_file();
   void load_settings_file();
   bool load_settings_file_from_path(const QString &path, bool show_error);
@@ -146,8 +139,9 @@ private:
   void    on_selected_visualization_changed(const QString &visualization_id);
   void    reset_pipeline_ui_after_stop();
   void    configure_unsupported_features();
-  void    save_persistent_state(bool mode_only = false);
-  void    restore_persistent_state(bool mode_only = false);
+  void    save_persistent_state(bool           controls_only = false,
+                                const QString &group         = QStringLiteral("ui/current"));
+  void    restore_persistent_state(bool controls_only = false);
   QString recording_file_name(int acquisition_id) const;
   void    update_acquisition_label();
   void    update_recording_path_preview();
@@ -160,33 +154,24 @@ private:
   std::string           get_selected_camera_config_path();
 
   // Current state
-  bool                           update_in_progress_ = false;
-  bool                           loading_holofile_   = false;
-  std::filesystem::path          logged_input_path_;
-  bool                           pending_import_update_           = false;
-  bool                           pipeline_running_                = false;
-  bool                           pipeline_paused_                 = false;
-  bool                           pause_requested_                 = false;
-  bool                           resume_in_progress_              = false;
-  bool                           paused_settings_dirty_           = false;
-  bool                           export_in_progress_              = false;
-  bool                           geometry_restored_               = false;
-  bool                           dump_runtime_failure_graphs_     = false;
-  bool                           failure_graph_available_         = false;
-  double                         last_input_fps_                  = 0.0;
-  double                         signal_plot_time_window_seconds_ = 8.0;
-  QString                        session_date_;
-  QString                        current_profile_key_;
-  std::optional<ApplicationMode> selected_mode_;
-  int                            lscsi_dimensions_ = 2;
-
-  bool is_doppler_mode() const {
-    return selected_mode_ && profile_id(*selected_mode_) == ProfileId::Doppler;
-  }
-  bool is_clinical_mode() const { return selected_mode_ == ApplicationMode::DopplerClinical; }
-  bool is_lscsi_mode() const { return selected_mode_ == ApplicationMode::Lsci; }
-  int  next_acquisition_id_ = 1;
-  std::optional<int> pending_recording_acquisition_id_;
+  bool                  update_in_progress_ = false;
+  bool                  loading_holofile_   = false;
+  std::filesystem::path logged_input_path_;
+  bool                  pending_import_update_           = false;
+  bool                  pipeline_running_                = false;
+  bool                  pipeline_paused_                 = false;
+  bool                  pause_requested_                 = false;
+  bool                  resume_in_progress_              = false;
+  bool                  paused_settings_dirty_           = false;
+  bool                  export_in_progress_              = false;
+  bool                  geometry_restored_               = false;
+  bool                  dump_runtime_failure_graphs_     = false;
+  bool                  failure_graph_available_         = false;
+  double                last_input_fps_                  = 0.0;
+  double                signal_plot_time_window_seconds_ = 8.0;
+  QString               session_date_;
+  int                   next_acquisition_id_ = 1;
+  std::optional<int>    pending_recording_acquisition_id_;
 
   // Workers
   pipeline::Manager *pipeline_manager_        = nullptr;
@@ -213,6 +198,7 @@ private:
   QPushButton            *stop_command_button_        = nullptr;
   QPushButton            *record_command_button_      = nullptr;
   QPushButton            *stop_record_command_button_ = nullptr;
+  QPushButton            *reload_settings_button_     = nullptr;
   QLabel                 *pipeline_status_label_      = nullptr;
   QLabel                 *source_status_label_        = nullptr;
   QLabel                 *view_status_label_          = nullptr;

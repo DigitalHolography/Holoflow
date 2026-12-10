@@ -24,10 +24,12 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMessageBox>
 #include <QPalette>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStringList>
 #include <QVBoxLayout>
@@ -35,7 +37,6 @@
 
 #include "pipeline/manager.hh"
 #include "ui/settings_browser_widget.hh"
-#include "ui/startup_preferences.hh"
 #include "ui/theme.hh"
 #include "ui/theme_editor_dialog.hh"
 
@@ -234,43 +235,36 @@ public:
     layout_group_box->setLayout(layout_form);
     add_category(layout_group_box);
 
-    const auto startup_preferences = load_startup_preferences(QSettings{});
-    auto      *startup_group       = new QGroupBox(tr("Startup"), this);
-    auto      *startup_form        = new QFormLayout();
-    startup_mode_combo_            = new QComboBox(this);
-    startup_mode_combo_->addItem(tr("Choose on startup"), QString{});
-    for (const auto mode : {ApplicationMode::General, ApplicationMode::Doppler,
-                            ApplicationMode::DopplerClinical, ApplicationMode::Lsci}) {
-      startup_mode_combo_->addItem(mode_display_name(mode), mode_file_id(mode));
-    }
-    const QString startup_mode_id = startup_preferences.automatic_mode
-                                        ? mode_file_id(*startup_preferences.automatic_mode)
-                                        : QString{};
-    startup_mode_combo_->setCurrentIndex(startup_mode_combo_->findData(startup_mode_id));
-    startup_mode_combo_->setToolTip(
-        tr("Start directly in the selected mode, or choose a mode each time Holovibes starts."));
-    add_control_row(startup_form, startup_mode_combo_, tr("Fast startup"));
-
-    show_startup_suggestion_checkbox_ = new QCheckBox(this);
-    show_startup_suggestion_checkbox_->setChecked(startup_preferences.show_suggestion);
-    show_startup_suggestion_checkbox_->setToolTip(
-        tr("After choosing a mode on startup, offer to make it the default. "
-           "Enable this to show the popup again."));
-    add_checkbox_row(startup_form, show_startup_suggestion_checkbox_,
-                     tr("Show startup suggestion"));
-    startup_group->setLayout(startup_form);
-    add_category(startup_group);
-
     auto *appearance_group = new QGroupBox(tr("Appearance"), this);
     auto *appearance_form  = new QFormLayout();
     theme_combo_           = new QComboBox(this);
-    theme_combo_->addItem(tr("Light"), QStringLiteral("light"));
-    theme_combo_->addItem(tr("Dark"), QStringLiteral("dark"));
-    for (const auto &id : custom_theme_ids())
-      theme_combo_->addItem(custom_theme_name(id), id);
-    theme_combo_->setCurrentIndex(theme_combo_->findData(saved_theme_id(QSettings{})));
     theme_combo_->setToolTip(tr("Choose the appearance used throughout Holovibes."));
+    delete_theme_button_ = new QPushButton(tr("Delete theme…"), this);
+    delete_theme_button_->setToolTip(tr("Delete the selected custom theme file."));
+    refresh_theme_choices(saved_theme_id(QSettings{}));
     add_control_row(appearance_form, theme_combo_, tr("Theme"));
+    add_control_row(appearance_form, delete_theme_button_, tr("Custom theme file"));
+    connect(delete_theme_button_, &QPushButton::clicked, this, [this]() {
+      const QString id = theme_combo_->currentData().toString();
+      if (!custom_theme_ids().contains(id))
+        return;
+      if (QMessageBox::question(this, tr("Delete theme"),
+                                tr("Delete the custom theme “%1”?").arg(custom_theme_name(id))) !=
+          QMessageBox::Yes)
+        return;
+      QSettings  settings;
+      const bool was_active = saved_theme_id(settings) == id;
+      QString    error;
+      if (!delete_custom_theme(settings, id, &error)) {
+        QMessageBox::warning(this, tr("Cannot delete theme"), error);
+        return;
+      }
+      if (was_active) {
+        settings.sync();
+        apply_saved_theme(*qApp, settings);
+      }
+      refresh_theme_choices(saved_theme_id(settings));
+    });
     auto *customize_theme_button = new QPushButton(tr("Customize…"), this);
     customize_theme_button->setToolTip(
         tr("Edit all colors, save named themes, or import and export JSON."));
@@ -280,13 +274,7 @@ public:
       ThemeEditorDialog editor(this, settings, theme_combo_->currentData().toString());
       if (editor.exec() != QDialog::Accepted)
         return;
-      const QString id = editor.selected_id();
-      theme_combo_->clear();
-      theme_combo_->addItem(tr("Light"), QStringLiteral("light"));
-      theme_combo_->addItem(tr("Dark"), QStringLiteral("dark"));
-      for (const auto &custom_id : custom_theme_ids())
-        theme_combo_->addItem(custom_theme_name(custom_id), custom_id);
-      theme_combo_->setCurrentIndex(theme_combo_->findData(id));
+      refresh_theme_choices(editor.selected_id());
       apply_button_->setEnabled(true);
     });
     appearance_group->setLayout(appearance_form);
@@ -325,6 +313,19 @@ public:
   }
 
 private:
+  void refresh_theme_choices(const QString &preferred_id) {
+    const QSignalBlocker blocker(theme_combo_);
+    theme_combo_->clear();
+    theme_combo_->addItem(tr("Light"), QStringLiteral("light"));
+    theme_combo_->addItem(tr("Dark"), QStringLiteral("dark"));
+    for (const QString &id : custom_theme_ids())
+      theme_combo_->addItem(custom_theme_name(id), id);
+    const int index = theme_combo_->findData(preferred_id);
+    theme_combo_->setCurrentIndex(index >= 0 ? index : 0);
+    delete_theme_button_->setEnabled(
+        theme_combo_->currentData().toString().startsWith(QLatin1String("custom_")));
+  }
+
   QGroupBox *
   setup_graph_spec_dump_preferences(const GraphSpecDumpPreferences &graph_spec_dump_preferences) {
     auto *group_box  = new QGroupBox(tr("Graph Dump Spec"), this);
@@ -556,10 +557,6 @@ private:
     settings.setValue(kAutoProcessedRecordCountKey,
                       auto_processed_record_count_checkbox_->isChecked());
     settings.setValue(kSaveControlsLayoutKey, save_controls_layout_checkbox_->isChecked());
-    save_startup_preferences(
-        settings,
-        {.automatic_mode  = mode_from_file_id(startup_mode_combo_->currentData().toString()),
-         .show_suggestion = show_startup_suggestion_checkbox_->isChecked()});
     const QString theme_id = theme_combo_->currentData().toString();
     save_theme_id(settings, theme_id);
     save_graph_preferences(settings, graph_spec_dump_preferences, graph_compiled_dump_preferences);
@@ -623,12 +620,11 @@ private:
             [this](bool) { apply_button_->setEnabled(true); });
     connect(save_controls_layout_checkbox_, &QCheckBox::toggled, this,
             [this](bool) { apply_button_->setEnabled(true); });
-    connect(startup_mode_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
-            [this](int) { apply_button_->setEnabled(true); });
-    connect(show_startup_suggestion_checkbox_, &QCheckBox::toggled, this,
-            [this](bool) { apply_button_->setEnabled(true); });
-    connect(theme_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
-            [this](int) { apply_button_->setEnabled(true); });
+    connect(theme_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+      apply_button_->setEnabled(true);
+      delete_theme_button_->setEnabled(
+          theme_combo_->currentData().toString().startsWith(QLatin1String("custom_")));
+    });
   }
 
   holovibes::pipeline::Manager &manager_;
@@ -676,9 +672,8 @@ private:
   QCheckBox                          *keep_current_config_checkbox_         = nullptr;
   QCheckBox                          *auto_processed_record_count_checkbox_ = nullptr;
   QCheckBox                          *save_controls_layout_checkbox_        = nullptr;
-  QComboBox                          *startup_mode_combo_                   = nullptr;
-  QCheckBox                          *show_startup_suggestion_checkbox_     = nullptr;
   QComboBox                          *theme_combo_                          = nullptr;
+  QPushButton                        *delete_theme_button_                  = nullptr;
 };
 
 } // namespace

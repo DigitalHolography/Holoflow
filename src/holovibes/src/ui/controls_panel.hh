@@ -42,7 +42,6 @@ public:
   explicit ControlsPanel(const ControlsPanelWidgets &widgets, QWidget *parent = nullptr);
 
   int  preferred_width() const;
-  void set_section_visible(ControlsSection section, bool visible);
   void save_expanded_state(QSettings &settings) const;
   void restore_expanded_state(QSettings &settings);
 

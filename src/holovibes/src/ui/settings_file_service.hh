@@ -15,7 +15,6 @@
 #pragma once
 
 #include "pipeline/settings.hh"
-#include "ui/application_mode.hh"
 #include "ui/settings_file_ui_state.hh"
 
 #include <QByteArray>
@@ -25,9 +24,7 @@
 namespace holovibes::ui {
 
 struct SettingsFileData {
-  pipeline::Settings processing;
-  // Origin metadata only. Loading a file never changes the current application page.
-  std::optional<ApplicationMode>     mode;
+  pipeline::Settings                 processing;
   QString                            image_mode;
   QString                            view_image_type;
   QString                            export_image_type;

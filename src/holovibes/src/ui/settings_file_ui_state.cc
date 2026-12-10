@@ -115,9 +115,9 @@ QVariant from_json(const nlohmann::json &value) {
 
 } // namespace
 
-SettingsFileUiState read_settings_file_ui_state(const QString &mode) {
+SettingsFileUiState read_settings_file_ui_state(const QString &group) {
   QSettings settings;
-  settings.beginGroup(QStringLiteral("modes/%1").arg(mode));
+  settings.beginGroup(group);
   SettingsFileUiState result;
   for (const QString &key : settings.allKeys()) {
     if (!transferable(key))
@@ -155,7 +155,7 @@ SettingsFileUiState parse_settings_file_ui_state(const nlohmann::json &state) {
     const QVariant value = from_json(it.value());
     if (key == QStringLiteral("pipeline_queues/manual_depths") &&
         value.metaType().id() == QMetaType::QString) {
-      // Older exports could stringify a Qt list. Keep the target profile's depths.
+      // Older exports could stringify a Qt list. Keep the current queue depths.
       continue;
     }
     if (!value.isValid())
@@ -192,9 +192,9 @@ void validate_settings_file_ui_state(const SettingsFileUiState &candidate,
   }
 }
 
-void apply_settings_file_ui_state(const QString &mode, const SettingsFileUiState &state) {
+void apply_settings_file_ui_state(const QString &group, const SettingsFileUiState &state) {
   QSettings settings;
-  settings.beginGroup(QStringLiteral("modes/%1").arg(mode));
+  settings.beginGroup(group);
   for (auto it = state.cbegin(); it != state.cend(); ++it) {
     settings.setValue(it.key(), it.value());
   }
