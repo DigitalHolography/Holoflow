@@ -16,6 +16,7 @@
 
 #include <QRect>
 #include <QRectF>
+#include <QString>
 #include <QWidget>
 #include <vector>
 
@@ -29,8 +30,8 @@ public:
   explicit SliceNavigationOverlay(QWidget *parent);
 
   /// `image` is the displayed image in widget pixels; `bands` are in [0, 1] image coordinates
-  /// measured from its top-left corner.
-  void set_state(const QRect &image, const std::vector<QRectF> &bands);
+  /// measured from its top-left corner; `hint` is drawn in the image's bottom-left corner.
+  void set_state(const QRect &image, const std::vector<QRectF> &bands, const QString &hint);
 
 protected:
   void paintEvent(QPaintEvent *event) override;
@@ -38,6 +39,7 @@ protected:
 private:
   QRect               image_;
   std::vector<QRectF> bands_;
+  QString             hint_;
 };
 
 } // namespace holovibes::ui

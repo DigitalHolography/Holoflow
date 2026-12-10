@@ -26,19 +26,30 @@ const QColor kBandFill(240, 40, 40, 45);
 // Bands stay visible when they are thinner than a screen pixel.
 constexpr double kMinBandPixels = 1.0;
 
+const QColor   kHintBackground(0, 0, 0, 185);
+const QColor   kHintText(Qt::white);
+constexpr int  kHintPointSize = 9;
+constexpr int  kHintMargin    = 6; ///< Between the hint and the image edges.
+constexpr int  kHintPaddingX  = 4; ///< Around the hint text, inside its background.
+constexpr int  kHintPaddingY  = 2;
+constexpr auto kHintAlignment = Qt::AlignLeft | Qt::AlignBottom | Qt::TextWordWrap;
+
 } // namespace
 
 SliceNavigationOverlay::SliceNavigationOverlay(QWidget *parent) : QWidget(parent) {
   setAttribute(Qt::WA_TransparentForMouseEvents);
   setAttribute(Qt::WA_NoSystemBackground);
+  setFocusPolicy(Qt::NoFocus);
 }
 
-void SliceNavigationOverlay::set_state(const QRect &image, const std::vector<QRectF> &bands) {
-  if (image_ == image && bands_ == bands) {
+void SliceNavigationOverlay::set_state(const QRect &image, const std::vector<QRectF> &bands,
+                                       const QString &hint) {
+  if (image_ == image && bands_ == bands && hint_ == hint) {
     return;
   }
   image_ = image;
   bands_ = bands;
+  hint_  = hint;
   update();
 }
 
@@ -53,6 +64,16 @@ void SliceNavigationOverlay::paintEvent(QPaintEvent *) {
                             std::max(kMinBandPixels, band.width() * image_.width()),
                             std::max(kMinBandPixels, band.height() * image_.height())));
   }
+
+  QFont font = painter.font();
+  font.setPointSize(kHintPointSize);
+  painter.setFont(font);
+  const QRect area = image_.adjusted(kHintMargin, kHintMargin, -kHintMargin, -kHintMargin);
+  const QRect text = painter.boundingRect(area, kHintAlignment, hint_);
+  painter.fillRect(text.adjusted(-kHintPaddingX, -kHintPaddingY, kHintPaddingX, kHintPaddingY),
+                   kHintBackground);
+  painter.setPen(kHintText);
+  painter.drawText(area, kHintAlignment, hint_);
 }
 
 } // namespace holovibes::ui

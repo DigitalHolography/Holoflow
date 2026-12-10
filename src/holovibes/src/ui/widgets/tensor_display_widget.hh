@@ -30,6 +30,8 @@
 #include "holoflow/core/tensor.hh"
 
 class QLabel;
+class QFocusEvent;
+class QKeyEvent;
 class QMouseEvent;
 class QTimer;
 
@@ -66,7 +68,7 @@ public:
   bool flip_x_enabled() const { return flip_x_; }
   bool flip_y_enabled() const { return flip_y_; }
 
-  /// Let left clicks request a slice position and show the guide bands.
+  /// Show the guide bands; once the focused view is unlocked with Space, the mouse moves slices.
   void set_slice_navigation_enabled(bool enabled);
   /// Guide bands in [0, 1] tensor coordinates: x along columns, y along rows from row 0.
   void set_slice_guides(const std::vector<QRectF> &bands);
@@ -76,7 +78,7 @@ public slots:
 
 signals:
   void tensorDisplayed();
-  /// Clicked position in [0, 1] tensor coordinates: x along columns, y along rows from row 0.
+  /// Pointed position in [0, 1] tensor coordinates: x along columns, y along rows from row 0.
   void slice_position_requested(double x, double y);
 
 protected:
@@ -85,8 +87,12 @@ protected:
   void resizeGL(int w, int h) override;
   void paintGL() override;
 
+  bool event(QEvent *event) override;
+  void keyPressEvent(QKeyEvent *event) override;
   void mousePressEvent(QMouseEvent *event) override;
   void mouseMoveEvent(QMouseEvent *event) override;
+  void focusInEvent(QFocusEvent *event) override;
+  void focusOutEvent(QFocusEvent *event) override;
 
   bool hasHeightForWidth() const override;
   int  heightForWidth(int w) const override;
@@ -152,6 +158,7 @@ private:
 
   SliceNavigationOverlay *slice_overlay_    = nullptr;
   bool                    slice_navigation_ = false;
+  bool                    slices_unlocked_  = false;
   std::vector<QRectF>     slice_bands_;
 };
 

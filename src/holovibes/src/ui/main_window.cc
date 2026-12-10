@@ -778,6 +778,14 @@ void MainWindow::refresh_visualization_availability() {
 void MainWindow::apply_image_mode() {
   const bool oct = render_widget_->is_oct_mode();
   oct_group_->setVisible(oct);
+  if (oct) {
+    // The OCT volume is explored through its three orthogonal slices. The image-mode change
+    // already updates the pipeline, so opening the views needs no update of its own.
+    const QSignalBlocker blocker(display_workspace_);
+    for (const auto *id : {"xy_processed", "xz_processed", "yz_processed"}) {
+      display_workspace_->set_visualization_enabled(QString::fromLatin1(id), true);
+    }
+  }
   // OCT shows a reconstructed volume: there is nothing to record or post-process.
   export_widget_->setEnabled(!oct);
   view_widget_->post_processing_group()->setEnabled(!oct);

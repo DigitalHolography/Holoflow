@@ -15,6 +15,8 @@
 #include "ui/widgets/tensor_display_widget.hh"
 
 #include <QDebug>
+#include <QFocusEvent>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QMetaType>
 #include <QMouseEvent>
@@ -382,6 +384,10 @@ void TensorDisplayWidget::set_slice_navigation_enabled(bool enabled) {
     return;
   }
   slice_navigation_ = enabled;
+  slices_unlocked_  = false;
+  // The view takes keyboard focus on click for Space, and follows the mouse once unlocked.
+  setFocusPolicy(enabled ? Qt::StrongFocus : Qt::NoFocus);
+  setMouseTracking(enabled);
   setCursor(enabled ? Qt::CrossCursor : Qt::ArrowCursor);
   refresh_slice_overlay();
 }
@@ -409,14 +415,18 @@ void TensorDisplayWidget::refresh_slice_overlay() {
   for (const auto &band : slice_bands_) {
     bands.push_back(to_display(band));
   }
+  const QString hint = !hasFocus()        ? tr("Click view | Space: unlock slices")
+                       : slices_unlocked_ ? tr("Slices unlocked | Move mouse | Space: lock")
+                                          : tr("Slices locked | Space: unlock");
   slice_overlay_->setGeometry(rect());
-  slice_overlay_->set_state(getLetterboxRect(), bands);
+  slice_overlay_->set_state(getLetterboxRect(), bands, hint);
   slice_overlay_->raise();
 }
 
 void TensorDisplayWidget::request_slice_position(const QPointF &position) {
   const QRect image = getLetterboxRect();
-  if (image.isEmpty()) {
+  if (!slice_navigation_ || !slices_unlocked_ || !hasFocus() || image.isEmpty() ||
+      !image.contains(position.toPoint())) {
     return;
   }
   const double  x      = std::clamp((position.x() - image.x()) / image.width(), 0.0, 1.0);
@@ -425,8 +435,31 @@ void TensorDisplayWidget::request_slice_position(const QPointF &position) {
   emit          slice_position_requested(tensor.x(), tensor.y());
 }
 
+bool TensorDisplayWidget::event(QEvent *event) {
+  // Space toggles the lock here instead of triggering a shortcut or a focused button.
+  if (slice_navigation_ && event->type() == QEvent::ShortcutOverride &&
+      static_cast<QKeyEvent *>(event)->key() == Qt::Key_Space) {
+    event->accept();
+    return true;
+  }
+  return QOpenGLWidget::event(event);
+}
+
+void TensorDisplayWidget::keyPressEvent(QKeyEvent *event) {
+  if (slice_navigation_ && event->key() == Qt::Key_Space) {
+    if (!event->isAutoRepeat()) {
+      slices_unlocked_ = !slices_unlocked_;
+      refresh_slice_overlay();
+    }
+    event->accept();
+    return;
+  }
+  QOpenGLWidget::keyPressEvent(event);
+}
+
 void TensorDisplayWidget::mousePressEvent(QMouseEvent *event) {
   if (slice_navigation_ && event->button() == Qt::LeftButton) {
+    setFocus(Qt::MouseFocusReason);
     request_slice_position(event->position());
     event->accept();
     return;
@@ -435,12 +468,20 @@ void TensorDisplayWidget::mousePressEvent(QMouseEvent *event) {
 }
 
 void TensorDisplayWidget::mouseMoveEvent(QMouseEvent *event) {
-  if (slice_navigation_ && (event->buttons() & Qt::LeftButton)) {
-    request_slice_position(event->position());
-    event->accept();
-    return;
-  }
+  request_slice_position(event->position());
   QOpenGLWidget::mouseMoveEvent(event);
+}
+
+void TensorDisplayWidget::focusInEvent(QFocusEvent *event) {
+  QOpenGLWidget::focusInEvent(event);
+  refresh_slice_overlay();
+}
+
+void TensorDisplayWidget::focusOutEvent(QFocusEvent *event) {
+  // Focusing another view locks this one.
+  slices_unlocked_ = false;
+  QOpenGLWidget::focusOutEvent(event);
+  refresh_slice_overlay();
 }
 
 void TensorDisplayWidget::set_reticle_enabled(bool enabled) {
