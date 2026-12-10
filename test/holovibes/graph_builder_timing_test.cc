@@ -8,6 +8,10 @@
 
 #include <gtest/gtest.h>
 
+#include <stdexcept>
+#include <vector>
+
+#include "graph_builder_fakes.hh"
 #include "pipeline/graph_builder.hh"
 #include "pipeline/graph_builder_tasks.hh"
 #include "pipeline/settings.hh"
@@ -27,49 +31,10 @@ void to_json(nlohmann::json &j, const DisplayZernikeCoefficientsSettings &) {
 namespace holovibes::pipeline {
 namespace {
 
-// Only the file reader and UI display are replaced; all processing inference is real.
-class SourceFactory final : public holoflow::core::ISyncTaskFactory {
-public:
-  holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc>,
-                                    const nlohmann::json &settings) const override {
-    using namespace holoflow::core;
-    const auto source = settings.get<holotask::sources::HolofileSettings>();
-    const auto location =
-        source.load_kind == holotask::sources::HolofileSettings::LoadKind::GPUCached
-            ? MemLoc::Device
-            : MemLoc::Host;
-    return {.input_descs   = {},
-            .output_descs  = {TDesc({static_cast<size_t>(source.batch_size), 4, 4}, DType::U8,
-                                    location)},
-            .in_place      = {},
-            .owned_inputs  = {},
-            .owned_outputs = {false},
-            .kind          = TaskKind::Sync};
-  }
-  std::unique_ptr<holoflow::core::ISyncTask>
-  create(std::span<const holoflow::core::TDesc>, const nlohmann::json &,
-         const holoflow::core::SyncCreateCtx &) const override {
-    return nullptr;
-  }
-};
-
-class DisplayFactory final : public holoflow::core::ISyncTaskFactory {
-public:
-  holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc> inputs,
-                                    const nlohmann::json &) const override {
-    return {.input_descs   = {inputs.begin(), inputs.end()},
-            .output_descs  = {},
-            .in_place      = {},
-            .owned_inputs  = {false},
-            .owned_outputs = {},
-            .kind          = holoflow::core::TaskKind::Sync};
-  }
-  std::unique_ptr<holoflow::core::ISyncTask>
-  create(std::span<const holoflow::core::TDesc>, const nlohmann::json &,
-         const holoflow::core::SyncCreateCtx &) const override {
-    return nullptr;
-  }
-};
+using test_support::DisplayFactory;
+using test_support::kFrameSize;
+using test_support::register_processing_tasks;
+using test_support::SourceFactory;
 
 TEST(GraphBuilderTimingTest, MatchesProcessingStrideAndExportRateForEveryLoadMethod) {
   for (auto method : {LoadMethod::READ_LIVE, LoadMethod::LOAD_IN_CPU, LoadMethod::LOAD_IN_GPU}) {
@@ -79,23 +44,7 @@ TEST(GraphBuilderTimingTest, MatchesProcessingStrideAndExportRateForEveryLoadMet
       holoflow::core::Registry registry;
       registry.register_sync("Holofile", std::make_unique<SourceFactory>());
       registry.register_sync("DisplayTensorXY", std::make_unique<DisplayFactory>());
-      registry.register_sync("Memcpy", std::make_unique<holotask::syncs::MemcpyFactory>());
-      registry.register_sync("Conversion", std::make_unique<holotask::syncs::ConversionFactory>());
-      registry.register_sync("Reshape", std::make_unique<holonp::ReshapeFactory>());
-      registry.register_sync("FFT", std::make_unique<holonp::FFTFactory>());
-      registry.register_sync("Slice", std::make_unique<holonp::SliceFactory>());
-      registry.register_sync("Copy", std::make_unique<holonp::CopyFactory>());
-      registry.register_sync("Concatenate", std::make_unique<holonp::ConcatenateFactory>());
-      registry.register_sync("FresnelDiffraction",
-                             std::make_unique<holotask::syncs::FresnelDiffractionFactory>());
-      registry.register_sync("Mean", std::make_unique<holonp::MeanFactory>());
-      registry.register_sync("FfmpegWriter", std::make_unique<holotask::sinks::FfmpegFactory>());
-      registry.register_async("BatchQueue",
-                              std::make_unique<holotask::asyncs::BatchQueueFactory>());
-      registry.register_async("DualReaderBatchQueue",
-                              std::make_unique<holotask::asyncs::DualReaderBatchQueueFactory>());
-      registry.register_async("SlidingAverage",
-                              std::make_unique<holotask::asyncs::SlidingAverageFactory>());
+      register_processing_tasks(registry);
 
       Settings settings{};
       settings.import_source      = ImportSource::HOLOFILE;
@@ -140,6 +89,72 @@ TEST(GraphBuilderTimingTest, MatchesProcessingStrideAndExportRateForEveryLoadMet
       EXPECT_TRUE(found_recording);
     }
   }
+}
+
+// ---- 3D cuts ------------------------------------------------------------------------------------
+
+constexpr int kCutsTimeWindow = 32;
+
+Settings cuts_settings() {
+  Settings settings{};
+  settings.import_source               = ImportSource::HOLOFILE;
+  settings.load_method                 = LoadMethod::READ_LIVE;
+  settings.load_batch                  = kCutsTimeWindow;
+  settings.time_window                 = kCutsTimeWindow;
+  settings.time_stride                 = kCutsTimeWindow;
+  settings.time_method                 = TimeMethod::FFT;
+  settings.time_z_begin                = 1;
+  settings.time_z_end                  = 2;
+  settings.time_x_begin                = 0;
+  settings.time_x_end                  = static_cast<int>(kFrameSize);
+  settings.time_y_begin                = 1;
+  settings.time_y_end                  = 2;
+  settings.view_3d_cuts                = true;
+  settings.spacial_method              = SpacialMethod::FRESNEL_DIFFRACTION;
+  settings.spacial_lambda              = 850e-9f;
+  settings.spacial_pixel_size          = 20e-6f;
+  settings.spacial_z                   = 0.1f;
+  settings.pp_accumulation             = 1;
+  settings.pp_pctclip                  = true;
+  settings.pp_pctclip_lower            = 0.5f;
+  settings.pp_pctclip_upper            = 99.5f;
+  settings.pp_pctclip_radius           = 0.9f;
+  settings.input_sampling_frequency_hz = 32000.0;
+  return settings;
+}
+
+TEST(GraphBuilder3DCutsTest, ShowsTheSpectrumFromZStartAsDepthInBothCuts) {
+  std::vector<size_t>      xy_shape;
+  std::vector<size_t>      xz_shape;
+  std::vector<size_t>      yz_shape;
+  holoflow::core::Registry registry;
+  registry.register_sync("Holofile", std::make_unique<SourceFactory>());
+  registry.register_sync("DisplayTensorXY", std::make_unique<DisplayFactory>(&xy_shape));
+  registry.register_sync("DisplayTensorXZ", std::make_unique<DisplayFactory>(&xz_shape));
+  registry.register_sync("DisplayTensorYZ", std::make_unique<DisplayFactory>(&yz_shape));
+  register_processing_tasks(registry);
+
+  const auto settings = cuts_settings();
+  GraphBuilder(settings, registry).build();
+
+  const auto depth = static_cast<size_t>(kCutsTimeWindow - settings.time_z_begin);
+  EXPECT_EQ(xy_shape, (std::vector<size_t>{1, kFrameSize, kFrameSize}));
+  EXPECT_EQ(xz_shape, (std::vector<size_t>{1, depth, kFrameSize}));
+  EXPECT_EQ(yz_shape, (std::vector<size_t>{1, kFrameSize, depth}));
+}
+
+TEST(GraphBuilder3DCutsTest, RejectsCutRangesOutsideTheImage) {
+  holoflow::core::Registry registry;
+  registry.register_sync("Holofile", std::make_unique<SourceFactory>());
+  registry.register_sync("DisplayTensorXY", std::make_unique<DisplayFactory>());
+  registry.register_sync("DisplayTensorXZ", std::make_unique<DisplayFactory>());
+  registry.register_sync("DisplayTensorYZ", std::make_unique<DisplayFactory>());
+  register_processing_tasks(registry);
+
+  auto settings       = cuts_settings();
+  settings.time_x_end = static_cast<int>(kFrameSize) + 1;
+
+  EXPECT_THROW(GraphBuilder(settings, registry).build(), std::invalid_argument);
 }
 
 } // namespace

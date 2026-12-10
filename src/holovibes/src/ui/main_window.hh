@@ -33,6 +33,7 @@
 
 #include "pipeline/field_help.hh"
 #include "pipeline/manager.hh"
+#include "pipeline/oct_geometry.hh"
 #include "pipeline/settings.hh"
 #include "pipeline/validation.hh"
 #include "ui/widgets/export_widget.hh"
@@ -52,6 +53,7 @@ class SelectedWidgetSettingsPanel;
 class VisualizationWorkspace;
 class UpdateChecker;
 class GraphVisualizerWidget;
+class OctWidget;
 
 class MainWindow : public QMainWindow {
   Q_OBJECT
@@ -85,6 +87,8 @@ private:
   SystemMonitorWidget         *monitor_widget_;
   RecordMonitorWidget         *record_widget_;
   SelectedWidgetSettingsPanel *selected_widget_settings_panel_;
+  OctWidget                   *oct_widget_ = nullptr;
+  QWidget                     *oct_group_  = nullptr;
 
   void show_pipeline_error_popup(const QString &message);
   void on_start_pipeline_success();
@@ -149,6 +153,14 @@ private:
   void    refresh_command_bar();
   void    set_status_label(QLabel *label, const QString &text, const char *tone);
 
+  // OCT viewer
+  void apply_image_mode();
+  void on_oct_volume_ready(int depth, int height, int width);
+  /// Centre the View bands on the clicked normalized positions; absent axes keep their band.
+  void move_oct_slices(std::optional<double> x, std::optional<double> y, std::optional<double> z);
+  void close_oct_viewer();
+  void refresh_oct_guides();
+
   std::filesystem::path makeRecordingPath(const QString &userText);
   QStringList           load_available_camera_configs();
   std::string           get_selected_camera_config_path();
@@ -172,6 +184,11 @@ private:
   QString               session_date_;
   int                   next_acquisition_id_ = 1;
   std::optional<int>    pending_recording_acquisition_id_;
+
+  // OCT viewer: the Manager holds a session (running or paused) until it is told to stop.
+  bool                                 oct_viewer_open_    = false;
+  bool                                 oct_update_pending_ = false;
+  std::optional<pipeline::OctGeometry> oct_geometry_;
 
   // Workers
   pipeline::Manager *pipeline_manager_        = nullptr;

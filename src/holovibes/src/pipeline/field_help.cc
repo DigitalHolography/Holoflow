@@ -85,7 +85,15 @@ constexpr auto kTimeZEndConstraints                  = std::to_array<const char 
     "Must be strictly greater than Z start and within the current time transform output.",
 });
 constexpr auto kView3DCutsConstraints                = std::to_array<const char *>({
-    "Not currently supported by the pipeline.",
+    "Enabled by opening the XZ or YZ Processed view.",
+    "Requires a time transform (FFT, RFFT or Global PCA).",
+    "XZ averages the Y range and YZ averages the X range of the processed volume.",
+    "Depth starts at Z start, and PCT applies to the cuts when enabled.",
+});
+constexpr auto kOctConstraints                       = std::to_array<const char *>({
+    "Requires a .holo input file with even frame dimensions.",
+    "Window: at least 2 frames and at most the recording length, 4 GiB of GPU work memory.",
+    "Pitch must be positive and the ring filter inner radius below its outer radius.",
 });
 constexpr auto kAccumulationConstraints              = std::to_array<const char *>({
     "Must be strictly positive.",
@@ -181,6 +189,9 @@ const FieldHelp kFieldHelp[] = {
      kTimeZEndConstraints},
     {SettingsField::View3DCuts, "3D Cuts",
      "Enables XZ and YZ cut views derived from the processed volume.", kView3DCutsConstraints},
+    {SettingsField::Oct, "OCT",
+     "Reconstructs one window of the recording into a depth volume shown as XY, XZ and YZ slices.",
+     kOctConstraints},
     {SettingsField::PpAccumulation, "Accumulation",
      "Number of temporal samples in the reconstruction and Shack-Hartmann sliding averages.",
      kAccumulationConstraints},

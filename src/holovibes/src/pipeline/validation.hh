@@ -46,6 +46,7 @@ enum class SettingsField {
   TimeZBegin,
   TimeZEnd,
   View3DCuts,
+  Oct,
   PpAccumulation,
   PpFlatfieldCutoffPeriod,
   PpSpatialContrastWindowSize,

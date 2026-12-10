@@ -19,6 +19,8 @@
 #include <optional>
 #include <variant>
 
+#include "pipeline/oct_pipeline.hh"
+
 namespace holovibes::pipeline {
 
 enum class ImportSource {
@@ -58,6 +60,7 @@ enum class RecordingMethod {
 enum class ViewType {
   PROCESSED,
   RAW,
+  OCT, ///< Offline OCT volume viewer; the live pipeline is not built.
 };
 
 enum class MomentType {
@@ -143,6 +146,9 @@ struct Settings {
   bool       view_shack_hartmann;
   bool       view_shack_hartmann_xcorr;
 
+  // OCT
+  OctSettings oct;
+
   // Post-processing
   int         pp_fps;
   bool        pp_fft_shift = false;
@@ -200,5 +206,9 @@ struct Settings {
            (import_source != ImportSource::HOLOFILE);
   }
 };
+
+/// True when going from `before` to `after` needs a new OCT volume. Slice positions, band widths
+/// and playback only change what is shown.
+bool oct_reconstruction_changed(const Settings &before, const Settings &after);
 
 } // namespace holovibes::pipeline

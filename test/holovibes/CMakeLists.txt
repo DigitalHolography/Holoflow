@@ -17,6 +17,9 @@ set(TARGET holovibes_test)
 set(SOURCES
     graph_builder_failure_test.cc
     graph_builder_timing_test.cc
+    oct_geometry_test.cc
+    oct_pipeline_test.cc
+    oct_session_test.cc
     logger_test.cc
     ../../src/holovibes/src/logger.cc
     signal_history_test.cc
@@ -28,6 +31,11 @@ set(SOURCES
     ../../src/holovibes/src/pipeline/graph_builder_tracer.cc
     ../../src/holovibes/src/pipeline/graph_builder.cc
     ../../src/holovibes/src/pipeline/graph_builder_tasks.cc
+    ../../src/holovibes/src/pipeline/oct_contrast.cc
+    ../../src/holovibes/src/pipeline/oct_geometry.cc
+    ../../src/holovibes/src/pipeline/oct_pipeline.cc
+    ../../src/holovibes/src/pipeline/oct_session.cc
+    ../../src/holovibes/src/tasks/sinks/oct_volume.cc
     ../../src/holovibes/src/settings_loader.cc
     ../../src/holovibes/src/ui/update_checker.cc
     ../../src/holovibes/src/ui/widgets/signal_history.cc
@@ -44,6 +52,8 @@ target_include_directories(${TARGET}
 target_link_libraries(${TARGET}
     PRIVATE
     project_options
+    curaii
+    holofile
     holoflow
     holotask
     holonp
