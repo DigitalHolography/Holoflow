@@ -21,15 +21,9 @@
 
 namespace holovibes::ui {
 
-inline constexpr int kManualQueueDepthMin   = 1;
-inline constexpr int kManualQueueDepthMax   = 4096;
-inline constexpr int kQueueMemoryPercentMin = 0;
-inline constexpr int kQueueMemoryPercentMax = 100;
-
+inline constexpr int                      kManualQueueDepthMin = 1;
+inline constexpr int                      kManualQueueDepthMax = 4096;
 inline std::optional<std::pair<int, int>> integer_setting_range(const QString &key) {
-  if (key == QStringLiteral("pipeline_queues/max_vram_percent") ||
-      key == QStringLiteral("pipeline_queues/max_ram_percent"))
-    return std::pair{kQueueMemoryPercentMin, kQueueMemoryPercentMax};
   if (key == QStringLiteral("rendering/batch_size"))
     return std::pair{1, std::numeric_limits<int>::max()};
   return std::nullopt;

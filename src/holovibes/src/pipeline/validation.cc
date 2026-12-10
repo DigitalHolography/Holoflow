@@ -191,9 +191,9 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
               {SettingsField::InputSamplingFrequency});
   }
 
-  if (settings.time_window <= 0) {
-    add_issue(result, ValidationSeverity::Error, "time_window_non_positive",
-              "Time window must be strictly positive.", {SettingsField::TimeWindow});
+  if (settings.time_window < 2) {
+    add_issue(result, ValidationSeverity::Error, "time_window_too_small",
+              "Time window must be at least 2 frames.", {SettingsField::TimeWindow});
   }
 
   if (settings.time_stride <= 0) {
@@ -206,16 +206,6 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
     add_issue(result, ValidationSeverity::Error, "signal_plot_time_window_non_positive",
               "Signal plot time window must be strictly positive and finite.",
               {SettingsField::SignalPlotTimeWindow});
-  }
-
-  const bool temporal_lscsi = requires_processed_pipeline(settings) &&
-                              settings.pp_spatial_contrast &&
-                              settings.pp_spatial_contrast_dimensions == 3;
-  if (!temporal_lscsi && !settings.pp_local_pca && settings.time_window > 0 &&
-      settings.time_stride > 0 && (settings.time_stride % settings.time_window != 0)) {
-    add_issue(result, ValidationSeverity::Error, "time_stride_not_multiple",
-              "Time stride must be a multiple of the time window.",
-              {SettingsField::TimeWindow, SettingsField::TimeStride});
   }
 
   if (settings.filter_2d && !settings.pp_spatial_contrast) {
@@ -237,13 +227,6 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
                 "Filter 2D outer radius must be greater than or equal to the inner radius.",
                 {SettingsField::Filter2DInnerRadius, SettingsField::Filter2DOuterRadius});
     }
-  }
-
-  if (settings.import_source == ImportSource::HOLOFILE && settings.load_end > settings.load_begin &&
-      settings.time_stride > (settings.load_end - settings.load_begin)) {
-    add_issue(result, ValidationSeverity::Error, "time_stride_exceeds_range",
-              "Time stride cannot exceed the selected input frame range.",
-              {SettingsField::LoadBegin, SettingsField::LoadEnd, SettingsField::TimeStride});
   }
 
   if (requires_processed_pipeline(settings)) {

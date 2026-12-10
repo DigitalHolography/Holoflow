@@ -26,6 +26,8 @@
 namespace holovibes::ui {
 namespace {
 
+constexpr int kMono8BitsPerPixel = 8;
+
 const char *camera_config_key(const QString &type) {
   if (type == QStringLiteral("Ametek S710 Euresys Coaxlink Octo"))
     return "s710";
@@ -45,8 +47,10 @@ SourceInfo read_holofile_source_info(const std::filesystem::path &path) {
       header.frame_count > max_dimension) {
     throw std::runtime_error("Holofile dimensions exceed supported range");
   }
-  return {static_cast<int>(header.frame_width), static_cast<int>(header.frame_height),
-          static_cast<int>(header.frame_count)};
+  SourceInfo info{static_cast<int>(header.frame_width), static_cast<int>(header.frame_height),
+                  static_cast<int>(header.frame_count)};
+  info.bits_per_pixel = header.bits_per_pixel;
+  return info;
 }
 
 SourceInfo read_camera_source_info(const std::filesystem::path &path, const QString &camera_type) {
@@ -58,6 +62,9 @@ SourceInfo read_camera_source_info(const std::filesystem::path &path, const QStr
   const auto &camera = config.at(camera_config_key(camera_type));
   SourceInfo  info{camera.at("Width").get<int>(), camera.at("Height").get<int>()};
   info.camera_batch_size = camera.value("BufferPartCount", 1);
+  info.bits_per_pixel    = camera.value("PixelFormat", std::string("Mono16")) == "Mono8"
+                               ? kMono8BitsPerPixel
+                               : kDefaultSourceBitsPerPixel;
   if (info.width <= 0 || info.height <= 0 || info.camera_batch_size <= 0)
     throw std::runtime_error("Invalid camera config dimensions or buffer count");
   return info;

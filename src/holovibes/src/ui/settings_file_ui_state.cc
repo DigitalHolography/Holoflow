@@ -29,13 +29,15 @@ namespace holovibes::ui {
 namespace {
 
 bool transferable(const QString &key) {
+  if (key.startsWith(QStringLiteral("pipeline_queues/")))
+    return key == QStringLiteral("pipeline_queues/manual_depths");
   if (key == QStringLiteral("import/file_path") || key == QStringLiteral("import/camera_config") ||
       key == QStringLiteral("export/file_path")) {
     return false;
   }
   for (const QString &group :
        {QStringLiteral("import/"), QStringLiteral("export/"), QStringLiteral("rendering/"),
-        QStringLiteral("view/"), QStringLiteral("autofocus/"), QStringLiteral("pipeline_queues/"),
+        QStringLiteral("view/"), QStringLiteral("autofocus/"),
         QStringLiteral("zernike_history_display/"), QStringLiteral("visualization_workspace/")}) {
     if (key.startsWith(group))
       return true;

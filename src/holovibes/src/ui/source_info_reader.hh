@@ -20,11 +20,14 @@
 
 namespace holovibes::ui {
 
+inline constexpr int kDefaultSourceBitsPerPixel = 16;
+
 struct SourceInfo {
   int width;
   int height;
   int frame_count       = 0;
   int camera_batch_size = 1;
+  int bits_per_pixel    = kDefaultSourceBitsPerPixel;
 };
 
 SourceInfo read_holofile_source_info(const std::filesystem::path &path);

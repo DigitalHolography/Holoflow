@@ -121,14 +121,19 @@ TEST(SettingsFileService, RejectsManualQueueDepthsThatWouldBeClamped) {
                std::runtime_error);
 }
 
-TEST(SettingsFileService, RejectsQueuePercentageThatWouldBeClamped) {
-  holovibes::ui::SettingsFileUiState known;
-  known.insert(QStringLiteral("pipeline_queues/max_vram_percent"), 90);
-  auto candidate = known;
-  candidate.insert(QStringLiteral("pipeline_queues/max_vram_percent"),
-                   holovibes::ui::kQueueMemoryPercentMax + 1);
-  EXPECT_THROW(holovibes::ui::validate_settings_file_ui_state(candidate, known),
-               std::runtime_error);
+TEST(SettingsFileService, IgnoresRemovedAutomaticQueueSettings) {
+  const holovibes::pipeline::Settings defaults{};
+  auto                                json = holovibes::pipeline::settings_to_old_json(defaults);
+  json["holoflow_settings_file"]           = {{"version", 1},
+                                              {"ui_settings",
+                                               {{"pipeline_queues/automatic", true},
+                                                {"pipeline_queues/max_vram_percent", 90},
+                                                {"rendering/batch_size", 32}}}};
+  const auto restored = parse_settings_file(QByteArray::fromStdString(json.dump()), defaults);
+  ASSERT_TRUE(restored.ui_settings);
+  EXPECT_FALSE(restored.ui_settings->contains(QStringLiteral("pipeline_queues/automatic")));
+  EXPECT_FALSE(restored.ui_settings->contains(QStringLiteral("pipeline_queues/max_vram_percent")));
+  EXPECT_EQ(restored.ui_settings->value(QStringLiteral("rendering/batch_size")).toInt(), 32);
 }
 
 TEST(SettingsFileService, ManualDepthsSurviveQSettingsAndJsonRoundTrip) {
