@@ -16,6 +16,7 @@
 
 #include <QObject>
 #include <QStringList>
+#include <atomic>
 #include <concepts>
 #include <filesystem>
 #include <memory>
@@ -193,8 +194,10 @@ private:
   void reconstruct_oct();
   void present_oct();
   void present_oct_slice(ui::TensorDisplayWidget *widget, const OctCut &cut);
-  void advance_oct();
-  void schedule_oct_playback();
+  /// Run or pause the OCT graph to match the playback setting and the user's pause.
+  void apply_oct_playback();
+  /// Show the newest OCT volume on the Manager thread; called from the OCT graph thread.
+  void queue_oct_present();
 
   // --- UI Elements ---
   ui::AutoFocusWidget                                 *autofocus_widget_;
@@ -250,8 +253,8 @@ private:
 
   // OCT viewer: replaces the live graph while the image mode is OCT.
   std::unique_ptr<OctSession> oct_session_;
-  bool                        oct_paused_         = false;
-  QTimer                     *oct_playback_timer_ = nullptr;
+  bool                        oct_paused_ = false;
+  std::atomic<bool>           oct_present_queued_{false};
 };
 
 } // namespace holovibes::pipeline

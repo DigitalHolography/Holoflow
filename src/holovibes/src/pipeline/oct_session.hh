@@ -14,8 +14,11 @@
 
 #pragma once
 
+#include <condition_variable>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <mutex>
 
 #include <QByteArray>
 
@@ -27,46 +30,53 @@
 
 namespace holoflow::runtime {
 struct CompilerOutput;
-}
+class Scheduler;
+} // namespace holoflow::runtime
 
 namespace holovibes::pipeline {
 
-/// Offline OCT viewer state: reconstructs one window of a recording into a GPU volume, keeps it,
-/// and extracts display slices from it without reconstructing again.
+/// Offline OCT viewer state: one running graph reconstructs the recording window after window
+/// into a GPU volume, which display slices are extracted from without reconstructing again.
 class OctSession {
 public:
+  /// Called on the graph thread after each new volume.
+  using VolumeCallback = std::function<void()>;
+
   OctSession();
   ~OctSession();
 
   OctSession(const OctSession &)            = delete;
   OctSession &operator=(const OctSession &) = delete;
 
-  /// Reconstruct the first window of `path`. Throws std::invalid_argument on unusable settings.
-  void reconstruct(const std::filesystem::path &path, const OctSettings &settings,
-                   float wavelength_m);
-  /// Reconstruct the next window, starting over when the recording has no full window left.
-  void advance();
-  /// Host copy of one F32 slice, `cut.width` x `cut.height`, row-major.
+  /// Start playing `path` from its first window, replacing any running reconstruction, and return
+  /// once the first volume is ready. Throws std::invalid_argument on unusable settings.
+  void start(const std::filesystem::path &path, const OctSettings &settings, float wavelength_m,
+             VolumeCallback on_volume);
+  /// Stop producing volumes; the current one stays available to slice().
+  void pause();
+  /// Continue with the window after the current one.
+  void resume();
+  /// Host copy of one F32 slice of the current volume, `cut.width` x `cut.height`, row-major.
   [[nodiscard]] QByteArray slice(const OctCut &cut);
 
   [[nodiscard]] const OctGeometry &geometry() const { return geometry_; }
-  [[nodiscard]] int                first_frame() const { return first_frame_; }
 
 private:
-  void run_window(int first_frame);
+  void stop();
 
   holoflow::core::Registry                           registry_;
   tasks::sinks::OctVolume                            volume_;
   std::unique_ptr<holoflow::runtime::CompilerOutput> compiled_;
-  std::filesystem::path                              path_;
-  OctSettings                                        settings_;
-  OctSource                                          source_;
-  float                                              wavelength_m_ = 0.0f;
-  int                                                first_frame_  = 0;
+  std::unique_ptr<holoflow::runtime::Scheduler>      scheduler_;
   OctGeometry                                        geometry_{0, 0, 0};
   curaii::CudaStream                                 slice_stream_;
   curaii::unique_device_ptr<float>                   plane_;
   size_t                                             plane_capacity_ = 0;
+
+  // Lets start() wait for the first volume of a new run.
+  std::mutex              first_volume_mutex_;
+  std::condition_variable first_volume_ready_;
+  bool                    first_volume_written_ = false;
 };
 
 } // namespace holovibes::pipeline

@@ -14,6 +14,9 @@
 
 #pragma once
 
+#include <functional>
+#include <mutex>
+
 #include <nlohmann/json.hpp>
 
 #include "curaii/cuda.hh"
@@ -26,10 +29,14 @@ namespace holovibes::tasks::sinks {
 // -------------------------------------------------------------------------------------------------
 
 /// GPU copy of the last reconstructed [depth, height, width] F32 OCT volume, owned outside the
-/// graph so that slicing never touches graph-owned memory.
+/// graph so that slicing never touches graph-owned memory while playback runs.
 struct OctVolume {
   holoflow::core::TDesc            desc;
   curaii::unique_device_ptr<float> data;
+  /// Held while `data` is written by the sink or read by a slice.
+  std::mutex mutex;
+  /// Called on the graph thread, outside `mutex`, after each new volume is complete.
+  std::function<void()> on_written;
 };
 
 // -------------------------------------------------------------------------------------------------

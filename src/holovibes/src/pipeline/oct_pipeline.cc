@@ -14,7 +14,10 @@
 
 #include "oct_pipeline.hh"
 
+#include <algorithm>
+#include <cstdint>
 #include <format>
+#include <limits>
 #include <stdexcept>
 
 #include "graph_builder_tasks.hh"
@@ -66,22 +69,28 @@ constexpr int kFrameSideMultiple = 2;
 // Time is the batch axis of the [window, height, width] stack.
 constexpr int kTimeAxis = 0;
 
+/// The reader paces frames, the viewer windows.
+int frames_per_second(const OctSettings &settings) {
+  const std::int64_t frames = std::int64_t{settings.playback_fps} * settings.window;
+  return static_cast<int>(std::min<std::int64_t>(frames, std::numeric_limits<int>::max()));
+}
+
 class OctGraphBuilder : public GraphBuilderTasks {
 public:
   using GraphBuilderTasks::GraphBuilderTasks;
 
-  holoflow::core::GraphSpec build(const std::filesystem::path &path, const OctSettings &settings,
-                                  float wavelength_m, int first_frame) {
+  holoflow::core::GraphSpec build(const std::filesystem::path &path, const OctSource &source,
+                                  const OctSettings &settings, float wavelength_m) {
     using holotask::syncs::AngularSpectrumSettings;
     using holotask::syncs::ConversionSettings;
 
     const TDesc frames =
         holofile_read({.path        = path.string(),
                        .load_kind   = holotask::sources::HolofileSettings::LoadKind::Live,
-                       .start_frame = first_frame,
-                       .end_frame   = first_frame + settings.window,
+                       .start_frame = 0,
+                       .end_frame   = source.frames,
                        .batch_size  = settings.window,
-                       .max_fps     = std::nullopt,
+                       .max_fps     = frames_per_second(settings),
                        .keep_cursor = false});
     const TDesc device = memcpy(frames, {holotask::syncs::MemcpySettings::Target::Device});
     const TDesc real =
@@ -141,9 +150,9 @@ void validate_oct_settings(const OctSettings &settings, const OctSource &source)
 
 holoflow::core::GraphSpec build_oct_graph(holoflow::core::Registry    &registry,
                                           const std::filesystem::path &path,
-                                          const OctSettings &settings, float wavelength_m,
-                                          int first_frame) {
-  return OctGraphBuilder(registry).build(path, settings, wavelength_m, first_frame);
+                                          const OctSource &source, const OctSettings &settings,
+                                          float wavelength_m) {
+  return OctGraphBuilder(registry).build(path, source, settings, wavelength_m);
 }
 
 } // namespace holovibes::pipeline

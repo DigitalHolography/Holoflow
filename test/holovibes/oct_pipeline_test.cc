@@ -32,7 +32,6 @@ using test_support::SourceFactory;
 
 constexpr int   kRecordingFrames = 8;
 constexpr int   kWindow          = 4;
-constexpr int   kFirstFrame      = 2;
 constexpr float kWavelength      = 851e-9f;
 
 const OctSource kSource{.width  = static_cast<int>(kFrameSize),
@@ -59,7 +58,7 @@ TEST(OctPipelineTest, BuildsTheTemporalFftChain) {
 
   const OctSettings settings{.window = kWindow};
   const auto        nodes =
-      nodes_of(build_oct_graph(registry, "recording.holo", settings, kWavelength, kFirstFrame));
+      nodes_of(build_oct_graph(registry, "recording.holo", kSource, settings, kWavelength));
 
   std::vector<std::string> kinds;
   for (const auto &node : nodes) {
@@ -69,9 +68,11 @@ TEST(OctPipelineTest, BuildsTheTemporalFftChain) {
                                              "FFT", "Abs", std::string(kOctVolumeKind)}));
 
   const auto source = nodes[0].settings.get<holotask::sources::HolofileSettings>();
-  EXPECT_EQ(source.start_frame, kFirstFrame);
-  EXPECT_EQ(source.end_frame, kFirstFrame + kWindow);
+  // One window per batch over the whole recording, paced to the playback rate in windows/s.
+  EXPECT_EQ(source.start_frame, 0);
+  EXPECT_EQ(source.end_frame, kRecordingFrames);
   EXPECT_EQ(source.batch_size, kWindow);
+  EXPECT_EQ(source.max_fps, settings.playback_fps * kWindow);
   EXPECT_FALSE(source.keep_cursor);
 
   const auto propagation = nodes[3].settings.get<holotask::syncs::AngularSpectrumSettings>();

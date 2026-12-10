@@ -14,10 +14,14 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "holofile/holofile.hh"
@@ -32,6 +36,10 @@ constexpr uint32_t kFrames      = 8;
 constexpr int      kWindow      = 4;
 constexpr uint16_t kBitsPerByte = 8;
 constexpr float    kWavelength  = 851e-9f;
+// Generous bound for a few 4 x 4 windows; only reached when playback is broken.
+constexpr std::chrono::seconds kPlaybackTimeout{10};
+// Several window periods at the test playback rate.
+constexpr std::chrono::milliseconds kQuietPeriod{300};
 
 /// Writes an 8-bit recording whose pixels vary over space and time.
 std::filesystem::path write_recording(const std::string &name) {
@@ -65,15 +73,43 @@ OctSettings small_window() {
   return settings;
 }
 
+/// Counts the volumes a session reports, and waits for a given count.
+class VolumeCounter {
+public:
+  OctSession::VolumeCallback callback() {
+    return [this]() {
+      {
+        const std::lock_guard lock(mutex_);
+        ++count_;
+      }
+      changed_.notify_all();
+    };
+  }
+
+  int count() {
+    const std::lock_guard lock(mutex_);
+    return count_;
+  }
+
+  bool wait_for(int count) {
+    std::unique_lock lock(mutex_);
+    return changed_.wait_for(lock, kPlaybackTimeout, [&] { return count_ >= count; });
+  }
+
+private:
+  std::mutex              mutex_;
+  std::condition_variable changed_;
+  int                     count_ = 0;
+};
+
 } // namespace
 
-TEST(OctSessionTest, ReconstructsOneWindowIntoAVolume) {
+TEST(OctSessionTest, ReconstructsTheFirstWindowIntoAVolume) {
   const auto path = write_recording("oct_session_reconstruct.holo");
   OctSession session;
 
-  session.reconstruct(path, small_window(), kWavelength);
+  session.start(path, small_window(), kWavelength, [] {});
 
-  EXPECT_EQ(session.first_frame(), 0);
   EXPECT_EQ(session.geometry().depth(), kWindow);
   EXPECT_EQ(session.geometry().height(), static_cast<int>(kSide));
   EXPECT_EQ(session.geometry().width(), static_cast<int>(kSide));
@@ -88,15 +124,30 @@ TEST(OctSessionTest, ReconstructsOneWindowIntoAVolume) {
   }
 }
 
-TEST(OctSessionTest, AdvanceWrapsWhenNoFullWindowRemains) {
-  const auto path = write_recording("oct_session_advance.holo");
-  OctSession session;
-  session.reconstruct(path, small_window(), kWavelength);
+TEST(OctSessionTest, PlaybackKeepsReconstructingWindows) {
+  const auto    path = write_recording("oct_session_playback.holo");
+  VolumeCounter volumes;
+  OctSession    session;
 
-  session.advance();
-  EXPECT_EQ(session.first_frame(), kWindow);
-  session.advance();
-  EXPECT_EQ(session.first_frame(), 0);
+  session.start(path, small_window(), kWavelength, volumes.callback());
+
+  // More volumes than the recording holds windows: playback wrapped to the start.
+  EXPECT_TRUE(volumes.wait_for(static_cast<int>(kFrames) / kWindow + 2));
+}
+
+TEST(OctSessionTest, PauseHoldsTheVolumeUntilResume) {
+  const auto    path = write_recording("oct_session_pause.holo");
+  VolumeCounter volumes;
+  OctSession    session;
+  session.start(path, small_window(), kWavelength, volumes.callback());
+
+  session.pause();
+  const int paused_at = volumes.count();
+  std::this_thread::sleep_for(kQuietPeriod);
+  EXPECT_EQ(volumes.count(), paused_at);
+
+  session.resume();
+  EXPECT_TRUE(volumes.wait_for(paused_at + 1));
 }
 
 } // namespace holovibes::pipeline

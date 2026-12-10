@@ -37,7 +37,7 @@ namespace {
 constexpr size_t kDepthAxis  = 0;
 constexpr size_t kHeightAxis = 1;
 constexpr size_t kWidthAxis  = 2;
-// Scheduler metrics are never read for an offline window; keep the scheduler's default period.
+// The OCT viewer never reads scheduler metrics; keep the scheduler's default period.
 constexpr std::chrono::milliseconds kMetricsInterval{1000};
 
 void register_oct_tasks(holoflow::core::Registry &registry, tasks::sinks::OctVolume *volume) {
@@ -56,47 +56,73 @@ void register_oct_tasks(holoflow::core::Registry &registry, tasks::sinks::OctVol
 
 OctSession::OctSession() { register_oct_tasks(registry_, &volume_); }
 
-OctSession::~OctSession() = default;
+OctSession::~OctSession() { stop(); }
 
-void OctSession::reconstruct(const std::filesystem::path &path, const OctSettings &settings,
-                             float wavelength_m) {
+void OctSession::start(const std::filesystem::path &path, const OctSettings &settings,
+                       float wavelength_m, VolumeCallback on_volume) {
   const OctSource source = inspect_oct_source(path);
   validate_oct_settings(settings, source);
-  path_         = path;
-  settings_     = settings;
-  source_       = source;
-  wavelength_m_ = wavelength_m;
-  run_window(0);
-}
+  stop();
 
-void OctSession::advance() {
-  const int next = first_frame_ + settings_.window;
-  run_window(next + settings_.window <= source_.frames ? next : 0);
-}
-
-void OctSession::run_window(int first_frame) {
-  const auto spec = build_oct_graph(registry_, path_, settings_, wavelength_m_, first_frame);
+  const auto spec = build_oct_graph(registry_, path, source, settings, wavelength_m);
   holoflow::runtime::Compiler compiler(registry_,
                                        {.verbose_tracing = false, .enable_profiling = false});
   compiled_ = compiler.compile(spec, std::move(compiled_));
 
-  // The OctVolume sink ends the run after one window. Like the live pipeline, a task failure at
-  // run time aborts the process: unusable settings are rejected by validate_oct_settings first.
-  holoflow::runtime::Scheduler scheduler(compiled_->graph, compiled_->sections,
-                                         compiled_->resources, kMetricsInterval, {});
-  scheduler.start();
-  scheduler.wait();
-  for (auto &[id, stream] : compiled_->resources.streams) {
-    CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+  first_volume_written_ = false;
+  volume_.on_written    = [this, on_volume = std::move(on_volume)]() {
+    {
+      const std::lock_guard lock(first_volume_mutex_);
+      first_volume_written_ = true;
+    }
+    first_volume_ready_.notify_all();
+    on_volume();
+  };
+
+  // Like the live pipeline, a task failure at run time aborts the process: unusable settings are
+  // rejected by validate_oct_settings first.
+  scheduler_ = std::make_unique<holoflow::runtime::Scheduler>(
+      compiled_->graph, compiled_->sections, compiled_->resources, kMetricsInterval,
+      holoflow::runtime::Scheduler::FailureCallback{});
+  scheduler_->start();
+  {
+    std::unique_lock lock(first_volume_mutex_);
+    first_volume_ready_.wait(lock, [this] { return first_volume_written_; });
   }
 
   const auto &shape = volume_.desc.shape;
   geometry_ = OctGeometry(static_cast<int>(shape[kDepthAxis]), static_cast<int>(shape[kHeightAxis]),
                           static_cast<int>(shape[kWidthAxis]));
-  first_frame_ = first_frame;
+}
+
+void OctSession::pause() {
+  if (scheduler_ && scheduler_->is_running()) {
+    scheduler_->request_pause();
+    scheduler_->wait();
+  }
+}
+
+void OctSession::resume() {
+  if (scheduler_ && !scheduler_->is_running()) {
+    scheduler_->start();
+  }
+}
+
+void OctSession::stop() {
+  if (!scheduler_) {
+    return;
+  }
+  scheduler_->request_stop();
+  scheduler_->wait();
+  scheduler_.reset();
+  for (auto &[id, stream] : compiled_->resources.streams) {
+    CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+  }
 }
 
 QByteArray OctSession::slice(const OctCut &cut) {
+  // The graph may be writing the next volume.
+  const std::lock_guard                      volume_lock(volume_.mutex);
   const holotask::syncs::VolumeSliceSettings settings{
       .axis = cut.axis, .index = cut.index, .count = cut.count, .transpose_output = cut.transpose};
   const holotask::syncs::VolumeSliceFactory factory;

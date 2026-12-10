@@ -88,10 +88,12 @@ OctSource inspect_oct_source(const std::filesystem::path &path);
 void validate_oct_settings(const OctSettings &settings, const OctSource &source);
 
 /// Holofile -> device -> F32 -> Angular Spectrum -> FFT over time -> magnitude -> OctVolume.
-/// `settings` must already have passed validate_oct_settings for this recording.
+/// One batch is one window; the reader walks the whole recording, wraps to its start when no full
+/// window remains, and paces itself to `settings.playback_fps` windows per second.
+/// `settings` must already have passed validate_oct_settings for `source`.
 holoflow::core::GraphSpec build_oct_graph(holoflow::core::Registry    &registry,
                                           const std::filesystem::path &path,
-                                          const OctSettings &settings, float wavelength_m,
-                                          int first_frame);
+                                          const OctSource &source, const OctSettings &settings,
+                                          float wavelength_m);
 
 } // namespace holovibes::pipeline

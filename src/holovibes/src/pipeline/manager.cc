@@ -156,8 +156,6 @@ namespace {
 
 using holoflow::runtime::tracing::ScopedTrace;
 
-constexpr int kMillisecondsPerSecond = 1000;
-
 // Declared before the manager lock so capture/export happens after the lock is released.
 class OperationTrace {
 public:
@@ -245,11 +243,6 @@ Manager::Manager(
   events_timer_->setInterval(5);
   events_timer_->setTimerType(Qt::TimerType::CoarseTimer);
   connect(events_timer_, &QTimer::timeout, this, &Manager::poll_events);
-
-  // One OCT window per timeout; re-armed after each window so slow reconstructions never queue.
-  oct_playback_timer_ = new QTimer(this);
-  oct_playback_timer_->setSingleShot(true);
-  connect(oct_playback_timer_, &QTimer::timeout, this, &Manager::advance_oct);
 }
 
 void Manager::register_components() {
@@ -569,7 +562,7 @@ void Manager::pause_pipeline() {
   if (oct_session_) {
     // The volume stays on the GPU so slices can still be explored while playback is paused.
     oct_paused_ = true;
-    oct_playback_timer_->stop();
+    oct_session_->pause();
     operation.set_outcome(holoflow::runtime::tracing::Outcome::Success);
     emit stop_pipeline_success();
     return;
@@ -637,7 +630,7 @@ void Manager::resume_pipeline() {
   }
   if (oct_session_) {
     oct_paused_ = false;
-    schedule_oct_playback();
+    apply_oct_playback();
     operation.set_outcome(holoflow::runtime::tracing::Outcome::Success);
     emit resume_pipeline_success();
     return;
@@ -1339,13 +1332,9 @@ void Manager::start_oct() {
   oct_paused_     = false;
   oct_session_    = std::make_unique<OctSession>();
   reconstruct_oct();
-  schedule_oct_playback();
 }
 
-void Manager::stop_oct() {
-  oct_playback_timer_->stop();
-  oct_session_.reset();
-}
+void Manager::stop_oct() { oct_session_.reset(); }
 
 void Manager::update_oct(const Settings &previous) {
   if (s_.view_type != ViewType::OCT) {
@@ -1363,19 +1352,45 @@ void Manager::update_oct(const Settings &previous) {
     start_oct();
     return;
   }
-  if (oct_reconstruction_changed(previous, s_)) {
+  // The playback rate paces the graph's reader, so changing it restarts the graph too.
+  if (oct_reconstruction_changed(previous, s_) ||
+      previous.oct.playback_fps != s_.oct.playback_fps) {
     reconstruct_oct();
   } else {
     present_oct();
+    apply_oct_playback();
   }
-  schedule_oct_playback();
 }
 
 void Manager::reconstruct_oct() {
-  oct_session_->reconstruct(s_.load_path, s_.oct, s_.spacial_lambda);
+  oct_session_->start(s_.load_path, s_.oct, s_.spacial_lambda, [this]() { queue_oct_present(); });
   const auto &geometry = oct_session_->geometry();
   emit        oct_volume_ready(geometry.depth(), geometry.height(), geometry.width());
   present_oct();
+  apply_oct_playback();
+}
+
+void Manager::apply_oct_playback() {
+  if (s_.oct.playback && !oct_paused_) {
+    oct_session_->resume();
+  } else {
+    oct_session_->pause();
+  }
+}
+
+void Manager::queue_oct_present() {
+  // Runs on the OCT graph thread. Volumes can arrive faster than they are shown: keep one pending.
+  if (oct_present_queued_.exchange(true)) {
+    return;
+  }
+  const auto present = [this]() {
+    oct_present_queued_ = false;
+    const std::lock_guard lock(mtx_);
+    if (oct_session_) {
+      present_oct();
+    }
+  };
+  HOLOVIBES_CHECK(QMetaObject::invokeMethod(this, present, Qt::QueuedConnection));
 }
 
 void Manager::present_oct() {
@@ -1403,31 +1418,6 @@ void Manager::present_oct_slice(ui::TensorDisplayWidget *widget, const OctCut &c
     safe_widget->presentTensor(frame, cut.width, cut.height, holoflow::core::DType::F32);
   };
   HOLOVIBES_CHECK(QMetaObject::invokeMethod(widget, std::move(present), Qt::QueuedConnection));
-}
-
-void Manager::advance_oct() {
-  std::lock_guard lock(mtx_);
-  if (!oct_session_) {
-    return;
-  }
-  try {
-    oct_session_->advance();
-    present_oct();
-    schedule_oct_playback();
-  } catch (const std::exception &e) {
-    logger()->error("[Manager::advance_oct] OCT playback stopped: {}", e.what());
-  }
-}
-
-void Manager::schedule_oct_playback() {
-  if (!oct_session_ || oct_paused_ || !s_.oct.playback) {
-    oct_playback_timer_->stop();
-    return;
-  }
-  // View-only updates must not postpone the next window.
-  if (!oct_playback_timer_->isActive()) {
-    oct_playback_timer_->start(kMillisecondsPerSecond / s_.oct.playback_fps);
-  }
 }
 
 } // namespace holovibes::pipeline

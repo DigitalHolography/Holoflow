@@ -27,10 +27,17 @@ public:
   OctVolumeCopy(OctVolume *target, cudaStream_t stream) : target_(target), stream_(stream) {}
 
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
-    CUDA_CHECK(cudaMemcpyAsync(target_->data.get(), ctx.inputs[0].data(), target_->desc.num_bytes(),
-                               cudaMemcpyDeviceToDevice, stream_));
-    // One window is one volume: end the run here, since the Holofile source loops forever.
-    return holoflow::core::OpResult::Eof;
+    {
+      // Readers must never see a half-copied volume.
+      const std::lock_guard lock(target_->mutex);
+      CUDA_CHECK(cudaMemcpyAsync(target_->data.get(), ctx.inputs[0].data(),
+                                 target_->desc.num_bytes(), cudaMemcpyDeviceToDevice, stream_));
+      CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+    if (target_->on_written) {
+      target_->on_written();
+    }
+    return holoflow::core::OpResult::Ok;
   }
 
 private:
