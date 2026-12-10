@@ -144,7 +144,8 @@ class AberrationTest(unittest.TestCase):
                     geometry = dict(dx=1.0, dy=1.0, subaperture_height=h, subaperture_width=w,
                                     stride_y=h, stride_x=w, skip_subapertures_outside_pupil=True)
                     slope_params = dict(**geometry, z=2.0, mode=mode, pair_batch_size=7,
-                                        output_xcorr_maps=mode == "single_reference")
+                                        output_xcorr_maps=mode == "single_reference",
+                                        output_pair_shifts=mode == "full_pairwise")
                     roi = dict(angle=8.0, cx=0.52, cy=0.48, rx=0.75, ry=0.8)
                     indexes = [8, 2, 4, 3, 6]
 
@@ -188,12 +189,26 @@ class AberrationTest(unittest.TestCase):
                             report = dot.read_text(encoding="utf-8")
                             self.assertEqual("(FusedShackHartmannSlopes)" in report, fuse and not shared)
                             self.assertEqual("(FusedZernikeFromSlopes)" in report, fuse)
-                            outputs = 4 if mode == "single_reference" else 3
+                            outputs = 4
                             for expected, actual in zip(result[:outputs], result[outputs:2 * outputs]):
                                 np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=5e-5)
                             np.testing.assert_array_equal(result[2 * outputs - 2][..., [1, 3]], 0)
                             np.testing.assert_array_equal(result[outputs][0], 0)
                             self.assertTrue(np.any(result[outputs][1:] != 0))
+                            if mode == "full_pairwise":
+                                from holography_demo.config import AberrationConfig, SpaceConfig
+                                from holography_demo.transync import measurements, weighted_slopes, zernike_projection
+
+                                active, projection = zernike_projection(
+                                    (3, 3), (h, w), AberrationConfig(zernike_modes=indexes),
+                                    SpaceConfig(wavelength_m=1.0, pixel_pitch_m=1.0))
+                                weights = ~np.eye(len(active), dtype=bool)
+                                for slopes, edges, coefs in zip(*result[:3]):
+                                    uniform = weighted_slopes(measurements(edges, len(active)), weights)
+                                    np.testing.assert_allclose(uniform, slopes.reshape(-1, 2)[active],
+                                                               rtol=2e-4, atol=5e-5)
+                                    np.testing.assert_allclose(uniform.ravel() @ projection, coefs.ravel(),
+                                                               rtol=2e-4, atol=5e-5)
                             if shared:
                                 self.assertEqual(result[-1].dtype, np.dtype("uint32"))
 
@@ -586,6 +601,95 @@ class HolographyDemoTest(unittest.TestCase):
             for line, history in zip(axis.lines, histories.values()):
                 np.testing.assert_array_equal(line.get_xdata(), np.arange(2, 8))
                 np.testing.assert_array_equal(line.get_ydata(), history[2:, col])
+
+        from holography_demo.cli import comparison_figures
+
+        original, robust, convergence = comparison_figures(histories, [4, 5, 6], 2)
+        for plot in (original, robust, convergence):
+            self.addCleanup(plt.close, plot)
+        for col, (left, right) in enumerate(zip(original.axes, robust.axes)):
+            self.assertEqual(left.get_ylim(), right.get_ylim())
+            np.testing.assert_array_equal(left.lines[1].get_data(), right.lines[0].get_data())
+            np.testing.assert_array_equal(right.lines[1].get_ydata(), histories["transync"][2:, col])
+            self.assertIsNotNone(right.get_legend())
+        self.assertEqual(histories["convergence"][0, 0], 1)
+        self.assertIn("TranSync solve time", terminal.getvalue())
+
+    def test_transync_edge_selection_and_rollback(self):
+        from holography_demo.config import AberrationConfig
+        from holography_demo.transync import measurements, synchronize, weighted_slopes
+
+        settings = AberrationConfig()
+        truth = np.arange(10.).reshape(5, 2) - [4, 5]
+        i, j = np.triu_indices(5, 1)
+        clean = truth[i] - truth[j]
+        matrix = measurements(clean, 5)
+        np.testing.assert_array_equal(matrix, -matrix.swapaxes(0, 1))
+        exact = synchronize(matrix, truth + 11, settings)
+        np.testing.assert_array_equal(exact.slopes, truth)
+        self.assertEqual(exact.stop, "threshold")
+        self.assertTrue(exact.retained.all())
+        clean[0, 0] += 10  # Corrupt x only. Both components must lose this edge.
+        matrix = measurements(clean, 5)
+        full = matrix.mean(axis=1)
+        first = synchronize(matrix, full, replace(settings, transync_max_iterations=1))
+        self.assertFalse(first.retained[0])
+        self.assertTrue(first.retained[1:].all())
+        np.testing.assert_allclose(first.slopes, truth, atol=1e-12)
+        start = synchronize(matrix, full, replace(settings, transync_max_iterations=0))
+        np.testing.assert_allclose(start.slopes, weighted_slopes(matrix, ~np.eye(5, dtype=bool)), atol=1e-12)
+        self.assertTrue(start.retained.all())
+        # All three residuals tie at delta. Strict truncation disconnects all vertices.
+        triangle = measurements(np.array([[3., 0.], [0., 0.], [0., 0.]]), 3)
+        tied = synchronize(triangle, triangle.mean(axis=1), settings)
+        self.assertEqual(tied.stop, "disconnected")
+        self.assertEqual(len(tied.history), 1)
+        self.assertTrue(tied.retained.all())
+        np.testing.assert_array_equal(tied.slopes, triangle.mean(axis=1))
+        # A later disconnected trial must retain the last accepted mask as well as its fit.
+        rng = np.random.default_rng(42)
+        noisy = measurements(clean + rng.normal(0, 0.1, clean.shape), 5)
+        fast_decay = replace(settings, transync_c=1e-10, transync_min_threshold=0)
+        first = synchronize(noisy, noisy.mean(axis=1), replace(fast_decay, transync_max_iterations=1))
+        stopped = synchronize(noisy, noisy.mean(axis=1), fast_decay)
+        self.assertEqual(stopped.stop, "disconnected")
+        self.assertEqual(len(stopped.history), 2)
+        np.testing.assert_array_equal(stopped.retained, first.retained)
+        np.testing.assert_array_equal(stopped.slopes, first.slopes)
+
+        # An excluded edge can agree with a later estimate on the original candidate graph.
+        matrix = measurements(np.random.default_rng(39).normal(size=(15, 2)), 6)
+        settings = replace(settings, transync_c=0.95, transync_max_iterations=10)
+        before = synchronize(matrix, matrix.mean(axis=1), settings)
+        after = synchronize(matrix, matrix.mean(axis=1), replace(settings, transync_max_iterations=11))
+        self.assertFalse(before.retained[0])
+        self.assertTrue(after.retained[0])
+
+    def test_transync_settings(self):
+        for key, value in (("transync_c", 0), ("transync_c", 1), ("transync_max_iterations", -1),
+                           ("transync_max_iterations", True), ("transync_min_threshold", -1),
+                           ("transync_min_threshold", float("nan"))):
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                self.config(aberration={key: value})
+        config = self.config(aberration={"transync_max_iterations": 0})
+        self.assertEqual(config.aberration.transync_max_iterations, 0)
+
+    def test_transync_synthetic_corruption(self):
+        import matplotlib.pyplot as plt
+        from holography_demo.config import AberrationConfig
+        from holography_demo.transync_study import synthetic_study
+
+        with redirect_stdout(StringIO()):
+            figure, scores = synthetic_study(AberrationConfig())
+        self.addCleanup(plt.close, figure)
+        self.assertEqual(len(scores), 4)
+        for methods in scores.values():
+            self.assertTrue(np.isfinite(list(methods.values())).all())
+        sparse = scores["Sparse gross outliers"]
+        self.assertLess(sparse["TranSync"][0], sparse["Full-pairwise Laplacian"][0])
+        systematic = scores["Subaperture offset"]
+        self.assertGreater(systematic["TranSync"][0], 0)
+        np.testing.assert_allclose(systematic["TranSync"], systematic["Full-pairwise Laplacian"])
 
     def test_output_sliding_average_matches_numpy(self):
         from holography_demo.pipeline import pipeline

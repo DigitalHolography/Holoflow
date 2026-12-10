@@ -68,7 +68,9 @@ def _correct_aberration(field, config, *, subaperture_fresnel, measure_slopes, f
         raise ValueError(
             "Single-reference CAO requires an odd reconstructed subaperture grid"
         )
-    slopes = measure_slopes(
+    compare = config.viewer.cao_compare_modes
+    collect_edges = compare and slope_mode == "full_pairwise"
+    measured = measure_slopes(
         shack_hartmann_images,
         wavelength_m,
         pixel_pitch_m,
@@ -79,8 +81,10 @@ def _correct_aberration(field, config, *, subaperture_fresnel, measure_slopes, f
         stride_y=subaperture_height,
         stride_x=subaperture_width,
         mode=slope_mode,
+        output_pair_shifts=collect_edges,
         skip_subapertures_outside_pupil=skip_outside_pupil,
     )
+    slopes = measured[0] if collect_edges else measured
     zernike_modes = settings["zernike_modes"]
     coefficients = fit_slopes(
         slopes,
@@ -104,6 +108,10 @@ def _correct_aberration(field, config, *, subaperture_fresnel, measure_slopes, f
 
     # ---- CAO diagnostics -------------------------------------------------------------------------
     diagnostic_tensors = {}
+    if compare:
+        diagnostic_tensors["slopes"] = slopes
+    if collect_edges:
+        diagnostic_tensors["pair_shifts"] = measured[1]
     if config.viewer["cao_diagnostics"] or config.viewer["cao_coefficients_only"]:
         diagnostic_tensors["coefficients"] = coefficients.reshape((1, len(zernike_modes)))
     if config.viewer["cao_diagnostics"]:

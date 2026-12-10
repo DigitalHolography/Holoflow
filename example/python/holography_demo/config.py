@@ -90,6 +90,9 @@ class AberrationConfig(_Section):
     zernike_modes: tuple[int, ...] = (4, 5, 6)
     skip_outside_pupil: bool = True
     slope_mode: Literal["single_reference", "full_pairwise"] = "full_pairwise"
+    transync_c: float = 0.9
+    transync_max_iterations: int = 30
+    transync_min_threshold: float = 1e-8
     mode: Literal["none", "fixed", "per_window", "sliding"] = "none"
     history_windows: int = 4
     grid_yx: tuple[int, int] = (5, 5)
@@ -330,6 +333,26 @@ def _number(value):
     return type(value) in (int, float) and isfinite(value)
 
 
+def _validate_transync(settings):
+    _check(_number(settings["transync_c"]) and 0 < settings["transync_c"] < 1,
+           "aberration.transync_c must be between zero and one (exclusive)")
+    _check(_integer(settings["transync_max_iterations"], 0),
+           "aberration.transync_max_iterations must be a nonnegative integer")
+    _check(_number(settings["transync_min_threshold"]) and settings["transync_min_threshold"] >= 0,
+           "aberration.transync_min_threshold must be finite and nonnegative")
+
+
+def load_synthetic_settings(filename):
+    raw = yaml.safe_load(Path(filename).read_text(encoding="utf-8"))
+    _check(isinstance(raw, dict), "config must be a YAML mapping")
+    section = raw.get("aberration", {})
+    _check(isinstance(section, dict) and section.keys() <= set(AberrationConfig()),
+           "invalid aberration settings")
+    settings = AberrationConfig(**section)
+    _validate_transync(settings)
+    return settings
+
+
 def load_config(filename, *, input_path=None, preview=False):
     filename = Path(filename).resolve()
     raw = yaml.safe_load(filename.read_text(encoding="utf-8"))
@@ -409,6 +432,7 @@ def load_config(filename, *, input_path=None, preview=False):
            "viewer.cao_compare_modes requires viewer.cao_coefficients_only")
     _check(aberration["slope_mode"] in ("single_reference", "full_pairwise"),
            "aberration.slope_mode must be single_reference or full_pairwise")
+    _validate_transync(aberration)
     if time["precision"] == "fp16":
         _check(source["batch_size"] == 32 and time["method"] == "pca"
                and temporal_frames == 32 and end - begin <= 16,

@@ -90,9 +90,26 @@ inline std::optional<core::GraphSpec> lower_slope_tasks(const runtime::GraphPlan
 
       std::vector<Vertex> terminals{vertex};
       if (recipe.outputs.size() == 2) {
-        const auto  maps_slot = recipe.outputs[1];
-        const auto &maps_step = recipe.steps[maps_slot - 1];
-        const auto  parent    = match.binding(maps_step.inputs.front());
+        const auto  maps_slot   = recipe.outputs[1];
+        const auto &maps_step   = recipe.steps[maps_slot - 1];
+        const auto  parent_slot = maps_step.inputs.front();
+        auto        parent      = match.binding(parent_slot);
+        // Multiple displacement batches are joined only on the diagnostic output branch.
+        if (!parent && parent_slot > 0 && recipe.steps.at(parent_slot - 1).kind == "Concatenate") {
+          const auto &join = recipe.steps[parent_slot - 1];
+          if (const auto first = match.binding(join.inputs.front())) {
+            for (auto edge : boost::make_iterator_range(out_edges(first->first, graph))) {
+              const auto consumer = target(edge, graph);
+              if (graph[consumer].spec.kind == join.kind && graph[edge].spec.in_idx == 0) {
+                if (parent) {
+                  parent.reset();
+                  break;
+                }
+                parent = Port{consumer, 0};
+              }
+            }
+          }
+        }
         if (!parent)
           continue;
         std::optional<Vertex> maps;

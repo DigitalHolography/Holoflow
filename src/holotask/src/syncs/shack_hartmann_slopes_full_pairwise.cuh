@@ -228,7 +228,8 @@ __global__ void accumulate_complete_graph_rhs(const size_t *__restrict__ sources
                                               const size_t *__restrict__ destinations,
                                               const float2 *__restrict__ shifts,
                                               float2 *__restrict__ rhs, size_t pair_count,
-                                              float slope_per_pixel_x, float slope_per_pixel_y) {
+                                              float slope_per_pixel_x, float slope_per_pixel_y,
+                                              float2 *__restrict__ calibrated) {
   const size_t pair = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (pair >= pair_count) {
     return;
@@ -236,6 +237,8 @@ __global__ void accumulate_complete_graph_rhs(const size_t *__restrict__ sources
 
   const float sx = shifts[pair].x * slope_per_pixel_x;
   const float sy = shifts[pair].y * slope_per_pixel_y;
+  if (calibrated != nullptr)
+    calibrated[pair] = {sx, sy};
   atomicAdd(&rhs[sources[pair]].x, sx);
   atomicAdd(&rhs[sources[pair]].y, sy);
   atomicAdd(&rhs[destinations[pair]].x, -sx);
@@ -293,8 +296,9 @@ public:
   }
 
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
-    const ShackHartmannCudaGraph::Addresses addresses{ctx.inputs[0].data(), ctx.outputs[0].data(),
-                                                      nullptr};
+    const ShackHartmannCudaGraph::Addresses addresses{
+        ctx.inputs[0].data(), ctx.outputs[0].data(),
+        settings_.output_pair_shifts ? ctx.outputs[1].data() : nullptr};
     if (stream_ == nullptr) {
       return enqueue(ctx);
     }
@@ -397,7 +401,10 @@ private:
           pair_buffer_.get(), pair_shifts_.get(), pair_count, height, width, inverse_fft_scale);
       accumulate_complete_graph_rhs<<<grid_for(pair_count), block, 0, stream_>>>(
           pair_sources_.get(), pair_destinations_.get(), pair_shifts_.get(), rhs_.get(), pair_count,
-          slope_per_pixel_x, slope_per_pixel_y);
+          slope_per_pixel_x, slope_per_pixel_y,
+          settings_.output_pair_shifts
+              ? reinterpret_cast<float2 *>(ctx.outputs[1].data()) + edge_offset
+              : nullptr);
     }
 
     solve_complete_graph_and_scatter<<<1, 1, 0, stream_>>>(

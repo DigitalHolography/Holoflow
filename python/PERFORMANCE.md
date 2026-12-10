@@ -89,11 +89,38 @@ flatfield and percentile clipping, and three separate
 coefficient history plots. With `viewer.cao_coefficients_only: true`, the demo
 collects coefficient vectors and plots a4, a5, and a6 after the sensor window
 fills. XY processing and metrics still run, with the images sent to Void.
-The CAO example enables `viewer.cao_compare_modes` to overlay single-reference
-(grey) and full-pairwise Laplacian (black) histories. The two runs start from
-the same input range. The second updates the first native compilation and
-reuses compatible resources. Set `cao_compare_modes: false` and choose
-`aberration.slope_mode` for a single run.
+Run `uv run hf-demo example/python/holography_cao.yaml` for two temporal
+comparisons with matching axes and scales. The first overlays center-reference
+(grey) and full-pairwise Laplacian (black). The second overlays the same
+full-pairwise trace and TranSync (blue). Both runs start from the same input
+range. The second updates the first native compilation and collects the
+calibrated 2D displacements for each unordered active-pupil pair. TranSync
+processes these measurements in NumPy and uses the existing Zernike fitter's
+linear response to obtain its coefficient history.
+
+The joint 2D adaptation of TranSync uses the Euclidean displacement residual,
+a binary weight per pair, and a zero-mean gauge over the active pupil. Configure
+`aberration.transync_c` (default 0.9), `transync_max_iterations` (30), and
+`transync_min_threshold` (1e-8 in calibrated slope units). A disconnected
+trial retains the previous connected solution. Set the iteration limit to zero
+to inspect the initialization. [Huang et al., NeurIPS 2017](https://proceedings.neurips.cc/paper_files/paper/2017/hash/9f53d83ec0691550f7d2507d57f4f5a2-Abstract.html)
+
+The terminal reports used-edge percentages and all-edge residual percentiles
+after sensor warm-up. The two pipeline wall times include acquisition and
+reconstruction. The separate TranSync time measures the incremental CPU solve.
+The convergence plot shows mean retained fraction and all-edge RMS across
+updates, carrying each final accepted state forward. Full-pairwise minimizes
+all-edge squared residual, so this RMS can rise as outliers lose weight.
+For a seeded evaluation
+with known slopes and pupil phase, run
+`uv run hf-demo example/python/holography_cao.yaml --synthetic-study`.
+This reads the solver settings and exercises Gaussian noise, sparse outliers,
+long-range bias, and a cycle-consistent subaperture offset. It reports vector
+slope RMSE, pupil-phase RMSE in radians, and median estimator-only time over
+seven solves. All methods use the same precomputed measurements.
+
+Set `viewer.cao_compare_modes: false` and choose `aberration.slope_mode` for
+a single acquisition run.
 To see the full dashboard with XY, the Shack–Hartmann mosaic, and wrapped
 phase, disable comparison and coefficients-only mode and set `cao_diagnostics: true`.
 The preview limit also applies to the diagnostic updates.

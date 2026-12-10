@@ -134,8 +134,7 @@ public:
     // Also covers exceptions raised while reporting a compilation failure.
     if (out_)
       out_->resources.section_cuda_graphs.clear();
-    if (prev_)
-      prev_->resources.section_cuda_graphs.clear();
+    prev_.reset(); // Retire old tasks while transferred streams are still owned by out_.
   }
 
   std::unique_ptr<CompilerOutput> run(const core::GraphSpec          &gspec,
@@ -316,8 +315,7 @@ std::unique_ptr<CompilerOutput> Compiler::Impl::run(const core::GraphSpec       
     // state.
     if (out_)
       out_->resources.section_cuda_graphs.clear();
-    if (prev_)
-      prev_->resources.section_cuda_graphs.clear();
+    prev_.reset();
     retired_blocks_.clear();
 
     try {
@@ -1395,8 +1393,9 @@ void Compiler::Impl::carry_section_cuda_graphs() {
                   graphs->compilation_invalidation_reason);
     out_->resources.section_cuda_graphs.emplace(section.id, std::move(graphs));
   }
-  if (prev_)
-    prev_->resources.section_cuda_graphs.clear();
+  // Removed tasks may still synchronize a stream that was transferred to the new output.
+  // Retire them before returning that output to the caller.
+  prev_.reset();
   retired_blocks_.clear();
 }
 

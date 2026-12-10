@@ -46,7 +46,7 @@ def _peak_shifts(maps, coordinates):
 def phase_correlated_slopes(x, wavelength, dx, dy, z, subaperture_height, subaperture_width,
                             stride_y, stride_x, *, mode="full_pairwise", correlation_roi=None,
                             skip_subapertures_outside_pupil=True, output_xcorr_maps=False,
-                            pair_batch_size=256):
+                            pair_batch_size=256, output_pair_shifts=False):
     kind = "ShackHartmannSlopes"
     params = {
         "lambda": wavelength, "dx": dx, "dy": dy, "z": z, "mode": mode,
@@ -56,6 +56,7 @@ def phase_correlated_slopes(x, wavelength, dx, dy, z, subaperture_height, subape
                             if correlation_roi is None else correlation_roi),
         "skip_subapertures_outside_pupil": skip_subapertures_outside_pupil,
         "output_xcorr_maps": output_xcorr_maps, "pair_batch_size": pair_batch_size,
+        "output_pair_shifts": output_pair_shifts,
     }
     cal = _slope_constants(kind, x, params)
     _, sy, sx, height, width = x.shape
@@ -92,6 +93,7 @@ def phase_correlated_slopes(x, wavelength, dx, dy, z, subaperture_height, subape
         accum = hf.asarray(np.zeros((n, 2)))
         negative = hf.asarray(-1.0)
         pairs = combinations(range(n), 2)
+        shift_batches = []
         while batch := list(islice(pairs, pair_batch_size)):
             source, dest = (hf.asarray(indexes, dtype=hf.uint32) for indexes in zip(*batch))
             maps = _phase_correlation(hf.take(spectra, source), hf.take(spectra, dest))
@@ -99,11 +101,16 @@ def phase_correlated_slopes(x, wavelength, dx, dy, z, subaperture_height, subape
             # Each edge contributes with opposite signs at its two endpoints.
             accum = hf.add_at(accum, source, shifts)
             accum = hf.add_at(accum, dest, shifts * negative)
+            if output_pair_shifts:
+                shift_batches.append(shifts)
         recovered = accum / n
         gauged = recovered - hf.mean(recovered, axis=0, keepdims=True)
         slopes = hf.add_at(hf.asarray(np.zeros((count, 2))), indices, gauged)
 
     outputs = [(slopes, (1, sy, sx, 2))]
+    if output_pair_shifts:
+        edges = shift_batches[0] if len(shift_batches) == 1 else hf.concatenate(shift_batches)
+        outputs.append((edges, (1, n * (n - 1) // 2, 2)))
     if output_xcorr_maps:
         outputs.append((maps, x.shape))
     return _finish_slope_recipe(kind, params, cal, first, outputs)

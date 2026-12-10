@@ -29,6 +29,9 @@ spatial_filter:
 aberration:
   enabled: true
   slope_mode: full_pairwise
+  transync_c: 0.98
+  transync_max_iterations: 30
+  transync_min_threshold: 1.0e-8 # Calibrated slope units (dW/dx, dW/dy)
   subapertures: 5
   zernike_modes: [4, 5, 6]
   skip_outside_pupil: false

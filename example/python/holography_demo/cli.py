@@ -90,6 +90,7 @@ def _run_pipeline(config, stack, previous=None):
 _SOLVERS = {
     "single_reference": ("Single reference", "#808080"),
     "full_pairwise": ("Full-pairwise Laplacian", "black"),
+    "transync": ("TranSync", "#0072B2"),
 }
 
 
@@ -103,9 +104,12 @@ def run_demo(config):
         if config.viewer["cao_compare_modes"]:
             images = {}
             previous = None
-            for mode, (label, _) in _SOLVERS.items():
+            for mode in ("single_reference", "full_pairwise"):
+                label, _ = _SOLVERS[mode]
                 setup = "graph update" if previous is not None else "fresh compile"
                 print(f"{label} ({setup})", flush=True)
+                if mode == "full_pairwise":
+                    print("This pipeline supplies the pair measurements for both full-pairwise and TranSync.")
                 settings = replace(config, aberration=replace(config.aberration, slope_mode=mode))
                 result, previous = _run_pipeline(settings, stack, previous)
                 reports.append((label, previous.artifacts))
@@ -113,6 +117,13 @@ def run_demo(config):
                     images = None
                     break
                 images[mode] = result["coefficients"]
+                if mode == "single_reference":
+                    center_slopes = result["slopes"]
+                else:
+                    from .transync import compare_recording
+
+                    images["transync"], images["convergence"] = compare_recording(
+                        config, center_slopes, result["slopes"], result["pair_shifts"])
         else:
             images, run = _run_pipeline(config, stack)
             reports.append((None, run.artifacts))
@@ -152,27 +163,53 @@ def show_images(images):
 
 
 def create_coefficient_viewer(coefficients, modes, discard_first, *,
-                              single_reference=None, slope_mode="full_pairwise"):
+                              single_reference=None, slope_mode="full_pairwise", transync=None):
     import matplotlib.pyplot as plt
 
     figure, axes = plt.subplots(3, 1, sharex=True, figsize=(9, 7), layout="constrained")
     histories = [(slope_mode, coefficients)]
     if single_reference is not None:
-        if single_reference.shape != coefficients.shape:
-            raise ValueError("CAO comparison requires matching coefficient histories")
         histories.insert(0, ("single_reference", single_reference))
+    if transync is not None:
+        histories.append(("transync", transync))
+    if any(history.shape != coefficients.shape for _, history in histories):
+        raise ValueError("CAO comparison requires matching coefficient histories")
     updates = range(discard_first, len(coefficients))
     for axis, mode in zip(axes, (4, 5, 6)):
         for solver, history in histories:
             label, color = _SOLVERS[solver]
             axis.plot(updates, history[discard_first:, modes.index(mode)],
-                      label=label, color=color, linewidth=0.6)
+                      label=label, color=color, linewidth=0.6,
+                      zorder=3 if solver == "full_pairwise" else 2)
         axis.set_ylabel(f"a{mode} (rad)")
-        # if single_reference is not None:
-        #     axis.legend()
+        if len(histories) > 1:
+            axis.legend()
     axes[-1].set_xlabel("CAO update")
     figure.suptitle("CAO coefficient history")
     return figure
+
+
+def comparison_figures(images, modes, discard):
+    import matplotlib.pyplot as plt
+
+    original = create_coefficient_viewer(images["full_pairwise"], modes, discard,
+                                         single_reference=images["single_reference"])
+    robust = create_coefficient_viewer(images["full_pairwise"], modes, discard, transync=images["transync"])
+    original.suptitle("CAO coefficient history · Center reference vs full-pairwise")
+    robust.suptitle("CAO coefficient history · Full-pairwise vs TranSync")
+    for left, right in zip(original.axes, robust.axes):
+        bounds = (*left.get_ylim(), *right.get_ylim())
+        left.set_ylim(min(bounds), max(bounds))
+        right.set_ylim(left.get_ylim())
+    convergence, axes = plt.subplots(2, 1, sharex=True, layout="constrained")
+    fraction, rms = images["convergence"].T
+    axes[0].plot(100 * fraction, ".-")
+    axes[0].set_ylabel("Retained edges (%)")
+    axes[1].plot(rms, ".-")
+    axes[1].set_ylabel("All-edge residual RMS (slope units)")
+    axes[1].set_xlabel("TranSync iteration")
+    convergence.suptitle("Mean across post-warm-up CAO updates")
+    return original, robust, convergence
 
 
 def main():
@@ -182,9 +219,19 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--preview", action="store_true", help="Display the first complete processing group")
     modes.add_argument("--benchmark", action="store_true", help="Measure headless processing and print JSON")
+    modes.add_argument("--synthetic-study", action="store_true",
+                       help="Evaluate the three slope estimators on four seeded noise models")
     parser.add_argument("--no-fusion", action="store_true", help="Disable graph task fusion")
     args = parser.parse_args()
     try:
+        if args.synthetic_study:
+            import matplotlib.pyplot as plt
+            from .config import load_synthetic_settings
+            from .transync_study import synthetic_study
+
+            synthetic_study(load_synthetic_settings(args.config))
+            plt.show()
+            return
         config = load_config(args.config, input_path=args.input, preview=args.preview)
         if args.no_fusion:
             config = replace(config, graph=replace(config.graph, fuse_tasks=False))
@@ -221,8 +268,7 @@ def main():
         discard = config.correction_window - 1
         modes = config.aberration["zernike_modes"]
         if config.viewer["cao_compare_modes"]:
-            create_coefficient_viewer(images["full_pairwise"], modes, discard,
-                                      single_reference=images["single_reference"])
+            comparison_figures(images, modes, discard)
         else:
             create_coefficient_viewer(images["coefficients"], modes, discard,
                                       slope_mode=config.aberration["slope_mode"])

@@ -205,8 +205,9 @@ inline Recipe measurement(const core::TDesc &input, const Json &params) {
   const auto scale =
       r.array<float>({2}, {settings.lambda / (static_cast<float>(width) * settings.dx),
                            settings.lambda / (static_cast<float>(height) * settings.dy)});
-  size_t slopes;
-  size_t maps = 0;
+  size_t              slopes;
+  size_t              maps = 0;
+  std::vector<size_t> shift_batches;
   if (!pairwise) {
     const auto center_index     = r.indices({(sy / 2) * sx + sx / 2});
     maps                        = correlation(r, spectra, r.op("Take", {spectra, center_index}));
@@ -233,6 +234,8 @@ inline Recipe measurement(const core::TDesc &input, const Json &params) {
           r.op("Multiply", {peak_shifts(r, cross, sources.size(), height, width, coords), scale});
       accum = r.op("AddAt", {accum, i, shifts});
       accum = r.op("AddAt", {accum, j, r.op("Multiply", {shifts, negative})});
+      if (settings.output_pair_shifts)
+        shift_batches.push_back(shifts);
       sources.clear();
       destinations.clear();
     };
@@ -251,7 +254,14 @@ inline Recipe measurement(const core::TDesc &input, const Json &params) {
     slopes               = r.op("AddAt", {r.array<float>({count, 2}, std::vector<float>(2 * count)),
                                           active_indices, gauged});
   }
+  size_t shifts = 0;
+  if (settings.output_pair_shifts)
+    shifts = shift_batches.size() == 1
+                 ? shift_batches.front()
+                 : r.op("Concatenate", std::move(shift_batches), {{"axis", 0}});
   r.outputs.push_back(r.reshape(slopes, {1, sy, sx, 2}));
+  if (settings.output_pair_shifts)
+    r.outputs.push_back(r.reshape(shifts, {1, n * (n - 1) / 2, 2}));
   if (settings.output_xcorr_maps)
     r.outputs.push_back(r.reshape(maps, input.shape));
   return r;

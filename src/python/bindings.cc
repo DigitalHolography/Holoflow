@@ -841,6 +841,35 @@ PYBIND11_MODULE(_native, m) {
   m.def("flush_diagnostics", &hr::flush_diagnostics, py::call_guard<py::gil_scoped_release>());
   m.def("_slope_recipe", &holoflow::python::slope::recipe_json);
   m.def("_slope_constants", &holoflow::python::slope::constants_json);
+  // The fit is linear for fixed geometry. Evaluate its response to unit slopes once so a
+  // collected history can use the existing fitter without rebuilding a graph for each update.
+  m.def("_zernike_projection", [](size_t rows, size_t columns, const std::string &settings) {
+    using namespace holotask::syncs;
+    const hc::TDesc          desc({1, rows, columns, 2}, hc::DType::F32, hc::MemLoc::Host);
+    const auto               params = Json::parse(settings);
+    ZernikeFromSlopesFactory factory;
+    const auto               inferred = factory.infer(std::span(&desc, 1), params);
+    auto                     task     = factory.create(std::span(&desc, 1), params, {});
+    const auto  model = make_zernike_fit_model(desc, params.get<ZernikeFromSlopesSettings>());
+    hc::Tensor  input(desc), output(inferred.output_descs.front());
+    auto        in = input.view(), out = output.view();
+    hc::SyncCtx ctx{std::span(&in, 1), std::span(&out, 1)};
+    auto       *slopes = static_cast<float *>(input.data());
+    std::fill_n(slopes, desc.num_elements(), 0.0f);
+    const auto                     *coefs = static_cast<const float *>(output.data());
+    std::vector<std::vector<float>> projection;
+    for (auto sample : model.active_samples) {
+      for (size_t component = 0; component < 2; ++component) {
+        auto &value = slopes[2 * sample + component];
+        value       = 1.0f;
+        if (task->execute(ctx) != hc::OpResult::Ok)
+          throw std::runtime_error("Unable to calibrate Zernike slope projection");
+        projection.emplace_back(coefs, coefs + output.desc().num_elements());
+        value = 0.0f;
+      }
+    }
+    return std::make_pair(model.active_samples, projection);
+  });
   m.def("_filter2d_response", &holoflow::python::slope::filter_response_json);
   m.def("perfetto_available", &hr::tracing::Session::available);
   m.def("supports_sm120", [] {

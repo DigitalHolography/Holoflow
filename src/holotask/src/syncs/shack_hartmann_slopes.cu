@@ -73,6 +73,7 @@ void to_json(nlohmann::json &j, const ShackHartmannSlopeSettings &s) {
       {"skip_subapertures_outside_pupil", s.skip_subapertures_outside_pupil},
       {"output_xcorr_maps", s.output_xcorr_maps},
       {"pair_batch_size", s.pair_batch_size},
+      {"output_pair_shifts", s.output_pair_shifts},
   };
 }
 
@@ -92,6 +93,7 @@ void from_json(const nlohmann::json &j, ShackHartmannSlopeSettings &s) {
   s.skip_subapertures_outside_pupil = j.value("skip_subapertures_outside_pupil", true);
   s.output_xcorr_maps               = j.value("output_xcorr_maps", false);
   s.pair_batch_size                 = j.value("pair_batch_size", size_t{256});
+  s.output_pair_shifts              = j.value("output_pair_shifts", false);
 }
 
 namespace {
@@ -394,6 +396,7 @@ ShackHartmannSlopesFactory::infer(std::span<const holoflow::core::TDesc> input_d
   check(input.shape[0] == 1, "only batch size 1 is supported");
   check(input.shape[1] > 0 && input.shape[2] > 0, "subaperture grid dimensions must be positive");
   if (settings.mode == ShackHartmannSlopeMode::SingleReference) {
+    check(!settings.output_pair_shifts, "Pair displacement output requires FullPairwise mode");
     check((input.shape[1] % 2) == 1 && (input.shape[2] % 2) == 1,
           "subaperture grid dimensions must be odd for an unambiguous center reference");
   }
@@ -428,13 +431,18 @@ ShackHartmannSlopesFactory::infer(std::span<const holoflow::core::TDesc> input_d
   if (settings.output_xcorr_maps) {
     outputs.emplace_back(input.shape, holoflow::core::DType::F32, holoflow::core::MemLoc::Device);
   }
+  if (settings.output_pair_shifts) {
+    const size_t edges = active_count * (active_count - 1) / 2;
+    outputs.emplace_back(std::vector<size_t>{1, edges, 2}, input.dtype, input.mem_loc);
+  }
 
+  const size_t output_count = outputs.size();
   return {
       .input_descs   = {input},
       .output_descs  = std::move(outputs),
       .in_place      = {},
       .owned_inputs  = {false},
-      .owned_outputs = std::vector<bool>(settings.output_xcorr_maps ? 2 : 1, false),
+      .owned_outputs = std::vector<bool>(output_count, false),
       .kind          = holoflow::core::TaskKind::Sync,
   };
 }

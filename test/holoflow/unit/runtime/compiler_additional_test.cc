@@ -179,6 +179,32 @@ TEST(CompilerTest, ReusesTaskStreamAndExactSizeHostAllocation) {
   EXPECT_EQ(second->resources.streams.begin()->second.get(), first_stream);
 }
 
+TEST(CompilerTest, RetiresRemovedTasksBeforeReturningTheirStreamToTheCaller) {
+  struct StreamProbe final : holoflow::core::ISyncTask {
+    StreamProbe(cudaStream_t stream, cudaError_t &status) : stream_(stream), status_(status) {}
+    ~StreamProbe() override { status_ = cudaStreamSynchronize(stream_); }
+    holoflow::core::OpResult execute(holoflow::core::SyncCtx &) override {
+      return holoflow::core::OpResult::Ok;
+    }
+    cudaStream_t stream_;
+    cudaError_t &status_;
+  };
+  cudaError_t              status = cudaErrorUnknown;
+  holoflow::core::Registry registry;
+  registry.register_sync(
+      "source", std::make_unique<TrackingSourceFactory>(std::make_shared<TrackingState>()));
+  registry.register_sync("sink", std::make_unique<SinkFactory>());
+  holoflow::runtime::Compiler compiler(registry, {.enable_profiling = false});
+  auto                        graph   = source_sink_graph();
+  auto                        first   = compiler.compile(graph);
+  auto                        stream  = first->resources.streams.begin()->second.get();
+  first->resources.tasks.at("source") = std::make_unique<StreamProbe>(stream, status);
+  graph[0].name                       = "replacement";
+  auto second                         = compiler.compile(graph, std::move(first));
+  EXPECT_EQ(second->resources.streams.begin()->second.get(), stream);
+  EXPECT_EQ(status, cudaSuccess);
+}
+
 TEST(CompilerTest, EmitsLogsNativeTraceAndSuccessGraph) {
   auto                     tracking = std::make_shared<TrackingState>();
   holoflow::core::Registry registry;

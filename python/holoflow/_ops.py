@@ -430,14 +430,19 @@ def shack_hartmann_slopes(x, wavelength, dx, dy, z, subaperture_height,
                           subaperture_width, stride_y, stride_x, *,
                           mode="full_pairwise", correlation_roi=None,
                           skip_subapertures_outside_pupil=True,
-                          output_xcorr_maps=False, pair_batch_size=256, node_id=None):
+                          output_xcorr_maps=False, pair_batch_size=256, output_pair_shifts=False,
+                          node_id=None):
+    """Estimate slopes; output_pair_shifts also returns calibrated (1, edges, 2)
+    measurements for active subaperture pairs i < j in lexicographic order.
+    """
     roi = dict(angle=0.0, cx=0.5, cy=0.5, rx=0.9, ry=0.9) if correlation_roi is None else correlation_roi
     return _slope_recipe("ShackHartmannSlopes", x, {
         "lambda": wavelength, "dx": dx, "dy": dy, "z": z,
         "subaperture_height": subaperture_height, "subaperture_width": subaperture_width,
         "stride_y": stride_y, "stride_x": stride_x, "mode": mode,
         "correlation_roi": roi, "skip_subapertures_outside_pupil": skip_subapertures_outside_pupil,
-        "output_xcorr_maps": output_xcorr_maps, "pair_batch_size": pair_batch_size}, node_id)
+        "output_xcorr_maps": output_xcorr_maps, "pair_batch_size": pair_batch_size,
+        "output_pair_shifts": output_pair_shifts}, node_id)
 
 
 def zernike_from_slopes(x, indexes, wavelength, dx, dy, subaperture_height,

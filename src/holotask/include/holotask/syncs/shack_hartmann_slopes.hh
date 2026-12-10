@@ -54,6 +54,8 @@ struct ShackHartmannSlopeSettings {
 
   // Reserved for full-pairwise recovery.
   size_t pair_batch_size = 256;
+  // Calibrated S[i,j] for active pairs i < j, in lexicographic order.
+  bool output_pair_shifts = false;
 
   bool operator==(const ShackHartmannSlopeSettings &) const = default;
 };
