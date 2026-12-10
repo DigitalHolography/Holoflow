@@ -3,16 +3,16 @@
 
 |||
 |:---|:---|
-| Generated on: | 12/8/2026 - 3:54:42 PM |
+| Generated on: | 12/10/2026 - 3:20:58 PM |
 | Parser: | Cobertura |
 | Assemblies: | 7 |
 | Classes: | 12 |
 | Files: | 142 |
-| **Line coverage:** | 42.4% (6539 of 15410) |
+| **Line coverage:** | 42.4% (6539 of 15412) |
 | Covered lines: | 6539 |
-| Uncovered lines: | 8871 |
-| Coverable lines: | 15410 |
-| Total lines: | 34758 |
+| Uncovered lines: | 8873 |
+| Coverable lines: | 15412 |
+| Total lines: | 34760 |
 | Covered branches: | 0 |
 | Total branches: | 0 |
 | **Method coverage:** | [Feature is only available for sponsors](https://reportgenerator.io/pro) |
