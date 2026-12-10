@@ -86,12 +86,17 @@ void ViewWidget::set_xy_extent(int width, int height) {
   width  = std::max(width, 1);
   height = std::max(height, 1);
 
-  x_spin_->setRange(0, 0);
-  x_width_spin_->setRange(width, width);
-  y_spin_->setRange(0, 0);
-  y_width_spin_->setRange(height, height);
+  // Ranges select the averaged columns (X) and rows (Y) of the 3D cuts.
+  x_spin_->setRange(0, width - 1);
+  x_width_spin_->setRange(1, width);
+  y_spin_->setRange(0, height - 1);
+  y_width_spin_->setRange(1, height);
 }
 
+void ViewWidget::set_x_origin(int value) { x_spin_->setValue(value); }
+void ViewWidget::set_x_width(int value) { x_width_spin_->setValue(value); }
+void ViewWidget::set_y_origin(int value) { y_spin_->setValue(value); }
+void ViewWidget::set_y_width(int value) { y_width_spin_->setValue(value); }
 void ViewWidget::set_z_origin(int value) { z_spin_->setValue(value); }
 void ViewWidget::set_z_width(int value) { z_width_spin_->setValue(value); }
 void ViewWidget::set_flatfield_enabled(bool enabled) {
@@ -174,13 +179,7 @@ void ViewWidget::setup_ui() {
   add_axis_row("X", x_spin_, x_width_spin_);
   add_axis_row("Y", y_spin_, y_width_spin_);
   add_axis_row("Z", z_spin_, z_width_spin_);
-  set_xy_extent(1, 1);
-  x_spin_->setEnabled(false);
-  x_width_spin_->setEnabled(false);
-  y_spin_->setEnabled(false);
-  y_width_spin_->setEnabled(false);
-  const auto xy_tooltip =
-      tr("X/Y ranges are fixed to the full source image until X/Y slicing is implemented.");
+  const auto xy_tooltip = tr("Columns (X) and rows (Y) averaged by the YZ and XZ cuts.");
   x_spin_->setToolTip(xy_tooltip);
   x_width_spin_->setToolTip(xy_tooltip);
   y_spin_->setToolTip(xy_tooltip);
@@ -243,6 +242,12 @@ void ViewWidget::connect_signals() {
 
   // Emit settings_changed for all control changes
   connect(image_type_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
+          &ViewWidget::settings_changed);
+  connect(x_spin_, qOverload<int>(&QSpinBox::valueChanged), this, &ViewWidget::settings_changed);
+  connect(x_width_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
+          &ViewWidget::settings_changed);
+  connect(y_spin_, qOverload<int>(&QSpinBox::valueChanged), this, &ViewWidget::settings_changed);
+  connect(y_width_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
           &ViewWidget::settings_changed);
   connect(z_spin_, qOverload<int>(&QSpinBox::valueChanged), this, &ViewWidget::settings_changed);
   connect(z_width_spin_, qOverload<int>(&QSpinBox::valueChanged), this,

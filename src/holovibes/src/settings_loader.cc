@@ -347,6 +347,7 @@ nlohmann::json settings_to_old_json(const Settings &settings) {
   write_advanced(j, settings);
   write_image_rendering(j, settings);
   write_view(j, settings);
+  j["compute_settings"]["oct"] = settings.oct;
   write_info(j, settings);
 
   return j;
@@ -364,6 +365,9 @@ Settings old_json_to_settings(const nlohmann::json &j, const Settings &default_s
   read_advanced(settings, advanced);
   read_image_rendering(settings, rendering);
   read_view(settings, view);
+  if (const auto &oct = child_or_empty(compute, "oct"); !oct.empty()) {
+    settings.oct = oct.get<OctSettings>();
+  }
   read_info(settings, info);
 
   return settings;

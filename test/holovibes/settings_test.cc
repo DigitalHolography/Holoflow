@@ -290,4 +290,83 @@ TEST(SignalPlotSettingsTest, ValidationRejectsInvalidValues) {
   }
 }
 
+// ---- OCT mode -----------------------------------------------------------------------------------
+
+namespace {
+
+Settings oct_settings() {
+  Settings settings{};
+  settings.view_type     = ViewType::OCT;
+  settings.import_source = ImportSource::HOLOFILE;
+  settings.load_path     = "recording.holo";
+  settings.load_end      = 1;
+  settings.load_batch    = 1;
+  settings.time_window   = 2;
+  settings.time_stride   = 1;
+  settings.time_z_end    = 1;
+  settings.time_x_end    = 1;
+  settings.time_y_end    = 1;
+  return settings;
+}
+
+} // namespace
+
+TEST(OctSettingsTest, ViewChangesDoNotRequireReconstruction) {
+  const Settings before = oct_settings();
+
+  Settings moved     = before;
+  moved.time_x_begin = 3;
+  moved.time_y_end   = 7;
+  moved.time_z_begin = 2;
+  EXPECT_FALSE(oct_reconstruction_changed(before, moved));
+
+  Settings faster         = before;
+  faster.oct.playback_fps = 5;
+  faster.oct.playback     = false;
+  EXPECT_FALSE(oct_reconstruction_changed(before, faster));
+
+  Settings wider   = before;
+  wider.oct.window = 256;
+  EXPECT_TRUE(oct_reconstruction_changed(before, wider));
+
+  Settings refocused             = before;
+  refocused.oct.temporal_focus_m = 0.003;
+  EXPECT_TRUE(oct_reconstruction_changed(before, refocused));
+
+  Settings recoloured       = before;
+  recoloured.spacial_lambda = 532e-9f;
+  EXPECT_TRUE(oct_reconstruction_changed(before, recoloured));
+}
+
+TEST(OctSettingsTest, OctRequiresAHolofile) {
+  Settings settings      = oct_settings();
+  settings.import_source = ImportSource::AMETEK_S710_EURESYS_COAXLINK_OCTO;
+  EXPECT_TRUE(has_issue(validate_settings(settings, {}), "oct_source_unsupported"));
+  EXPECT_FALSE(has_issue(validate_settings(oct_settings(), {}), "oct_source_unsupported"));
+}
+
+TEST(OctSettingsTest, OctRejectsInvalidOptics) {
+  EXPECT_FALSE(has_issue(validate_settings(oct_settings(), {}), "oct_settings_invalid"));
+
+  Settings flat             = oct_settings();
+  flat.oct.temporal_pitch_m = 0.0;
+  EXPECT_TRUE(has_issue(validate_settings(flat, {}), "oct_settings_invalid"));
+
+  Settings inverted   = oct_settings();
+  inverted.oct.filter = OctFilter{.inner = 50, .outer = 50};
+  EXPECT_TRUE(has_issue(validate_settings(inverted, {}), "oct_settings_invalid"));
+}
+
+TEST(OctSettingsTest, OctSettingsPersist) {
+  Settings settings   = oct_settings();
+  settings.oct        = OctSettings{.window           = 128,
+                                    .temporal_focus_m = 0.004,
+                                    .temporal_pitch_m = 8e-6,
+                                    .filter           = std::nullopt,
+                                    .playback         = false,
+                                    .playback_fps     = 7};
+  const auto restored = old_json_to_settings(settings_to_old_json(settings), Settings{});
+  EXPECT_EQ(restored.oct, settings.oct);
+}
+
 } // namespace holovibes::pipeline

@@ -41,6 +41,9 @@ class QTimer;
 
 namespace holovibes::pipeline {
 
+struct OctCut;
+class OctSession;
+
 /// @brief Manages the lifecycle, execution, and updating of the Holoflow pipeline.
 class Manager : public QObject {
   Q_OBJECT
@@ -139,6 +142,10 @@ signals:
   void failure_graph_ready(const QString &dot);
   void graph_visualization_failed(const QString &error);
 
+  // OCT signals
+  /// A new OCT volume of `depth` temporal-frequency planes of `height` x `width` is shown.
+  void oct_volume_ready(int depth, int height, int width);
+
 private:
   using V = holoflow::core::GraphSpec::vertex_descriptor;
 
@@ -175,6 +182,19 @@ private:
 #endif
 
   const std::string &get_record_node_name();
+
+  /// Stop the running live graph and its polling; the compiled graph is kept for a resume.
+  void stop_live_pipeline();
+
+  // --- OCT Helpers ---
+  void start_oct();
+  void stop_oct();
+  void update_oct(const Settings &previous);
+  void reconstruct_oct();
+  void present_oct();
+  void present_oct_slice(ui::TensorDisplayWidget *widget, const OctCut &cut);
+  void advance_oct();
+  void schedule_oct_playback();
 
   // --- UI Elements ---
   ui::AutoFocusWidget                                 *autofocus_widget_;
@@ -227,6 +247,11 @@ private:
   // Timers for regular UI updates
   QTimer *metrics_timer_ = nullptr;
   QTimer *events_timer_  = nullptr;
+
+  // OCT viewer: replaces the live graph while the image mode is OCT.
+  std::unique_ptr<OctSession> oct_session_;
+  bool                        oct_paused_         = false;
+  QTimer                     *oct_playback_timer_ = nullptr;
 };
 
 } // namespace holovibes::pipeline

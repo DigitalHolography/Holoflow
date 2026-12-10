@@ -17,6 +17,7 @@
 #include <QDebug>
 #include <QLabel>
 #include <QMetaType>
+#include <QMouseEvent>
 #include <QOpenGLExtraFunctions>
 #include <QOpenGLShaderProgram>
 #include <QPaintEvent>
@@ -31,6 +32,7 @@
 
 #include "bug.hh"
 #include "logger.hh"
+#include "ui/widgets/slice_navigation_overlay.hh"
 
 namespace holovibes::ui {
 
@@ -100,6 +102,9 @@ TensorDisplayWidget::TensorDisplayWidget(QWidget *p) : QOpenGLWidget(p) {
   waiting_timer_->setSingleShot(true);
   waiting_timer_->setTimerType(Qt::PreciseTimer);
   connect(waiting_timer_, &QTimer::timeout, this, &TensorDisplayWidget::apply_waiting_placeholder);
+
+  slice_overlay_ = new SliceNavigationOverlay(this);
+  slice_overlay_->hide();
 }
 
 void TensorDisplayWidget::set_fixed_aspect(std::optional<QSize> size) {
@@ -150,6 +155,7 @@ void TensorDisplayWidget::set_axis_flips(bool flip_x, bool flip_y) {
     return;
   flip_x_ = flip_x;
   flip_y_ = flip_y;
+  refresh_slice_overlay();
   update();
 }
 
@@ -343,11 +349,17 @@ void TensorDisplayWidget::presentTensor(const QByteArray &bytes, int w, int h,
 void TensorDisplayWidget::resizeGL(int, int) { updateLetterboxViewport(); }
 
 void TensorDisplayWidget::updateLetterboxViewport() {
+  const QRect image = getLetterboxRect();
+  // OpenGL counts viewport rows from the bottom of the widget.
+  glViewport(image.x(), height() - image.y() - image.height(), image.width(), image.height());
+  refresh_slice_overlay();
+}
+
+QRect TensorDisplayWidget::getLetterboxRect() const {
   const int widget_w = std::max(0, width());
   const int widget_h = std::max(0, height());
   if (img_w_ <= 0 || img_h_ <= 0 || widget_w <= 0 || widget_h <= 0) {
-    glViewport(0, 0, widget_w, widget_h);
-    return;
+    return QRect(0, 0, widget_w, widget_h);
   }
 
   const int aspect_w = fixed_aspect_size_ ? fixed_aspect_size_->width() : img_w_;
@@ -356,16 +368,79 @@ void TensorDisplayWidget::updateLetterboxViewport() {
   const float wnd = float(widget_w) / float(widget_h);
   const float img = float(aspect_w) / float(aspect_h);
   if (wnd > img) {
-    int h = widget_h;
-    int w = int(img * h);
-    int x = (widget_w - w) / 2;
-    glViewport(x, 0, w, h);
-  } else {
-    int w = widget_w;
-    int h = int(w / img);
-    int y = (widget_h - h) / 2;
-    glViewport(0, y, w, h);
+    const int w = int(img * widget_h);
+    return QRect((widget_w - w) / 2, 0, w, widget_h);
   }
+  const int h = int(widget_w / img);
+  return QRect(0, (widget_h - h) / 2, widget_w, h);
+}
+
+// ---- Slice navigation ---------------------------------------------------------------------------
+
+void TensorDisplayWidget::set_slice_navigation_enabled(bool enabled) {
+  if (slice_navigation_ == enabled) {
+    return;
+  }
+  slice_navigation_ = enabled;
+  setCursor(enabled ? Qt::CrossCursor : Qt::ArrowCursor);
+  refresh_slice_overlay();
+}
+
+void TensorDisplayWidget::set_slice_guides(const std::vector<QRectF> &bands) {
+  slice_bands_ = bands;
+  refresh_slice_overlay();
+}
+
+QRectF TensorDisplayWidget::to_display(const QRectF &tensor_rect) const {
+  // Texture row 0 is drawn at the bottom of the image unless the Y axis is flipped.
+  const double x = flip_x_ ? 1.0 - tensor_rect.right() : tensor_rect.left();
+  const double y = flip_y_ ? tensor_rect.top() : 1.0 - tensor_rect.bottom();
+  return QRectF(x, y, tensor_rect.width(), tensor_rect.height());
+}
+
+void TensorDisplayWidget::refresh_slice_overlay() {
+  const bool visible = slice_navigation_ && img_w_ > 0 && img_h_ > 0;
+  slice_overlay_->setVisible(visible);
+  if (!visible) {
+    return;
+  }
+  std::vector<QRectF> bands;
+  bands.reserve(slice_bands_.size());
+  for (const auto &band : slice_bands_) {
+    bands.push_back(to_display(band));
+  }
+  slice_overlay_->setGeometry(rect());
+  slice_overlay_->set_state(getLetterboxRect(), bands);
+  slice_overlay_->raise();
+}
+
+void TensorDisplayWidget::request_slice_position(const QPointF &position) {
+  const QRect image = getLetterboxRect();
+  if (image.isEmpty()) {
+    return;
+  }
+  const double  x      = std::clamp((position.x() - image.x()) / image.width(), 0.0, 1.0);
+  const double  y      = std::clamp((position.y() - image.y()) / image.height(), 0.0, 1.0);
+  const QPointF tensor = to_display(QRectF(x, y, 0.0, 0.0)).topLeft();
+  emit          slice_position_requested(tensor.x(), tensor.y());
+}
+
+void TensorDisplayWidget::mousePressEvent(QMouseEvent *event) {
+  if (slice_navigation_ && event->button() == Qt::LeftButton) {
+    request_slice_position(event->position());
+    event->accept();
+    return;
+  }
+  QOpenGLWidget::mousePressEvent(event);
+}
+
+void TensorDisplayWidget::mouseMoveEvent(QMouseEvent *event) {
+  if (slice_navigation_ && (event->buttons() & Qt::LeftButton)) {
+    request_slice_position(event->position());
+    event->accept();
+    return;
+  }
+  QOpenGLWidget::mouseMoveEvent(event);
 }
 
 void TensorDisplayWidget::set_reticle_enabled(bool enabled) {

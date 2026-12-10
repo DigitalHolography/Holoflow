@@ -29,4 +29,12 @@ const char *to_string(ImportSource src) {
     throw std::runtime_error("unknown import source");
   }
 }
+
+bool oct_reconstruction_changed(const Settings &before, const Settings &after) {
+  OctSettings shown_after  = after.oct;
+  shown_after.playback     = before.oct.playback;
+  shown_after.playback_fps = before.oct.playback_fps;
+  return before.load_path != after.load_path || before.spacial_lambda != after.spacial_lambda ||
+         before.oct != shown_after;
+}
 } // namespace holovibes::pipeline
