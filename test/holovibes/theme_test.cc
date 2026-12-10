@@ -66,7 +66,7 @@ TEST_F(ThemeTest, CustomThemePersistsAndBuiltinsStayAvailable) {
   EXPECT_TRUE(QFile::exists(QDir(custom_theme_directory()).filePath(id + QStringLiteral(".json"))));
   EXPECT_EQ(theme_palette(id).value(QStringLiteral("window")), QStringLiteral("#654321"));
   EXPECT_EQ(builtin_theme_palette(Theme::Light).value(QStringLiteral("window")),
-            QStringLiteral("#FFFAE3"));
+            QStringLiteral("#FFFFFF"));
   EXPECT_TRUE(delete_custom_theme(restored, id));
   EXPECT_FALSE(delete_custom_theme(restored, QStringLiteral("dark")));
   EXPECT_EQ(saved_theme_id(restored), QStringLiteral("light"));

@@ -15,11 +15,98 @@
 #include "ui/mode_selector_dialog.hh"
 
 #include <QGridLayout>
+#include <QLinearGradient>
+#include <QPainter>
+#include <QPainterPath>
 #include <QPushButton>
 #include <QSizePolicy>
 #include <array>
 
 namespace holovibes::ui {
+
+namespace {
+
+constexpr qreal kTileCornerRadius     = 12.0;
+constexpr qreal kImageOpacity         = 0.75;
+constexpr int   kOverlayAlpha         = 95;
+constexpr int   kPressedOverlayAlpha  = 130;
+constexpr int   kLabelPointSize       = 24;
+constexpr int   kPlaceholderPointSize = 10;
+constexpr int   kTileInset            = 2;
+constexpr int   kCaptionInset         = 24;
+
+class ModeImageButton final : public QPushButton {
+public:
+  explicit ModeImageButton(ApplicationMode mode, QWidget *parent)
+      : QPushButton(mode_display_name(mode), parent),
+        image_(
+            QStringLiteral(":/resources/holovibes/assets/modes/%1.png").arg(mode_file_id(mode))) {
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    setCursor(Qt::PointingHandCursor);
+  }
+
+protected:
+  void paintEvent(QPaintEvent *) override {
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+
+    const QRectF bounds = rect().adjusted(kTileInset, kTileInset, -kTileInset, -kTileInset);
+    if (bounds.isEmpty())
+      return;
+    QPainterPath clip;
+    clip.addRoundedRect(bounds, kTileCornerRadius, kTileCornerRadius);
+    painter.setClipPath(clip);
+    painter.fillRect(bounds, QColor(QStringLiteral("#17252E")));
+
+    painter.setOpacity(kImageOpacity);
+    if (image_.isNull()) {
+      QLinearGradient gradient(bounds.topLeft(), bounds.bottomRight());
+      gradient.setColorAt(0.0, QColor(QStringLiteral("#245267")));
+      gradient.setColorAt(1.0, QColor(QStringLiteral("#3A7069")));
+      painter.fillRect(bounds, gradient);
+    } else {
+      QRectF      source(image_.rect());
+      const qreal target_aspect = bounds.width() / bounds.height();
+      if (source.width() / source.height() > target_aspect)
+        source.setWidth(source.height() * target_aspect);
+      else
+        source.setHeight(source.width() / target_aspect);
+      source.moveCenter(QPointF(image_.width() / 2.0, image_.height() / 2.0));
+      painter.drawPixmap(bounds, image_, source);
+    }
+    painter.setOpacity(1.0);
+    painter.fillRect(bounds, QColor(0, 0, 0, isDown() ? kPressedOverlayAlpha : kOverlayAlpha));
+
+    QFont label_font = font();
+    label_font.setBold(true);
+    label_font.setPointSize(kLabelPointSize);
+    painter.setFont(label_font);
+    painter.setPen(Qt::white);
+    painter.drawText(bounds, Qt::AlignCenter, text());
+
+    if (image_.isNull()) {
+      QFont caption_font = font();
+      caption_font.setPointSize(kPlaceholderPointSize);
+      painter.setFont(caption_font);
+      painter.setPen(QColor(255, 255, 255, 190));
+      painter.drawText(bounds.adjusted(kCaptionInset, 0, -kCaptionInset, -kCaptionInset),
+                       Qt::AlignBottom | Qt::AlignLeft, tr("IMAGE PLACEHOLDER"));
+    }
+
+    painter.setClipping(false);
+    painter.setPen(QPen(hasFocus() || underMouse() ? QColor(QStringLiteral("#FFFFFF"))
+                                                   : QColor(255, 255, 255, 100),
+                        hasFocus() || underMouse() ? 3.0 : 1.0));
+    painter.setBrush(Qt::NoBrush);
+    painter.drawRoundedRect(bounds, kTileCornerRadius, kTileCornerRadius);
+  }
+
+private:
+  QPixmap image_;
+};
+
+} // namespace
 
 ModeSelectorDialog::ModeSelectorDialog(QWidget *parent) : QDialog(parent) {
   setWindowFlags(Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint |
@@ -33,8 +120,7 @@ ModeSelectorDialog::ModeSelectorDialog(QWidget *parent) : QDialog(parent) {
   constexpr std::array modes = {ApplicationMode::General, ApplicationMode::Doppler,
                                 ApplicationMode::DopplerClinical, ApplicationMode::Lsci};
   for (int i = 0; i < static_cast<int>(modes.size()); ++i) {
-    auto *button = new QPushButton(mode_display_name(modes[i]), this);
-    button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    auto *button = new ModeImageButton(modes[i], this);
     grid->addWidget(button, i / 2, i % 2);
     connect(button, &QPushButton::clicked, this, [this, mode = modes[i]] {
       selected_mode_ = mode;
