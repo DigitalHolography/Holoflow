@@ -62,7 +62,7 @@ SourceInfo read_camera_source_info(const std::filesystem::path &path, const QStr
   const auto &camera = config.at(camera_config_key(camera_type));
   SourceInfo  info{camera.at("Width").get<int>(), camera.at("Height").get<int>()};
   info.camera_batch_size = camera.value("BufferPartCount", 1);
-  info.bits_per_pixel    = camera.value("PixelFormat", std::string("Mono16")) == "Mono8"
+  info.bits_per_pixel    = camera.value("PixelFormat", std::string("Mono8")) == "Mono8"
                                ? kMono8BitsPerPixel
                                : kDefaultSourceBitsPerPixel;
   if (info.width <= 0 || info.height <= 0 || info.camera_batch_size <= 0)

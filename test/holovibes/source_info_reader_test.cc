@@ -22,7 +22,8 @@ TEST(SourceInfoReader, ReadsSelectedCameraSection) {
   ASSERT_TRUE(file.open());
   ASSERT_GT(
       file.write(R"({"s710":{"Width":1024,"Height":512,"BufferPartCount":7,"PixelFormat":"Mono8"},
-                       "s711":{"Width":2048,"Height":1024}})"),
+                       "s711":{"Width":2048,"Height":1024},
+                       "s991":{"Width":512,"Height":512,"PixelFormat":"Mono16"}})"),
       0);
   file.flush();
 
@@ -36,7 +37,11 @@ TEST(SourceInfoReader, ReadsSelectedCameraSection) {
   const auto s711 = holovibes::ui::read_camera_source_info(
       file.fileName().toStdString(), QStringLiteral("Ametek S711 Euresys Coaxlink QSFP+"));
   EXPECT_EQ(s711.camera_batch_size, 1);
-  EXPECT_EQ(s711.bits_per_pixel, 16);
+  EXPECT_EQ(s711.bits_per_pixel, 8);
+
+  const auto s991 = holovibes::ui::read_camera_source_info(
+      file.fileName().toStdString(), QStringLiteral("Ametek S991 Euresys Coaxlink QSFP+"));
+  EXPECT_EQ(s991.bits_per_pixel, 16);
 
   holovibes::ui::SourceInfoCache cache;
   EXPECT_EQ(cache

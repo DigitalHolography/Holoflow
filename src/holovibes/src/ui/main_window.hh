@@ -78,16 +78,6 @@ private slots:
   void on_raw_record_stopped_failure(const QString &error, std::optional<size_t> id);
 
 private:
-  mutable SourceInfoCache      source_info_cache_;
-  ImportWidget                *import_widget_;
-  ExportWidget                *export_widget_;
-  ImageRenderingWidget        *render_widget_;
-  PipelineQueuesWidget        *pipeline_queues_widget_;
-  ViewWidget                  *view_widget_;
-  SystemMonitorWidget         *monitor_widget_;
-  RecordMonitorWidget         *record_widget_;
-  SelectedWidgetSettingsPanel *selected_widget_settings_panel_;
-
   void show_pipeline_error_popup(const QString &message);
   void on_start_pipeline_success();
   void on_start_pipeline_failure(const QString &error);
@@ -152,6 +142,17 @@ private:
   std::filesystem::path makeRecordingPath(const QString &userText);
   QStringList           load_available_camera_configs();
   std::string           get_selected_camera_config_path();
+
+private:
+  mutable SourceInfoCache      source_info_cache_;
+  ImportWidget                *import_widget_;
+  ExportWidget                *export_widget_;
+  ImageRenderingWidget        *render_widget_;
+  PipelineQueuesWidget        *pipeline_queues_widget_;
+  ViewWidget                  *view_widget_;
+  SystemMonitorWidget         *monitor_widget_;
+  RecordMonitorWidget         *record_widget_;
+  SelectedWidgetSettingsPanel *selected_widget_settings_panel_;
 
   // Current state
   bool                  update_in_progress_ = false;
