@@ -54,6 +54,27 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
                                            "Max",
                                            "Subtract",
                                            "Divide",
+                                           "numpy.scalar",
+                                           "numpy.array",
+                                           "numpy.arange",
+                                           "numpy.exp",
+                                           "numpy.astype",
+                                           "numpy.copy",
+                                           "numpy.reshape",
+                                           "numpy.slice",
+                                           "numpy.transpose",
+                                           "numpy.concatenate",
+                                           "numpy.add",
+                                           "numpy.multiply",
+                                           "numpy.square",
+                                           "numpy.abs",
+                                           "numpy.sum",
+                                           "numpy.conj",
+                                           "numpy.matmul",
+                                           "numpy.linalg.eigh",
+                                           "numpy.fft.fft",
+                                           "numpy.fft.fft2",
+                                           "numpy.fft.fftshift",
                                            "Matmul",
                                            "Eigh",
                                            "Pca",
@@ -131,7 +152,9 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
       inputs.at(port)   = metadata.at(source(e, spec)).outputs.at(spec[e].out_idx);
     }
     auto &m    = metadata[v];
-    m.constant = node.kind == "Arange" || node.kind == "AsArray" || node.kind == "ArrayLiteral";
+    m.constant = node.kind == "numpy.arange" || node.kind == "numpy.array" ||
+                 node.kind == "numpy.scalar" || node.kind == "Arange" || node.kind == "AsArray" ||
+                 node.kind == "ArrayLiteral";
     if (degree && node.kind != "ArrayCollector" && node.kind != "ArrayStream" &&
         node.kind != "NpyStream" && node.kind != "Void") {
       m.constant = true;

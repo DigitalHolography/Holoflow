@@ -1,0 +1,617 @@
+{
+  "$defs": {
+    "Acquisition": {
+      "additionalProperties": false,
+      "properties": {
+        "sampling_frequency_hz": {
+          "description": "Raw camera sample frequency in Hz, before subsampling.",
+          "exclusiveMinimum": 0,
+          "title": "Sampling Frequency Hz",
+          "type": "number"
+        },
+        "pixel_pitch_m": {
+          "description": "Sensor pitch in metres, ordered [y, x].",
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            }
+          ],
+          "title": "Pixel Pitch M",
+          "type": "array"
+        },
+        "wavelength_m": {
+          "description": "Optical wavelength in metres.",
+          "exclusiveMinimum": 0,
+          "title": "Wavelength M",
+          "type": "number"
+        }
+      },
+      "required": [
+        "sampling_frequency_hz",
+        "pixel_pitch_m",
+        "wavelength_m"
+      ],
+      "title": "Acquisition",
+      "type": "object"
+    },
+    "FastFFT": {
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "fft",
+          "default": "fft",
+          "title": "Method",
+          "type": "string"
+        },
+        "normalization": {
+          "const": "ortho",
+          "default": "ortho",
+          "description": "Unitary temporal DFT; spectrum is raw squared magnitude.",
+          "title": "Normalization",
+          "type": "string"
+        },
+        "frequency_selection": {
+          "$ref": "#/$defs/NativeBins"
+        },
+        "moments": {
+          "default": [
+            0,
+            1,
+            2
+          ],
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "const": 0,
+              "type": "integer"
+            },
+            {
+              "const": 1,
+              "type": "integer"
+            },
+            {
+              "const": 2,
+              "type": "integer"
+            }
+          ],
+          "title": "Moments",
+          "type": "array"
+        }
+      },
+      "required": [
+        "frequency_selection",
+        "method"
+      ],
+      "title": "FastFFT",
+      "type": "object"
+    },
+    "FastPartition": {
+      "additionalProperties": false,
+      "properties": {
+        "window_size": {
+          "default": 64,
+          "description": "Contiguous samples per independent packet.",
+          "exclusiveMinimum": 0,
+          "title": "Window Size",
+          "type": "integer"
+        },
+        "sample_stride": {
+          "const": 1,
+          "default": 1,
+          "description": "Dedicated fast path does not decimate.",
+          "title": "Sample Stride",
+          "type": "integer"
+        },
+        "incomplete_window": {
+          "const": "discard",
+          "default": "discard",
+          "description": "Discard incomplete packets.",
+          "title": "Incomplete Window",
+          "type": "string"
+        }
+      },
+      "title": "FastPartition",
+      "type": "object"
+    },
+    "FastPipeline": {
+      "additionalProperties": false,
+      "properties": {
+        "partitioning": {
+          "$ref": "#/$defs/FastPartition"
+        },
+        "propagation": {
+          "$ref": "#/$defs/Fresnel"
+        },
+        "temporal_analysis": {
+          "discriminator": {
+            "mapping": {
+              "fft": "#/$defs/FastFFT",
+              "pca": "#/$defs/PCA"
+            },
+            "propertyName": "method"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/FastFFT"
+            },
+            {
+              "$ref": "#/$defs/PCA"
+            }
+          ],
+          "title": "Temporal Analysis"
+        }
+      },
+      "required": [
+        "propagation",
+        "temporal_analysis"
+      ],
+      "title": "FastPipeline",
+      "type": "object"
+    },
+    "Fresnel": {
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "fresnel",
+          "default": "fresnel",
+          "title": "Method",
+          "type": "string"
+        },
+        "distance_m": {
+          "description": "Signed propagation distance in metres; must be nonzero.",
+          "title": "Distance M",
+          "type": "number"
+        },
+        "normalization": {
+          "const": "ortho",
+          "default": "ortho",
+          "description": "Orthonormal spatial FFT.",
+          "title": "Normalization",
+          "type": "string"
+        },
+        "apply_output_phase_offset": {
+          "default": false,
+          "description": "Apply the unit-magnitude Fresnel output phase factor.",
+          "title": "Apply Output Phase Offset",
+          "type": "boolean"
+        },
+        "padding_yx": {
+          "default": [
+            0,
+            0
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "const": 0,
+              "type": "integer"
+            },
+            {
+              "const": 0,
+              "type": "integer"
+            }
+          ],
+          "title": "Padding Yx",
+          "type": "array"
+        }
+      },
+      "required": [
+        "distance_m"
+      ],
+      "title": "Fresnel",
+      "type": "object"
+    },
+    "Input": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Recording path; null in reusable profiles. Required for run.",
+          "title": "Path"
+        },
+        "format": {
+          "default": "auto",
+          "description": "Raw recording format.",
+          "enum": [
+            "auto",
+            "holo"
+          ],
+          "title": "Format",
+          "type": "string"
+        },
+        "load_kind": {
+          "default": "live",
+          "description": "Read packets on demand or preload the selected frames into CPU memory.",
+          "enum": [
+            "live",
+            "cpu_cached"
+          ],
+          "title": "Load Kind",
+          "type": "string"
+        },
+        "first_frame": {
+          "default": 0,
+          "description": "First raw frame, inclusive.",
+          "minimum": 0,
+          "title": "First Frame",
+          "type": "integer"
+        },
+        "end_frame": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Exclusive raw frame index; null means recording end.",
+          "title": "End Frame"
+        }
+      },
+      "title": "Input",
+      "type": "object"
+    },
+    "MinMax": {
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "minmax",
+          "default": "minmax",
+          "title": "Method",
+          "type": "string"
+        },
+        "scope": {
+          "default": "per_frame",
+          "enum": [
+            "per_frame",
+            "first_frame",
+            "whole_recording"
+          ],
+          "title": "Scope",
+          "type": "string"
+        }
+      },
+      "title": "MinMax",
+      "type": "object",
+      "required": [
+        "method"
+      ]
+    },
+    "NativeBins": {
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "native_bins",
+          "default": "native_bins",
+          "title": "Method",
+          "type": "string"
+        },
+        "ranges": {
+          "description": "Union of half-open [start, stop) intervals in unshifted FFT order; overlapping ranges do not double count.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "exclusiveMinimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "minItems": 1,
+          "title": "Ranges",
+          "type": "array"
+        }
+      },
+      "required": [
+        "ranges"
+      ],
+      "title": "NativeBins",
+      "type": "object"
+    },
+    "Outputs": {
+      "additionalProperties": false,
+      "properties": {
+        "directory": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Directory"
+        },
+        "export_graphs": {
+          "default": false,
+          "description": "Export descriptor and compiled graphs as DOT and SVG beside the recording output.",
+          "title": "Export Graphs",
+          "type": "boolean"
+        },
+        "export_perfetto": {
+          "default": false,
+          "description": "Save the Holoflow runtime trace beside the recording output.",
+          "title": "Export Perfetto",
+          "type": "boolean"
+        },
+        "format": {
+          "const": "hdf5",
+          "default": "hdf5",
+          "title": "Format",
+          "type": "string"
+        },
+        "dtype": {
+          "const": "float32",
+          "default": "float32",
+          "title": "Dtype",
+          "type": "string"
+        },
+        "products": {
+          "description": "Explicit products to export; selection does not enable correction or change estimators.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Products",
+          "type": "array"
+        }
+      },
+      "required": [
+        "products"
+      ],
+      "title": "Outputs",
+      "type": "object"
+    },
+    "PCA": {
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "pca",
+          "default": "pca",
+          "title": "Method",
+          "type": "string"
+        },
+        "components": {
+          "default": [
+            0,
+            16
+          ],
+          "description": "Half-open ascending eigenvalue index interval; starts at weakest mode.",
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            }
+          ],
+          "title": "Components",
+          "type": "array"
+        },
+        "eigenvalue_order": {
+          "const": "ascending",
+          "default": "ascending",
+          "title": "Eigenvalue Order",
+          "type": "string"
+        }
+      },
+      "title": "PCA",
+      "type": "object",
+      "required": [
+        "method"
+      ]
+    },
+    "Percentile": {
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "percentile",
+          "default": "percentile",
+          "title": "Method",
+          "type": "string"
+        },
+        "range": {
+          "default": [
+            0.2,
+            99.8
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            }
+          ],
+          "title": "Range",
+          "type": "array"
+        },
+        "scope": {
+          "default": "per_frame",
+          "enum": [
+            "per_frame",
+            "first_frame",
+            "whole_recording"
+          ],
+          "title": "Scope",
+          "type": "string"
+        }
+      },
+      "title": "Percentile",
+      "type": "object",
+      "required": [
+        "method"
+      ]
+    },
+    "Provenance": {
+      "additionalProperties": false,
+      "properties": {
+        "reference_commit": {
+          "const": "9e63864c7f479426645af30f30ad92511ee40c36",
+          "default": "9e63864c7f479426645af30f30ad92511ee40c36",
+          "title": "Reference Commit",
+          "type": "string"
+        },
+        "status": {
+          "description": "Reference subset reproduces reviewed mathematical conventions; illustrative is not a literal legacy preset.",
+          "enum": [
+            "reference_subset",
+            "illustrative"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "description": {
+          "title": "Description",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "description"
+      ],
+      "title": "Provenance",
+      "type": "object"
+    },
+    "ScalarFigure": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "scalar_image",
+          "default": "scalar_image",
+          "title": "Type",
+          "type": "string"
+        },
+        "source": {
+          "description": "Name of an available scientific product.",
+          "title": "Source",
+          "type": "string"
+        },
+        "normalization": {
+          "discriminator": {
+            "mapping": {
+              "minmax": "#/$defs/MinMax",
+              "percentile": "#/$defs/Percentile"
+            },
+            "propertyName": "method"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/MinMax"
+            },
+            {
+              "$ref": "#/$defs/Percentile"
+            }
+          ],
+          "title": "Normalization"
+        },
+        "colormap": {
+          "default": "gray",
+          "enum": [
+            "gray",
+            "viridis",
+            "magma"
+          ],
+          "title": "Colormap",
+          "type": "string"
+        },
+        "formats": {
+          "items": {
+            "enum": [
+              "png",
+              "mp4",
+              "pdf"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Formats",
+          "type": "array"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "title": "ScalarFigure",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Versioned scientific configuration; no CUDA or graph execution code.",
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "provenance": {
+      "$ref": "#/$defs/Provenance"
+    },
+    "input": {
+      "$ref": "#/$defs/Input"
+    },
+    "acquisition": {
+      "$ref": "#/$defs/Acquisition"
+    },
+    "pipeline": {
+      "$ref": "#/$defs/FastPipeline"
+    },
+    "outputs": {
+      "$ref": "#/$defs/Outputs"
+    },
+    "figures": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ScalarFigure"
+      },
+      "title": "Figures",
+      "type": "object"
+    }
+  },
+  "required": [
+    "provenance",
+    "acquisition",
+    "pipeline",
+    "outputs"
+  ],
+  "title": "RunConfig",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

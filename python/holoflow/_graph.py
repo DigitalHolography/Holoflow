@@ -25,6 +25,7 @@ from typing import Any, Callable
 from . import _native
 from ._diagnostics import Artifacts
 
+_operation_names = ContextVar("holoflow_operation_names", default={})
 _active: ContextVar[_native.Builder | None] = ContextVar("holoflow_builder", default=None)
 
 
@@ -206,7 +207,7 @@ def operation(kind: str, inputs: tuple[Tensor, ...], settings: dict,
         if not isinstance(tensor, Tensor) or tensor._builder is not builder:
             raise ValueError("Inputs must be symbolic tensors from the active trace")
     vertex, outputs = builder.add(
-        kind, [(t._vertex, t._port) for t in inputs],
+        _operation_names.get().get(kind, kind), [(t._vertex, t._port) for t in inputs],
         json.dumps(settings, allow_nan=False), node_id,
     )
     tensors = tuple(Tensor(builder, vertex, i, desc) for i, desc in enumerate(outputs))

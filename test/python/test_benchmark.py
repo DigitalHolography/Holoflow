@@ -264,6 +264,17 @@ class BenchmarkTest(unittest.TestCase):
         section = next(s for s in diagnostics if any(t["name"] == "egress" for t in s["tasks"]))
         self.assertGreater(section["launches"], 0)
 
+    def test_latency_array_stream_requires_ready_host_queue(self):
+        def pipeline():
+            frames = hf.sources.holofile(self.input, batch_size=1, loop=False)
+            frames = hf.latency_start(frames, node_id="ingress")
+            frames = frames.to("device").astype(hf.float32).to("host")
+            frames = hf.latency_end(frames, source_node_id="ingress", node_id="egress")
+            hf.sinks._array_stream(frames, 1, node_id="products")
+
+        with self.assertRaisesRegex(ValueError, "synchronized host queue"):
+            hf.trace(pipeline).compile()
+
     def test_latency_live_idle_wrap_and_recording_events(self):
         from test_execution import wait_recording
 

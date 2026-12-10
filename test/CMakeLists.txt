@@ -18,6 +18,7 @@ include(Testing)
 
 add_subdirectory(holoflow)
 add_subdirectory(holonp)
+add_subdirectory(numpy)
 add_subdirectory(holotask)
 add_subdirectory(holovibes)
 add_subdirectory(holoflow_event)

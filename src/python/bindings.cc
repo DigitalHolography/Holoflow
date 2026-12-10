@@ -85,6 +85,7 @@
 #include "holotask/syncs/wrap2pi.hh"
 #include "holotask/syncs/zernike_from_slopes.hh"
 #include "holotask/syncs/zernike_phase.hh"
+#include "numpy/nodes.hh"
 
 namespace py = pybind11;
 namespace hc = holoflow::core;
@@ -119,6 +120,7 @@ public:
 
 std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) {
   auto r = std::make_unique<hc::Registry>();
+  numpy::register_nodes(*r);
   if (include_lowered_tasks) {
     r->register_sync("FusedSpatialFlatfield",
                      std::make_unique<holotask::syncs::FusedSpatialFlatfieldFactory>());
@@ -570,7 +572,7 @@ private:
           return !section.has_synchronizing_async_producer &&
                  std::ranges::find(section.async_prod, producer) != section.async_prod.end();
         });
-    if (sink != "Void" && !(sink == "ArrayCollector" && host_ready))
+    if (sink != "Void" && !((sink == "ArrayCollector" || sink == "ArrayStream") && host_ready))
       throw std::invalid_argument(
           "Latency end requires Void or a NumPy sink after a synchronized host queue");
     const auto section = std::ranges::find_if(output_->sections, [&](const auto &section) {

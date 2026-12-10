@@ -1,0 +1,79 @@
+# Copyright 2026 Digital Holography Foundation
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from typing import Literal
+from pydantic import Field, model_validator
+from typing_extensions import Self
+from .common import Config, Input, Acquisition, FastPartition
+from .propagation import Fresnel
+from .temporal import FastAnalysis, FastFFT, PCA
+from .output import Outputs, ScalarFigure
+
+class FastPipeline(Config):
+    partitioning: FastPartition = Field(default_factory=FastPartition)
+    propagation: Fresnel
+    temporal_analysis: FastAnalysis
+    @model_validator(mode='after')
+    def check_packet(self) -> Self:
+        n = self.partitioning.window_size
+        a = self.temporal_analysis
+        if isinstance(a, FastFFT):
+            a.frequency_selection.indices(n)
+        elif a.components[1] > n:
+            raise ValueError('PCA interval exceeds packet size')
+        return self
+    def products(self) -> set[str]:
+        if isinstance(self.temporal_analysis, PCA):
+            return {'pca_sum'}
+        return {'moment0','moment1','moment2'}
+
+class Provenance(Config):
+    reference_commit: Literal['9e63864c7f479426645af30f30ad92511ee40c36'] = '9e63864c7f479426645af30f30ad92511ee40c36'
+    status: Literal['reference_subset','illustrative'] = Field(description='Reference subset reproduces reviewed mathematical conventions; illustrative is not a literal legacy preset.')
+    description: str
+
+class RunConfig(Config):
+    """Versioned scientific configuration; no CUDA or graph execution code."""
+    schema_version: Literal[1] = 1
+    provenance: Provenance
+    input: Input = Field(default_factory=Input)
+    acquisition: Acquisition
+    pipeline: FastPipeline
+    outputs: Outputs
+    figures: dict[str,ScalarFigure] = Field(default_factory=dict)
+    @model_validator(mode='after')
+    def check_graph(self) -> Self:
+        p = self.pipeline
+        if len(set(self.outputs.products)) != len(self.outputs.products):
+            raise ValueError('duplicate output product')
+        requested = set(self.outputs.products) | {f.source for f in self.figures.values()}
+        unavailable = requested - p.products()
+        if unavailable:
+            raise ValueError(f'products not available from configured graph: {sorted(unavailable)}')
+        return self
+
+    def derived(self) -> dict:
+        p = self.pipeline
+        n = p.partitioning.window_size
+        fs = self.acquisition.sampling_frequency_hz / p.partitioning.sample_stride
+        out = {'effective_sampling_frequency_hz':fs,'packet_size':n}
+        stride = n
+        out.update(output_stride_raw_frames=stride, output_frequency_hz=self.acquisition.sampling_frequency_hz/stride)
+        selected = None
+        if isinstance(p.temporal_analysis,FastFFT):
+            selected = p.temporal_analysis.frequency_selection.indices(n)
+        if selected is not None:
+            out.update(fft_length=n, bin_spacing_hz=fs/n, selected_bins=selected,
+                       selected_frequencies_hz=[(k if k<(n+1)//2 else k-n)*fs/n for k in selected])
+        return out

@@ -3,11 +3,12 @@
 
 """NumPy-style operations on Holoflow device tensors."""
 
+from contextlib import contextmanager
 from operator import index
 from math import prod
 
 from . import fft, linalg
-from ._graph import Tensor, operation
+from ._graph import Tensor, operation, _operation_names
 from ._native import DType
 from ._ops import (abs, add, arange, argmax, asarray, concatenate, conj, copy, divide, exp,
                    matmul, max, mean, meshgrid, min, multiply, real, remainder, roll, square,
@@ -80,3 +81,21 @@ def pad(array, pad_width, mode="constant", *, constant_values=0, node_id=None):
         pad_width = [pad_width] * len(array.shape)
     return operation("Pad", (array,), {"pad_width": pad_width, "mode": mode,
                                       "constant_values": float(constant_values)}, node_id)
+
+
+@contextmanager
+def target():
+    'Trace supported operations with qualified NumPy CUDA factories.'
+    names = {"Arange": "numpy.arange", "Exp": "numpy.exp",
+             "AsArray": "numpy.scalar", "ArrayLiteral": "numpy.array", "Conversion": "numpy.astype",
+             "Copy": "numpy.copy", "Reshape": "numpy.reshape", "Slice": "numpy.slice",
+             "Transpose": "numpy.transpose", "Concatenate": "numpy.concatenate", "Add": "numpy.add",
+             "Abs": "numpy.abs", "Square": "numpy.square", "Conj": "numpy.conj",
+             "Multiply": "numpy.multiply", "Sum": "numpy.sum", "Matmul": "numpy.matmul",
+             "FFT": "numpy.fft.fft", "FFT2": "numpy.fft.fft2", "FFTShiftNp": "numpy.fft.fftshift",
+             "Eigh": "numpy.linalg.eigh"}
+    token = _operation_names.set(names)
+    try:
+        yield
+    finally:
+        _operation_names.reset(token)

@@ -1,0 +1,112 @@
+# yaml-language-server: $schema=../../schemas/run.schema.json
+# Generated reference profile; copy before editing.
+# Fixed: 1
+# Default: 1
+schema_version: 1
+provenance:
+  # Fixed: 9e63864c7f479426645af30f30ad92511ee40c36
+  # Default: "9e63864c7f479426645af30f30ad92511ee40c36"
+  reference_commit: 9e63864c7f479426645af30f30ad92511ee40c36
+  # Reference subset reproduces reviewed mathematical conventions; illustrative is not a literal legacy preset.
+  # Allowed: reference_subset, illustrative
+  status: reference_subset
+  description: Dedicated 64-frame FFT packets with asymmetric native bins; review §7.
+input:
+  # Recording path; null in reusable profiles. Required for run.
+  # Default: null
+  path: null
+  # Raw recording format.
+  # Allowed: auto, holo
+  # Default: "auto"
+  format: auto
+  # Read packets on demand or preload the selected frames into CPU memory.
+  # Allowed: live, cpu_cached
+  # Default: "live"
+  load_kind: live
+  # First raw frame, inclusive.
+  # Default: 0
+  # Constraints: minimum=0
+  first_frame: 0
+  # Exclusive raw frame index; null means recording end.
+  # Default: null
+  end_frame: null
+acquisition:
+  # Raw camera sample frequency in Hz, before subsampling.
+  # Constraints: exclusiveMinimum=0
+  sampling_frequency_hz: 37000.0
+  # Sensor pitch in metres, ordered [y, x].
+  # Constraints: minItems=2, maxItems=2
+  pixel_pitch_m: [2.0e-05, 2.0e-05]
+  # Optical wavelength in metres.
+  # Constraints: exclusiveMinimum=0
+  wavelength_m: 8.52e-07
+pipeline:
+  partitioning:
+    # Contiguous samples per independent packet.
+    # Default: 64
+    # Constraints: exclusiveMinimum=0
+    window_size: 64
+    # Dedicated fast path does not decimate.
+    # Fixed: 1
+    # Default: 1
+    sample_stride: 1
+    # Discard incomplete packets.
+    # Fixed: discard
+    # Default: "discard"
+    incomplete_window: discard
+  propagation:
+    # Fixed: fresnel
+    # Default: "fresnel"
+    method: fresnel
+    # Signed propagation distance in metres; must be nonzero.
+    distance_m: 0.386
+    # Orthonormal spatial FFT.
+    # Fixed: ortho
+    # Default: "ortho"
+    normalization: ortho
+    # Apply the unit-magnitude Fresnel output phase factor.
+    # Default: false
+    apply_output_phase_offset: false
+    # Default: [0, 0]
+    # Constraints: minItems=2, maxItems=2
+    padding_yx: [0, 0]
+  # Allowed method: fft, pca
+  temporal_analysis:
+    # Fixed: fft
+    # Default: "fft"
+    method: fft
+    # Unitary temporal DFT; spectrum is raw squared magnitude.
+    # Fixed: ortho
+    # Default: "ortho"
+    normalization: ortho
+    frequency_selection:
+      # Fixed: native_bins
+      # Default: "native_bins"
+      method: native_bins
+      # Union of half-open [start, stop) intervals in unshifted FFT order; overlapping ranges do not double count.
+      # Constraints: minItems=1
+      ranges:
+      - [4, 31]
+      - [33, 60]
+    # Default: [0, 1, 2]
+    # Constraints: minItems=3, maxItems=3
+    moments: [0, 1, 2]
+outputs:
+  # Default: null
+  directory: null
+  # Export descriptor and compiled graphs as DOT and SVG beside the recording output.
+  # Default: false
+  export_graphs: false
+  # Save the Holoflow runtime trace beside the recording output.
+  # Default: false
+  export_perfetto: false
+  # Fixed: hdf5
+  # Default: "hdf5"
+  format: hdf5
+  # Fixed: float32
+  # Default: "float32"
+  dtype: float32
+  # Explicit products to export; selection does not enable correction or change estimators.
+  # Constraints: minItems=1
+  products: [moment0, moment1, moment2]
+figures: {}
