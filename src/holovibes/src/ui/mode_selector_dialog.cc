@@ -14,6 +14,7 @@
 
 #include "ui/mode_selector_dialog.hh"
 
+#include <QFocusEvent>
 #include <QGridLayout>
 #include <QLinearGradient>
 #include <QPainter>
@@ -34,6 +35,9 @@ constexpr int   kLabelPointSize       = 24;
 constexpr int   kPlaceholderPointSize = 10;
 constexpr int   kTileInset            = 2;
 constexpr int   kCaptionInset         = 24;
+constexpr qreal kHoverBorderWidth     = 3.0;
+constexpr qreal kFocusBorderWidth     = 2.0;
+constexpr qreal kIdleBorderWidth      = 1.0;
 
 class ModeImageButton final : public QPushButton {
 public:
@@ -46,6 +50,20 @@ public:
   }
 
 protected:
+  void focusInEvent(QFocusEvent *event) override {
+    QPushButton::focusInEvent(event);
+    keyboard_focus_visible_ = event->reason() == Qt::TabFocusReason ||
+                              event->reason() == Qt::BacktabFocusReason ||
+                              event->reason() == Qt::ShortcutFocusReason;
+    update();
+  }
+
+  void focusOutEvent(QFocusEvent *event) override {
+    QPushButton::focusOutEvent(event);
+    keyboard_focus_visible_ = false;
+    update();
+  }
+
   void paintEvent(QPaintEvent *) override {
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
@@ -95,15 +113,20 @@ protected:
     }
 
     painter.setClipping(false);
-    painter.setPen(QPen(hasFocus() || underMouse() ? QColor(QStringLiteral("#FFFFFF"))
-                                                   : QColor(255, 255, 255, 100),
-                        hasFocus() || underMouse() ? 3.0 : 1.0));
+    const QColor border_color = underMouse()              ? QColor(Qt::white)
+                                : keyboard_focus_visible_ ? palette().color(QPalette::Highlight)
+                                                          : QColor(255, 255, 255, 100);
+    const qreal  border_width = underMouse()              ? kHoverBorderWidth
+                                : keyboard_focus_visible_ ? kFocusBorderWidth
+                                                          : kIdleBorderWidth;
+    painter.setPen(QPen(border_color, border_width));
     painter.setBrush(Qt::NoBrush);
     painter.drawRoundedRect(bounds, kTileCornerRadius, kTileCornerRadius);
   }
 
 private:
   QPixmap image_;
+  bool    keyboard_focus_visible_ = false;
 };
 
 } // namespace
