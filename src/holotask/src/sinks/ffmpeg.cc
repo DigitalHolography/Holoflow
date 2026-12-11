@@ -97,8 +97,12 @@ struct H264Limits {
 };
 
 H264Limits h264_limits(const AVCodec *codec) {
-  return std::strcmp(codec->name, "libopenh264") == 0 ? H264Limits{36864, "5.2"}
-                                                      : H264Limits{139264, "6.2"};
+  // Max frame size in 16x16 macroblocks (ceil(w/16) * ceil(h/16)).
+  // libopenh264: library cap, Level 5.2 MaxFS (36864 MB, e.g. 4096x2304).
+  // Others: H.264 spec MaxFS for Levels 6-6.2 (139264 MB, e.g. 8192x4352).
+  constexpr H264Limits kLibOpenH264Limits{36864, "5.2"};
+  constexpr H264Limits kDefaultLimits{139264, "6.2"};
+  return std::strcmp(codec->name, "libopenh264") == 0 ? kLibOpenH264Limits : kDefaultLimits;
 }
 
 std::uint64_t h264_macroblocks(int width, int height) {
