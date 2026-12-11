@@ -14,7 +14,7 @@
 
 #include "detail.cuh"
 namespace numpy {
-enum class Element { abs, square, conj, exp, add, multiply, cast };
+enum class Element { abs, square, conj, exp, add, multiply, divide, divide_or_zero, cast };
 __device__ cuFloatComplex load(const void *p, D t, size_t i) {
   switch (t) {
   case D::CF32:
@@ -53,6 +53,13 @@ template <Element op, bool linear> struct ElementKernel {
       v = at == D::CF32 ? cuCmulf(x, x) : make_cuFloatComplex(x.x * x.x, 0);
     if constexpr (op == Element::conj)
       v = cuConjf(x);
+    if constexpr (op == Element::divide || op == Element::divide_or_zero) {
+      float denominator = load(b, bt, linear ? i : right.offset(i)).x;
+      if (op == Element::divide_or_zero && denominator == 0.f)
+        v = {0, 0};
+      else
+        v = {x.x / denominator, x.y / denominator};
+    }
     if constexpr (op == Element::multiply || op == Element::add) {
       auto y = load(b, bt, linear ? i : right.offset(i));
       if constexpr (op == Element::add)
@@ -73,7 +80,8 @@ template <Element op, bool linear> struct ElementKernel {
   }
 };
 template <Element op> struct Elementwise {
-  static constexpr bool binary = op == Element::add || op == Element::multiply;
+  static constexpr bool binary = op == Element::add || op == Element::multiply ||
+                                 op == Element::divide || op == Element::divide_or_zero;
   static Result         infer(Inputs in, const Json &j) {
     require(in.size() == (binary ? 2 : 1), "wrong operand count");
     auto shape = in[0].shape;
@@ -85,6 +93,8 @@ template <Element op> struct Elementwise {
           "unsupported operand dtype");
     if constexpr (binary) {
       auto &b = in[1];
+      if constexpr (op == Element::divide || op == Element::divide_or_zero)
+        require(b.dtype == D::F32, "division requires a float32 denominator");
       if (b.shape.size() > shape.size())
         shape.insert(shape.begin(), b.shape.size() - shape.size(), 1);
       for (size_t i = 1; i <= b.shape.size(); ++i) {
@@ -127,6 +137,8 @@ void register_elementwise(hc::Registry &r) {
   bind<Elementwise<Element::square>>(r, "numpy.square");
   bind<Elementwise<Element::add>>(r, "numpy.add");
   bind<Elementwise<Element::multiply>>(r, "numpy.multiply");
+  bind<Elementwise<Element::divide>>(r, "numpy.divide");
+  bind<Elementwise<Element::divide_or_zero>>(r, "numpy.divide_or_zero");
   bind<Elementwise<Element::cast>>(r, "numpy.astype");
 }
 } // namespace numpy

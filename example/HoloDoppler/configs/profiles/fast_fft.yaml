@@ -94,6 +94,11 @@ pipeline:
   postprocessing:
     # Default: null
     sliding_average: null
+    flatfield:
+      # Spatial Gaussian standard deviation in pixels for corrected intensity products.
+      # Default: 35.0
+      # Constraints: exclusiveMinimum=0
+      sigma_px: 35.0
 # Run CUDA benchmark preparation after compilation and before processing the recording.
 # Default: false
 prepare_cuda: false
@@ -119,7 +124,7 @@ outputs:
   # Fixed: float32
   # Default: "float32"
   dtype: float32
-  # Explicit products to export; selection does not enable correction or change estimators.
+  # Products to compute and stream. Select a primary intensity with the _ff suffix for flat-field correction.
   # Constraints: minItems=1
   products: [moment0, moment1, moment2]
 figures: {}

@@ -12,10 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Temporal postprocessing of reconstructed product planes."""
+"""Temporal averaging and spatial flat-field correction of reconstructed planes."""
 from ..runtime.bindings import load_holoflow
 
 hf = load_holoflow()
+
+
+def flatfield(image, settings):
+    from holoflow.scipy.ndimage import gaussian_filter
+
+    with hf.numpy.target():
+        background = gaussian_filter(image, settings.sigma_px, axes=(-2, -1))
+        return hf.numpy.divide_or_zero(image, background, node_id="flatfield_divide")
 
 
 def sliding_average_outputs(group, settings):

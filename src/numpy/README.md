@@ -16,6 +16,11 @@ Use `with holoflow.numpy.target():` during tracing to select qualified native fa
 
 Device arrays are nonempty. Holoflow represents a scalar, including a full reduction result, with shape (1,). No NumPy floating-point warning or `seterr` API is implemented. Device literals accept rectangular float32, uint8 and uint32 arrays and float32 or complex64 scalars. Casts support camera uint8/uint16/uint32 and floating-point inputs with float32 or complex64 output. Complex-to-real casting takes the real component. Arrays support up to twelve axes. Slice accepts integer indices and nonempty slices with positive steps. Reshape and transpose preserve storage where strides permit. Copy and concatenate materialize contiguous device outputs.
 
+The standalone target also provides float32 spatial correlation for
+`holoflow.scipy.ndimage.gaussian_filter` inside `holoflow.numpy.target()`.
+The two spatial passes share one device weight vector. `divide_or_zero` masks
+zero denominators for flat-field correction. Both operations support CUDA Graph capture.
+
 ## Reduction implementation
 
 For compact time-major input, adjacent warp lanes read neighboring pixels while eight warps share the frequency loop. Short contiguous component rows use a warp per pixel. Full-array sums use block partials and a final reduction. Other axis combinations and views use their descriptor strides. The implementation uses the layout findings from the [absolute reduction study](../../bench/fusion/ABS_REDUCTION_PROFILE.md).

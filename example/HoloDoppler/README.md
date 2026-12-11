@@ -38,8 +38,8 @@ Each complete packet produces one output. Both profiles use 64 contiguous frames
 
 | Profile | Temporal analysis | Available products |
 |---|---|---|
-| `fast_fft` | Unitary FFT with native-bin selection and signed-frequency moment sums | `moment0`, `moment1`, `moment2` |
-| `fast_pca` | Magnitude sum over the selected ascending eigenvalue indices, initially [0, 16) | `pca_sum` |
+| `fast_fft` | Unitary FFT with native-bin selection and signed-frequency moment sums | `moment0`, `moment1`, `moment2`, `moment0_ff` |
+| `fast_pca` | Magnitude sum over the selected ascending eigenvalue indices, initially [0, 16) | `pca_sum`, `pca_sum_ff` |
 
 Select the analysis through `pipeline.temporal_analysis.method`. Export products and scalar figure sources must be available from that analysis. The CLI checks cross-field constraints including packet bounds and product availability. The generated JSON Schema provides structural validation for editors.
 
@@ -100,3 +100,28 @@ averages `pca_sum[1:5]`. The window advances by one reconstructed image.
 from the average and retain it in `pca_sum`. Runs shorter than a full window
 write an empty averaged series. Its HDF5 attributes record the window size,
 initial discard, and (when nonempty) the first contributing raw-frame index.
+
+### Flat-field correction
+
+Select `moment0_ff` for FFT or `pca_sum_ff` for PCA in `outputs.products`.
+Each corrected image divides the primary intensity by its spatial Gaussian blur.
+The filter reflects at image boundaries and returns zero where the blur is zero.
+With a sliding average, correction runs once per complete window on its mean image.
+Otherwise it runs once per reconstruction. For example:
+
+```yaml
+pipeline:
+  postprocessing:
+    sliding_average:
+      window_size: 64
+    flatfield:
+      sigma_px: 35.0
+outputs:
+  products: [pca_sum, pca_sum_ff]
+```
+
+This selection produces `pca_sum`, `pca_sum_avg` and `pca_sum_ff`.
+Selecting only `pca_sum_ff` exports just the corrected series. Its HDF5 attributes
+identify the source and sigma, plus the window alignment when averaging is enabled.
+The default sigma is 35 pixels. Selecting a corrected product also runs the filter
+when `export_hdf5: false`.

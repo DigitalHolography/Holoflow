@@ -21,6 +21,11 @@ uint16 = DType.uint16
 uint32 = DType.uint32
 
 
+def divide_or_zero(x, denominator, *, node_id=None):
+    """Divide device tensors, returning zero wherever the float32 denominator is zero."""
+    return operation("numpy.divide_or_zero", (x, denominator), {}, node_id)
+
+
 def sqrt(x):
     return operation("Sqrt", (x,), {})
 
@@ -91,7 +96,8 @@ def target():
              "Copy": "numpy.copy", "Reshape": "numpy.reshape", "Slice": "numpy.slice",
              "Transpose": "numpy.transpose", "Concatenate": "numpy.concatenate", "Add": "numpy.add",
              "Abs": "numpy.abs", "Square": "numpy.square", "Conj": "numpy.conj",
-             "Multiply": "numpy.multiply", "Sum": "numpy.sum", "Matmul": "numpy.matmul",
+             "Multiply": "numpy.multiply", "Divide": "numpy.divide", "Sum": "numpy.sum",
+             "Matmul": "numpy.matmul", "Correlate1d": "scipy.ndimage.correlate1d",
              "FFT": "numpy.fft.fft", "FFT2": "numpy.fft.fft2", "FFTShiftNp": "numpy.fft.fftshift",
              "Eigh": "numpy.linalg.eigh"}
     token = _operation_names.set(names)

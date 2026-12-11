@@ -17,16 +17,18 @@ from .computations.spatial_propagation.fresnel import propagate
 from .computations.temporal_analysis.fft import moments
 from .computations.temporal_analysis.pca import magnitude_sum
 from .runtime.bindings import load_holoflow
+from .outputs.products import ProductStreams
 
 
-def build_products(frames, config):
+def build_products(frames, config, names=None):
     acquisition = config.acquisition
     propagation = config.pipeline.propagation
     field = propagate(frames, pixel_pitch_m=acquisition.pixel_pitch_m,
                       wavelength_m=acquisition.wavelength_m, distance_m=propagation.distance_m,
                       apply_output_phase_offset=propagation.apply_output_phase_offset)
     analysis = config.pipeline.temporal_analysis
-    names = config.outputs.products
+    if names is None:
+        names = ProductStreams(config).sources
     if analysis.method == "pca":
         maps = {"pca_sum": magnitude_sum(field, analysis.components)}
     else:

@@ -42,12 +42,15 @@ class RunMetrics:
             print(f"\rInput {values[0]} frames/s | Output {values[1]} packets/s | Latency {age}".ljust(90),
                   end="", flush=True)
 
-    def report(self):
+    def report(self, *, has_outputs=True):
         if self.last_display:
             print()
         print(f"{'Throughput':<16}{'Count':>12}{'Average rate':>22}")
         for node, label, unit in (("input_fps", "Input frames", "frames/s"),
                                   ("output_fps", "Output packets", "packets/s")):
+            if node == "output_fps" and not has_outputs:
+                print(f"{label:<16}{0:>12}")
+                return
             data = self.final[node]
             rate = f"{data['average_fps']:,.1f} {unit}"
             print(f"{label:<16}{data['total_frames']:>12,}{rate:>22}")

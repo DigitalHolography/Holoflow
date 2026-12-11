@@ -18,6 +18,7 @@ namespace numpy {
 void register_nodes(holoflow::core::Registry &registry) {
   register_arrays(registry);
   register_elementwise(registry);
+  register_filters(registry);
   register_reduction(registry);
   fft::register_nodes(registry);
   linalg::register_nodes(registry);

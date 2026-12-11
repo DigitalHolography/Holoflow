@@ -86,6 +86,11 @@ pipeline:
     # Default: null
     sliding_average:
       window_size: 64
+    flatfield:
+      # Spatial Gaussian standard deviation in pixels for corrected intensity products.
+      # Default: 35.0
+      # Constraints: exclusiveMinimum=0
+      sigma_px: 35.0
 # Run CUDA benchmark preparation after compilation and before processing the recording.
 # Default: false
 prepare_cuda: true
@@ -98,7 +103,7 @@ outputs:
   batch_size: 8
   # Write the selected product streams to an HDF5 archive.
   # Default: true
-  export_hdf5: false
+  export_hdf5: true
   # Export descriptor and compiled graphs as DOT and SVG beside the recording output.
   # Default: false
   export_graphs: true
@@ -111,7 +116,7 @@ outputs:
   # Fixed: float32
   # Default: "float32"
   dtype: float32
-  # Explicit products to export; selection does not enable correction or change estimators.
+  # Products to compute and stream. Select a primary intensity with the _ff suffix for flat-field correction.
   # Constraints: minItems=1
-  products: [pca_sum]
+  products: [pca_sum, pca_sum_ff]
 figures: {}

@@ -15,7 +15,7 @@
 from typing import Literal
 from pydantic import Field, StrictBool, model_validator
 from typing_extensions import Self
-from .common import Config, Input, Acquisition, FastPartition, PositiveInt, NonnegativeInt
+from .common import Config, Input, Acquisition, FastPartition, PositiveFloat, PositiveInt, NonnegativeInt
 from .propagation import Fresnel
 from .temporal import FastAnalysis, FastFFT, PCA
 from .output import Outputs, ScalarFigure
@@ -27,8 +27,12 @@ class SlidingAverage(Config):
     def output_count(self, input_count):
         return max(0, input_count - self.discard_first - self.window_size + 1)
 
+class Flatfield(Config):
+    sigma_px: PositiveFloat = Field(35.0, description="Spatial Gaussian standard deviation in pixels for corrected intensity products.")
+
 class Postprocessing(Config):
     sliding_average: SlidingAverage | None = None
+    flatfield: Flatfield = Field(default_factory=Flatfield)
 
 class FastPipeline(Config):
     partitioning: FastPartition = Field(default_factory=FastPartition)
@@ -46,8 +50,8 @@ class FastPipeline(Config):
         return self
     def products(self) -> set[str]:
         if isinstance(self.temporal_analysis, PCA):
-            return {'pca_sum'}
-        return {'moment0','moment1','moment2'}
+            return {'pca_sum', 'pca_sum_ff'}
+        return {'moment0', 'moment1', 'moment2', 'moment0_ff'}
 
 class Provenance(Config):
     reference_commit: Literal['9e63864c7f479426645af30f30ad92511ee40c36'] = '9e63864c7f479426645af30f30ad92511ee40c36'

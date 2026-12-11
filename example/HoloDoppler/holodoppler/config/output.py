@@ -41,6 +41,8 @@ class ScalarFigure(Config):
     colormap: Literal['gray','viridis','magma'] = 'gray'
     formats: list[Literal['png','mp4','pdf']] = Field(default_factory=lambda:['png'], min_length=1)
 
+ProductName = Literal['moment0', 'moment1', 'moment2', 'pca_sum', 'moment0_ff', 'pca_sum_ff']
+
 class Outputs(Config):
     directory: str | None = None
     batch_size: PositiveInt = Field(1, description='Reconstructed time points per batch delivered by each output stream.')
@@ -49,4 +51,4 @@ class Outputs(Config):
     export_perfetto: StrictBool = Field(False, description='Save the Holoflow runtime trace beside the recording output.')
     format: Literal['hdf5'] = 'hdf5'
     dtype: Literal['float32'] = 'float32'
-    products: list[str] = Field(min_length=1, description='Explicit products to export; selection does not enable correction or change estimators.')
+    products: list[ProductName] = Field(min_length=1, description='Products to compute and stream. Select a primary intensity with the _ff suffix for flat-field correction.')

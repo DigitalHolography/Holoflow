@@ -17,15 +17,17 @@ from contextlib import contextmanager, nullcontext
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from .products import ProductStreams
 
 
 class ProductWriter:
     def __init__(self, archive, config, packet_count):
         self.archive = archive
-        self.names = config.outputs.products
-        self.count = packet_count
+        self.streams = ProductStreams(config)
+        self.count = packet_count if self.streams.original else 0
         self.written = 0
         self.average = config.pipeline.postprocessing.sliding_average
+        self.sigma_px = config.pipeline.postprocessing.flatfield.sigma_px
         self.average_count = self.average.output_count(packet_count) if self.average else 0
         self.averages_written = 0
         if archive is None:
@@ -39,30 +41,34 @@ class ProductWriter:
         start = self.averages_written if averaged else self.written
         count = self.average_count if averaged else self.count
         end = start + len(batch)
-        if end > count or batch.shape[1] != len(self.names):
+        names = self.streams.averaged if averaged else self.streams.original
+        if end > count or batch.shape[1] != len(names):
             raise RuntimeError("Product stream does not match the configured output shape")
         if self.archive is not None:
-            self._write_batch(batch, averaged, start, end)
+            if self.written == self.averages_written == 0:
+                self.create_datasets(batch.shape[-2:])
+            for index, name in enumerate(names):
+                self.archive[name][start:end] = batch[:, index]
         if averaged:
             self.averages_written = end
         else:
             self.written = end
 
-    def _write_batch(self, batch, averaged, start, end):
-        for index, name in enumerate(self.names):
-            if name not in self.archive:
-                shape = batch.shape[-2:]
-                self.archive.create_dataset(name, (self.count, *shape), dtype="float32")
-                if self.average:
-                    series = self.archive.create_dataset(name + "_avg", (self.average_count, *shape),
-                                                         dtype="float32")
+    def create_datasets(self, shape):
+        for names, count, averaged in ((self.streams.original, self.count, False),
+                                       (self.streams.averaged, self.average_count, True)):
+            for name in names:
+                series = self.archive.create_dataset(name, (count, *shape), dtype="float32")
+                if name.endswith("_ff"):
+                    source = name.removesuffix("_ff") + ("_avg" if averaged else "")
+                    series.attrs.update(source=source, sigma_px=self.sigma_px)
+                if averaged:
                     series.attrs.update(window_size=self.average.window_size,
                                         discard_first=self.average.discard_first)
-                    if self.average_count:
+                    if count:
                         attrs = self.archive.attrs
                         series.attrs["first_frame"] = (attrs["first_frame"] +
                             self.average.discard_first * attrs["output_frame_stride"])
-            self.archive[name + "_avg" if averaged else name][start:end] = batch[:, index]
 
 
 def output_path(config):
@@ -97,7 +103,7 @@ def product_archive(destination, config, packet_count, *, overwrite=False):
     with (_open_archive(destination, overwrite) if destination is not None else nullcontext()) as archive:
         writer = ProductWriter(archive, config, packet_count)
         yield writer
-        if writer.written != packet_count:
-            raise RuntimeError(f"Expected {packet_count} packets, received {writer.written}")
+        if writer.written != writer.count:
+            raise RuntimeError(f"Expected {writer.count} packets, received {writer.written}")
         if writer.averages_written != writer.average_count:
             raise RuntimeError(f"Expected {writer.average_count} averaged images, received {writer.averages_written}")

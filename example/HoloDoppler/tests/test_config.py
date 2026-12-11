@@ -49,6 +49,8 @@ def test_pca_has_no_spectral_grid():
 
 @pytest.mark.parametrize('path,value',[
     (('prepare_cuda',), 'true'),
+    (('pipeline','postprocessing','flatfield','sigma_px'),0),
+    (('pipeline','postprocessing','flatfield','sigma_px'),float('inf')),
     (('pipeline','partitioning','window_size'),32),
     (('pipeline','partitioning','sample_stride'),2),
     (('pipeline','propagation','distance_m'),0),
@@ -127,7 +129,7 @@ def test_removed_settings(path, value):
         RunConfig.model_validate(config)
 
 
-@pytest.mark.parametrize('name,product', [('fast_fft', 'moment0_ff'), ('fast_pca', 'pca_sum_ff')])
+@pytest.mark.parametrize('name,product', [('fast_fft', 'moment1_ff'), ('fast_pca', 'moment0_ff')])
 def test_removed_products(name, product):
     config = data(name)
     config['outputs']['products'].append(product)

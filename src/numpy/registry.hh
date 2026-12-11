@@ -18,6 +18,7 @@
 namespace numpy {
 void register_arrays(holoflow::core::Registry &);
 void register_elementwise(holoflow::core::Registry &);
+void register_filters(holoflow::core::Registry &);
 void register_reduction(holoflow::core::Registry &);
 namespace fft {
 void register_nodes(holoflow::core::Registry &);

@@ -159,6 +159,20 @@
       "title": "FastPipeline",
       "type": "object"
     },
+    "Flatfield": {
+      "additionalProperties": false,
+      "properties": {
+        "sigma_px": {
+          "default": 35.0,
+          "description": "Spatial Gaussian standard deviation in pixels for corrected intensity products.",
+          "exclusiveMinimum": 0,
+          "title": "Sigma Px",
+          "type": "number"
+        }
+      },
+      "title": "Flatfield",
+      "type": "object"
+    },
     "Fresnel": {
       "additionalProperties": false,
       "properties": {
@@ -390,8 +404,16 @@
           "type": "string"
         },
         "products": {
-          "description": "Explicit products to export; selection does not enable correction or change estimators.",
+          "description": "Products to compute and stream. Select a primary intensity with the _ff suffix for flat-field correction.",
           "items": {
+            "enum": [
+              "moment0",
+              "moment1",
+              "moment2",
+              "pca_sum",
+              "moment0_ff",
+              "pca_sum_ff"
+            ],
             "type": "string"
           },
           "minItems": 1,
@@ -509,6 +531,9 @@
             }
           ],
           "default": null
+        },
+        "flatfield": {
+          "$ref": "#/$defs/Flatfield"
         }
       },
       "title": "Postprocessing",

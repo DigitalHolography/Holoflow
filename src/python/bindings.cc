@@ -908,4 +908,8 @@ PYBIND11_MODULE(_native, m) {
       throw std::invalid_argument("File frame count exceeds supported range");
     return static_cast<int>(count);
   });
+  m.def("file_frame_shape", [](const std::string &path) {
+    const auto header = holofile::Reader(path).header();
+    return py::make_tuple(header.frame_height, header.frame_width);
+  });
 }

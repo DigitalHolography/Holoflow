@@ -7,9 +7,9 @@ from functools import lru_cache
 from math import comb, exp, factorial, isfinite
 from operator import index
 
-from .._graph import Tensor, operation
+from .._graph import Tensor, operation, _operation_names
 from .._native import DType
-from .._ops import arange, copy, exp as array_exp, square, sum as array_sum
+from .._ops import arange, asarray, copy, exp as array_exp, square, sum as array_sum
 
 _PAD_MODES = {"reflect": "symmetric", "constant": "constant", "nearest": "edge",
               "mirror": "reflect", "wrap": "wrap", "grid-mirror": "symmetric",
@@ -59,6 +59,8 @@ def correlate1d(input, weights, axis=-1, output=None, mode="reflect", cval=0.0, 
         elif not compact:
             input = copy(input)
         settings = {"axis": axis, "mode": mode, "cval": float(cval), "origin": origin}
+        if not weight_tensor and "Correlate1d" in _operation_names.get():
+            return operation("Correlate1d", (input, asarray(weights)), settings)
         if weight_tensor:
             return operation("Correlate1d", (input, weights), settings)
         return operation("Correlate1d", (input,), {**settings, "weights": weights})

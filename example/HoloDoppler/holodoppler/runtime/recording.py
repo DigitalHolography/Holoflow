@@ -13,7 +13,8 @@
 # limitations under the License.
 
 """Connect the recording source and product stream to the packet graph."""
-from ..computations.postprocessing import sliding_average_outputs
+from ..computations.postprocessing import flatfield, sliding_average_outputs
+from ..outputs.products import ProductStreams
 from ..pipeline import build_products
 from .bindings import load_holoflow
 
@@ -21,37 +22,80 @@ hf = load_holoflow()
 hnp = hf.numpy
 
 
+def output_planes(group, sources, names, settings):
+    bases = [name.removesuffix("_avg") for name in names]
+    if bases == sources:
+        return group
+    with hnp.target():
+        planes = []
+        for name in bases:
+            i = sources.index(name.removesuffix("_ff"))
+            plane = group[:, i:i + 1]
+            planes.append(flatfield(plane, settings) if name.endswith("_ff") else plane)
+        if len(planes) > 1:
+            return hnp.concatenate(planes, axis=1)
+        return hnp.copy(planes[0]) if planes[0].offset else planes[0]
+
+
+def measured_output(group, name, config, *, averaged=False):
+    size = config.pipeline.partitioning.window_size
+    avg = config.pipeline.postprocessing.sliding_average
+    group = group.to("host", node_id="download_products")
+    group = hf.batch_queue(group, 2, 1, 1, node_id="host_products")
+    group = hf.throughput(group, node_id="output_fps")
+    group = hf.latency_end(group, source_node_id="ingress", node_id="latency",
+                           first_frame=avg.discard_first * size if averaged else 0,
+                           window_frames=avg.window_size * size if averaged else size,
+                           stride_frames=size)
+    hf.sinks._array_stream(group, batch_size=config.outputs.batch_size, node_id=name)
+
+
 def recording_graph(config, end):
     size = config.pipeline.partitioning.window_size
+    streams = ProductStreams(config)
+    post = config.pipeline.postprocessing
+    average = post.sliding_average
+    count = (end - config.input.first_frame) // size
+    average_count = average.output_count(count) if average else 0
     frames = hf.sources.holofile(
         config.input.path, batch_size=size, load_kind=config.input.load_kind, loop=False,
         start_frame=config.input.first_frame, end_frame=end, node_id="recording",
     )
-    frames = hf.latency_start(frames, node_id="ingress")
+    if streams.original or average_count:
+        frames = hf.latency_start(frames, node_id="ingress")
     frames = hf.throughput(frames, node_id="input_fps")
     if config.input.load_kind == "live":
         frames = hf.batch_queue(frames, 2 * size, size, size, node_id="host_frames")
     frames = frames.to("device", node_id="upload_frames")
     frames = hf.batch_queue(frames, 2 * size, size, size, node_id="device_frames")
     with hnp.target():
-        products = build_products(frames, config)
+        products = build_products(frames, config, streams.sources)
         planes = []
-        for name in config.outputs.products:
+        for name in streams.sources:
             image = products[name]
             planes.append(image.reshape((1, *image.shape), copy=False))
         group = hnp.concatenate(planes) if len(planes) > 1 else planes[0]
         group = group.reshape((1, *group.shape), copy=False)
-    average = config.pipeline.postprocessing.sliding_average
-    count = (end - config.input.first_frame) // size
-    if average is None or average.output_count(count) == 0:
-        group = hf.batch_queue(group, 2, 1, 1, node_id="device_products")
-    else:
+    if not streams.original and not average_count:
+        hf.sinks.void(group)
+        return
+    if not average_count:
+        original = output_planes(group, streams.sources, streams.original, post.flatfield)
+        original = hf.batch_queue(original, 2, 1, 1, node_id="device_products")
+        measured_output(original, "products", config)
+        return
+    if streams.original:
         group, source = hf.multi_reader_batch_queue(group, 2, 1, 1, 2, node_id="device_products")
-        averaged = sliding_average_outputs(source, average)
-        hf.sinks._array_stream(averaged, batch_size=config.outputs.batch_size, node_id="averaged_products")
-    group = group.to("host", node_id="download_products")
-    group = hf.batch_queue(group, 2, 1, 1, node_id="host_products")
-    group = hf.throughput(group, node_id="output_fps")
-    group = hf.latency_end(group, source_node_id="ingress", node_id="latency",
-                           window_frames=size, stride_frames=size)
-    hf.sinks._array_stream(group, batch_size=config.outputs.batch_size, node_id="products")
+    else:
+        source = hf.batch_queue(group, 2, 1, 1, node_id="device_products")
+    averaged = sliding_average_outputs(source, average)
+    averaged = output_planes(averaged, streams.sources, streams.averaged, post.flatfield)
+    if any(name.endswith("_ff") for name in streams.averaged):
+        # Host transfer requires ordinary execution. Keep it outside the filter's CUDA graph.
+        averaged = hf.batch_queue(averaged, 2, 1, 1, node_id="device_flatfield_products")
+    if not streams.original:
+        measured_output(averaged, "averaged_products", config, averaged=True)
+        return
+    hf.sinks._array_stream(averaged, config.outputs.batch_size, node_id="averaged_products")
+    original = output_planes(group, streams.sources, streams.original, post.flatfield)
+    measured_output(original, "products", config)

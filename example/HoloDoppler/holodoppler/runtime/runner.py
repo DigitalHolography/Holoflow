@@ -72,6 +72,8 @@ def run(config, *, overwrite=False):
     metrics = RunMetrics()
     preparation_ms = None
     with product_archive(destination, config, count, overwrite=overwrite) as writer:
+        if destination is not None and not writer.count and not writer.average_count:
+            writer.create_datasets(hf._native.file_frame_shape(str(source)))
         with (perfetto_trace(hf, directory) if config.outputs.export_perfetto else nullcontext()):
             graph = hf.trace(recording_graph, config, config.input.first_frame + count * size)
             preparation = hf._native._BenchmarkPreparation() if config.prepare_cuda else None
@@ -81,7 +83,7 @@ def run(config, *, overwrite=False):
                     preparation.complete()
                     preparation_ms = (perf_counter() - started) * 1000
                 execution.start()
-                streams = ["products"]
+                streams = ["products"] if writer.count else []
                 if writer.average_count:
                     streams.append("averaged_products")
                 while streams:
@@ -100,7 +102,7 @@ def run(config, *, overwrite=False):
         if dot:
             hf._native.flush_diagnostics()
             render_graphs(execution.artifacts, dot, directory)
-    metrics.report()
+    metrics.report(has_outputs=bool(writer.count or writer.average_count))
     if preparation_ms is not None:
         print(f"CUDA preparation: {preparation_ms:.3f} ms")
     if writer.average:
