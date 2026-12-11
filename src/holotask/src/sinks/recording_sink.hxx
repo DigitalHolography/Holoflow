@@ -259,7 +259,8 @@ void Sink<W>::start_writer_thread(holoflow::core::SyncCtx &ctx) {
       while (frames_written_ < recording_count_ && !cancelled.stop_requested()) {
         const auto *frame = buffered_data(frames_written_);
 
-        constexpr int batch_size = 64;
+        // Poll progress and stop requests between frames; a large batch can hide slow encoding.
+        constexpr int batch_size = 16;
         const auto    to_write   = std::min(batch_size, recording_count_ - frames_written_);
         writer().write_frames(reinterpret_cast<const std::uint8_t *>(frame), to_write);
         frames_written_ += to_write;

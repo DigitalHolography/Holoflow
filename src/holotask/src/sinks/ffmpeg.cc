@@ -45,6 +45,9 @@ namespace {
 constexpr int kMpeg4MaxFps             = 65535;
 constexpr int kMaxFrameRateDenominator = 100000;
 constexpr int kAviMaxFps               = 1000;
+constexpr int kVp9ThreadCount          = 8;
+constexpr int kVp9TileColumns          = 2;
+constexpr int kVp9CpuUsed              = 8;
 
 const std::map<std::string, int> kMaxFpsByFormat = {
     {"avi", kAviMaxFps},
@@ -536,6 +539,18 @@ private:
         codec_context_->global_quality = 3 * FF_QP2LAMBDA;
         codec_context_->qmin           = 2;
         codec_context_->qmax           = 5;
+      }
+      if (candidate->id == AV_CODEC_ID_VP9 && std::strcmp(candidate->name, "libvpx-vp9") == 0) {
+        // Large hologram frames make libvpx's default quality preset look like a stalled flush.
+        codec_context_->thread_count = kVp9ThreadCount;
+        check_ffmpeg(av_opt_set(codec_context_->priv_data, "deadline", "realtime", 0),
+                     "av_opt_set (libvpx-vp9 deadline)");
+        check_ffmpeg(av_opt_set_int(codec_context_->priv_data, "cpu-used", kVp9CpuUsed, 0),
+                     "av_opt_set (libvpx-vp9 cpu-used)");
+        check_ffmpeg(av_opt_set_int(codec_context_->priv_data, "row-mt", 1, 0),
+                     "av_opt_set (libvpx-vp9 row-mt)");
+        check_ffmpeg(av_opt_set_int(codec_context_->priv_data, "tile-columns", kVp9TileColumns, 0),
+                     "av_opt_set (libvpx-vp9 tile-columns)");
       }
       if ((format_context_->oformat->flags & AVFMT_GLOBALHEADER) != 0)
         codec_context_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
