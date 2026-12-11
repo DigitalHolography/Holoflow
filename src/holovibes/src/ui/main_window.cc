@@ -2101,6 +2101,7 @@ void MainWindow::on_memory_metrics_updated(qulonglong used_vram, qulonglong tota
   monitor_widget_->set_vram_usage(QStringLiteral("%1 / %2 GB")
                                       .arg(static_cast<double>(used_vram) / gb, 0, 'f', 2)
                                       .arg(static_cast<double>(total_vram) / gb, 0, 'f', 2));
+  monitor_widget_->set_vram_warning(pipeline_running_ ? used_vram : 0, total_vram);
   monitor_widget_->set_ram_usage(QStringLiteral("%1 / %2 GB")
                                      .arg(static_cast<double>(used_ram) / gb, 0, 'f', 2)
                                      .arg(static_cast<double>(total_ram) / gb, 0, 'f', 2));
@@ -2120,6 +2121,9 @@ void MainWindow::on_metrics_updated(double input_fps) {
     fps_status_label_->setText(text);
   }
   monitor_widget_->set_input_throughput_fps(text);
+
+  if (!pipeline_running_)
+    monitor_widget_->set_vram_warning(0, 0);
 
   monitor_widget_->set_gpu_load("N/A");
   monitor_widget_->set_cpu_load("N/A");
@@ -3021,15 +3025,15 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
     } else {
       s.recording_method = RecordingMethod::NONE;
     }
-    s.recording_path                 = export_widget_->get_file_path().toStdString();
-    s.recording_count                = export_widget_->get_frame_count();
-    s.recording_format               = export_widget_->get_format().toStdString();
-    s.recording_codec                = export_widget_->get_codec().toStdString();
-    s.recording_motion_compensation  = export_widget_->is_motion_compensation_enabled();
+    s.recording_path                = export_widget_->get_file_path().toStdString();
+    s.recording_count               = export_widget_->get_frame_count();
+    s.recording_format              = export_widget_->get_format().toStdString();
+    s.recording_codec               = export_widget_->get_codec().toStdString();
+    s.recording_motion_compensation = export_widget_->is_motion_compensation_enabled();
     s.recording_motion_compensation_radius =
         static_cast<float>(export_widget_->get_motion_compensation_radius());
-    s.recording_resize_algorithm     = export_widget_->get_resize_algorithm().toStdString();
-    s.recording_queue_count          = export_widget_->get_queue_count();
+    s.recording_resize_algorithm = export_widget_->get_resize_algorithm().toStdString();
+    s.recording_queue_count      = export_widget_->get_queue_count();
   }
 
   // Auto-Focus Settings

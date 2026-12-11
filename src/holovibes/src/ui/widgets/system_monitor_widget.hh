@@ -37,6 +37,7 @@ public:
   void set_gpu_throughput(const QString &text);
   void set_ram_usage(const QString &text);
   void set_vram_usage(const QString &text);
+  void set_vram_warning(qulonglong used_vram, qulonglong total_vram);
   void set_batch_info(double batch_bytes, qulonglong frames_per_batch);
   void set_dropped_frames(const QString &text);
   void set_pipeline_latency(const QString &text);
@@ -58,6 +59,7 @@ private:
   QLabel *gpu_throughput_value_;
   QLabel *ram_usage_value_;
   QLabel *vram_usage_value_;
+  QLabel *vram_warning_;
   QLabel *dropped_frames_value_;
   QLabel *pipeline_latency_value_;
   QLabel *batch_info_value_;

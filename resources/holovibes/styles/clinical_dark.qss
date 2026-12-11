@@ -193,6 +193,14 @@ QGroupBox#systemMonitorPanel QCheckBox {
   color: @TEXT_SETTING@;
 }
 
+QGroupBox#systemMonitorPanel QLabel#gpuMemoryFallbackWarning {
+  color: @STATUS_WARNING@;
+  font-weight: 600;
+  padding: 6px;
+  border: 1px solid @STATUS_WARNING@;
+  border-radius: 4px;
+}
+
 QWidget#controlsColumn QLineEdit,
 QWidget#controlsColumn QSpinBox,
 QWidget#controlsColumn QDoubleSpinBox,

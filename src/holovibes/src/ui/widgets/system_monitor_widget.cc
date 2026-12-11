@@ -44,6 +44,27 @@ void SystemMonitorWidget::set_gpu_throughput(const QString &text) {
 }
 void SystemMonitorWidget::set_ram_usage(const QString &text) { ram_usage_value_->setText(text); }
 void SystemMonitorWidget::set_vram_usage(const QString &text) { vram_usage_value_->setText(text); }
+void SystemMonitorWidget::set_vram_warning(qulonglong used_vram, qulonglong total_vram) {
+  constexpr double warning_threshold = 0.90;
+  constexpr double clear_threshold   = 0.85;
+  constexpr double full_threshold    = 0.98;
+
+  if (total_vram == 0) {
+    vram_warning_->hide();
+    return;
+  }
+
+  const double usage = static_cast<double>(used_vram) / static_cast<double>(total_vram);
+  if (usage < clear_threshold) {
+    vram_warning_->hide();
+  } else if (usage >= warning_threshold || !vram_warning_->isHidden()) {
+    vram_warning_->setText(
+        usage >= full_threshold
+            ? tr("WARNING: GPU VRAM is full, RAM will be used as fallback GPU memory.")
+            : tr("WARNING: GPU VRAM is close to full. RAM may be used as fallback GPU memory."));
+    vram_warning_->show();
+  }
+}
 void SystemMonitorWidget::set_batch_info(double batch_bytes, qulonglong frames_per_batch) {
   if (batch_bytes <= 0.0 || frames_per_batch == 0) {
     batch_info_value_->setText("N/A");
@@ -72,6 +93,14 @@ void SystemMonitorWidget::set_pipeline_latency(const QString &text) {
 void SystemMonitorWidget::setup_ui() {
   auto *outer_layout = new QVBoxLayout(this);
   outer_layout->setContentsMargins(4, 4, 4, 4);
+  vram_warning_ = new QLabel(this);
+  vram_warning_->setObjectName("gpuMemoryFallbackWarning");
+  vram_warning_->setWordWrap(true);
+  vram_warning_->setToolTip(tr("To disable RAM fallback, open NVIDIA Control Panel and set "
+                               "CUDA - Sysmem Fallback Policy to Prefer No Sysmem Fallback."));
+  outer_layout->addWidget(vram_warning_);
+  vram_warning_->hide();
+
   auto *scroll_area = new QScrollArea(this);
   scroll_area->setWidgetResizable(true);
   scroll_area->setFrameShape(QFrame::NoFrame);
