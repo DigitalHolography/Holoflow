@@ -35,7 +35,10 @@ def test_temporal_maps(tmp_path, hf):
             field = frames.astype(hf.numpy.complex64)
             maps = moments(field, sampling_frequency_hz=rate, bins=bins, orders=[1, 0])
             assert list(maps) == ["moment1", "moment0"]
-            maps["pca_sum"] = magnitude_sum(field, (1, 3))
+            image = magnitude_sum(field, (1, 3))
+            # The multi-input projection section needs an asynchronous output boundary
+            # before the collector acquires its host buffer, as in the recording graph.
+            maps["pca_sum"] = hf.batch_queue(image, 2 * image.shape[0], image.shape[0], image.shape[0])
             return {name: hf.sinks.numpy(image) for name, image in maps.items()}
 
     with hf.trace(graph).compile(capture=False) as execution:

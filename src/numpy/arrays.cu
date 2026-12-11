@@ -58,25 +58,27 @@ template <bool scalar> struct Constant {
     return result(in, {o});
   }
   static Launch prepare(const Result &r, const Json &j, cudaStream_t stream) {
-    const auto &o = r.output_descs[0];
-    auto bytes    = std::make_shared<std::vector<uint8_t>>(o.num_elements() * hc::size_of(o.dtype));
+    const auto  &o     = r.output_descs[0];
+    const size_t count = o.num_bytes();
+    auto         bytes = std::make_shared<curaii::unique_host_ptr<uint8_t>>(
+        curaii::make_unique_host_ptr<uint8_t>(count));
     for (size_t i = 0; i < o.num_elements(); ++i) {
       auto &v = scalar ? j.at("value") : j.at("values").at(i);
       if (o.dtype == D::CF32) {
         cuFloatComplex x{v.get<float>(), j.value("imag", 0.f)};
-        memcpy(bytes->data(), &x, sizeof(x));
+        memcpy(bytes->get(), &x, sizeof(x));
       } else if (o.dtype == D::F32) {
         auto x = v.get<float>();
-        memcpy(bytes->data() + 4 * i, &x, 4);
+        memcpy(bytes->get() + 4 * i, &x, 4);
       } else if (o.dtype == D::U32) {
         auto x = v.get<uint32_t>();
-        memcpy(bytes->data() + 4 * i, &x, 4);
+        memcpy(bytes->get() + 4 * i, &x, 4);
       } else
-        (*bytes)[i] = v.get<uint8_t>();
+        bytes->get()[i] = v.get<uint8_t>();
     }
     return [=](Context &c) {
-      CUDA_CHECK(cudaMemcpyAsync(c.outputs[0].data(), bytes->data(), bytes->size(),
-                                 cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(c.outputs[0].data(), bytes->get(), count, cudaMemcpyHostToDevice,
+                                 stream));
     };
   }
 };

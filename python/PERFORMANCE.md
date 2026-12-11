@@ -189,7 +189,13 @@ Makespan starts immediately before tracing and ends after `result()` (finite) or
 startup, processing, and CUDA draining. It excludes environment startup, module
 imports, optional capture initialization, executor destruction, and final artifact
 export. Looping makespan describes a timed session, not a fixed workload.
-`timings` separates tracing, compilation, startup, execution, cleanup and artifact
+The benchmark allocates a four-byte device word before compilation. After compilation
+and its pinned host allocations, it enqueues a memset on a private CUDA stream and
+synchronizes the device. `timings["preparation_seconds"]` measures this step.
+Makespan includes it once. Scheduler startup and the frame-rate measurement begin
+after preparation, even with `warmup_seconds=0`.
+
+`timings` also separates tracing, compilation, startup, execution, cleanup and artifact
 finalization; looping shutdown is a subset of execution. Diagnostics add overhead;
 compare runs with the same diagnostic settings. Descriptor serialization and
 diagnostic submissions during compilation remain part of the measured work.

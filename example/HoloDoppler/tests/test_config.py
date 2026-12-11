@@ -48,6 +48,7 @@ def test_pca_has_no_spectral_grid():
     assert 'selected_bins' not in profiles()['fast_pca'].derived()
 
 @pytest.mark.parametrize('path,value',[
+    (('prepare_cuda',), 'true'),
     (('pipeline','partitioning','window_size'),32),
     (('pipeline','partitioning','sample_stride'),2),
     (('pipeline','propagation','distance_m'),0),
@@ -93,7 +94,7 @@ def test_union_requires_discriminator_in_both_validators():
 def test_public_interface(name):
     config = data(name)
     pipeline = config['pipeline']
-    assert set(pipeline) == {'partitioning', 'propagation', 'temporal_analysis'}
+    assert set(pipeline) == {'partitioning', 'propagation', 'temporal_analysis', 'postprocessing'}
     assert 'execution' not in config
     assert 'shape_yx' not in config['acquisition']
     assert profiles()[name].derived()['output_stride_raw_frames'] == 64

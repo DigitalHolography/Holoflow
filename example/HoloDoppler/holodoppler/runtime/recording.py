@@ -13,6 +13,7 @@
 # limitations under the License.
 
 """Connect the recording source and product stream to the packet graph."""
+from ..computations.postprocessing import sliding_average_outputs
 from ..pipeline import build_products
 from .bindings import load_holoflow
 
@@ -40,10 +41,17 @@ def recording_graph(config, end):
             planes.append(image.reshape((1, *image.shape), copy=False))
         group = hnp.concatenate(planes) if len(planes) > 1 else planes[0]
         group = group.reshape((1, *group.shape), copy=False)
-    group = hf.batch_queue(group, 2, 1, 1, node_id="device_products")
+    average = config.pipeline.postprocessing.sliding_average
+    count = (end - config.input.first_frame) // size
+    if average is None or average.output_count(count) == 0:
+        group = hf.batch_queue(group, 2, 1, 1, node_id="device_products")
+    else:
+        group, source = hf.multi_reader_batch_queue(group, 2, 1, 1, 2, node_id="device_products")
+        averaged = sliding_average_outputs(source, average)
+        hf.sinks._array_stream(averaged, batch_size=config.outputs.batch_size, node_id="averaged_products")
     group = group.to("host", node_id="download_products")
     group = hf.batch_queue(group, 2, 1, 1, node_id="host_products")
     group = hf.throughput(group, node_id="output_fps")
     group = hf.latency_end(group, source_node_id="ingress", node_id="latency",
                            window_frames=size, stride_frames=size)
-    hf.sinks._array_stream(group, 1, node_id="products")
+    hf.sinks._array_stream(group, batch_size=config.outputs.batch_size, node_id="products")

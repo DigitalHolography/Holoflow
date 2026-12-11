@@ -51,11 +51,13 @@ def main(argv=None):
                 from .runtime.runner import run
                 from .outputs.hdf5 import output_path
                 path = output_path(cfg)
-                overwrite = path.is_file()
+                overwrite = path is not None and path.is_file()
                 if overwrite and not confirm_overwrite(path):
                     print("Run cancelled.")
                     return 0
-                print(run(cfg, overwrite=overwrite))
+                destination = run(cfg, overwrite=overwrite)
+                if destination is not None:
+                    print(destination)
             elif args.command=='validate': print(f'Valid: {args.path}')
             elif args.command=='resolve': print(yaml.safe_dump(cfg.model_dump(mode='json'),sort_keys=False),end='')
             else: print(json.dumps(cfg.derived(),indent=2))

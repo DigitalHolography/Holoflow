@@ -16,6 +16,7 @@
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import perf_counter
 
 from ..outputs.graphs import graphviz_executable, render_graphs
 from ..outputs.hdf5 import output_path, product_archive
@@ -55,33 +56,53 @@ def run(config, *, overwrite=False):
     count = (end - config.input.first_frame) // size
     if end > length or count < 1:
         raise ValueError("Frame interval must lie within the recording and contain a complete packet")
-    if destination.is_dir():
+    if destination is not None and destination.is_dir():
         raise IsADirectoryError(destination)
-    if destination.exists():
+    if destination is not None and destination.exists():
         if source.samefile(destination):
             raise ValueError(f"Output path refers to the input recording: {source}")
         if not overwrite:
             raise FileExistsError(destination)
 
     dot = graphviz_executable() if config.outputs.export_graphs else None
-    graph_dir = destination.parent / (source.stem + "_graphs") if dot else None
+    directory = Path(config.outputs.directory or source.parent)
+    if dot or config.outputs.export_perfetto:
+        directory.mkdir(parents=True, exist_ok=True)
+    graph_dir = directory / (source.stem + "_graphs") if dot else None
     metrics = RunMetrics()
+    preparation_ms = None
     with product_archive(destination, config, count, overwrite=overwrite) as writer:
-        with (perfetto_trace(hf, destination.parent) if config.outputs.export_perfetto else nullcontext()):
+        with (perfetto_trace(hf, directory) if config.outputs.export_perfetto else nullcontext()):
             graph = hf.trace(recording_graph, config, config.input.first_frame + count * size)
+            preparation = hf._native._BenchmarkPreparation() if config.prepare_cuda else None
             with graph.compile(log_dir=graph_dir, capture=False) as execution:
+                if preparation is not None:
+                    started = perf_counter()
+                    preparation.complete()
+                    preparation_ms = (perf_counter() - started) * 1000
                 execution.start()
-                while True:
-                    finished, batch = execution._read_array_batch("products")
+                streams = ["products"]
+                if writer.average_count:
+                    streams.append("averaged_products")
+                while streams:
+                    for stream in tuple(streams):
+                        if stream == "averaged_products" and "products" in streams:
+                            if writer.average.output_count(writer.written) <= writer.averages_written:
+                                continue
+                        finished, batch = execution._read_array_batch(stream)
+                        if batch is not None:
+                            writer.append(batch, averaged=stream == "averaged_products")
+                        if finished:
+                            streams.remove(stream)
                     metrics.receive(execution)
-                    if batch is not None:
-                        writer.append(batch)
-                    if finished:
-                        break
                 execution.wait()
                 metrics.receive(execution)
         if dot:
             hf._native.flush_diagnostics()
-            render_graphs(execution.artifacts, dot, destination.parent)
+            render_graphs(execution.artifacts, dot, directory)
     metrics.report()
+    if preparation_ms is not None:
+        print(f"CUDA preparation: {preparation_ms:.3f} ms")
+    if writer.average:
+        print(f"Averaged images per product: {writer.averages_written:,}")
     return destination

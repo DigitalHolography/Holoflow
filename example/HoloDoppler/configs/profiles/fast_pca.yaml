@@ -14,7 +14,7 @@ provenance:
 input:
   # Recording path; null in reusable profiles. Required for run.
   # Default: null
-  path: null
+  path: "D:\\260312_GUJ_1.holo"
   # Raw recording format.
   # Allowed: auto, holo
   # Default: "auto"
@@ -22,7 +22,7 @@ input:
   # Read packets on demand or preload the selected frames into CPU memory.
   # Allowed: live, cpu_cached
   # Default: "live"
-  load_kind: live
+  load_kind: cpu_cached
   # First raw frame, inclusive.
   # Default: 0
   # Constraints: minimum=0
@@ -45,7 +45,7 @@ pipeline:
     # Contiguous samples per independent packet.
     # Default: 64
     # Constraints: exclusiveMinimum=0
-    window_size: 64
+    window_size: 32
     # Dedicated fast path does not decimate.
     # Fixed: 1
     # Default: 1
@@ -59,7 +59,7 @@ pipeline:
     # Default: "fresnel"
     method: fresnel
     # Signed propagation distance in metres; must be nonzero.
-    distance_m: 0.386
+    distance_m: 0.486
     # Orthonormal spatial FFT.
     # Fixed: ortho
     # Default: "ortho"
@@ -82,15 +82,29 @@ pipeline:
     # Fixed: ascending
     # Default: "ascending"
     eigenvalue_order: ascending
+  postprocessing:
+    # Default: null
+    sliding_average:
+      window_size: 64
+# Run CUDA benchmark preparation after compilation and before processing the recording.
+# Default: false
+prepare_cuda: true
 outputs:
   # Default: null
-  directory: null
+  directory: 'D:\holoflow_holodoppler_out'
+  # Reconstructed time points per batch delivered by each output stream.
+  # Default: 1
+  # Constraints: exclusiveMinimum=0
+  batch_size: 8
+  # Write the selected product streams to an HDF5 archive.
+  # Default: true
+  export_hdf5: false
   # Export descriptor and compiled graphs as DOT and SVG beside the recording output.
   # Default: false
-  export_graphs: false
+  export_graphs: true
   # Save the Holoflow runtime trace beside the recording output.
   # Default: false
-  export_perfetto: false
+  export_perfetto: true
   # Fixed: hdf5
   # Default: "hdf5"
   format: hdf5

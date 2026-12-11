@@ -46,7 +46,25 @@ Select the analysis through `pipeline.temporal_analysis.method`. Export products
 
 ## Output
 
-The runner writes one float32 dataset per requested product in `<recording-stem>.h5`. Each dataset has axes (packet, y, x), with the spatial origin centered. Relative paths resolve from the working directory. The destination defaults to the recording directory. When the output archive exists, the CLI prompts before starting. Enter y to replace it after a successful run, or press Enter to cancel. An incomplete final packet is discarded. Scalar figure rendering is deferred.
+For a performance run, set `prepare_cuda` at the top level and select the exports you want:
+
+```yaml
+prepare_cuda: true
+outputs:
+  products: [pca_sum]
+  batch_size: 8
+  export_hdf5: false
+  export_graphs: false
+  export_perfetto: false
+```
+
+With `prepare_cuda: true`, the runner allocates a four-byte device word before compilation. After compilation it writes to the word and synchronizes the device, then starts the recording. The CLI reports this preparation time separately from throughput and latency. This setting defaults to false and works with any combination of exports.
+
+Each product stream delivers up to `outputs.batch_size` reconstructed time points per Python read, including all selected products. The same setting applies to sliding averages. Each stream delivers its final partial batch at the end of the recording. The default is 1.
+
+Keep the same product selection as the recording you are comparing. The runner still reconstructs, transfers, and drains every selected image and sliding average, and reports throughput and latency. Each export is independent, so you can also enable Perfetto or graph export while HDF5 is disabled.
+
+HDF5 export defaults to true. The runner writes one float32 dataset per requested product in `<recording-stem>.h5`. Each dataset has axes (packet, y, x), with the spatial origin centered. Relative paths resolve from the working directory. The destination defaults to the recording directory. When the output archive exists, the CLI prompts before starting an HDF5 export. Enter y to replace it after a successful run, or press Enter to cancel. An incomplete final packet is discarded. Scalar figure rendering is deferred.
 
 
 ### Export the processing graphs
@@ -63,3 +81,22 @@ The runner writes the latest graph files directly into `outputs.directory` besid
 
 Set `outputs.export_perfetto: true` to capture Holoflow compilation and host-side execution during a run. Open `trace_events.perfetto-trace` in the output directory with Perfetto UI. Each successful capture refreshes that file. This option works independently of graph export and requires a Holoflow build with `ENABLE_PERFETTO=ON`.
 `run` shows live input frames/s, output packets/s, and mean latency in interactive terminals. Its final table reports average throughput and packet latency from file-source emission through host readiness, before HDF5 writing. Each complete window counts as one output packet across all selected products.
+
+### Sliding average
+
+To save a full-window sliding mean alongside every selected image series, add
+this section under the existing `pipeline` mapping:
+
+```yaml
+  postprocessing:
+    sliding_average:
+      window_size: 4
+      discard_first: 0
+```
+
+For example, `pca_sum_avg[0]` averages `pca_sum[0:4]`, and the next image
+averages `pca_sum[1:5]`. The window advances by one reconstructed image.
+`discard_first` defaults to zero. Set it to one to exclude the first image
+from the average and retain it in `pca_sum`. Runs shorter than a full window
+write an empty averaged series. Its HDF5 attributes record the window size,
+initial discard, and (when nonempty) the first contributing raw-frame index.

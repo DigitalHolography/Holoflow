@@ -91,9 +91,22 @@ pipeline:
     # Default: [0, 1, 2]
     # Constraints: minItems=3, maxItems=3
     moments: [0, 1, 2]
+  postprocessing:
+    # Default: null
+    sliding_average: null
+# Run CUDA benchmark preparation after compilation and before processing the recording.
+# Default: false
+prepare_cuda: false
 outputs:
   # Default: null
   directory: null
+  # Reconstructed time points per batch delivered by each output stream.
+  # Default: 1
+  # Constraints: exclusiveMinimum=0
+  batch_size: 1
+  # Write the selected product streams to an HDF5 archive.
+  # Default: true
+  export_hdf5: true
   # Export descriptor and compiled graphs as DOT and SVG beside the recording output.
   # Default: false
   export_graphs: false

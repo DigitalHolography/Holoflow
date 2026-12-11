@@ -65,6 +65,7 @@ def benchmark(pipeline, *, args=(), kwargs=None, mode="finite", source_node_id=N
         raise ValueError("duration_seconds must be finite and positive")
     artifacts = None if log_dir is None else Artifacts.create(log_dir)
     capture = None
+    preparation = None
     run = None
     timings = {}
     primary_error = None
@@ -92,13 +93,17 @@ def benchmark(pipeline, *, args=(), kwargs=None, mode="finite", source_node_id=N
             if node["params"]["loop"] != (mode == "looping"):
                 raise ValueError("All Holofile sources must match the benchmark mode")
         batch_size = sources[source_node_id]["params"]["batch_size"]
+        preparation = _native._BenchmarkPreparation()
         compile_started = perf_counter()
         run = graph._compile(artifacts, capture=False, fuse_tasks=fuse_tasks)
         compiled = perf_counter()
         timings["compile_seconds"] = compiled - compile_started
+        preparation.complete()
+        prepared = perf_counter()
+        timings["preparation_seconds"] = prepared - compiled
         run.start()
         running = perf_counter()
-        timings["startup_seconds"] = running - compiled
+        timings["startup_seconds"] = running - prepared
         initial = run.progress()
         baseline = initial if warmup_seconds == 0 else None
         done = Event()
@@ -178,6 +183,7 @@ def benchmark(pipeline, *, args=(), kwargs=None, mode="finite", source_node_id=N
                 raise
             primary_error.add_note(f"Execution cleanup failed: {cleanup_error}")
         finally:
+            preparation = None
             timings["cleanup_seconds"] = perf_counter() - cleanup_started
             export_started = perf_counter()
             try:

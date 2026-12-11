@@ -72,6 +72,11 @@ struct Task final : hc::ISyncTask {
     launch(c);
     return hc::OpResult::Ok;
   }
+  bool supports_cuda_graph() const noexcept override { return true; }
+  void record_cuda_graph(hc::CudaGraphCtx &c) override {
+    Context bindings{c.inputs, c.outputs};
+    launch(bindings);
+  }
   Launch launch;
 };
 template <class Op> struct Factory final : hc::ISyncTaskFactory {

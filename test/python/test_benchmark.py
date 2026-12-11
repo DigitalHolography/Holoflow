@@ -49,7 +49,8 @@ class BenchmarkTest(unittest.TestCase):
         report = hf.benchmark(slow_trace, warmup_seconds=0)
         self.assertEqual(report.input_frames, 128)
         self.assertEqual(report.results.shape, (128, 8, 8))
-        self.assertGreater(report.makespan_seconds, report.timings["execution_seconds"])
+        self.assertEqual(report.results[0, 0, 0], 2348)
+        self.assert_preparation_accounted(report)
         self.assertGreaterEqual(report.timings["trace_seconds"], 0.02)
         self.assertFalse(report.diagnostics_enabled)
         self.assertIsNone(report.artifacts)
@@ -65,6 +66,13 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(report.steady_input_frames, 0)
         self.assertIsNone(report.input_frames_per_second)
 
+    def assert_preparation_accounted(self, report):
+        phases = ("trace_seconds", "compile_seconds", "preparation_seconds",
+                  "startup_seconds", "execution_seconds")
+        self.assertGreater(report.timings["preparation_seconds"], 0)
+        self.assertLessEqual(sum(report.timings[name] for name in phases),
+                             report.makespan_seconds + 1e-9)
+
     def test_looping_warmup_and_artifacts(self):
         report = hf.benchmark(self.pipeline, kwargs={"loop": True}, mode="looping",
                               warmup_seconds=0.1, duration_seconds=0.2,
@@ -72,6 +80,7 @@ class BenchmarkTest(unittest.TestCase):
         self.assertGreater(report.input_frames, report.steady_input_frames)
         self.assertGreater(report.input_frames_per_second, 0)
         self.assertGreaterEqual(report.steady_seconds, 0.19)
+        self.assert_preparation_accounted(report)
         self.assertTrue(report.artifacts.descriptor_json.is_file())
         self.assertTrue(report.artifacts.descriptor_dot.is_file())
         self.assertTrue(report.artifacts.compiled_dot.is_file())
@@ -79,6 +88,8 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(report.artifacts.perfetto.is_file(), report.perfetto_available)
         saved = json.loads(report.artifacts.report.read_text())
         self.assertEqual(saved["input_frames"], report.input_frames)
+        self.assertEqual(saved["timings"]["preparation_seconds"],
+                         report.timings["preparation_seconds"])
 
     def test_progress_and_manual_artifact_lifetime(self):
         graph = hf.trace(self.pipeline)

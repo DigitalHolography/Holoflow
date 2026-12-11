@@ -16,7 +16,7 @@
 from typing import Annotated, Literal
 from pydantic import Field, StrictBool, model_validator
 from typing_extensions import Self
-from .common import Config, PositiveFloat
+from .common import Config, PositiveFloat, PositiveInt
 
 class MinMax(Config):
     method: Literal['minmax'] = 'minmax'
@@ -43,6 +43,8 @@ class ScalarFigure(Config):
 
 class Outputs(Config):
     directory: str | None = None
+    batch_size: PositiveInt = Field(1, description='Reconstructed time points per batch delivered by each output stream.')
+    export_hdf5: StrictBool = Field(True, description='Write the selected product streams to an HDF5 archive.')
     export_graphs: StrictBool = Field(False, description='Export descriptor and compiled graphs as DOT and SVG beside the recording output.')
     export_perfetto: StrictBool = Field(False, description='Save the Holoflow runtime trace beside the recording output.')
     format: Literal['hdf5'] = 'hdf5'

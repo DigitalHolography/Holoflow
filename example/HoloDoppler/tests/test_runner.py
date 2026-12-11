@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import shutil
 import struct
 import xml.etree.ElementTree as ET
@@ -66,7 +67,7 @@ def test_recording(tmp_path, profile, subset, load_kind, hf, monkeypatch, capsys
     assert nodes["upload_frames"]["type"] == "Memcpy"
     output_path = ["device_products", "download_products", "host_products", "output_fps", "latency", "products"]
     assert set(zip(output_path, output_path[1:])) <= edges
-    transport = {"Holofile", "Memcpy", "BatchQueue", "ArrayStream", "Throughput", "LatencyStart", "LatencyEnd"}
+    transport = {"Holofile", "Memcpy", "BatchQueue", "MultiReaderBatchQueue", "ArrayStream", "Throughput", "LatencyStart", "LatencyEnd"}
     assert all(node["type"].startswith("numpy.") or node["type"] in transport
                for node in graph.to_json()["nodes"].values())
     settings = tmp_path / "run.yaml"
@@ -83,6 +84,17 @@ def test_recording(tmp_path, profile, subset, load_kind, hf, monkeypatch, capsys
         assert not trace.exists()
     graphs = tmp_path / "input_graphs"
     if config.outputs.export_graphs:
+        report, = graphs.glob("run-*/section_cuda_graphs.json")
+        sections = json.loads(report.read_text())
+        compute, = (section for section in sections
+                    if any(task["kind"] == "numpy.fft.fft2" for task in section["tasks"]))
+        assert compute["launches"] > 0, compute["blockers"]
+        if profile == "fast_pca":
+            solver, = (s for s in sections if any(t["name"] == "pca_eigensolver" for t in s["tasks"]))
+            matrices = [s for s in sections if any(t["kind"] == "numpy.matmul" for t in s["tasks"])]
+            assert len(matrices) == 2 and solver not in matrices
+            for stage in [solver, *matrices]:
+                assert stage["launches"] > 0, stage["blockers"]
         run_dir = tmp_path
         for stem in ("descriptor", "compilation_success"):
             assert "digraph" in (run_dir / f"{stem}.dot").read_text(encoding="utf-8")
@@ -141,6 +153,97 @@ def test_recording(tmp_path, profile, subset, load_kind, hf, monkeypatch, capsys
     assert not (tmp_path / "short").exists()
 
 
+@pytest.mark.parametrize("profile,mode,window,discard", [
+    ("fast_fft", "live", 3, 1),
+    ("fast_pca", "cpu_cached", 3, 2),
+    ("fast_fft", "cpu_cached", 1, 0),
+    ("fast_pca", "live", 6, 2),
+    ("fast_fft", "live", 9, 0),
+])
+def test_sliding_average(tmp_path, hf, profile, mode, window, discard):
+    import h5py
+    import numpy as np
+    from holodoppler.runtime.runner import run
+
+    source = tmp_path / "average.holo"
+    raw = np.random.default_rng(42).integers(0, 100, (34, 3, 5), dtype=np.uint16)
+    raw[1:5] *= 3
+    source.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 5, 3, 34,
+                                   raw.nbytes, 0, bytes(35)) + raw.tobytes())
+    data = profiles()[profile].model_dump()
+    data["input"].update(path=str(source), first_frame=1, load_kind=mode)
+    data["outputs"]["batch_size"] = 3
+    pipeline = data["pipeline"]
+    pipeline["partitioning"]["window_size"] = 4
+    pipeline["postprocessing"] = {"sliding_average": {"window_size": window, "discard_first": discard}}
+    if profile == "fast_fft":
+        pipeline["temporal_analysis"]["frequency_selection"]["ranges"] = [(1, 3)]
+    else:
+        pipeline["temporal_analysis"]["components"] = (1, 3)
+    with h5py.File(run(RunConfig.model_validate(data))) as archive:
+        for name in data["outputs"]["products"]:
+            originals = archive[name][:]
+            assert len(originals) == 8
+            averaged = archive[name + "_avg"]
+            assert averaged.shape == (max(0, 9 - discard - window), 3, 5)
+            if len(averaged):
+                assert averaged.attrs["first_frame"] == 1 + discard * 4
+            for i, image in enumerate(averaged):
+                group = originals[discard+i:discard+i+window]
+                np.testing.assert_allclose(image, group.mean(axis=0), rtol=2e-5,
+                                           atol=2e-6 * np.abs(originals).max())
+
+
+@pytest.mark.parametrize("diagnostics", [False, True])
+def test_run_without_hdf5(tmp_path, hf, diagnostics, capsys, monkeypatch):
+    from holodoppler.outputs.hdf5 import ProductWriter
+
+    source = tmp_path / "input.holo"
+    pixels = bytes(12 * 3 * 5 * 2)
+    source.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 5, 3, 12,
+                                   len(pixels), 0, bytes(35)) + pixels)
+    data = profiles()["fast_fft"].model_dump(mode="json")
+    data["input"]["path"] = str(source)
+    data["pipeline"]["partitioning"]["window_size"] = 4
+    data["pipeline"]["temporal_analysis"]["frequency_selection"]["ranges"] = [[1, 3]]
+    data["pipeline"]["postprocessing"] = {"sliding_average": {"window_size": 2}}
+    directory = tmp_path / "outputs"
+    graphs = diagnostics and shutil.which("dot") is not None
+    trace = diagnostics and hf._native.perfetto_available()
+    data["prepare_cuda"] = diagnostics
+    data["outputs"].update(directory=str(directory), export_hdf5=False, batch_size=2,
+                           export_graphs=graphs, export_perfetto=trace)
+    archive = directory / "input.h5"
+    if not diagnostics:
+        directory.mkdir()
+        archive.write_bytes(b"previous run")
+    monkeypatch.setattr("builtins.input", lambda *_: pytest.fail("Unexpected overwrite prompt"))
+    batches = {False: [], True: []}
+    append = ProductWriter.append
+
+    def record_batch(writer, batch, *, averaged):
+        batches[averaged].append(len(batch))
+        append(writer, batch, averaged=averaged)
+
+    monkeypatch.setattr(ProductWriter, "append", record_batch)
+    settings = tmp_path / "run.yaml"
+    settings.write_text(yaml.safe_dump(data))
+    assert main(["run", str(settings)]) == 0
+    report = capsys.readouterr().out
+    assert "3 matched, 0 unmatched" in report
+    assert "Averaged images per product: 2" in report
+    assert ("CUDA preparation:" in report) == diagnostics
+    assert batches == {False: [2, 1], True: [2]}
+    assert str(archive) not in report
+    assert (directory / "compilation_success.svg").exists() == graphs
+    assert (directory / "trace_events.perfetto-trace").exists() == trace
+    if diagnostics:
+        assert not archive.exists()
+    else:
+        assert list(directory.iterdir()) == [archive]
+        assert archive.read_bytes() == b"previous run"
+
+
 @pytest.mark.parametrize("offset,z,shape", [(True, -0.386, (3, 5)), (False, 0.386, (3, 5)),
                                              (True, 0.386, (6, 8))])
 def test_complex_propagation(tmp_path, offset, z, shape, hf):
@@ -188,7 +291,8 @@ def test_complex_propagation(tmp_path, offset, z, shape, hf):
         reference *= kernel / abs(kernel) * np.exp(1j * np.pi * wz * (fx*fx + fy*fy))
     np.testing.assert_allclose(actual, reference, rtol=2e-5, atol=1e-5)
 
-def test_numpy_eigenpairs_and_reduction(tmp_path, hf):
+@pytest.mark.parametrize("uplo", ["L", "U"])
+def test_numpy_eigenpairs_and_reduction(tmp_path, hf, uplo):
     np = pytest.importorskip("numpy")
     from holoflow import numpy as hnp
 
@@ -203,7 +307,7 @@ def test_numpy_eigenpairs_and_reduction(tmp_path, hf):
             matrix = values.astype(hnp.float32).reshape((3, 3), copy=False)
             complex_matrix = matrix.astype(hnp.complex64) + hnp.copy(matrix.T) * 1j
             gram = hnp.conj(complex_matrix).T @ complex_matrix
-            eigenvalues, vectors = hnp.linalg.eigh(gram)
+            eigenvalues, vectors = hnp.linalg.eigh((gram + matrix).T, UPLO=uplo)
             column_sums = hnp.sum(hnp.square(matrix.T), axis=1)
             return tuple(hf.sinks.numpy(x) for x in (eigenvalues, vectors, column_sums))
 
@@ -212,6 +316,10 @@ def test_numpy_eigenpairs_and_reduction(tmp_path, hf):
         eigenvalues, vectors, sums = execution.result()
     matrix = raw[0] + 1j * raw[0].T
     gram = matrix.conj().T @ matrix
+    triangle = (gram + raw[0]).T
+    half = np.tril(triangle, -1) if uplo == "L" else np.triu(triangle, 1)
+    gram = half + half.conj().T + np.diag(triangle.diagonal().real)
+    np.testing.assert_allclose(eigenvalues, np.linalg.eigvalsh(gram), atol=1e-4)
     np.testing.assert_allclose(gram @ vectors, vectors * eigenvalues, atol=1e-4)
     np.testing.assert_array_equal(sums, (raw[0] ** 2).sum(axis=0))
 

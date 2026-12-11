@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 #include "array_collector.hh"
+#include "curaii/cuda.hh"
 #include "fft_fusion.hh"
 #include "finite_graph.hh"
 #include "holoflow/runtime/cooperative_fusion.hh"
@@ -13,6 +14,7 @@
 #include "throughput.hh"
 #include <algorithm>
 #include <condition_variable>
+#include <cstdint>
 #include <cuda_runtime_api.h>
 #include <limits>
 #include <pybind11/pybind11.h>
@@ -93,6 +95,19 @@ namespace hr = holoflow::runtime;
 using Json   = nlohmann::json;
 
 namespace {
+class BenchmarkPreparation {
+public:
+  void complete() {
+    // An idle sync alone can miss the first-work delay after a large pinned allocation.
+    CUDA_CHECK(cudaMemsetAsync(word_.get(), 0, sizeof(std::uint32_t), stream_.get()));
+    CUDA_CHECK(cudaDeviceSynchronize());
+  }
+
+private:
+  curaii::CudaStream                       stream_{cudaStreamNonBlocking};
+  curaii::unique_device_ptr<std::uint32_t> word_ = curaii::make_unique_device_ptr<std::uint32_t>(1);
+};
+
 class VoidTask final : public hc::ISyncTask {
 public:
   hc::OpResult execute(hc::SyncCtx &) override { return hc::OpResult::Ok; }
@@ -840,6 +855,10 @@ PYBIND11_MODULE(_native, m) {
       .def("begin_trace", &ProfileCapture::begin_trace)
       .def("end_trace", &ProfileCapture::end_trace)
       .def("close", &ProfileCapture::close, py::call_guard<py::gil_scoped_release>());
+  py::class_<BenchmarkPreparation>(m, "_BenchmarkPreparation",
+                                   py::release_gil_before_calling_cpp_dtor())
+      .def(py::init<>(), py::call_guard<py::gil_scoped_release>())
+      .def("complete", &BenchmarkPreparation::complete, py::call_guard<py::gil_scoped_release>());
   m.def("flush_diagnostics", &hr::flush_diagnostics, py::call_guard<py::gil_scoped_release>());
   m.def("_slope_recipe", &holoflow::python::slope::recipe_json);
   m.def("_slope_constants", &holoflow::python::slope::constants_json);

@@ -79,25 +79,36 @@ struct Eigh {
     auto a = r.input_descs[0];
     auto h = std::make_shared<curaii::CusolverDnHandle>();
     CUSOLVER_CHECK(cusolverDnSetStream(h->get(), s));
-    int  n = narrow(a.shape[0]), work = 0;
-    auto mode = j.at("uplo") == "U" ? CUBLAS_FILL_MODE_UPPER : CUBLAS_FILL_MODE_LOWER;
-    auto tmp  = std::make_shared<curaii::unique_device_ptr<cuFloatComplex>>(
-        curaii::make_unique_device_ptr<cuFloatComplex>(a.num_elements(), s));
-    CUSOLVER_CHECK(cusolverDnCheevd_bufferSize(h->get(), CUSOLVER_EIG_MODE_VECTOR, mode, n,
-                                               tmp->get(), n, nullptr, &work));
-    auto scratch = std::make_shared<curaii::unique_device_ptr<cuFloatComplex>>(
-        curaii::make_unique_device_ptr<cuFloatComplex>(work, s));
-    auto info =
-        std::make_shared<curaii::unique_device_ptr<int>>(curaii::make_unique_device_ptr<int>(1, s));
+    const int  n    = narrow(a.shape[0]);
+    const auto mode = j.at("uplo") == "U" ? CUBLAS_FILL_MODE_UPPER : CUBLAS_FILL_MODE_LOWER;
+    // Keep the batched solver path for one matrix, as in HoloVibes PCA.
+    constexpr int batches = 2;
+    auto          params  = std::make_shared<curaii::CusolverDnParams>();
+    auto          tmp     = std::make_shared<curaii::unique_device_ptr<cuFloatComplex>>(
+        curaii::make_unique_device_ptr<cuFloatComplex>(a.num_elements() * batches, s));
+    auto values = std::make_shared<curaii::unique_device_ptr<float>>(
+        curaii::make_unique_device_ptr<float>(size_t(n) * batches, s));
+    auto info = std::make_shared<curaii::unique_device_ptr<int>>(
+        curaii::make_unique_device_ptr<int>(batches, s));
+    size_t device_bytes{}, host_bytes{};
+    CUSOLVER_CHECK(cusolverDnXsyevBatched_bufferSize(
+        h->get(), params->get(), CUSOLVER_EIG_MODE_VECTOR, mode, n, CUDA_C_32F, tmp->get(), n,
+        CUDA_R_32F, values->get(), CUDA_C_32F, &device_bytes, &host_bytes, batches));
+    auto scratch = std::make_shared<curaii::unique_device_ptr<std::byte>>();
+    if (device_bytes)
+      *scratch = curaii::make_unique_device_ptr<std::byte>(device_bytes, s);
+    auto host = std::make_shared<std::vector<std::byte>>(host_bytes);
     return [=](Context &c) {
       map(a.num_elements(), s,
           Transpose{ptr<cuFloatComplex>(c.inputs[0]), tmp->get(), size_t(n), layout(a)});
-      CUSOLVER_CHECK(cusolverDnCheevd(h->get(), CUSOLVER_EIG_MODE_VECTOR, mode, n, tmp->get(), n,
-                                      ptr<float>(c.outputs[0]), scratch->get(), work, info->get()));
-      int status = 0;
-      CUDA_CHECK(cudaMemcpyAsync(&status, info->get(), sizeof(status), cudaMemcpyDeviceToHost, s));
-      CUDA_CHECK(cudaStreamSynchronize(s));
-      require(status == 0, "Hermitian eigensolver failed");
+      CUDA_CHECK(cudaMemsetAsync(tmp->get() + a.num_elements(), 0,
+                                 a.num_elements() * sizeof(cuFloatComplex), s));
+      CUSOLVER_CHECK(cusolverDnXsyevBatched(h->get(), params->get(), CUSOLVER_EIG_MODE_VECTOR, mode,
+                                            n, CUDA_C_32F, tmp->get(), n, CUDA_R_32F, values->get(),
+                                            CUDA_C_32F, scratch->get(), device_bytes, host->data(),
+                                            host_bytes, info->get(), batches));
+      CUDA_CHECK(cudaMemcpyAsync(c.outputs[0].data(), values->get(), size_t(n) * sizeof(float),
+                                 cudaMemcpyDeviceToDevice, s));
       map(a.num_elements(), s,
           Transpose{tmp->get(), ptr<cuFloatComplex>(c.outputs[1]), size_t(n),
                     layout(r.output_descs[1])});

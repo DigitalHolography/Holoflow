@@ -13,17 +13,28 @@
 # limitations under the License.
 
 from typing import Literal
-from pydantic import Field, model_validator
+from pydantic import Field, StrictBool, model_validator
 from typing_extensions import Self
-from .common import Config, Input, Acquisition, FastPartition
+from .common import Config, Input, Acquisition, FastPartition, PositiveInt, NonnegativeInt
 from .propagation import Fresnel
 from .temporal import FastAnalysis, FastFFT, PCA
 from .output import Outputs, ScalarFigure
+
+class SlidingAverage(Config):
+    window_size: PositiveInt = Field(description="Number of reconstructed images per full sliding mean.")
+    discard_first: NonnegativeInt = Field(0, description="Initial reconstructed images excluded from the average.")
+
+    def output_count(self, input_count):
+        return max(0, input_count - self.discard_first - self.window_size + 1)
+
+class Postprocessing(Config):
+    sliding_average: SlidingAverage | None = None
 
 class FastPipeline(Config):
     partitioning: FastPartition = Field(default_factory=FastPartition)
     propagation: Fresnel
     temporal_analysis: FastAnalysis
+    postprocessing: Postprocessing = Field(default_factory=Postprocessing)
     @model_validator(mode='after')
     def check_packet(self) -> Self:
         n = self.partitioning.window_size
@@ -50,6 +61,7 @@ class RunConfig(Config):
     input: Input = Field(default_factory=Input)
     acquisition: Acquisition
     pipeline: FastPipeline
+    prepare_cuda: StrictBool = Field(False, description="Run CUDA benchmark preparation after compilation and before processing the recording.")
     outputs: Outputs
     figures: dict[str,ScalarFigure] = Field(default_factory=dict)
     @model_validator(mode='after')

@@ -1,6 +1,6 @@
 # CUDA NumPy target
 
-Use `with holoflow.numpy.target():` during tracing to select qualified native factories. The library links to Holoflow core and curaii. Its registry contains standalone CUDA factories for packet math, constants and views. The recording source, transfer, queue and sink belong to the enclosing graph. Each numerical node runs independently.
+Use `with holoflow.numpy.target():` during tracing to select qualified native factories. The library links to Holoflow core and curaii. Its registry contains standalone CUDA factories for packet math, constants and views. The recording source, transfer, queue and sink belong to the enclosing graph. The runtime records eligible compute sections into CUDA graphs and replays them for subsequent packets.
 
 | Operation used by HoloDoppler | Contract |
 |---|---|
@@ -12,7 +12,7 @@ Use `with holoflow.numpy.target():` during tracing to select qualified native fa
 | sum | Reduce float32 input along the specified axes, accumulating in float32. Parallel summation can differ in rounding from NumPy. NaNs propagate, as does NaN from combining opposite infinities. |
 | fft.fft, fft.fft2 | The recording graph uses complex64 input and output and orthonormal scaling. The 1-D transform accepts a selected axis; the spatial transform uses the last two axes. Nonfinite inputs can contaminate an entire transform. |
 | fft.fftshift | Circularly shift selected axes by half their extent rounded down, preserving dtype and values. |
-| matmul, linalg.eigh | Matmul accepts two 2-D float32 or complex64 matrices of matching dtype, including transposed matrices and leading-dimension padding. Eigh accepts 2-D complex64 matrices. Eigh consumes the selected triangle of a finite Hermitian matrix and returns ascending float32 eigenvalues and complex64 eigenvector columns. Vector phases and bases in repeated eigenspaces are implementation dependent. |
+| matmul, linalg.eigh | Matmul accepts two 2-D float32 or complex64 matrices of matching dtype, including transposed matrices and leading-dimension padding. Eigh accepts 2-D complex64 matrices. Eigh consumes the selected triangle of a finite Hermitian matrix and returns ascending float32 eigenvalues and complex64 eigenvector columns. CUDA and cuSOLVER API errors propagate. Per-matrix convergence status stays on the device, so nonconvergence does not raise an exception. Vector phases and bases in repeated eigenspaces are implementation dependent. |
 
 Device arrays are nonempty. Holoflow represents a scalar, including a full reduction result, with shape (1,). No NumPy floating-point warning or `seterr` API is implemented. Device literals accept rectangular float32, uint8 and uint32 arrays and float32 or complex64 scalars. Casts support camera uint8/uint16/uint32 and floating-point inputs with float32 or complex64 output. Complex-to-real casting takes the real component. Arrays support up to twelve axes. Slice accepts integer indices and nonempty slices with positive steps. Reshape and transpose preserve storage where strides permit. Copy and concatenate materialize contiguous device outputs.
 

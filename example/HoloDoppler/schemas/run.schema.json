@@ -147,6 +147,9 @@
             }
           ],
           "title": "Temporal Analysis"
+        },
+        "postprocessing": {
+          "$ref": "#/$defs/Postprocessing"
         }
       },
       "required": [
@@ -349,6 +352,19 @@
           "default": null,
           "title": "Directory"
         },
+        "batch_size": {
+          "default": 1,
+          "description": "Reconstructed time points per batch delivered by each output stream.",
+          "exclusiveMinimum": 0,
+          "title": "Batch Size",
+          "type": "integer"
+        },
+        "export_hdf5": {
+          "default": true,
+          "description": "Write the selected product streams to an HDF5 archive.",
+          "title": "Export Hdf5",
+          "type": "boolean"
+        },
         "export_graphs": {
           "default": false,
           "description": "Export descriptor and compiled graphs as DOT and SVG beside the recording output.",
@@ -480,6 +496,24 @@
         "method"
       ]
     },
+    "Postprocessing": {
+      "additionalProperties": false,
+      "properties": {
+        "sliding_average": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlidingAverage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "Postprocessing",
+      "type": "object"
+    },
     "Provenance": {
       "additionalProperties": false,
       "properties": {
@@ -571,6 +605,29 @@
       ],
       "title": "ScalarFigure",
       "type": "object"
+    },
+    "SlidingAverage": {
+      "additionalProperties": false,
+      "properties": {
+        "window_size": {
+          "description": "Number of reconstructed images per full sliding mean.",
+          "exclusiveMinimum": 0,
+          "title": "Window Size",
+          "type": "integer"
+        },
+        "discard_first": {
+          "default": 0,
+          "description": "Initial reconstructed images excluded from the average.",
+          "minimum": 0,
+          "title": "Discard First",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "window_size"
+      ],
+      "title": "SlidingAverage",
+      "type": "object"
     }
   },
   "additionalProperties": false,
@@ -593,6 +650,12 @@
     },
     "pipeline": {
       "$ref": "#/$defs/FastPipeline"
+    },
+    "prepare_cuda": {
+      "default": false,
+      "description": "Run CUDA benchmark preparation after compilation and before processing the recording.",
+      "title": "Prepare Cuda",
+      "type": "boolean"
     },
     "outputs": {
       "$ref": "#/$defs/Outputs"
