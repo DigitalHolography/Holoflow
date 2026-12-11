@@ -14,6 +14,7 @@
 
 #include "ui/preferences_dialog.hh"
 
+#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
@@ -21,17 +22,23 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QGroupBox>
+#include <QHBoxLayout>
 #include <QLabel>
+#include <QMessageBox>
+#include <QPalette>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStringList>
 #include <QVBoxLayout>
 #include <algorithm>
 
 #include "pipeline/manager.hh"
-#include "ui/widgets/collapsible_section.hh"
+#include "ui/settings_browser_widget.hh"
+#include "ui/theme.hh"
+#include "ui/theme_editor_dialog.hh"
 
 namespace holovibes::ui {
 
@@ -85,10 +92,30 @@ QComboBox *create_combo_box(QWidget *parent, const QStringList &items) {
 // Keep checkboxes separate from their labels so every interactive control shares the same edge.
 // For rows with multiple controls, order them label, action button, then selector.
 void add_control_row(QFormLayout *form, QWidget *control, const QString &text) {
-  auto *label = new QLabel(text, control->parentWidget());
-  label->setFixedWidth(280);
+  auto *row    = new QWidget(form->parentWidget());
+  auto *layout = new QHBoxLayout(row);
+  layout->setContentsMargins(0, 4, 0, 4);
+  auto *details        = new QWidget(row);
+  auto *details_layout = new QVBoxLayout(details);
+  details_layout->setContentsMargins(0, 0, 0, 0);
+  auto *label = new QLabel(text, details);
   label->setBuddy(control);
-  form->addRow(label, control);
+  details_layout->addWidget(label);
+  const QString description =
+      control->toolTip().isEmpty() ? QObject::tr("Description to be added.") : control->toolTip();
+  auto *explanation = new QLabel(description, details);
+  explanation->setWordWrap(true);
+  QFont small_font = explanation->font();
+  small_font.setPointSize(std::max(7, small_font.pointSize() - 1));
+  explanation->setFont(small_font);
+  explanation->setForegroundRole(QPalette::PlaceholderText);
+  details_layout->addWidget(explanation);
+  details->setMinimumWidth(220);
+  layout->addWidget(details, 1);
+  control->setMinimumWidth(180);
+  layout->addWidget(control);
+  row->setProperty("searchText", (text + ' ' + description).toLower());
+  form->addRow(row);
 }
 
 void add_checkbox_row(QFormLayout *form, QCheckBox *checkbox, const QString &text) {
@@ -152,18 +179,23 @@ public:
       : QDialog(parent), manager_(manager),
         on_auto_count_changed_(std::move(on_auto_count_changed)) {
     setWindowTitle(tr("Preferences"));
-    setMinimumWidth(400);
-    resize(600, 500);
+    setMinimumSize(640, 420);
+    resize(900, 620);
 
     auto *dialog_layout = new QVBoxLayout(this);
-    auto *scroll_area   = new QScrollArea(this);
-    scroll_area->setObjectName("preferencesScrollArea");
-    scroll_area->setWidgetResizable(true);
-    scroll_area->setFrameShape(QFrame::NoFrame);
-    scroll_area->viewport()->setObjectName("preferencesScrollViewport");
-    auto *sections = new QWidget(scroll_area);
-    sections->setObjectName("preferencesSections");
-    auto *sections_layout = new QVBoxLayout(sections);
+    auto *browser       = new SettingsBrowserWidget(tr("Search preferences"), this);
+    dialog_layout->addWidget(browser, 1);
+    const auto add_category = [browser](QGroupBox *group) {
+      auto *page = new QScrollArea(browser);
+      page->setWidgetResizable(true);
+      page->setFrameShape(QFrame::NoFrame);
+      auto *content = new QWidget(page);
+      auto *column  = new QVBoxLayout(content);
+      column->addWidget(group);
+      column->addStretch();
+      page->setWidget(content);
+      browser->add_page(group->title(), page);
+    };
 
     auto *import_group_box        = new QGroupBox(tr("Import"), this);
     auto *import_form             = new QFormLayout();
@@ -175,7 +207,7 @@ public:
            "opening a new .holo file. When off, load settings saved in the file if available."));
     add_checkbox_row(import_form, keep_current_config_checkbox_, tr("Always keep current config"));
     import_group_box->setLayout(import_form);
-    sections_layout->addWidget(import_group_box);
+    add_category(import_group_box);
 
     auto *recording_group_box = new QGroupBox(tr("Recording"), this);
     auto *recording_form      = new QFormLayout();
@@ -189,7 +221,7 @@ public:
     add_checkbox_row(recording_form, auto_processed_record_count_checkbox_,
                      tr("Set processed frame count automatically"));
     recording_group_box->setLayout(recording_form);
-    sections_layout->addWidget(recording_group_box);
+    add_category(recording_group_box);
 
     auto *layout_group_box         = new QGroupBox(tr("Layout"), this);
     auto *layout_form              = new QFormLayout();
@@ -201,16 +233,61 @@ public:
     add_checkbox_row(layout_form, save_controls_layout_checkbox_,
                      tr("Save controls layout on exit"));
     layout_group_box->setLayout(layout_form);
-    sections_layout->addWidget(layout_group_box);
+    add_category(layout_group_box);
+
+    auto *appearance_group = new QGroupBox(tr("Appearance"), this);
+    auto *appearance_form  = new QFormLayout();
+    theme_combo_           = new QComboBox(this);
+    theme_combo_->setToolTip(tr("Choose the appearance used throughout Holovibes."));
+    delete_theme_button_ = new QPushButton(tr("Delete theme…"), this);
+    delete_theme_button_->setToolTip(tr("Delete the selected custom theme file."));
+    refresh_theme_choices(saved_theme_id(QSettings{}));
+    add_control_row(appearance_form, theme_combo_, tr("Theme"));
+    add_control_row(appearance_form, delete_theme_button_, tr("Custom theme file"));
+    connect(delete_theme_button_, &QPushButton::clicked, this, [this]() {
+      const QString id = theme_combo_->currentData().toString();
+      if (!custom_theme_ids().contains(id))
+        return;
+      if (QMessageBox::question(this, tr("Delete theme"),
+                                tr("Delete the custom theme “%1”?").arg(custom_theme_name(id))) !=
+          QMessageBox::Yes)
+        return;
+      QSettings  settings;
+      const bool was_active = saved_theme_id(settings) == id;
+      QString    error;
+      if (!delete_custom_theme(settings, id, &error)) {
+        QMessageBox::warning(this, tr("Cannot delete theme"), error);
+        return;
+      }
+      if (was_active) {
+        settings.sync();
+        apply_saved_theme(*qApp, settings);
+      }
+      refresh_theme_choices(saved_theme_id(settings));
+    });
+    auto *customize_theme_button = new QPushButton(tr("Customize…"), this);
+    customize_theme_button->setToolTip(
+        tr("Edit all colors, save named themes, or import and export JSON."));
+    add_control_row(appearance_form, customize_theme_button, tr("Custom themes"));
+    connect(customize_theme_button, &QPushButton::clicked, this, [this]() {
+      QSettings         settings;
+      ThemeEditorDialog editor(this, settings, theme_combo_->currentData().toString());
+      if (editor.exec() != QDialog::Accepted)
+        return;
+      refresh_theme_choices(editor.selected_id());
+      apply_button_->setEnabled(true);
+    });
+    appearance_group->setLayout(appearance_form);
+    add_category(appearance_group);
 
     // Dump preferences
     auto *graph_spec_dump_group_box =
         setup_graph_spec_dump_preferences(manager_.get_graph_spec_dump_preferences());
-    sections_layout->addWidget(graph_spec_dump_group_box);
+    add_category(graph_spec_dump_group_box);
 
     auto *graph_compiled_dump_group_box =
         setup_graph_compiled_dump_preferences(manager_.get_graph_compiled_dump_preferences());
-    sections_layout->addWidget(graph_compiled_dump_group_box);
+    add_category(graph_compiled_dump_group_box);
 
     auto *runtime_failure_group_box = new QGroupBox(tr("Failure Diagnostics"), this);
     auto *runtime_failure_form      = new QFormLayout();
@@ -223,11 +300,7 @@ public:
     add_checkbox_row(runtime_failure_form, runtime_failure_graph_checkbox_,
                      tr("Dump graph on failure"));
     runtime_failure_group_box->setLayout(runtime_failure_form);
-    sections_layout->addWidget(runtime_failure_group_box);
-    sections_layout->addStretch();
-    scroll_area->setWidget(sections);
-    dialog_layout->addWidget(scroll_area);
-
+    add_category(runtime_failure_group_box);
     // Apply / Close
     auto *button_box = new QDialogButtonBox(QDialogButtonBox::Close, this);
     apply_button_    = button_box->addButton(tr("Apply"), QDialogButtonBox::ActionRole);
@@ -240,13 +313,22 @@ public:
   }
 
 private:
-  void make_collapsible(CollapsibleSection *group_box, QFormLayout *form) {
-    group_box->setContentForm(form);
+  void refresh_theme_choices(const QString &preferred_id) {
+    const QSignalBlocker blocker(theme_combo_);
+    theme_combo_->clear();
+    theme_combo_->addItem(tr("Light"), QStringLiteral("light"));
+    theme_combo_->addItem(tr("Dark"), QStringLiteral("dark"));
+    for (const QString &id : custom_theme_ids())
+      theme_combo_->addItem(custom_theme_name(id), id);
+    const int index = theme_combo_->findData(preferred_id);
+    theme_combo_->setCurrentIndex(index >= 0 ? index : 0);
+    delete_theme_button_->setEnabled(
+        theme_combo_->currentData().toString().startsWith(QLatin1String("custom_")));
   }
 
   QGroupBox *
   setup_graph_spec_dump_preferences(const GraphSpecDumpPreferences &graph_spec_dump_preferences) {
-    auto *group_box  = new CollapsibleSection(tr("Graph Dump Spec"), this, false);
+    auto *group_box  = new QGroupBox(tr("Graph Dump Spec"), this);
     auto *input_form = new QFormLayout();
     input_form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
 
@@ -298,14 +380,14 @@ private:
     add_checkbox_row(input_form, graph_spec_dump_preferences_widgets_.edge_indices_checkbox_,
                      tr("Edge indices"));
 
-    make_collapsible(group_box, input_form);
+    group_box->setLayout(input_form);
     return group_box;
   }
 
   // TODO add compiled graph preferences args
   QGroupBox *setup_graph_compiled_dump_preferences(
       const GraphCompiledDumpPreferences &graph_compiled_dump_preferences) {
-    auto *group_box  = new CollapsibleSection(tr("Graph Compiled Spec"), this, false);
+    auto *group_box  = new QGroupBox(tr("Graph Compiled Spec"), this);
     auto *input_form = new QFormLayout();
     input_form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
 
@@ -415,7 +497,7 @@ private:
                      graph_compiled_dump_preferences_widgets_.resources_toggle_checkbox_,
                      tr("Resource info"));
 
-    make_collapsible(group_box, input_form);
+    group_box->setLayout(input_form);
     return group_box;
   }
 
@@ -475,8 +557,11 @@ private:
     settings.setValue(kAutoProcessedRecordCountKey,
                       auto_processed_record_count_checkbox_->isChecked());
     settings.setValue(kSaveControlsLayoutKey, save_controls_layout_checkbox_->isChecked());
+    const QString theme_id = theme_combo_->currentData().toString();
+    save_theme_id(settings, theme_id);
     save_graph_preferences(settings, graph_spec_dump_preferences, graph_compiled_dump_preferences);
     settings.sync();
+    apply_saved_theme(*qApp, settings);
     if (auto_count_changed)
       on_auto_count_changed_();
   }
@@ -535,6 +620,11 @@ private:
             [this](bool) { apply_button_->setEnabled(true); });
     connect(save_controls_layout_checkbox_, &QCheckBox::toggled, this,
             [this](bool) { apply_button_->setEnabled(true); });
+    connect(theme_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+      apply_button_->setEnabled(true);
+      delete_theme_button_->setEnabled(
+          theme_combo_->currentData().toString().startsWith(QLatin1String("custom_")));
+    });
   }
 
   holovibes::pipeline::Manager &manager_;
@@ -582,6 +672,8 @@ private:
   QCheckBox                          *keep_current_config_checkbox_         = nullptr;
   QCheckBox                          *auto_processed_record_count_checkbox_ = nullptr;
   QCheckBox                          *save_controls_layout_checkbox_        = nullptr;
+  QComboBox                          *theme_combo_                          = nullptr;
+  QPushButton                        *delete_theme_button_                  = nullptr;
 };
 
 } // namespace

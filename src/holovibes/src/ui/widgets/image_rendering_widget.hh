@@ -118,7 +118,6 @@ public:
   QSpinBox        *filter_2d_outer_spin();
   QComboBox       *space_transform_combo();
   QComboBox       *time_transform_combo();
-  QComboBox       *pca_type_combo();
   QSpinBox        *time_window_spin();
   QSpinBox        *lambda_spin();
   QSpinBox        *focus_spin();
@@ -147,7 +146,7 @@ private:
   void        update_spatial_contrast_controls();
   void        update_spatial_contrast_display_range();
   void        update_time_window_limits();
-  void        update_pca_type_options();
+  void        update_pca_transform_option();
 
   QComboBox       *image_combo_;
   QSpinBox        *time_stride_spin_;
@@ -156,8 +155,6 @@ private:
   QSpinBox        *filter_2d_outer_spin_;
   QComboBox       *space_transform_combo_;
   QComboBox       *time_transform_combo_;
-  QLabel          *pca_type_label_;
-  QComboBox       *pca_type_combo_;
   QSpinBox        *time_window_spin_;
   QSpinBox        *lambda_spin_;
   QSpinBox        *focus_spin_;

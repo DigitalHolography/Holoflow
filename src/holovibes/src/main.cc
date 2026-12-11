@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <QApplication>
+#include <QSettings>
 #include <cstdlib>
 #include <string_view>
 
@@ -56,10 +57,12 @@ int main(int argc, char **argv) {
   QCoreApplication::setApplicationVersion(HOLOVIBES_VERSION_SEMVER2);
   holovibes::utils::setupAppData();
   QApplication app(argc, argv);
-  holovibes::ui::apply_dark_clinical_theme(app);
+  QSettings    theme_settings;
+  holovibes::ui::migrate_legacy_themes(theme_settings);
+  holovibes::ui::apply_saved_theme(app, theme_settings);
 
-  holovibes::ui::MainWindow main_window;
   app.setWindowIcon(QIcon(":/resources/holovibes/assets/holovibes_logo.png"));
+  holovibes::ui::MainWindow main_window;
   main_window.show();
   return QApplication::exec();
 }

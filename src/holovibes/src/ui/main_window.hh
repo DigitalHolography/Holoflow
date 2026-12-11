@@ -31,10 +31,10 @@
 #include <cstddef>
 #include <optional>
 
-#include "pipeline/field_help.hh"
 #include "pipeline/manager.hh"
 #include "pipeline/settings.hh"
 #include "pipeline/validation.hh"
+#include "ui/source_info_reader.hh"
 #include "ui/widgets/export_widget.hh"
 #include "ui/widgets/image_rendering_widget.hh"
 #include "ui/widgets/import_widget.hh"
@@ -50,6 +50,7 @@ namespace holovibes::ui {
 class ZernikeHistoryWidget;
 class SelectedWidgetSettingsPanel;
 class VisualizationWorkspace;
+class ControlsPanel;
 class UpdateChecker;
 class GraphVisualizerWidget;
 
@@ -77,15 +78,6 @@ private slots:
   void on_raw_record_stopped_failure(const QString &error, std::optional<size_t> id);
 
 private:
-  ImportWidget                *import_widget_;
-  ExportWidget                *export_widget_;
-  ImageRenderingWidget        *render_widget_;
-  PipelineQueuesWidget        *pipeline_queues_widget_;
-  ViewWidget                  *view_widget_;
-  SystemMonitorWidget         *monitor_widget_;
-  RecordMonitorWidget         *record_widget_;
-  SelectedWidgetSettingsPanel *selected_widget_settings_panel_;
-
   void show_pipeline_error_popup(const QString &message);
   void on_start_pipeline_success();
   void on_start_pipeline_failure(const QString &error);
@@ -101,10 +93,8 @@ private:
   void on_update_acquisition(size_t id, size_t frame_acquired);
   void on_raw_record_flushing_finished(size_t id);
 
-  bool validate_inputs();
+  bool validate_inputs(bool show_source_error = false);
   void log_input_frame_size_once(const std::filesystem::path &path, size_t width, size_t height);
-  void apply_validation_result(const pipeline::ValidationResult &result);
-  void refresh_validation_tooltips(const pipeline::ValidationResult &result);
   pipeline::ValidationContext build_validation_context(const pipeline::Settings &settings) const;
   void                        setup_validation_connections();
   void                        setup_update_connections();
@@ -127,6 +117,10 @@ private:
   void check_for_updates();
   void show_fft_frequency_tool();
   void show_preferences();
+  void reload_settings_file();
+  void save_settings_file();
+  void load_settings_file();
+  bool load_settings_file_from_path(const QString &path, bool show_error);
   void show_pipeline_graph();
   void open_dot_file();
 
@@ -135,14 +129,10 @@ private:
   void    on_selected_visualization_changed(const QString &visualization_id);
   void    reset_pipeline_ui_after_stop();
   void    configure_unsupported_features();
-  void    save_persistent_state();
-  void    restore_persistent_state();
-  QString sanitize_recording_token(const QString &value) const;
-  QString find_patient(QString name) const;
-  QString find_date(QString name) const;
-  QString find_eye(QString name) const;
+  void    save_persistent_state(bool           controls_only = false,
+                                const QString &group         = QStringLiteral("ui/current"));
+  void    restore_persistent_state(bool controls_only = false);
   QString recording_file_name(int acquisition_id) const;
-  QString acquisition_label(int acquisition_id) const;
   void    update_acquisition_label();
   void    update_recording_path_preview();
   void    update_processed_recording_frame_count();
@@ -152,6 +142,17 @@ private:
   std::filesystem::path makeRecordingPath(const QString &userText);
   QStringList           load_available_camera_configs();
   std::string           get_selected_camera_config_path();
+
+private:
+  mutable SourceInfoCache      source_info_cache_;
+  ImportWidget                *import_widget_;
+  ExportWidget                *export_widget_;
+  ImageRenderingWidget        *render_widget_;
+  PipelineQueuesWidget        *pipeline_queues_widget_;
+  ViewWidget                  *view_widget_;
+  SystemMonitorWidget         *monitor_widget_;
+  RecordMonitorWidget         *record_widget_;
+  SelectedWidgetSettingsPanel *selected_widget_settings_panel_;
 
   // Current state
   bool                  update_in_progress_ = false;
@@ -198,12 +199,14 @@ private:
   QPushButton            *stop_command_button_        = nullptr;
   QPushButton            *record_command_button_      = nullptr;
   QPushButton            *stop_record_command_button_ = nullptr;
+  QPushButton            *reload_settings_button_     = nullptr;
   QLabel                 *pipeline_status_label_      = nullptr;
   QLabel                 *source_status_label_        = nullptr;
   QLabel                 *view_status_label_          = nullptr;
   QLabel                 *fps_status_label_           = nullptr;
   QLabel                 *recording_status_label_     = nullptr;
   VisualizationWorkspace *display_workspace_          = nullptr;
+  ControlsPanel          *controls_panel_             = nullptr;
   QSplitter              *controls_splitter_          = nullptr;
   QWidget                *right_sidebar_              = nullptr;
   bool                    splitter_manually_resized_  = false;
