@@ -28,6 +28,7 @@ extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/mathematics.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
@@ -74,6 +75,89 @@ AVPixelFormat input_pixel_format(const detail::RecordingGeometry &geometry) {
   return geometry.bits_per_pixel == 8 ? AV_PIX_FMT_GRAY8 : AV_PIX_FMT_GRAY16LE;
 }
 
+// ---- H.264 helpers ----
+bool is_h264_codec(const AVCodec *codec) {
+  return codec != nullptr && codec->id == AV_CODEC_ID_H264;
+}
+
+bool is_requested_h264(const FfmpegSettings &settings) {
+  return settings.codec == "libopenh264" ||
+         is_h264_codec(avcodec_find_encoder_by_name(settings.codec.c_str()));
+}
+
+constexpr const char *kH264FallbackNames[] = {"h264_nvenc", "h264_qsv", "h264_amf",
+                                              "libx264",    "h264_mf",  "libopenh264"};
+
+struct H264Limits {
+  std::uint64_t max_macroblocks;
+  const char   *level;
+};
+
+H264Limits h264_limits(const AVCodec *codec) {
+  return std::strcmp(codec->name, "libopenh264") == 0 ? H264Limits{36864, "5.2"}
+                                                      : H264Limits{139264, "6.2"};
+}
+
+std::uint64_t h264_macroblocks(int width, int height) {
+  const auto mb_width  = (static_cast<std::uint64_t>(width) + 15) / 16;
+  const auto mb_height = (static_cast<std::uint64_t>(height) + 15) / 16;
+  return mb_width * mb_height;
+}
+
+std::uint64_t h264_max_macroblocks_per_side(const AVCodec *codec) {
+  const auto max_fs = h264_limits(codec).max_macroblocks;
+  return static_cast<std::uint64_t>(std::sqrt(8.0L * max_fs));
+}
+
+bool h264_dimensions_supported(const AVCodec *codec, int width, int height) {
+  if (!is_h264_codec(codec))
+    return true;
+  const auto max_side = h264_max_macroblocks_per_side(codec);
+  return h264_macroblocks(width, height) <= h264_limits(codec).max_macroblocks &&
+         (static_cast<std::uint64_t>(width) + 15) / 16 <= max_side &&
+         (static_cast<std::uint64_t>(height) + 15) / 16 <= max_side;
+}
+
+bool h264_exceeds_level_5_2(int width, int height) {
+  constexpr std::uint64_t max_fs   = 36864;
+  const auto              max_side = static_cast<std::uint64_t>(std::sqrt(8.0L * max_fs));
+  return h264_macroblocks(width, height) > max_fs ||
+         (static_cast<std::uint64_t>(width) + 15) / 16 > max_side ||
+         (static_cast<std::uint64_t>(height) + 15) / 16 > max_side;
+}
+
+std::string h264_size_error(const AVCodec *codec, int width, int height) {
+  const auto limits = h264_limits(codec);
+  return "H.264 encoder " + std::string(codec->name) + " supports at most " +
+         std::to_string(limits.max_macroblocks) + " macroblocks per frame (Level " + limits.level +
+         "); " + std::to_string(width) + "x" + std::to_string(height) + " = " +
+         std::to_string(h264_macroblocks(width, height)) + " macroblocks; per-side limit " +
+         std::to_string(h264_max_macroblocks_per_side(codec)) + " macroblocks";
+}
+
+const AVCodec *find_h264_fallback_encoder() {
+  for (const auto *name : kH264FallbackNames) {
+    const auto *codec = avcodec_find_encoder_by_name(name);
+    if (is_h264_codec(codec))
+      return codec;
+  }
+  return nullptr;
+}
+
+int output_dimension(const FfmpegSettings &settings, const detail::RecordingGeometry &geometry,
+                     bool width) {
+  const auto dimension = settings.resize_to_square
+                             ? std::max(geometry.frame_width, geometry.frame_height)
+                             : (width ? geometry.frame_width : geometry.frame_height);
+  auto       result    = dimension;
+  if (is_requested_h264(settings) && (result & 1U) != 0) {
+    check(result < static_cast<std::size_t>(std::numeric_limits<int>::max()),
+          "H.264 output dimension is too large to round up to an even value");
+    ++result;
+  }
+  return static_cast<int>(result);
+}
+
 AVPixelFormat choose_pixel_format(const AVCodec *codec, const detail::RecordingGeometry &geometry) {
   const void *configurations      = nullptr;
   int         configuration_count = 0;
@@ -98,6 +182,12 @@ AVPixelFormat choose_pixel_format(const AVCodec *codec, const detail::RecordingG
     throw std::invalid_argument("FfmpegFactory error: codec does not support 16-bit grayscale");
   }
 
+  if (codec->id == AV_CODEC_ID_MPEG4) {
+    if (pixel_formats == nullptr || supports(AV_PIX_FMT_YUV420P))
+      return AV_PIX_FMT_YUV420P;
+    throw std::invalid_argument("FfmpegFactory error: MPEG-4 encoder does not support YUV 4:2:0");
+  }
+
   if (codec->id == AV_CODEC_ID_MJPEG) {
     if (pixel_formats == nullptr)
       throw std::invalid_argument("FfmpegFactory error: MJPEG pixel formats are unspecified");
@@ -117,6 +207,18 @@ AVPixelFormat choose_pixel_format(const AVCodec *codec, const detail::RecordingG
 
   if (pixel_formats == nullptr)
     return AV_PIX_FMT_YUV420P;
+
+  if (is_h264_codec(codec)) {
+    constexpr AVPixelFormat h264_formats[] = {
+        AV_PIX_FMT_YUV420P, AV_PIX_FMT_NV12,  AV_PIX_FMT_YUV422P,
+        AV_PIX_FMT_YUV444P, AV_PIX_FMT_GRAY8,
+    };
+    for (const auto format : h264_formats) {
+      if (supports(format))
+        return format;
+    }
+    throw std::invalid_argument("FfmpegFactory error: H.264 encoder has no supported pixel format");
+  }
 
   constexpr AVPixelFormat preferred_formats[] = {
       AV_PIX_FMT_GRAY8,   AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV422P,
@@ -138,6 +240,9 @@ AVRational encoder_frame_rate(const AVCodec *codec, double fps) {
               " fps; choose another codec (current export fps: " + std::to_string(fps) + ")");
     const auto rate = av_d2q(fps, kMpeg4MaxFps);
     check(rate.num > 0 && rate.den > 0, "frame rate is too small for MPEG-4 export");
+    check(rate.num <= kMpeg4MaxFps, "MPEG-4 export time-base denominator must not exceed " +
+                                        std::to_string(kMpeg4MaxFps) +
+                                        " (current frame rate: " + std::to_string(fps) + ")");
     return rate;
   }
   return av_d2q(fps, kMaxFrameRateDenominator);
@@ -169,9 +274,41 @@ void validate_ffmpeg_settings(const FfmpegSettings            &settings,
   const auto *output_format = av_guess_format(settings.format.c_str(), nullptr, nullptr);
   check(output_format != nullptr, "unknown output format: " + settings.format);
 
+  check(settings.format != "webm" || settings.codec == "libvpx-vp9",
+        "WebM only supports the VP9 codec exposed by this sink");
+
   const auto *codec = avcodec_find_encoder_by_name(settings.codec.c_str());
-  check(codec != nullptr, "unknown video encoder: " + settings.codec);
+  if (codec == nullptr && is_requested_h264(settings))
+    codec = find_h264_fallback_encoder();
+  check(codec != nullptr, "video encoder is unavailable in this FFmpeg build: " + settings.codec);
   check(codec->type == AVMEDIA_TYPE_VIDEO, "codec is not a video encoder: " + settings.codec);
+  // ---- H.264 level limits ----
+  if (is_h264_codec(codec)) {
+    const auto width  = output_dimension(settings, geometry, true);
+    const auto height = output_dimension(settings, geometry, false);
+    if (!h264_dimensions_supported(codec, width, height)) {
+      const auto *primary = codec;
+      for (const auto *name : kH264FallbackNames) {
+        const auto *fallback = avcodec_find_encoder_by_name(name);
+        if (is_h264_codec(fallback) && h264_dimensions_supported(fallback, width, height)) {
+          codec = fallback;
+          break;
+        }
+      }
+      check(h264_dimensions_supported(codec, width, height),
+            h264_size_error(primary, width, height));
+    }
+  }
+  if (codec->id == AV_CODEC_ID_MPEG4) {
+    const auto width  = output_dimension(settings, geometry, true);
+    const auto height = output_dimension(settings, geometry, false);
+    check(width <= 8191 && height <= 8191,
+          "MPEG-4 output dimensions must not exceed 8191 pixels: " + std::to_string(width) + "x" +
+              std::to_string(height));
+    check((width & 1) == 0 && (height & 1) == 0,
+          "MPEG-4 output dimensions must be even for YUV 4:2:0: " + std::to_string(width) + "x" +
+              std::to_string(height));
+  }
   (void)encoder_frame_rate(codec, settings.fps);
   check(avformat_query_codec(output_format, codec->id, FF_COMPLIANCE_NORMAL) > 0,
         "codec '" + settings.codec + "' is incompatible with format '" + settings.format + "'");
@@ -202,15 +339,8 @@ public:
   FfmpegWriter(FfmpegSettings settings, detail::RecordingGeometry geometry,
                holoflow::core::TDesc input_desc, cudaStream_t stream)
       : settings_(std::move(settings)), geometry_(geometry), input_desc_(std::move(input_desc)),
-        cuda_stream_(stream),
-        output_width_(
-            settings_.resize_to_square
-                ? static_cast<int>(std::max(geometry_.frame_width, geometry_.frame_height))
-                : static_cast<int>(geometry_.frame_width)),
-        output_height_(
-            settings_.resize_to_square
-                ? static_cast<int>(std::max(geometry_.frame_width, geometry_.frame_height))
-                : static_cast<int>(geometry_.frame_height)),
+        cuda_stream_(stream), output_width_(output_dimension(settings_, geometry_, true)),
+        output_height_(output_dimension(settings_, geometry_, false)),
         buffer_row_stride_(
             settings_.resize_to_square && settings_.resize_algorithm == "CudaBilinear"
                 ? static_cast<std::size_t>(output_width_) * (geometry_.bits_per_pixel / 8)
@@ -335,8 +465,9 @@ private:
 
     footer_completed_ = false;
     validate_ffmpeg_settings(settings_, geometry_);
-    const auto *codec    = avcodec_find_encoder_by_name(settings_.codec.c_str());
-    output_pixel_format_ = choose_pixel_format(codec, geometry_);
+    const auto *codec = avcodec_find_encoder_by_name(settings_.codec.c_str());
+    if (codec == nullptr && is_requested_h264(settings_))
+      codec = find_h264_fallback_encoder();
 
     check_ffmpeg(avformat_alloc_output_context2(&format_context_, nullptr, settings_.format.c_str(),
                                                 recording_path().c_str()),
@@ -345,36 +476,94 @@ private:
     if (stream_ == nullptr)
       throw std::runtime_error("avformat_new_stream failed");
 
-    codec_context_ = avcodec_alloc_context3(codec);
-    if (codec_context_ == nullptr)
-      throw std::runtime_error("avcodec_alloc_context3 failed");
-
-    codec_context_->codec_id     = codec->id;
-    codec_context_->codec_type   = AVMEDIA_TYPE_VIDEO;
-    codec_context_->width        = static_cast<int>(output_width_);
-    codec_context_->height       = static_cast<int>(output_height_);
-    codec_context_->pix_fmt      = output_pixel_format_;
-    codec_context_->framerate    = encoder_frame_rate(codec, settings_.fps);
-    codec_context_->time_base    = av_inv_q(codec_context_->framerate);
-    codec_context_->gop_size     = 12;
-    codec_context_->max_b_frames = 0;
-    if (codec->id == AV_CODEC_ID_MJPEG) {
-      codec_context_->color_range = AVCOL_RANGE_JPEG;
-      codec_context_->flags |= AV_CODEC_FLAG_QSCALE;
-      codec_context_->global_quality = FF_QP2LAMBDA;
-      codec_context_->qmin           = 1;
-      codec_context_->qmax           = 1;
+    std::vector<const AVCodec *> encoders{codec};
+    if (is_h264_codec(codec)) {
+      for (const auto *name : kH264FallbackNames) {
+        const auto *fallback = avcodec_find_encoder_by_name(name);
+        if (fallback != nullptr && fallback->id == AV_CODEC_ID_H264 &&
+            std::find(encoders.begin(), encoders.end(), fallback) == encoders.end() &&
+            avformat_query_codec(format_context_->oformat, fallback->id, FF_COMPLIANCE_NORMAL) > 0)
+          encoders.push_back(fallback);
+      }
     }
-    if (codec->id == AV_CODEC_ID_MPEG4) {
-      // MPEG-4's defaults are tuned for small bandwidth, which is too destructive for
-      // scientific images. Use a bounded quality range instead of an arbitrary bitrate.
-      codec_context_->qmin = 2;
-      codec_context_->qmax = 5;
-    }
-    if ((format_context_->oformat->flags & AVFMT_GLOBALHEADER) != 0)
-      codec_context_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 
-    check_ffmpeg(avcodec_open2(codec_context_, codec, nullptr), "avcodec_open2");
+    std::string open_errors;
+    bool        encoder_opened = false;
+    for (const auto *candidate : encoders) {
+      if (is_h264_codec(candidate) &&
+          !h264_dimensions_supported(candidate, output_width_, output_height_)) {
+        open_errors += h264_size_error(candidate, output_width_, output_height_) + "; ";
+        continue;
+      }
+      AVPixelFormat candidate_pixel_format = AV_PIX_FMT_NONE;
+      try {
+        candidate_pixel_format = choose_pixel_format(candidate, geometry_);
+      } catch (const std::exception &error) {
+        open_errors += std::string(candidate->name) + ": " + error.what() + "; ";
+        continue;
+      }
+      codec_context_ = avcodec_alloc_context3(candidate);
+      if (codec_context_ == nullptr)
+        throw std::runtime_error("avcodec_alloc_context3 failed");
+
+      codec_context_->codec_id     = candidate->id;
+      codec_context_->codec_type   = AVMEDIA_TYPE_VIDEO;
+      codec_context_->width        = output_width_;
+      codec_context_->height       = output_height_;
+      codec_context_->pix_fmt      = candidate_pixel_format;
+      codec_context_->framerate    = encoder_frame_rate(candidate, settings_.fps);
+      codec_context_->time_base    = av_inv_q(codec_context_->framerate);
+      codec_context_->gop_size     = 12;
+      codec_context_->max_b_frames = 0;
+      if (is_h264_codec(candidate) || candidate->id == AV_CODEC_ID_VP9) {
+        const long double target_bitrate =
+            static_cast<long double>(output_width_) * output_height_ * settings_.fps * 0.1L;
+        codec_context_->bit_rate = static_cast<std::int64_t>(
+            std::clamp(target_bitrate, 1.0L,
+                       static_cast<long double>(std::numeric_limits<std::int64_t>::max() / 2)));
+      }
+      if (candidate->id == AV_CODEC_ID_MJPEG) {
+        codec_context_->color_range = AVCOL_RANGE_JPEG;
+        codec_context_->flags |= AV_CODEC_FLAG_QSCALE;
+        codec_context_->global_quality = FF_QP2LAMBDA;
+        codec_context_->qmin           = 1;
+        codec_context_->qmax           = 1;
+      }
+      if (candidate->id == AV_CODEC_ID_MPEG4) {
+        // MPEG-4's defaults are tuned for small bandwidth, which is too destructive for
+        // scientific images. Use a bounded quality range instead of an arbitrary bitrate.
+        codec_context_->flags |= AV_CODEC_FLAG_QSCALE;
+        codec_context_->global_quality = 3 * FF_QP2LAMBDA;
+        codec_context_->qmin           = 2;
+        codec_context_->qmax           = 5;
+      }
+      if ((format_context_->oformat->flags & AVFMT_GLOBALHEADER) != 0)
+        codec_context_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+      if (is_h264_codec(candidate) && h264_exceeds_level_5_2(output_width_, output_height_) &&
+          codec_context_->priv_data != nullptr &&
+          (std::strcmp(candidate->name, "libx264") == 0 ||
+           std::strcmp(candidate->name, "h264_nvenc") == 0))
+        (void)av_opt_set(codec_context_->priv_data, "level", "6.2", 0);
+
+      const int open_result = avcodec_open2(codec_context_, candidate, nullptr);
+      if (open_result >= 0) {
+        codec                = candidate;
+        output_pixel_format_ = candidate_pixel_format;
+        encoder_opened       = true;
+        break;
+      }
+      char error_message[AV_ERROR_MAX_STRING_SIZE]{};
+      av_strerror(open_result, error_message, sizeof(error_message));
+      const char *pixel_name = av_get_pix_fmt_name(candidate_pixel_format);
+      open_errors += std::string(candidate->name) + " (" + std::to_string(output_width_) + "x" +
+                     std::to_string(output_height_) + ", " +
+                     (pixel_name != nullptr ? pixel_name : "unknown pixel format") +
+                     "): " + error_message + "; ";
+      avcodec_free_context(&codec_context_);
+    }
+    if (!encoder_opened) {
+      throw std::runtime_error("avcodec_open2 failed for encoder candidates: " + open_errors);
+    }
     check_ffmpeg(avcodec_parameters_from_context(stream_->codecpar, codec_context_),
                  "avcodec_parameters_from_context");
     stream_->time_base      = codec_context_->time_base;
