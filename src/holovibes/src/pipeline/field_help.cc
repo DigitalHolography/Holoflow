@@ -111,7 +111,7 @@ constexpr auto kConvolutionConstraints               = std::to_array<const char 
     "Not currently supported by the pipeline.",
 });
 constexpr auto kRegistrationConstraints              = std::to_array<const char *>({
-    "Not currently supported by the pipeline.",
+    "Aligns processed frames to a reference and provides the correlation display.",
 });
 constexpr auto kRecordingPathConstraints             = std::to_array<const char *>({
     "Required when recording is enabled.",
@@ -120,6 +120,10 @@ constexpr auto kRecordingPathConstraints             = std::to_array<const char 
 constexpr auto kRecordingCountConstraints            = std::to_array<const char *>({
     "Must be strictly positive.",
     "Must be divisible by the effective pipeline batch size.",
+});
+constexpr auto kRecordingMotionCompensationConstraints = std::to_array<const char *>({
+    "Available only for PNG and JPG image exports.",
+    "Aligns translation and small rotations before averaging.",
 });
 constexpr auto kAutofocusNbSubapsConstraints         = std::to_array<const char *>({
     "Must be strictly positive.",
@@ -208,6 +212,9 @@ const FieldHelp kFieldHelp[] = {
     {SettingsField::RecordingCount, "Recording Count",
      "Number of frames to record before the writer stops automatically.",
      kRecordingCountConstraints},
+    {SettingsField::RecordingMotionCompensation, "Motion Compensation",
+     "Aligns captured image frames before producing the average export.",
+     kRecordingMotionCompensationConstraints},
     {SettingsField::AutofocusNbSubaps, "Auto-focus Sub-apertures",
      "Number of Shack-Hartmann sub-apertures per image dimension.", kAutofocusNbSubapsConstraints},
     {SettingsField::AutofocusNbIter, "Auto-focus Iterations",
