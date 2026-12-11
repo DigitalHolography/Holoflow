@@ -6,6 +6,12 @@ The `v0.1.0-dev.6` through `v0.1.0-dev.8` releases were produced from the former
 `refactor` branch. The current `main` release line diverged after
 `v0.1.0-dev.5`; `v0.2.0-dev.1` establishes the new common release baseline.
 
+## v0.2.0-dev.9 (2026-12-10)
+
+### Fix
+
+- **graph_builder**: effective source batch (used in fps calculation) is now correctly set in camera mode
+
 ## v0.2.0-dev.8 (2026-12-08)
 
 ### Feat

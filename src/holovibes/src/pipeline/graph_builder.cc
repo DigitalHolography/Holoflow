@@ -329,7 +329,9 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_acquisition() {
   holotask::sources::CameraSettings settings{.cfg_path        = cam_path,
                                              .name            = to_string(s_.import_source),
                                              .record_settings = record_settings};
-  return camera(settings);
+  auto                              source = camera(settings);
+  effective_source_batch_                  = source.shape.at(0);
+  return source;
 }
 
 std::vector<GraphBuilder::Impl::TDesc>
