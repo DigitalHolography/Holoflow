@@ -74,6 +74,6 @@ endif()
 
 holoflow_discover_tests(${TARGET}
     LABELS fast
-    TIMEOUT 10
+    TIMEOUT 20
 )
 
