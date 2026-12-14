@@ -141,6 +141,8 @@ outputs:
   # Fixed: float32
   # Default: "float32"
   dtype: float32
+  # Steady-state downloads only. Use auto for per-image min/max or [low, high] per product. Empty keeps float32.
+  uint8_ranges: {}
   # Products to compute and stream. Select a primary intensity with the _ff suffix for flat-field correction.
   # Constraints: minItems=1
   products: [pca_sum]

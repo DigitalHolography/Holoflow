@@ -436,6 +436,132 @@ def test_numpy_eigh_32(tmp_path, hf, uplo, transposed):
         np.testing.assert_allclose(v.T @ v, np.eye(32), atol=1e-4)
 
 
+@pytest.mark.parametrize("auto", [True, False])
+@pytest.mark.parametrize("fusion", [True, False])
+def test_uint8_output_planes(tmp_path, hf, auto, fusion):
+    np = pytest.importorskip("numpy")
+    from holodoppler.runtime.recording import output_planes
+
+    raw = np.array([[[0, 10, 11], [265, 300, 127]], [[10, 100, 11], [20, 200, 1]],
+                    [[0, 1, 2], [3, 4, 5]], [[7, 7, 7], [7, 7, 7]]], dtype=np.uint16)
+    source = tmp_path / "planes.holo"
+    source.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 3, 2, 4,
+                                   raw.nbytes, 0, bytes(35)) + raw.tobytes())
+
+    def graph():
+        frames = hf.sources.holofile(str(source), batch_size=2, loop=False).to("device")
+        with hf.numpy.target():
+            images = frames.astype(hf.float32).reshape((1, 2, 2, 3), copy=False)
+        ranges = {"moment0": [10, 265], "moment1": [0, 255], "moment1_avg": [0, 510]}
+        packed = output_planes(images, ["moment0", "moment1"], ["moment1_avg", "moment0_avg"],
+                               None, "auto" if auto else ranges)
+        return hf.sinks.numpy(packed.to("host"))
+
+    with hf.trace(graph).compile(capture=False, cooperative_fusion=fusion,
+                                 fuse_tasks=fusion, fuse_specialized_tasks=False) as execution:
+        assert any("scale-cast" in path for path in execution.cooperative_paths.values()) == fusion
+        execution.start()
+        result = execution.result()
+    assert result.dtype == np.uint8
+    if auto:
+        planes = raw.reshape(2, 2, 2, 3)[:, ::-1].astype(float)
+        delta = planes - planes.min(axis=(-1, -2), keepdims=True)
+        span = delta.max(axis=(-1, -2), keepdims=True)
+        expected = np.floor(255 * delta / np.where(span == 0, 1, span) + 0.5)
+    else:
+        expected = np.stack((np.floor(raw[1::2] / 2 + 0.5),
+                             np.clip(raw[::2].astype(float) - 10, 0, 255)), axis=1)
+    np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("shape", [(3, 5), (513, 513)])
+@pytest.mark.parametrize("fusion", [True, False])
+def test_uint8_divide_before_scaling(tmp_path, hf, shape, fusion):
+    """Cover both a small group and a plane too large for a single cooperative grid."""
+    np = pytest.importorskip("numpy")
+    from holoflow import numpy as hnp
+
+    h, w = shape
+    raw = np.empty((2, h, w), dtype=np.uint16)
+    raw[0] = np.resize([6, 12, 12, 9, 3], shape)
+    raw[1] = np.resize([0, 3, 2, 3, 1], shape)
+    source = tmp_path / "ratio.holo"
+    source.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, w, h, 2,
+                                   raw.nbytes, 0, bytes(35)) + raw.tobytes())
+
+    def graph():
+        frames = hf.sources.holofile(str(source), batch_size=2, loop=False).to("device")
+        with hnp.target():
+            images = frames.astype(hnp.float32)
+            ratio = hnp.divide_or_zero(images[0], hnp.copy(images[1]), node_id="ratio")
+            levels = hnp.scale(ratio, node_id="scale")
+            packed = levels.astype(hnp.uint8, node_id="bytes")
+        return hf.sinks.numpy(packed.to("host"))
+
+    traced = hf.trace(graph)
+    nodes = traced.to_json()["nodes"]
+    assert nodes["scale"]["type"] == "numpy.scale"
+    assert nodes["bytes"]["type"] == "numpy.astype"
+    with traced.compile(capture=True, cooperative_fusion=fusion, fuse_tasks=fusion,
+                        fuse_specialized_tasks=False) as execution:
+        if fusion:
+            assert execution.cooperative_stages["bytes"] == ["ratio", "scale", "bytes"]
+            if h * w > 262144:
+                assert execution.cooperative_paths["bytes"] == "autoscale-cast-two-pass"
+        else:
+            assert not execution.cooperative_stages
+        execution.start()
+        result = execution.result()
+    np.testing.assert_array_equal(result, np.resize([0, 170, 255, 128, 128], shape))
+
+
+def test_numpy_uint8_cast_without_scaling(tmp_path, hf):
+    np = pytest.importorskip("numpy")
+    from holoflow import numpy as hnp
+
+    raw = np.array([0, 3, 5, 512, 518], dtype=np.uint16)
+    source = tmp_path / "cast.holo"
+    source.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 5, 1, 1,
+                                   raw.nbytes, 0, bytes(35)) + raw.tobytes())
+
+    def graph():
+        frames = hf.sources.holofile(str(source), batch_size=1, loop=False).to("device")
+        with hnp.target():
+            values = frames.astype(hnp.float32) * 0.5 + (-1.0)
+            return hf.sinks.numpy(values.astype(hnp.uint8))
+
+    with hf.trace(graph).compile(capture=False, fuse_tasks=False) as execution:
+        execution.start()
+        result = execution.result()
+    np.testing.assert_array_equal(result.ravel(), (raw.astype(np.float32) * 0.5 - 1).astype(np.uint8))
+
+
+def test_uint8_ignores_nonfinite_pixels(tmp_path, hf):
+    np = pytest.importorskip("numpy")
+    from holoflow import numpy as hnp
+
+    raw = np.array([0, 1, 2, 1000], dtype=np.uint16)
+    source = tmp_path / "nonfinite.holo"
+    source.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 4, 1, 1,
+                                   raw.nbytes, 0, bytes(35)) + raw.tobytes())
+
+    def graph():
+        frames = hf.sources.holofile(str(source), batch_size=1, loop=False).to("device")
+        with hnp.target():
+            image = hnp.square(frames.astype(hnp.float32)[0] * 1e18)
+            levels = hnp.scale(image + image * 0.0)
+            packed = levels.astype(hnp.uint8)
+        return hf.sinks.numpy(levels), hf.sinks.numpy(packed)
+
+    with hf.trace(graph).compile(capture=False, cooperative_fusion=True) as execution:
+        assert not any("scale-cast" in p for p in execution.cooperative_paths.values())
+        execution.start()
+        levels, result = execution.result()
+    assert levels.dtype == np.float32 and result.dtype == np.uint8
+    np.testing.assert_array_equal(levels.ravel(), [0, 64, 255, 0])
+    np.testing.assert_array_equal(result, levels)
+
+
 def test_numpy_exceptional_values(tmp_path, hf):
     np = pytest.importorskip("numpy")
     from holoflow import numpy as hnp

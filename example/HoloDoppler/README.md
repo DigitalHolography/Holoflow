@@ -123,6 +123,38 @@ If GPU rows are missing, check the report diagnostics for CUDA collection warnin
 
 With `steady_state: false`, execution stops at EOF or the end of the capture, whichever comes first. If capture ends before EOF, HoloDoppler discards the partial HDF5 archive and preserves any previous file. Perfetto is independent and covers the entire run.
 
+### Reduce PCIe traffic during continuous playback
+
+Set `outputs.uint8_ranges` to `auto` to download one byte per pixel during continuous playback. For example, merge these settings into a PCA profile.
+
+```yaml
+steady_state: true
+outputs:
+  products: [pca_sum, pca_sum_ff]
+  export_hdf5: false
+  uint8_ranges: auto
+```
+
+The GPU maps each image's finite minimum and maximum to 0 and 255 independently. Constant images and nonfinite pixels become zero. Raw, averaged and flat-field corrected images each get their own range on every frame, so the same byte can represent different intensities over time. Only the pixels are downloaded. The steady-state sinks discard them after transfer.
+
+With sliding averaging enabled, the raw download is converted before its device queue while the average still receives float32. Each output traces `hnp.scale(image, bounds).astype(hnp.uint8)`. With `cooperative_fusion: false`, division, float32 scaling and casting run separately. With `cooperative_fusion: true`, the planner can combine scaling and casting and absorb the preceding flat-field division. Look for `autoscale-cast-grid` or `autoscale-cast-two-pass` in the compiled region list. The averaged and corrected bytes are concatenated for download.
+
+For a fixed intensity scale, replace `auto` with a mapping. These bounds were tested with the 32-frame temporal-first PCA recording and a 64-packet sliding mean.
+
+```yaml
+outputs:
+  products: [pca_sum, pca_sum_ff]
+  export_hdf5: false
+  uint8_ranges:
+    pca_sum: [0, 20000]
+    pca_sum_avg: [4000, 14000]
+    pca_sum_ff: [0.7, 1.4]
+```
+
+Provide one increasing range per selected product. An averaged plane inherits its source range unless an `_avg` override is present. The GPU clips values outside each range, scales linearly and rounds to the nearest byte. Choose ranges for your own data. Changing the FFT normalization, propagation or selected components can change image intensities. Reconstruction, averaging and flat-field correction still use float32.
+
+Set `uint8_ranges: {}` or omit it to download float32. Finite recording and HDF5 require this default. The [PCIe study](../../bench/fusion_v2/README.md#pcie-transfers) compares transfer costs and quantization errors.
+
 ### Export the processing graphs
 
 Set `export_graphs: true` in the YAML's existing `outputs` mapping to save both the traced descriptor graph and the compiled execution graph. For example, a PCA run can use:

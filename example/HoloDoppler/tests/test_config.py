@@ -62,6 +62,32 @@ def test_playback_defaults():
     assert RunConfig.model_validate(cfg).nsight.enabled
     Draft202012Validator(schema()).validate(cfg)
 
+
+def test_uint8_download_ranges():
+    cfg = data('fast_pca')
+    assert cfg['outputs']['uint8_ranges'] == {}
+    cfg['outputs'].update(products=['pca_sum', 'pca_sum_ff'], export_hdf5=False)
+    cfg['pipeline']['postprocessing']['sliding_average'] = dict(window_size=4)
+    ranges = {'pca_sum': [0, 20000], 'pca_sum_ff': [0.7, 1.4]}
+    for mode in ('auto', ranges):
+        cfg['outputs']['uint8_ranges'] = mode
+        cfg['steady_state'] = False
+        with pytest.raises(ValidationError, match='steady_state'):
+            RunConfig.model_validate(cfg)
+        assert not Draft202012Validator(schema()).is_valid(cfg)
+        cfg['steady_state'] = True
+        RunConfig.model_validate(cfg)
+        Draft202012Validator(schema()).validate(cfg)
+    ranges['pca_sum_avg'] = [4000, 14000]
+    RunConfig.model_validate(cfg)
+    Draft202012Validator(schema()).validate(cfg)
+    for bad in ('automatic', {'pca_sum': [0, 1]}, dict(ranges, unknown=[0, 1]),
+                dict(ranges, pca_sum=[1, 1]), dict(ranges, pca_sum_ff=[1, 0])):
+        cfg['outputs']['uint8_ranges'] = bad
+        with pytest.raises(ValidationError, match='uint8_ranges'):
+            RunConfig.model_validate(cfg)
+
+
 @pytest.mark.parametrize("explicit", [True, False])
 def test_loop_requires_disabling_archive(explicit):
     cfg = data()

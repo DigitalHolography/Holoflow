@@ -443,6 +443,32 @@
           "title": "Dtype",
           "type": "string"
         },
+        "uint8_ranges": {
+          "anyOf": [
+            {
+              "const": "auto",
+              "type": "string"
+            },
+            {
+              "additionalProperties": {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ],
+                "type": "array"
+              },
+              "type": "object"
+            }
+          ],
+          "description": "Steady-state downloads only. Use auto for per-image min/max or [low, high] per product. Empty keeps float32.",
+          "title": "Uint8 Ranges"
+        },
         "products": {
           "description": "Products to compute and stream. Select a primary intensity with the _ff suffix for flat-field correction.",
           "items": {
@@ -786,6 +812,17 @@
         "properties": {
           "export_hdf5": {
             "const": false
+          }
+        }
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "outputs": {
+        "properties": {
+          "uint8_ranges": {
+            "const": {}
           }
         }
       }

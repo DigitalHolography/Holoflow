@@ -43,17 +43,19 @@ def config_for(tmp_path, method, images, products, *, window=None, sigma=1.5):
     return RunConfig.model_validate(cfg)
 
 
+@pytest.mark.parametrize("auto", [False, True])
 @pytest.mark.parametrize("kind,products,profile", [
     ("live", ["pca_sum_ff"], False),
     ("cpu_cached", ["pca_sum", "pca_sum_ff"], True),
 ])
-def test_continuous_average(tmp_path, hf, kind, products, profile, monkeypatch, capsys):
+def test_continuous_average(tmp_path, hf, kind, products, profile, auto, monkeypatch, capsys):
     from holodoppler.runtime import runner
     raw = np.random.default_rng(42).integers(0, 100, (11, 5, 7), dtype=np.uint16)
     cfg = config_for(tmp_path, "pca", raw, products, window=3)
     cfg.input.first_frame = 1
     cfg.input.load_kind = kind
     cfg.outputs.export_hdf5 = False
+    cfg.outputs.uint8_ranges = "auto" if auto else {}
     cfg.steady_state = True
     cfg.nsight.enabled = profile
     cfg.nsight.warmup_seconds = 0
@@ -61,6 +63,10 @@ def test_continuous_average(tmp_path, hf, kind, products, profile, monkeypatch, 
     nodes = hf.trace(runner.recording_graph, cfg, 9).to_json()["nodes"]
     assert nodes["averaged_products"]["type"] == "Void"
     assert nodes["download_products"]["type"] == "Memcpy"
+    if auto:
+        assert nodes["flatfield_divide"]["type"] == "numpy.divide_or_zero"
+        assert sum(n["type"] == "numpy.scale" for n in nodes.values()) == len(products) + int("pca_sum" in products)
+        assert ("raw_bytes" in nodes) == ("pca_sum" in products)
     if "pca_sum" in products:
         assert nodes["products"]["type"] == "Void"
         assert nodes["download_averages"]["type"] == "Memcpy"

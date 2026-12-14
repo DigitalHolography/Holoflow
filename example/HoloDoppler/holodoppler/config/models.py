@@ -89,6 +89,18 @@ class RunConfig(Config):
         unavailable = requested - p.products()
         if unavailable:
             raise ValueError(f'products not available from configured graph: {sorted(unavailable)}')
+        ranges = self.outputs.uint8_ranges
+        if ranges and not self.steady_state:
+            raise ValueError("uint8_ranges requires steady_state: true")
+        if ranges and ranges != "auto":
+            products = set(self.outputs.products)
+            allowed = products.copy()
+            if p.postprocessing.sliding_average:
+                allowed.update(name + "_avg" for name in products if not name.endswith("_ff"))
+            if not products <= ranges.keys() <= allowed:
+                raise ValueError("uint8_ranges must cover every product, with optional _avg overrides")
+            if any(low >= high for low, high in ranges.values()):
+                raise ValueError("uint8_ranges requires low < high")
         return self
 
     def derived(self) -> dict:

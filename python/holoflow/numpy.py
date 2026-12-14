@@ -21,6 +21,16 @@ uint16 = DType.uint16
 uint32 = DType.uint32
 
 
+def scale(x, bounds=None, *, node_id=None):
+    """Map one float32 image to rounded float32 levels in [0, 255].
+
+    Omit bounds to use the finite extrema. Nonfinite samples and constant
+    auto-scaled images become zero. Use .astype(uint8) for byte storage.
+    """
+    settings = {} if bounds is None else {"range": list(bounds)}
+    return operation("numpy.scale", (x,), settings, node_id)
+
+
 def divide_or_zero(x, denominator, *, node_id=None):
     """Divide device tensors, returning zero wherever the float32 denominator is zero."""
     return operation("numpy.divide_or_zero", (x, denominator), {}, node_id)

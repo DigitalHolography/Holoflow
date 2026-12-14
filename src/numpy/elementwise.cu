@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "detail.cuh"
+#include "scale_scalars.hh"
 namespace numpy {
 enum class Element { abs, square, conj, exp, add, multiply, divide, divide_or_zero, cast };
 __device__ cuFloatComplex load(const void *p, D t, size_t i) {
@@ -73,6 +74,13 @@ template <Element op, bool linear> struct ElementKernel {
       else
         v = {x.x * y.x, 0};
     }
+    if constexpr (op == Element::cast) {
+      if (ot == D::U8) {
+        static_cast<uint8_t *>(out)[i] =
+            isfinite(v.x) ? static_cast<uint8_t>(int(fmodf(v.x, 256.f))) : 0;
+        return;
+      }
+    }
     if (ot == D::CF32)
       static_cast<cuFloatComplex *>(out)[i] = v;
     else
@@ -84,6 +92,10 @@ template <Element op> struct Elementwise {
                                  op == Element::divide || op == Element::divide_or_zero;
   static hc::ISyncTaskFactory::Pointwise pointwise(Inputs in, const Json &j) {
     using Scalar = hc::ISyncTaskFactory::ScalarFunction;
+    if constexpr (op == Element::divide_or_zero) {
+      if (in.size() == 2 && j.empty() && in[0].dtype == D::F32 && in[1].dtype == D::F32)
+        return divide_zero_scalar;
+    }
     if constexpr (op == Element::multiply) {
       if (in.size() == 2 && j.empty() && in[0].dtype == D::F32 && in[1].dtype == D::CF32)
         return Scalar{D::CF32, "eval",
@@ -91,6 +103,9 @@ template <Element op> struct Elementwise {
                       "make_cuFloatComplex(x*y.x, x*y.y); }"};
     }
     if constexpr (op == Element::cast) {
+      if (in.size() == 1 && in[0].dtype == D::F32 && j.value("target", "") == "U8" &&
+          j.value("strategy", "Real") == "Real")
+        return byte_scalar;
       if (in.size() == 1 && j.value("target", "") == "F32" &&
           j.value("strategy", "Real") == "Real") {
         if (in[0].dtype == D::U8)
@@ -151,7 +166,8 @@ template <Element op> struct Elementwise {
       t = D::F32;
     if constexpr (op == Element::cast) {
       t = j.at("target").get<D>();
-      require((t == D::F32 || t == D::CF32) && j.value("strategy", std::string("Real")) == "Real",
+      require((t == D::F32 || t == D::CF32 || (t == D::U8 && in[0].dtype == D::F32)) &&
+                  j.value("strategy", std::string("Real")) == "Real",
               "unsupported cast");
     }
     return result(in, {dense(shape, t)});

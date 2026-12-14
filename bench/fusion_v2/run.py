@@ -68,7 +68,8 @@ def identity(binary, experiment):
                                                     "gpu.cc", "cache_study.hh", "study.py"))]
     if experiment in NUMPY_PCA:
         sources.extend(ROOT / "src/numpy" / name for name in (
-            "detail.cuh", "arrays.cu", "elementwise.cu", "linalg.cu", "eigh.hh", "fft.cu", "reduction.cu", "nodes.cc"))
+            "detail.cuh", "arrays.cu", "autoscale.cuh", "scale_scalars.hh", "elementwise.cu",
+            "linalg.cu", "eigh.hh", "fft.cu", "reduction.cu", "nodes.cc"))
         sources.extend(ROOT / "src/holonp/src" / name for name in ("cooperative.cc", "fft2.cu"))
     if isinstance(experiment, numpy_pca.Projection):
         sources.append(volume.HERE / "projection_reference.cu")

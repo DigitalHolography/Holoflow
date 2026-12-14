@@ -26,6 +26,7 @@ def schema() -> dict:
     data['if'] = {'required': ['steady_state'], 'properties': {'steady_state': {'const': True}}}
     data['then'] = {'properties': {'outputs': {
         'required': ['export_hdf5'], 'properties': {'export_hdf5': {'const': False}}}}}
+    data['else'] = {'properties': {'outputs': {'properties': {'uint8_ranges': {'const': {}}}}}}
     # Tagged unions require the tag to be present in input even if a member
     # model has a convenient Python default. Reflect this in editor validation.
     def walk(node):

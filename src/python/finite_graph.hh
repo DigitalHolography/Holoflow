@@ -64,6 +64,7 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
                                            "numpy.slice",
                                            "numpy.transpose",
                                            "numpy.concatenate",
+                                           "numpy.scale",
                                            "numpy.add",
                                            "numpy.multiply",
                                            "numpy.divide",
@@ -80,8 +81,9 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
                                            "numpy.fft.fftshift",
                                            "Matmul",
                                            "Eigh",
-#ifdef HOLOFLOW_EIGH_STUDY
+#ifdef HOLOFLOW_PCA_STUDIES
                                            "study.Xsyev",
+                                           "study.SmDownload",
 #endif
                                            "Pca",
                                            "PcaDecompositionQueue",
@@ -228,6 +230,12 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
           (producer.kind == "Memcpy" ||
            (producer.kind == "Holofile" && producer.settings.at("load_kind") == "Live"));
     }
+#ifdef HOLOFLOW_PCA_STUDIES
+    // A CPU collector in the same section could read mapped storage before the SM stores finish.
+    if (node.kind != "BatchQueue" && node.kind != "Void" &&
+        std::ranges::any_of(upstream, [&](auto u) { return spec[u].kind == "study.SmDownload"; }))
+      throw std::invalid_argument("Insert a host BatchQueue before reading study.SmDownload output");
+#endif
     const auto inferred = registry.is_sync_registered(node.kind)
                               ? registry.get_sync(node.kind).infer(inputs, node.settings)
                               : registry.get_async(node.kind).infer(inputs, node.settings);

@@ -97,7 +97,10 @@ namespace hc = holoflow::core;
 namespace hr = holoflow::runtime;
 using Json   = nlohmann::json;
 
-#ifdef HOLOFLOW_EIGH_STUDY
+#ifdef HOLOFLOW_PCA_STUDIES
+namespace download_study {
+void register_tasks(hc::Registry &);
+} // namespace download_study
 namespace eigh_study {
 void register_tasks(hc::Registry &);
 void bind(py::module_ &, std::unique_ptr<hc::Registry> (*)(bool));
@@ -189,7 +192,8 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
   r->register_sync("Flatfield", std::make_unique<holotask::syncs::FlatfieldFactory>());
   r->register_sync("Matmul", std::make_unique<holonp::MatmulFactory>());
   r->register_sync("Eigh", std::make_unique<holotask::syncs::EighFactory>());
-#ifdef HOLOFLOW_EIGH_STUDY
+#ifdef HOLOFLOW_PCA_STUDIES
+  download_study::register_tasks(*r);
   eigh_study::register_tasks(*r);
 #endif
   r->register_sync("Pca", std::make_unique<holotask::syncs::PcaFactory>());
@@ -801,7 +805,7 @@ private:
 } // namespace
 
 PYBIND11_MODULE(_native, m) {
-#ifdef HOLOFLOW_EIGH_STUDY
+#ifdef HOLOFLOW_PCA_STUDIES
   eigh_study::bind(m, make_registry);
 #endif
   m.doc()               = "Native Holoflow graph tracing and execution";

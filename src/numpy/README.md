@@ -6,6 +6,7 @@ Use `with holoflow.numpy.target():` during tracing to select qualified native fa
 |---|---|
 | abs, conj | Float32 and complex64 inputs, including positive-stride views. Magnitude uses float32 hypot and returns positive zero at zero. Infinity dominates NaN for hypot. Conjugation negates the imaginary component, including signed zero. |
 | arange | Generates a nonempty float32 device range with an exclusive stop. Bounds and step must be finite and the step nonzero. |
+| scale | Maps a contiguous float32 image to float32 levels in [0, 255], saturating and rounding half up. The default uses the finite extrema over the entire input. Constant auto-scaled images and nonfinite samples become zero. Supply `bounds=(low, high)` for a fixed range. |
 | exp | Elementwise float32 or complex64 exponential. A purely imaginary input produces a unit-magnitude phasor to float32 precision. |
 | square | Float32 or complex64 multiplication. Real inputs use multiplication with float32 output, including positive zero for either zero sign, positive infinity on overflow, and propagation of NaN. Strided inputs are supported. |
 | add, multiply | Right-aligned singleton broadcasting on float32 and complex64 device tensors. Float32 and complex64 operands produce complex64 when either input is complex. CUDA floating-point arithmetic applies, including NaN for a real zero multiplied by infinity. |
@@ -17,6 +18,8 @@ Use `with holoflow.numpy.target():` during tracing to select qualified native fa
 Device arrays are nonempty. Holoflow represents a scalar, including a full reduction result, with shape (1,). No NumPy floating-point warning or `seterr` API is implemented. Device literals accept rectangular float32, uint8 and uint32 arrays and float32 or complex64 scalars. Casts support camera uint8/uint16/uint32 and floating-point inputs with float32 or complex64 output. Complex-to-real casting takes the real component. Arrays support up to twelve axes. Slice accepts integer indices and nonempty slices with positive steps. Reshape and transpose preserve storage where strides permit. Copy and concatenate materialize contiguous device outputs.
 
 For contiguous 32 × 32 float32 inputs, `linalg.eigh` uses single-matrix cuSOLVER Jacobi for either stored triangle. Other sizes, strided views and complex64 inputs retain the padded cuSOLVER solver. The [RTX 3090 study](../../bench/fusion_v2/pca_eigh.md) reports throughput and image differences for the 16 weakest PCA modes.
+
+Inside `numpy.target()`, `scale(x).astype(uint8)` traces two nodes. A float32 to uint8 cast alone truncates finite values toward zero and wraps modulo 256. Nonfinite values become zero. The cooperative planner can combine a scale and cast, optionally absorbing a preceding equal-shape `divide_or_zero`. It keeps them separate when the intermediate is also requested. The single-launch automatic kernel requires at most 262,144 pixels per image, cooperative launch support and enough resident blocks. Otherwise the fused task uses two passes. Both paths support CUDA Graph capture.
 
 The standalone target also provides float32 spatial correlation for
 `holoflow.scipy.ndimage.gaussian_filter` inside `holoflow.numpy.target()`.

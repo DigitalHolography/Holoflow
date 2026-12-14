@@ -14,7 +14,7 @@
 
 """Output selection and figure presentation (independent of scientific graph)."""
 from typing import Annotated, Literal
-from pydantic import Field, StrictBool, model_validator
+from pydantic import Field, StrictBool, StrictFloat, model_validator
 from typing_extensions import Self
 from .common import Config, PositiveFloat, PositiveInt
 
@@ -51,4 +51,6 @@ class Outputs(Config):
     export_perfetto: StrictBool = Field(False, description='Save the Holoflow runtime trace beside the recording output.')
     format: Literal['hdf5'] = 'hdf5'
     dtype: Literal['float32'] = 'float32'
+    uint8_ranges: Literal["auto"] | dict[str, tuple[StrictFloat, StrictFloat]] = Field(
+        default_factory=dict, description="Steady-state downloads only. Use auto for per-image min/max or [low, high] per product. Empty keeps float32.")
     products: list[ProductName] = Field(min_length=1, description='Products to compute and stream. Select a primary intensity with the _ff suffix for flat-field correction.')

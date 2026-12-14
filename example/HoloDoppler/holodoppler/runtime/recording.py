@@ -22,16 +22,22 @@ hf = load_holoflow()
 hnp = hf.numpy
 
 
-def output_planes(group, sources, names, settings):
+def output_planes(group, sources, names, settings, ranges=None):
     bases = [name.removesuffix("_avg") for name in names]
-    if bases == sources:
+    if bases == sources and not ranges:
         return group
     with hnp.target():
         planes = []
-        for name in bases:
-            i = sources.index(name.removesuffix("_ff"))
-            plane = group[:, i:i + 1]
-            planes.append(flatfield(plane, settings) if name.endswith("_ff") else plane)
+        for name, base in zip(names, bases):
+            i = sources.index(base.removesuffix("_ff"))
+            plane = group[0, i] if ranges else group[:, i:i + 1]
+            if base.endswith("_ff"):
+                plane = flatfield(plane, settings)
+            if ranges:
+                bounds = None if ranges == "auto" else ranges.get(name, ranges[base])
+                plane = hnp.scale(plane, bounds).astype(hnp.uint8)
+                plane = plane.reshape((1, 1, *plane.shape), copy=False)
+            planes.append(plane)
         if len(planes) > 1:
             return hnp.concatenate(planes, axis=1)
         return hnp.copy(planes[0]) if planes[0].offset else planes[0]
@@ -53,9 +59,24 @@ def measured_output(group, name, config, *, averaged=False):
         hf.sinks._array_stream(group, batch_size=config.outputs.batch_size, node_id=name)
 
 
+def output_branches(group, streams, settings, ranges):
+    if not streams.original:
+        return None, hf.batch_queue(group, 2, 1, 1, node_id="device_products")
+    if ranges == "auto":
+        # Pack in the reconstruction section. Averaging still consumes the original floats.
+        raw = output_planes(group, streams.sources, streams.original, settings, ranges)
+        original = hf.batch_queue(raw, 2, 1, 1, node_id="raw_bytes")
+        source = hf.batch_queue(group, 2, 1, 1, node_id="device_products")
+    else:
+        raw, source = hf.multi_reader_batch_queue(group, 2, 1, 1, 2, node_id="device_products")
+        original = output_planes(raw, streams.sources, streams.original, settings, ranges)
+    return original, source
+
+
 def recording_graph(config, end):
     size = config.pipeline.partitioning.window_size
     streams = ProductStreams(config)
+    ranges = config.outputs.uint8_ranges if config.steady_state else None
     post = config.pipeline.postprocessing
     average = post.sliding_average
     count = (end - config.input.first_frame) // size
@@ -84,16 +105,13 @@ def recording_graph(config, end):
         hf.sinks.void(group)
         return
     if not has_averages:
-        original = output_planes(group, streams.sources, streams.original, post.flatfield)
+        original = output_planes(group, streams.sources, streams.original, post.flatfield, ranges)
         original = hf.batch_queue(original, 2, 1, 1, node_id="device_products")
         measured_output(original, "products", config)
         return
-    if streams.original:
-        group, source = hf.multi_reader_batch_queue(group, 2, 1, 1, 2, node_id="device_products")
-    else:
-        source = hf.batch_queue(group, 2, 1, 1, node_id="device_products")
+    original, source = output_branches(group, streams, post.flatfield, ranges)
     averaged = sliding_average_outputs(source, average)
-    averaged = output_planes(averaged, streams.sources, streams.averaged, post.flatfield)
+    averaged = output_planes(averaged, streams.sources, streams.averaged, post.flatfield, ranges)
     if any(name.endswith("_ff") for name in streams.averaged):
         # Host transfer requires ordinary execution. Keep it outside the filter's CUDA graph.
         averaged = hf.batch_queue(averaged, 2, 1, 1, node_id="device_flatfield_products")
@@ -104,5 +122,4 @@ def recording_graph(config, end):
         hf.sinks.void(averaged.to("host", node_id="download_averages"), node_id="averaged_products")
     else:
         hf.sinks._array_stream(averaged, config.outputs.batch_size, node_id="averaged_products")
-    original = output_planes(group, streams.sources, streams.original, post.flatfield)
     measured_output(original, "products", config)

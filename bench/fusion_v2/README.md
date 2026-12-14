@@ -4,6 +4,70 @@ The first experiment takes a contiguous complex64 volume in `(z, y, x)` order an
 
 The `square-abs` experiment uses the same twelve inputs and returns a float32 volume of the same shape. Its reference runs Holonp Abs followed by Square. The two local kernels compute magnitude followed by multiplication, or evaluate `real² + imag²` directly. The latter can round differently. The automatic candidate compiles the original two-node graph with cooperative lowering enabled. [Experiment definition](square_abs.py)
 
+### PCIe transfers
+
+The RTX 3090 negotiated PCIe Gen4 ×16 under load. For 32 U8 input frames at 320 × 512, the upload is 5 MiB per packet. The raw sum, sliding mean and corrected output together require 1.875 MiB in float32. At 3,316 packets/s that is 17.38 GB/s in and 6.52 GB/s out. Transfer times can overlap computation and each other. These results show a transfer cost, with no evidence of a hard limit on downloads.
+
+Run [pca_pcie.py](pca_pcie.py) using the HoloDoppler environment and `--profile` pointing to a local 32-frame temporal-first profile with cooperative fusion, a 64-packet sliding mean, periodic flat-field correction and products `[pca_sum, pca_sum_ff]`. Use `--paired` to time only the production float32 and fixed-range uint8 paths. The script loops 128 cached packets with both native sinks, alternating the run order across four rounds of 0.5 s warm-up and 1 s unprofiled measurement. The local archive is under `v2/pca-pcie`.
+
+| Experiment | Median packets/s | Change within run |
+|---|---:|---:|
+| Float32 control, run 20261214T071818Z | 3,315.9 | baseline |
+| GPU-cached source with device copy | 3,563.9 | +7.48% |
+| Replace both downloads with device copies | 3,366.6 | +1.53% |
+| Replace uploads and downloads with device copies | 3,518.9 | +6.12% |
+| Copy the first quarter of each output buffer | 3,460.1 | +4.35% |
+| Per-plane `astype(strategy="scaled")` and concatenation | 3,014.4 | −9.09% |
+| Float32 control, run 20261214T072213Z | 3,225.0 | baseline |
+| Fixed ranges with GPU packing | 3,353.8 | +3.99% |
+
+The quarter-buffer control intentionally discards pixels to isolate copy size. Device copies consume GPU resources too. The fixed-range path combines conversion and packing into one kernel per output group, replacing the float32 concatenation for the averaged group. The gains include this change. Nsight Systems showed 1,966,080 → 491,520 downloaded bytes per packet and about 84.6 → 24.1 µs of summed download time. Uploads stayed at 5,242,880 bytes per packet.
+
+The [example windows](../../example/HoloDoppler/README.md#reduce-pcie-traffic-during-continuous-playback) clipped no pixels on 72 raw sums and nine full sliding windows of `260108_test.holo`. Decoding the bytes gave relative L2 errors of 0.320% for raw sums, 0.161% for averages and 0.080% after correction. Different recordings can clip. The setting is optional and confined to steady-state downloads.
+
+#### SM downloads and automatic scaling
+
+Run `example/HoloDoppler/.venv/Scripts/python.exe bench/fusion_v2/pca_download.py --profile <path>` with the same profile and a Release binding built with `ENABLE_BENCHMARKS`. The benchmark screens 4, 32 and 128 blocks for each SM variant, then alternates order over four rounds with 0.5 s warm-up and 1 s measurement. These are end-to-end medians from RTX 3090 run `v2/pca-download/20261214T073834Z`.
+
+| Output | Transfer | Blocks | Packets/s | vs float32 CUDA |
+|---|---|---:|---:|---:|
+| Float32 | cudaMemcpyAsync | — | 3,304.5 | baseline |
+| Float32 | SM copy to mapped host memory | 128 | 2,822.1 | −14.60% |
+| Auto uint8 | cudaMemcpyAsync | — | 3,226.6 | −2.36% |
+| Auto uint8 | SM copy of packed bytes | 32 | 2,962.4 | −10.35% |
+| Auto uint8 | Pack directly into mapped host memory | 32 | 2,435.5 | −26.30% |
+
+This initial study used two kernels to find the range and pack the planes in each group. This cuts the download from 1,920 to 480 KiB per packet. SM copies lost 8.2% against CUDA copies of the same packed bytes. The direct host packing experiment also materializes the averaged float32 group before conversion. SM downloads remain benchmark-only.
+
+All three byte paths matched independent per-image min/max scaling within one byte across 72 raw sums, nine averages and nine corrected images. Decoding with the reference extrema gave relative L2 errors of 0.218%, 0.122% and 0.057%, respectively. The production steady-state path sends no range metadata.
+
+#### Fusing automatic conversion
+
+The initial placement experiment used an explicit grouped packing kernel. Each column gives median packets/s over four alternating rounds on the RTX 3090, using the same recording and timing as above. The first run used graph substitutions to test early packing. The second used the integrated graph. Compare rows within a column.
+
+| Output path | 20261214T075216Z | 20261214T075339Z |
+|---|---:|---:|
+| Float32 | 3,309 | 3,301 |
+| Separate flat-field division, two-pass scaling | 3,417 | 3,403 |
+| Division inside two-pass scaling | 3,421 | 3,398 |
+| One cooperative launch per group, raw packing after queue | 3,540 | 3,495 |
+| One cooperative launch per group, raw packing before queue | 3,568 | 3,447 |
+
+The one-launch conversion improved throughput in both runs. Folding division into the two-pass implementation alone had little effect. The queue placement results varied, so run `20261214T075445Z` compared only the two fused paths with two-second measurement windows. Packing before the queue won all four pairs, with medians of 3,577 vs 3,528 packets/s (+1.4%). The integrated path uses this placement. All uint8 variants passed the same per-image checks as the SM study.
+
+The raw conversion follows the completed Fresnel magnitude sum. Its float32 output still feeds the sliding average. The CUDA kernel keeps pixels across a grid barrier so each plane can use its own exact extrema.
+
+#### Compiler-controlled conversion
+
+The current graph uses separate `numpy.scale` and `numpy.astype` nodes per plane, followed by concatenation for grouped downloads. Run [pca_download.py](pca_download.py) with `--fusion` to compare the full compiler switch with standard CUDA copies. The benchmark overrides the profile switch in memory. Run `20261214T080423Z` used two alternating rounds on the RTX 3090.
+
+| Compiler fusion | Float32 packets/s | Auto uint8 packets/s |
+|---|---:|---:|
+| Off | 2,424 | 2,288 |
+| On | 3,321 | 3,372 |
+
+The switch affects upstream PCA and Fresnel operations too. Compare columns within a row to estimate the cost of changing the output. With fusion enabled, the compiler reported three `autoscale-cast-grid` regions, including one that absorbed `flatfield_divide`. Both settings passed the per-image checks against their respective float32 controls. These short runs give lower fused throughput than the earlier explicit grouped kernel. The current planner handles each plane separately.
+
 ### HoloDoppler PCA on the standalone NumPy backend
 
 The [FP32 eigensolver study](pca_eigh.md) ranks the temporal-first pipeline costs from Nsight Systems. The NumPy backend now uses single-matrix cuSOLVER Jacobi for contiguous 32 × 32 FP32 inputs. Integration raised median throughput by 13.30% on the RTX 3090.
