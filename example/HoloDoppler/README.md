@@ -99,6 +99,7 @@ Both switches default to false. For a steady-state PCA trace, set these top-leve
 steady_state: true
 nsight:
   enabled: true
+  task_attribution: true
   warmup_seconds: 2.0
   capture_seconds: 5.0
 ```
@@ -117,7 +118,20 @@ The CLI looks for the executable in `NSYS_PATH`, then on `PATH`, then in the lat
 
 Warm-up starts after graph compilation, optional CUDA preparation and execution startup. It can be zero. Choose a positive capture duration and allow enough warm-up for any sliding window to fill. The runner reports elapsed time and rates from the change in probe counts during capture. Profiler shutdown time is separate and can be substantial on Windows. Start with a short capture such as 0.25 s to check trace size and overhead. If EOF or Ctrl+C arrives early, the runner reports an incomplete window.
 
-The automatic launcher enables CUDA graph node tracing and flushes CUDA data at profiler stop. It sets `HOLOFLOW_NSYS_LIMIT_QUERIES=1` for the profiled child so idle workers wait at least 10 µs between unsuccessful CUDA event polls. This reduces trace volume. Queue acquisition and mandatory waits still run immediately. Use unprofiled runs to compare throughput. The CUDA-only trace omits NVTX ranges and hardware metrics.
+With profiling enabled, `nsight.task_attribution` defaults to `true`. Look for workers named
+`section-<id> | input -> output` and expand the GPU timeline to see projected ranges such as
+`graph: node_24 (CooperativeFusion)`. Match each projected task with the CUDA kernel at the
+same time on its stream. The **Cooperative regions** console output lists the original nodes in
+each fused task. Use the Perfetto export for graph construction and instantiation timing.
+
+The launcher uses `--trace=cuda,nvtx --cuda-graph-trace=node:nvtx-precapture` because graph
+construction precedes warm-up. Use the same options for an external timed session.
+[NVTX precapture](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#cuda-graph-trace)
+is experimental and adds graph construction overhead and memory usage. Set
+`nsight.task_attribution: false` for CUDA-only node tracing on older Nsight versions or to reduce
+trace volume. Neither mode collects hardware metrics.
+
+The automatic launcher flushes CUDA data at profiler stop. It sets `HOLOFLOW_NSYS_LIMIT_QUERIES=1` for the profiled child so idle workers wait at least 10 µs between unsuccessful CUDA event polls. This reduces trace volume. Queue acquisition and mandatory waits still run immediately. Use unprofiled runs to compare throughput.
 
 If GPU rows are missing, check the report diagnostics for CUDA collection warnings. On Windows, close large reports before collecting a new one and check **Task Manager → Performance → Memory → Committed**. A full `cpu_cached` recording and the profiler buffers both need memory. For steady-state profiling with 320 × 512 U8 frames, setting `input.first_frame: 0` and `input.end_frame: 4096` loops 128 packets of 32 frames with a 640 MiB input cache. Set `input.end_frame` back to `null` to process the entire recording.
 

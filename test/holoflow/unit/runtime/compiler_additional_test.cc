@@ -22,6 +22,7 @@
 #include <span>
 
 #include "../../src/holoflow/src/runtime/diagnostics_file_writer.hh"
+#include "../../src/holoflow/src/runtime/section_thread_name.hh"
 #include "holoflow/runtime/compiler.hh"
 #include "support/math_tasks.hh"
 
@@ -46,6 +47,26 @@ GraphSpec source_sink_graph() {
   auto      sink   = add_vertex(NodeSpec{"sink", "sink", {}}, graph);
   add_edge(source, sink, EdgeSpec{0, 0}, graph);
   return graph;
+}
+
+TEST(CompilerTest, SectionThreadNameSummarizesDistinctEndpoints) {
+  using namespace holoflow::runtime;
+  GraphPlan graph(5);
+  graph[0].spec.name = "source";
+  graph[1].spec.name = "first";
+  graph[2].spec.name = "last";
+  graph[3].spec.name = "sink";
+  graph[4].spec.name = "preview";
+  Section section{};
+  section.id = 2;
+  EXPECT_EQ(detail::section_thread_name(section, graph), "section-2");
+  section.const_sync_topo = {1};
+  EXPECT_EQ(detail::section_thread_name(section, graph), "section-2 | first");
+  section.sync_topo = {1, 2};
+  EXPECT_EQ(detail::section_thread_name(section, graph), "section-2 | first -> last");
+  section.async_cons = {0, 0};
+  section.async_prod = {3, 4};
+  EXPECT_EQ(detail::section_thread_name(section, graph), "section-2 | source -> sink +1");
 }
 
 struct TrackingState {

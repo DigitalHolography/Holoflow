@@ -18,6 +18,7 @@
 #include <thread>
 #include <type_traits>
 
+#include "../../src/holoflow/src/runtime/registered_trace_name.hh"
 #include "holoflow/runtime/tracing.hh"
 #include "support/native_trace.hh"
 
@@ -25,6 +26,36 @@ namespace {
 using namespace holoflow::runtime::tracing;
 static_assert(!std::is_copy_constructible_v<ScopedTrace>);
 static_assert(!std::is_move_constructible_v<ScopedTrace>);
+
+TEST(TracingTest, RegisteredRangeKeepsPerfettoNameAcrossVariants) {
+  const RegisteredTraceName name{"Record CUDA Graph Task: first",
+                                 nvtx3::registered_string{"graph: first (compute)"}};
+  // NVTX naming and registered ranges also work outside a Perfetto session.
+  std::thread worker([&] {
+    set_thread_name("section-0 | source -> sink");
+    ScopedTrace scope(name, "detail");
+  });
+  worker.join();
+  if (!Session::available())
+    return;
+  const auto path    = trace_test::temporary_path("holoflow-registered-");
+  auto       session = Session::start();
+  ASSERT_NE(session, nullptr);
+  {
+    ScopedTrace setup("Record CUDA Graph Tasks", "detail", TraceTarget::PerfettoOnly);
+    for (int i = 0; i < 2; ++i) {
+      ScopedTrace scope(name, "detail");
+    }
+  }
+  session->stop_and_save(path);
+  const auto trace = trace_test::read(path);
+  ASSERT_EQ(trace.slices.size(), 3);
+  EXPECT_EQ(trace.slices[0].name, "Record CUDA Graph Tasks");
+  EXPECT_EQ(trace.slices[1].name, name.perfetto);
+  EXPECT_EQ(trace.slices[2].name, name.perfetto);
+  for (const auto &slice : trace.slices)
+    EXPECT_TRUE(slice.complete);
+}
 
 TEST(TracingTest, NativeCaptureIncludesNestedScopesExceptionsAndWorkerThreads) {
   if (!Session::available())

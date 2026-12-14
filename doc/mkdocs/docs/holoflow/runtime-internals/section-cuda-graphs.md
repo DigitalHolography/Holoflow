@@ -187,6 +187,12 @@ duration. See the [diagnostics](section-cuda-graphs-reference.md#diagnostics) an
 
 ### NVTX ranges
 
+Section workers use the same name in Nsight Systems and Perfetto, for example
+`section-2 | input_queue -> output_queue`. Each endpoint shows the first boundary task and
+`+N` for additional distinct tasks. Missing boundaries use the first or last synchronous task,
+falling back to constant tasks for constant-only sections. NVTX naming works independently of
+Perfetto capture.
+
 Each section worker emits one range named after the section per iteration, with nested phases:
 `Acquire inputs`, `Async pop`, `Compute`, `Wait`, `Async push`, and `Release outputs`.
 Phases span their nodes and readiness polling; phases without work are omitted. Ordinary execution
@@ -199,7 +205,17 @@ barrier, its synchronization remains inside `Async push`. Stop/EOF draining and 
 under a separate `Section cleanup` range. Pausing closes the current iteration segment on its worker;
 resuming opens a new segment around the retained checkpoint, without spanning the paused interval.
 
-Graph recording retains its existing task annotations. In Nsight Systems, graph granularity gives
-a lower-overhead view of complete GPU graphs; node granularity exposes their individual operations.
-Capture-time NVTX projection requires profiling graph construction, or the profiler's precapture
-mode when construction precedes collection. CPU task ranges are not executed again during replay.
+The recorder wraps each compiled task in a registered NVTX range named `graph: name (kind)`.
+The same label is reused across pointer variants. Perfetto keeps the original
+`Record CUDA Graph Task: name` event. Scopes surrounding graph construction and instantiation
+stay in Perfetto because Nsight can stretch their projections from the first to the last replay,
+covering the individual task ranges. On the GPU timeline, match a projected task range with the
+CUDA kernel directly below it. A fused task can cover several original nodes and a task can
+launch multiple kernels. CPU task ranges are not executed again during replay.
+
+Use `--trace=cuda,nvtx --cuda-graph-trace=node` when profiling from startup. For a timed
+`--capture-range=cudaProfilerApi` session that starts after graph preparation, use
+`--trace=cuda,nvtx --cuda-graph-trace=node:nvtx-precapture`. NVIDIA's
+[precapture mode](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#cuda-graph-trace)
+is experimental and increases construction overhead and memory usage. Whole-graph tracing
+reduces overhead when individual operations are unnecessary.

@@ -22,6 +22,7 @@
 #include "holoflow/runtime/tracing.hh"
 
 #include "native_logging.hh"
+#include "registered_trace_name.hh"
 #include <atomic>
 #include <exception>
 #include <fstream>
@@ -30,6 +31,9 @@
 #include <nvtx3/nvtx3.hpp>
 #include <shared_mutex>
 #include <stdexcept>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #ifdef HOLOFLOW_ENABLE_PERFETTO
 #include <perfetto.h>
@@ -262,25 +266,39 @@ Capture::~Capture() noexcept {
   }
 }
 
-ScopedTrace::ScopedTrace(std::string name, std::string_view category)
-    : name_(std::move(name)), category_(category_id(category)),
+ScopedTrace::ScopedTrace(std::string name, std::string_view category, TraceTarget target)
+    : category_(category_id(category)), nvtx_enabled_(target == TraceTarget::Both),
       uncaught_exceptions_(std::uncaught_exceptions()) {
-  nvtxRangePush(name_.c_str());
+  if (nvtx_enabled_)
+    nvtxRangePushA(name.c_str());
+  begin_perfetto(name);
+}
+
+ScopedTrace::ScopedTrace(const RegisteredTraceName &name, std::string_view category)
+    : category_(category_id(category)), uncaught_exceptions_(std::uncaught_exceptions()) {
+  nvtxRangePushEx(nvtx3::event_attributes{name.nvtx}.get());
+  begin_perfetto(name.perfetto);
+}
+
+void ScopedTrace::begin_perfetto(const std::string &name) noexcept {
 #ifdef HOLOFLOW_ENABLE_PERFETTO
   if (!Session::active())
     return;
   try {
     std::shared_lock lock(session_mutex);
     const auto       generation = active_generation.load();
-    if (generation && begin(category_, name_))
+    if (generation && begin(category_, name))
       generation_ = generation;
   } catch (...) {
   }
+#else
+  (void)name;
 #endif
 }
 
 ScopedTrace::~ScopedTrace() noexcept {
-  nvtxRangePop();
+  if (nvtx_enabled_)
+    nvtxRangePop();
 #ifdef HOLOFLOW_ENABLE_PERFETTO
   if (!generation_ || active_generation.load() != generation_)
     return;
@@ -300,8 +318,12 @@ ScopedTrace::~ScopedTrace() noexcept {
 }
 
 void set_thread_name(std::string_view name) noexcept {
-#ifdef HOLOFLOW_ENABLE_PERFETTO
   try {
+    const std::string label(name);
+#ifdef _WIN32
+    nvtxNameOsThreadA(::GetCurrentThreadId(), label.c_str());
+#endif
+#ifdef HOLOFLOW_ENABLE_PERFETTO
     // Session initialization owns process metadata; do not initialize the SDK just for naming.
     if (!Session::active())
       return;
@@ -310,13 +332,11 @@ void set_thread_name(std::string_view name) noexcept {
       return;
     auto track      = perfetto::ThreadTrack::Current();
     auto descriptor = track.Serialize();
-    descriptor.mutable_thread()->set_thread_name(std::string(name));
+    descriptor.mutable_thread()->set_thread_name(label);
     perfetto::TrackEvent::SetTrackDescriptor(track, descriptor);
+#endif
   } catch (...) {
   }
-#else
-  (void)name;
-#endif
 }
 
 } // namespace holoflow::runtime::tracing

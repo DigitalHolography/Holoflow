@@ -1,8 +1,13 @@
 // Copyright 2026 Digital Holography Foundation
 // SPDX-License-Identifier: Apache-2.0
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 #include "section_cuda_graph.hh"
 #include "diagnostics_file_writer.hh"
+#include "registered_trace_name.hh"
 
 #include <algorithm>
 #include <chrono>
@@ -16,6 +21,7 @@
 #include <optional>
 #include <ranges>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -36,6 +42,7 @@ using StorageMap      = std::map<size_t, std::unique_ptr<core::Storage>>;
 using StorageBindings = std::map<size_t, core::Storage>;
 using PointerTuple    = SectionCudaGraphs::PointerTuple;
 using PointerList     = std::vector<std::byte *>;
+using TaskTraceNames  = std::span<const tracing::RegisteredTraceName>;
 
 // Bound sequence simulation; larger horizons use conservative Cartesian enumeration.
 constexpr size_t planning_budget = 1'000'000;
@@ -235,10 +242,10 @@ size_t discard_obsolete_variants(SectionCudaGraphs &current, const SectionCudaGr
                                  const std::set<PointerTuple> &desired);
 
 void record_variant(GraphContext &context, const Section &section, SectionCudaGraphs &graphs,
-                    const PointerTuple &tuple, nlohmann::json &report);
+                    const PointerTuple &tuple, TaskTraceNames names, nlohmann::json &report);
 
 void record_section_tasks(GraphContext &context, const Section &section, StorageBindings &bindings,
-                          cudaGraph_t graph, nlohmann::json &report);
+                          cudaGraph_t graph, TaskTraceNames names, nlohmann::json &report);
 
 StorageBindings make_variant_bindings(GraphContext &context, const SectionCudaGraphs &graphs,
                                       const PointerTuple &tuple);
@@ -1001,11 +1008,13 @@ size_t pointer_index_at(const core::PointerSequence &sequence, size_t step) {
 
 // ---- Preparation pass ---------------------------------------------------------------------------
 
-// Prepare inspected sections and keep each diagnostics snapshot synchronized with its latest state.
+// Nsight can project a construction scope across every replay of a variant. Keep parent scopes
+// and instantiation in Perfetto so only the recording task labels project onto graph nodes.
 void prepare_sections(GraphContext &context, const std::vector<Section> &sections,
                       std::vector<SectionPlan> &plans, bool instantiate) {
   tracing::ScopedTrace trace(
-      instantiate ? "Prepare CUDA Graph Sections" : "Publish CUDA Graph Inspection", "detail");
+      instantiate ? "Prepare CUDA Graph Sections" : "Publish CUDA Graph Inspection", "detail",
+      instantiate ? tracing::TraceTarget::PerfettoOnly : tracing::TraceTarget::Both);
   const auto started = std::chrono::steady_clock::now();
   for (size_t i = 0; i < sections.size(); ++i) {
     const auto &section = sections[i];
@@ -1041,7 +1050,8 @@ void prepare_sections(GraphContext &context, const std::vector<Section> &section
 void prepare_section(GraphContext &context, const Section &section, SectionPlan &plan,
                      SectionCudaGraphs &graphs) {
   tracing::ScopedTrace trace(
-      std::format("Prepare CUDA Graph Section {}: {}", section.id, section.name), "detail");
+      std::format("Prepare CUDA Graph Section {}: {}", section.id, section.name), "detail",
+      tracing::TraceTarget::PerfettoOnly);
   auto      &report        = plan.report;
   const auto started       = std::chrono::steady_clock::now();
   const auto previous_size = graphs.executables.size();
@@ -1137,6 +1147,16 @@ void build_graph_variants(GraphContext &context, const Section &section, Section
   replacement.executables.reserve(desired.size());
   replacement.executable_node_counts.reserve(desired.size());
 
+  // Every pointer variant records the same tasks in section order.
+  std::vector<tracing::RegisteredTraceName> names;
+  names.reserve(section.sync_topo.size());
+  for (const auto vertex : section.sync_topo) {
+    const auto &spec = context.graph[vertex].spec;
+    names.push_back(
+        {std::format("Record CUDA Graph Task: {}", spec.name),
+         nvtx3::registered_string{std::format("graph: {} ({})", spec.name, spec.kind)}});
+  }
+
   for (const auto &tuple : desired) {
     replacement.tuple_indices.emplace(tuple, replacement.executables.size());
 
@@ -1151,9 +1171,10 @@ void build_graph_variants(GraphContext &context, const Section &section, Section
     }
 
     tracing::ScopedTrace variant_trace(
-        std::format("Prepare CUDA Graph Variant {}", replacement.executables.size()), "detail");
+        std::format("Prepare CUDA Graph Variant {}", replacement.executables.size()), "detail",
+        tracing::TraceTarget::PerfettoOnly);
     plan.report["variant_index"] = replacement.executables.size();
-    record_variant(context, section, replacement, tuple, plan.report);
+    record_variant(context, section, replacement, tuple, names, plan.report);
     ++stats.created;
   }
 
@@ -1213,7 +1234,7 @@ size_t discard_obsolete_variants(SectionCudaGraphs &current, const SectionCudaGr
 // invalidated stream capture may transfer ownership, destroy the original graph, or return a
 // replacement graph.
 void record_variant(GraphContext &context, const Section &section, SectionCudaGraphs &graphs,
-                    const PointerTuple &tuple, nlohmann::json &report) {
+                    const PointerTuple &tuple, TaskTraceNames names, nlohmann::json &report) {
   auto bindings = make_variant_bindings(context, graphs, tuple);
 
   cudaGraph_t     graph      = nullptr;
@@ -1230,7 +1251,7 @@ void record_variant(GraphContext &context, const Section &section, SectionCudaGr
       capturing = true;
     }
 
-    record_section_tasks(context, section, bindings, graph, report);
+    record_section_tasks(context, section, bindings, graph, names, report);
 
     report["failure_stage"] = "capture_end";
     cudaGraph_t captured    = nullptr;
@@ -1254,7 +1275,8 @@ void record_variant(GraphContext &context, const Section &section, SectionCudaGr
 
     report["failure_stage"] = "instantiate";
     {
-      tracing::ScopedTrace instantiate("Instantiate CUDA Graph", "detail");
+      tracing::ScopedTrace instantiate("Instantiate CUDA Graph", "detail",
+                                       tracing::TraceTarget::PerfettoOnly);
       CUDA_CHECK(cudaGraphInstantiateWithFlags(&executable, graph, 0));
     }
 
@@ -1288,12 +1310,11 @@ void record_variant(GraphContext &context, const Section &section, SectionCudaGr
 // Ask every synchronous task in topological order to record its CUDA work into the active section
 // capture. Task errors are annotated with the task name before leaving the recording layer.
 void record_section_tasks(GraphContext &context, const Section &section, StorageBindings &bindings,
-                          cudaGraph_t graph, nlohmann::json &report) {
-  tracing::ScopedTrace trace("Record CUDA Graph Tasks", "detail");
-  for (const auto vertex : section.sync_topo) {
-    const auto          &node = context.graph[vertex];
-    tracing::ScopedTrace task_trace(std::format("Record CUDA Graph Task: {}", node.spec.name),
-                                    "detail");
+                          cudaGraph_t graph, TaskTraceNames names, nlohmann::json &report) {
+  tracing::ScopedTrace trace("Record CUDA Graph Tasks", "detail", tracing::TraceTarget::PerfettoOnly);
+  for (size_t i = 0; i < section.sync_topo.size(); ++i) {
+    const auto          &node = context.graph[section.sync_topo[i]];
+    tracing::ScopedTrace task_trace(names[i], "detail");
     auto                 inputs  = make_views(context, bindings, node.in_tids);
     auto                 outputs = make_views(context, bindings, node.out_tids);
 

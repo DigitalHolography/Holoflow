@@ -62,6 +62,7 @@ class Provenance(Config):
 
 class Nsight(Config):
     enabled: StrictBool = Field(False, description="Launch Nsight Systems from the CLI and save one timed capture in the output directory.")
+    task_attribution: StrictBool = Field(True, description="Project NVTX task names onto CUDA graph kernels. Disable for CUDA-only tracing.")
     warmup_seconds: NonnegativeFloat = Field(2.0, description="Seconds to run before starting capture.")
     capture_seconds: PositiveFloat = Field(5.0, description="Seconds to capture before stopping execution automatically.")
 

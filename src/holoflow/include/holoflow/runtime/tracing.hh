@@ -61,19 +61,25 @@ private:
 };
 
 enum class Outcome { Completed, Success, Failure };
+enum class TraceTarget { Both, PerfettoOnly };
 
-// Names are copied for NVTX lifetime safety; Perfetto receives them as DynamicString values.
+struct RegisteredTraceName;
+
 class ScopedTrace {
 public:
-  explicit ScopedTrace(std::string name, std::string_view category = "lifecycle");
+  explicit ScopedTrace(std::string name, std::string_view category = "lifecycle",
+                       TraceTarget target = TraceTarget::Both);
+  explicit ScopedTrace(const RegisteredTraceName &name, std::string_view category);
   ~ScopedTrace() noexcept;
   void set_outcome(Outcome outcome) noexcept { outcome_ = outcome; }
   ScopedTrace(const ScopedTrace &)            = delete;
   ScopedTrace &operator=(const ScopedTrace &) = delete;
 
 private:
-  std::string name_;
+  void begin_perfetto(const std::string &name) noexcept;
+
   uint8_t     category_;
+  bool        nvtx_enabled_ = true;
   uint64_t    generation_ = 0;
   int         uncaught_exceptions_;
   Outcome     outcome_ = Outcome::Completed;

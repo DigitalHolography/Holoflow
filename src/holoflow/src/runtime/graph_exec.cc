@@ -53,6 +53,7 @@
 #include "native_logging.hh"
 #include "prequeue_nvtx.hh"
 #include "section_cuda_graph.hh"
+#include "section_thread_name.hh"
 
 namespace holoflow::runtime {
 namespace {
@@ -105,27 +106,35 @@ std::string task_range_name(std::string_view operation, const core::NodeSpec &sp
   return std::format("{}: {} ({})", operation, spec.name, spec.kind);
 }
 
+const nvtx3::registered_string &graph_launch_name() {
+  static const nvtx3::registered_string name{"CUDA graph launch"};
+  return name;
+}
+
 // Dispatch steps do not correspond to section iterations. Keep these thread-bound scopes alive
 // across dispatches, but never across a pause: resumed checkpoints run on a new worker thread.
 class SectionNvtxRanges {
 public:
-  void begin_iteration(const char *name) {
+  enum class Phase { Acquire, Pop, Compute, Wait, Push, Release };
+
+  void begin_iteration(const nvtx3::registered_string &name) {
     if (!iteration_)
       iteration_.emplace(name);
   }
 
-  void phase(const char *name) {
-    if (phase_name_ == name)
+  void phase(Phase phase) {
+    if (phase_ && phase_id_ == phase)
       return;
     end_phase();
-    phase_.emplace(name);
-    phase_name_ = name;
+    static const std::array<nvtx3::registered_string, 6> names{
+        nvtx3::registered_string{"Acquire inputs"}, nvtx3::registered_string{"Async pop"},
+        nvtx3::registered_string{"Compute"},        nvtx3::registered_string{"Wait"},
+        nvtx3::registered_string{"Async push"},     nvtx3::registered_string{"Release outputs"}};
+    phase_.emplace(names.at(static_cast<size_t>(phase)));
+    phase_id_ = phase;
   }
 
-  void end_phase() {
-    phase_.reset();
-    phase_name_ = {};
-  }
+  void end_phase() { phase_.reset(); }
 
   void end_iteration() {
     end_phase();
@@ -136,7 +145,7 @@ private:
   // Reverse destruction order closes the phase before its parent, including during unwinding.
   std::optional<nvtx3::scoped_range> iteration_;
   std::optional<nvtx3::scoped_range> phase_;
-  std::string_view                   phase_name_;
+  Phase                              phase_id_ = Phase::Acquire;
 };
 
 [[noreturn]] inline void
@@ -238,8 +247,11 @@ public:
 
 private:
   struct SyncRt {
+    explicit SyncRt(const core::NodeSpec &spec)
+        : execute_trace(task_range_name("sync execute", spec)),
+          cancel_trace(task_range_name("sync cancel", spec)) {}
     core::ISyncTask         *task = nullptr;
-    std::string              range_name;
+    nvtx3::registered_string execute_trace, cancel_trace;
     std::vector<core::TView> in_views;
     std::vector<core::TView> out_views;
     core::SyncCtx            ctx{};
@@ -249,19 +261,20 @@ private:
     explicit AsyncRt(const core::NodeSpec &spec)
         : wait_input(std::format("Wait for input: {}", spec.name)),
           wait_output(std::format("Wait for output slot: {}", spec.name)),
+          pop_trace(task_range_name("async pop", spec)),
           push_trace(task_range_name("async push", spec)),
+          cancel_trace(task_range_name("async cancel", spec)),
           commit_trace(task_range_name("commit outputs", spec)),
           release_trace(task_range_name("release outputs", spec)) {}
 
     core::IAsyncTask                     *task = nullptr;
-    std::string                           pop_range_name;
-    std::string                           push_range_name;
     std::vector<core::TView>              in_views;
     std::vector<core::TView>              out_views;
     std::vector<std::vector<core::TView>> group_views;
     core::AsyncPushCtx                    pctx{};
     core::AsyncPopCtx                     xctx{};
-    nvtx3::registered_string wait_input, wait_output, push_trace, commit_trace, release_trace;
+    nvtx3::registered_string wait_input, wait_output, pop_trace, push_trace, cancel_trace,
+        commit_trace, release_trace;
   };
 
   using NodeRt = std::variant<SyncRt, AsyncRt>;
@@ -374,8 +387,9 @@ private:
   };
   void release_prequeued_outputs(int section_id, InFlight &slot);
   struct PrequeueState {
-    explicit PrequeueState(const std::string &name)
-        : section_name(name), full_name(std::format("{} / Window full: 2/2 in flight", name)) {
+    PrequeueState(const std::string &name, const nvtx3::registered_string &registered)
+        : section_name(registered),
+          full_name(std::format("{} / Window full: 2/2 in flight", name)) {
       for (size_t i = 0; i < slots.size(); ++i)
         slots[i].trace.emplace(name, i);
     }
@@ -396,6 +410,7 @@ private:
     detail::PrequeueNvtxCondition window_full;
   };
   std::vector<std::unique_ptr<PrequeueState>> prequeues_;
+  std::vector<nvtx3::registered_string>       section_traces_;
   const GraphPlan                            &graph_;    ///< The computational graph to execute.
   const std::vector<Section>                 &sections_; ///< Execution sections.
   ExecResouces &res_; ///< Execution resources (streams, tasks, tensors).
@@ -529,6 +544,9 @@ Scheduler::Impl::Impl(const GraphPlan &graph, const std::vector<Section> &sectio
   for (const auto v : boost::make_iterator_range(vertices(graph_)))
     finite_mode_ |= graph_[v].infer.finite_source;
   prequeues_.resize(sections_.size());
+  section_traces_.reserve(sections_.size());
+  for (const auto &section : sections_)
+    section_traces_.emplace_back(section.name);
 }
 
 Scheduler::Impl::~Impl() {
@@ -607,7 +625,8 @@ nlohmann::json Scheduler::Impl::section_graph_diagnostics() const {
 
 void Scheduler::Impl::start() {
   rethrow_failure();
-  tracing::ScopedTrace trace("Scheduler Start", "scheduler");
+  // An enclosing NVTX range would project across all replays of the graphs built here.
+  tracing::ScopedTrace trace("Scheduler Start", "scheduler", tracing::TraceTarget::PerfettoOnly);
   logger()->info("[Scheduler::start] Starting scheduler");
   stream_epoch_.store(0, std::memory_order_release);
   if (running_.exchange(true)) {
@@ -648,7 +667,8 @@ void Scheduler::Impl::start() {
       }
     }
     if (!resume) {
-      tracing::ScopedTrace graphs("Prepare Startup CUDA Graphs", "scheduler");
+      tracing::ScopedTrace graphs("Prepare Startup CUDA Graphs", "scheduler",
+                                  tracing::TraceTarget::PerfettoOnly);
       refresh_section_cuda_graphs(graph_, sections_, res_, true);
     }
     for (const auto &section : sections_) {
@@ -864,13 +884,15 @@ void Scheduler::Impl::build_event_handles() {
 
 void Scheduler::Impl::build_nodes_rts() {
   const auto num_vertices = boost::num_vertices(graph_);
-  node_rts_.resize(num_vertices);
+  node_rts_.reserve(num_vertices);
   node_names_.resize(num_vertices);
   metric_accumulators_.resize(num_vertices);
 
   for (auto v : boost::make_iterator_range(boost::vertices(graph_))) {
     const auto idx      = boost::get(boost::vertex_index, graph_, v);
-    const auto np       = graph_[v];
+    const auto &np       = graph_[v];
+    // GraphPlan uses vecS, so vertices are visited in runtime index order.
+    HOLOFLOW_CHECK(idx == node_rts_.size());
     node_names_.at(idx) = np.spec.name;
     auto *task          = res_.tasks.at(np.spec.name).get();
     HOLOFLOW_CHECK(task != nullptr, "Task for node {} is null", np.spec.name);
@@ -890,8 +912,7 @@ void Scheduler::Impl::build_nodes_rts() {
     }
 
     if (auto *st = dynamic_cast<core::ISyncTask *>(task)) {
-      SyncRt srt;
-      srt.range_name       = task_range_name("sync execute", np.spec);
+      SyncRt srt{np.spec};
       srt.task             = st;
       srt.in_views         = in_views;
       srt.out_views        = out_views;
@@ -901,11 +922,9 @@ void Scheduler::Impl::build_nodes_rts() {
       srt.ctx.event_writer = &event_handles_.at(np.spec.name).out;
       srt.ctx.event_reader = &event_handles_.at(np.spec.name).in;
       srt.ctx.stream_epoch = &stream_epoch_;
-      node_rts_.at(idx)    = std::move(srt);
+      node_rts_.emplace_back(std::move(srt));
     } else if (auto *at = dynamic_cast<core::IAsyncTask *>(task)) {
       AsyncRt art{np.spec};
-      art.pop_range_name  = task_range_name("async pop", np.spec);
-      art.push_range_name = task_range_name("async push", np.spec);
       art.task            = at;
       art.in_views        = in_views;
       art.out_views       = out_views;
@@ -918,7 +937,7 @@ void Scheduler::Impl::build_nodes_rts() {
       }
       art.xctx.outputs   = art.out_views;
       art.xctx.cancelled = &stop_;
-      node_rts_.at(idx)  = std::move(art);
+      node_rts_.emplace_back(std::move(art));
     } else {
       HOLOFLOW_BUG("Task for node {} is neither sync nor async", np.spec.name);
     }
@@ -1096,7 +1115,7 @@ bool Scheduler::Impl::run_prequeued_section(int section_id) {
   graphs.prequeue_depth.store(depth, std::memory_order_relaxed);
   auto &owner = prequeues_.at(section_id);
   if (!owner) {
-    owner = std::make_unique<PrequeueState>(section.name);
+    owner = std::make_unique<PrequeueState>(section.name, section_traces_.at(section_id));
     owner->group_eof.resize(section.async_cons.size());
     for (size_t i = 0; i < section.async_cons.size(); ++i) {
       const auto v     = section.async_cons[i];
@@ -1313,8 +1332,10 @@ bool Scheduler::Impl::run_prequeued_section(int section_id) {
       }
       if (variant) {
         const auto          started = std::chrono::steady_clock::now();
-        nvtx3::scoped_range launch_range{"CUDA graph launch"};
-        CUDA_CHECK(cudaGraphLaunch(graphs.executables.at(*variant), section.stream));
+        {
+          nvtx3::scoped_range launch_range{graph_launch_name()};
+          CUDA_CHECK(cudaGraphLaunch(graphs.executables.at(*variant), section.stream));
+        }
         auto &acc = graph_metric_accumulators_.at(section_id);
         acc.duration_ns.fetch_add(
             static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1442,7 +1463,8 @@ bool Scheduler::Impl::run_prequeued_section(int section_id) {
 
 void Scheduler::Impl::run_section(int section_id) {
   const auto &sec = sections_.at(section_id);
-  tracing::set_thread_name(std::format("Section {}: {}", section_id, sec.name));
+  tracing::set_thread_name(detail::section_thread_name(sec, graph_));
+  using Phase      = SectionNvtxRanges::Phase;
   auto &checkpoint = checkpoints_.at(section_id);
   using Stage      = SectionCheckpoint::Stage;
   std::string_view current_node_name;
@@ -1560,7 +1582,7 @@ void Scheduler::Impl::run_section(int section_id) {
     while (!stop_.load()) {
       current_node_name           = {};
       detail::current_node_name() = {};
-      ranges.begin_iteration(sec.name.c_str());
+      ranges.begin_iteration(section_traces_.at(section_id));
       switch (checkpoint.stage) {
       case Stage::AcquireSync:
       case Stage::AcquireProducer: {
@@ -1574,7 +1596,7 @@ void Scheduler::Impl::run_section(int section_id) {
         detail::current_node_name() = current_node_name;
         try {
           if (std::ranges::any_of(graph_[v].infer.owned_inputs, [](bool owned) { return owned; }))
-            ranges.phase("Acquire inputs");
+            ranges.phase(Phase::Acquire);
           acquire_owned_inputs(v, checkpoint.port);
         } catch (...) {
           rethrow_with_node_context(graph_, v, "acquire_owned_inputs", section_id, sec.name);
@@ -1595,7 +1617,7 @@ void Scheduler::Impl::run_section(int section_id) {
           current_node_name           = graph_[v].spec.name;
           detail::current_node_name() = current_node_name;
           try {
-            ranges.phase("Async pop");
+            ranges.phase(Phase::Pop);
             const auto result = run_async_cons(v);
             if (result == core::OpResult::Ok)
               checkpoint.produced.push_back(v);
@@ -1608,7 +1630,7 @@ void Scheduler::Impl::run_section(int section_id) {
         break;
       case Stage::Compute: {
         if (!checkpoint.graph_submitted && checkpoint.node < sec.sync_topo.size())
-          ranges.phase("Compute");
+          ranges.phase(Phase::Compute);
         auto graph_it               = res_.section_cuda_graphs.find(sec.id);
         current_node_name           = {};
         detail::current_node_name() = {};
@@ -1625,7 +1647,7 @@ void Scheduler::Impl::run_section(int section_id) {
             if (variant) {
               const auto started = std::chrono::steady_clock::now();
               {
-                nvtx3::scoped_range launch_range{"CUDA graph launch"};
+                nvtx3::scoped_range launch_range{graph_launch_name()};
                 CUDA_CHECK(cudaGraphLaunch(graphs.executables.at(*variant), sec.stream));
               }
               checkpoint.graph_submitted = true;
@@ -1680,7 +1702,7 @@ void Scheduler::Impl::run_section(int section_id) {
         current_node_name           = {};
         detail::current_node_name() = {};
         if (finite_mode_ || !sec.has_synchronizing_async_producer) {
-          ranges.phase("Wait");
+          ranges.phase(Phase::Wait);
           CUDA_CHECK(cudaStreamSynchronize(sec.stream));
           if (!sync_observers.empty()) {
             const auto  now   = std::chrono::steady_clock::now();
@@ -1704,7 +1726,7 @@ void Scheduler::Impl::run_section(int section_id) {
           current_node_name           = graph_[v].spec.name;
           detail::current_node_name() = current_node_name;
           try {
-            ranges.phase("Async push");
+            ranges.phase(Phase::Push);
             const auto result = run_async_prod(v);
             if (result == core::OpResult::Ok || (finite_mode_ && result == core::OpResult::Eof))
               ++checkpoint.node;
@@ -1734,7 +1756,7 @@ void Scheduler::Impl::run_section(int section_id) {
           try {
             if (std::ranges::any_of(graph_[v].infer.owned_outputs,
                                     [](bool owned) { return owned; }))
-              ranges.phase("Release outputs");
+              ranges.phase(Phase::Release);
             release_owned_outputs(v, checkpoint.port);
           } catch (...) {
             rethrow_with_node_context(graph_, v, "release_owned_outputs", section_id, sec.name);
@@ -1750,7 +1772,8 @@ void Scheduler::Impl::run_section(int section_id) {
     ranges.end_iteration();
     // Abort/EOF retain the old cleanup semantics. Pause keeps every pending port and operation.
     if (!paused_.load() || aborted_.load()) {
-      nvtx3::scoped_range cleanup_range{"Section cleanup"};
+      static const nvtx3::registered_string cleanup_name{"Section cleanup"};
+      nvtx3::scoped_range                   cleanup_range{cleanup_name};
       current_node_name           = {};
       detail::current_node_name() = {};
       CUDA_CHECK(cudaStreamSynchronize(sec.stream));
@@ -1834,10 +1857,9 @@ void Scheduler::Impl::cancel_sync(GraphPlan::vertex_descriptor v) {
   auto &srt = std::get<SyncRt>(nrt);
 
   logger()->trace("[Scheduler::cancel_sync] Cancelling node '{}'", np.spec.name);
-  const auto range_name = task_range_name("sync cancel", np.spec);
   auto       t0         = clock::now();
   {
-    nvtx3::scoped_range task_range{range_name.c_str()};
+    nvtx3::scoped_range task_range{srt.cancel_trace};
     srt.task->cancel(srt.ctx);
   }
   auto       t1          = clock::now();
@@ -1856,10 +1878,9 @@ void Scheduler::Impl::cancel_async(GraphPlan::vertex_descriptor v) {
   auto &art = std::get<AsyncRt>(nrt);
 
   logger()->trace("[Scheduler::cancel_async] Cancelling node '{}'", np.spec.name);
-  const auto range_name = task_range_name("sync cancel", np.spec);
   auto       t0         = clock::now();
   {
-    nvtx3::scoped_range task_range{range_name.c_str()};
+    nvtx3::scoped_range task_range{art.cancel_trace};
     art.task->cancel();
   }
   auto       t1          = clock::now();
@@ -1891,7 +1912,7 @@ core::OpResult Scheduler::Impl::run_sync(GraphPlan::vertex_descriptor v, bool pr
   auto t0 = clock::now();
   auto r  = core::OpResult::Cancelled;
   {
-    nvtx3::scoped_range task_range{srt.range_name.c_str()};
+    nvtx3::scoped_range task_range{srt.execute_trace};
     std::atomic<bool>   submitting_cancelled{false};
     auto                execution = srt.ctx;
     if (prequeued)
@@ -1959,7 +1980,7 @@ core::OpResult Scheduler::Impl::run_async_cons(GraphPlan::vertex_descriptor v) {
   auto t0 = clock::now();
   auto r  = core::OpResult::Cancelled;
   {
-    nvtx3::scoped_range task_range{art.pop_range_name.c_str()};
+    nvtx3::scoped_range task_range{art.pop_trace};
     r = art.task->try_pop(art.xctx);
     while (r == core::OpResult::NotReady) {
       if (stop_.load())
@@ -2024,7 +2045,7 @@ core::OpResult Scheduler::Impl::run_async_prod(GraphPlan::vertex_descriptor v) {
   auto t0 = clock::now();
   auto r  = core::OpResult::Cancelled;
   {
-    nvtx3::scoped_range task_range{art.push_range_name.c_str()};
+    nvtx3::scoped_range task_range{art.push_trace};
     r = art.task->try_push(art.pctx);
     while (r == core::OpResult::NotReady) {
       if (stop_.load())

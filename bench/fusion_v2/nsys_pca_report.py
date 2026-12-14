@@ -28,6 +28,7 @@ WITH labels AS (
   SELECT n.globalTid AS tid, n.start AS begin_ns, n."end" AS finish_ns, COALESCE(n.text,s.value) AS label
   FROM NVTX_EVENTS n LEFT JOIN StringIds s ON n.textId=s.id
   WHERE COALESCE(n.text,s.value) LIKE 'Record CUDA Graph Task:%'
+     OR COALESCE(n.text,s.value) LIKE 'graph: % (%)'
 ), nodes AS (
   SELECT DISTINCT g.graphNodeId AS gid, l.label AS task
   FROM CUDA_GRAPH_NODE_EVENTS g
@@ -129,6 +130,12 @@ def collect(folder, python, cli):
         "SELECT Duration AS time_ns, Kernel AS percent_busy FROM analysis ORDER BY Duration LIMIT 60")
 
 
+def recorded_task_name(label):
+    if label.startswith("graph: "):
+        return label.removeprefix("graph: ").rsplit(" (", 1)[0]
+    return label.removeprefix("Record CUDA Graph Task: ")
+
+
 def attribute(folder):
     standard = folder / "standard"
     by_key = defaultdict(set)
@@ -155,7 +162,7 @@ def attribute(folder):
             key = row["stream"], row["slot"], row["kernel"]
             if mode == "attribution":
                 if row["task"]:
-                    by_key[key].add(row["task"].removeprefix("Record CUDA Graph Task: "))
+                    by_key[key].add(recorded_task_name(row["task"]))
                 continue
             names = by_key[key]
             task = next(iter(names)) if len(names) == 1 else "unmapped"

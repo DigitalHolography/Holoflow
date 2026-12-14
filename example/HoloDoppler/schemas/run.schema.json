@@ -373,6 +373,12 @@
           "title": "Enabled",
           "type": "boolean"
         },
+        "task_attribution": {
+          "default": true,
+          "description": "Project NVTX task names onto CUDA graph kernels. Disable for CUDA-only tracing.",
+          "title": "Task Attribution",
+          "type": "boolean"
+        },
         "warmup_seconds": {
           "default": 2.0,
           "description": "Seconds to run before starting capture.",

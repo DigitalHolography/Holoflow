@@ -56,10 +56,12 @@ def test_playback_defaults():
     del cfg['steady_state'], cfg['nsight']
     model = RunConfig.model_validate(cfg)
     assert not model.steady_state
-    assert model.nsight.model_dump() == dict(enabled=False, warmup_seconds=2.0, capture_seconds=5.0)
+    assert model.nsight.model_dump() == dict(enabled=False, task_attribution=True,
+                                            warmup_seconds=2.0, capture_seconds=5.0)
     cfg.update(steady_state=True, nsight=dict(enabled=True, warmup_seconds=0, capture_seconds=0.25))
     cfg['outputs']['export_hdf5'] = False
     assert RunConfig.model_validate(cfg).nsight.enabled
+    assert RunConfig.model_validate(cfg).nsight.task_attribution
     Draft202012Validator(schema()).validate(cfg)
 
 
@@ -106,6 +108,7 @@ def test_pca_has_no_spectral_grid():
     (('cooperative_fusion',), 'true'),
     (('steady_state',), 'false'),
     (('nsight','enabled'), 1),
+    (('nsight','task_attribution'), 'false'),
     (('nsight','warmup_seconds'), -1),
     (('nsight','warmup_seconds'), '1'),
     (('nsight','capture_seconds'), 0),
