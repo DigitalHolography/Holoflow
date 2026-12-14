@@ -13,6 +13,9 @@
 // limitations under the License.
 
 #include "detail.cuh"
+#include "metadata.hh"
+#include <limits>
+#include <math_constants.h>
 namespace numpy {
 // Reduction policies supply an associative combine operation and its identity.
 struct FloatSum {
@@ -102,6 +105,94 @@ __global__ void partial_reduce(const typename Op::Value *x, typename Op::Value *
   if (!t)
     y[blockIdx.x] = values[0];
 }
+template <bool minimum> struct ExtremumOp {
+  using Value = float;
+  __device__ static float identity() { return minimum ? CUDART_INF_F : -CUDART_INF_F; }
+  __device__ static float combine(float a, float b) {
+    if (isnan(a) || isnan(b))
+      return CUDART_NAN_F;
+    return minimum ? fminf(a, b) : fmaxf(a, b);
+  }
+};
+
+// Split a global reduction across blocks. For axis reductions one block owns
+// each row, with the mask indexed using its own broadcast strides.
+template <class Op>
+__global__ void extrema_rows(const float *x, const uint8_t *mask, float *out, Reduction data,
+                             Reduction predicate, float initial, bool linear) {
+  __shared__ float warps[8];
+  unsigned         t     = threadIdx.x;
+  bool             split = data.rows == 1;
+  for (size_t row = split ? 0 : blockIdx.x; row < data.rows; row += gridDim.x) {
+    float      acc  = initial;
+    const auto base = data.kept.offset(row), mbase = predicate.kept.offset(row);
+    for (size_t k = (split ? blockIdx.x : 0) * blockDim.x + t; k < data.terms;
+         k += blockDim.x * (split ? gridDim.x : 1)) {
+      if (!mask || mask[linear ? k : mbase + predicate.reduced.offset(k)])
+        acc = Op::combine(acc, x[linear ? k : base + data.reduced.offset(k)]);
+    }
+    for (int d = 16; d; d /= 2)
+      acc = Op::combine(acc, __shfl_down_sync(0xffffffff, acc, d));
+    if (t % 32 == 0)
+      warps[t / 32] = acc;
+    __syncthreads();
+    if (t < 32) {
+      acc = t < 8 ? warps[t] : Op::identity();
+      for (int d = 16; d; d /= 2)
+        acc = Op::combine(acc, __shfl_down_sync(0xffffffff, acc, d));
+      if (!t)
+        out[split ? blockIdx.x : row] = acc;
+    }
+    __syncthreads();
+  }
+}
+
+template <bool minimum> struct Extremum {
+  static Result infer(Inputs in, const Json &j) {
+    require((in.size() == 1 || in.size() == 2) && in[0].dtype == D::F32, "min/max expects float32");
+    if (in.size() == 2) {
+      require(in[1].dtype == D::U8 && j.contains("initial"),
+              "masked min/max requires a mask and initial");
+      (void)layout(in[1], in[0].shape);
+    }
+    if (j.contains("initial"))
+      (void)j.at("initial").get<float>();
+    return result(in, {dense(Reduction(in[0], j).shape, D::F32)});
+  }
+  static Launch prepare(const Result &r, const Json &j, cudaStream_t stream) {
+    using Op      = ExtremumOp<minimum>;
+    const auto &a = r.input_descs[0];
+    Reduction   plan(a, j);
+    bool        masked   = r.input_descs.size() == 2;
+    auto        expanded = a;
+    if (masked) {
+      auto strides = layout(r.input_descs[1], a.shape);
+      for (size_t i = 0; i < a.rank(); ++i)
+        expanded.strides[i] = 4 * strides.stride[i];
+    }
+    Reduction predicate(expanded, j);
+    bool      linear  = plan.rows == 1 && compact(a) && compact(expanded);
+    unsigned  grid    = plan.rows == 1 ? std::min(blocks(plan.terms), 1024u)
+                                       : static_cast<unsigned>(std::min<size_t>(plan.rows, 65535));
+    auto      initial = j.value("initial", minimum ? std::numeric_limits<float>::infinity()
+                                                   : -std::numeric_limits<float>::infinity());
+    std::shared_ptr<curaii::unique_device_ptr<float>> temp;
+    if (plan.rows == 1 && grid > 1)
+      temp = std::make_shared<curaii::unique_device_ptr<float>>(
+          curaii::make_unique_device_ptr<float>(grid, stream));
+    return [=](Context &c) {
+      auto *out = ptr<float>(c.outputs[0]);
+      extrema_rows<Op><<<grid, 256, 0, stream>>>(
+          ptr<float>(c.inputs[0]), masked ? ptr<uint8_t>(c.inputs[1]) : nullptr,
+          temp ? temp->get() : out, plan, predicate, initial, linear);
+      CUDA_CHECK(cudaGetLastError());
+      if (temp) {
+        partial_reduce<Op><<<1, 256, 0, stream>>>(temp->get(), out, grid);
+        CUDA_CHECK(cudaGetLastError());
+      }
+    };
+  }
+};
 struct Sum {
   static Result infer(Inputs in, const Json &j) {
     require(in.size() == 1 && in[0].dtype == D::F32, "sum requires float32");
@@ -148,6 +239,10 @@ struct SumHost final : Hosted<Sum>, hc::fusion::Reduction {
   }
 };
 void register_reduction(hc::Registry &r, HostPtr host) {
+  r.register_sync("numpy.min",
+                  std::make_unique<opt::Declared<Factory<Extremum<true>>, opt::Law::minimum>>());
+  r.register_sync("numpy.max",
+                  std::make_unique<opt::Declared<Factory<Extremum<false>>, opt::Law::maximum>>());
   if (host)
     r.register_sync("numpy.sum", std::make_unique<SumHost>(std::move(host)));
   else

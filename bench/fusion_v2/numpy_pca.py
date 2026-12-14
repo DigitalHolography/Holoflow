@@ -79,8 +79,8 @@ class Gram:
 
     def local_program(self, program, field, params):
         view, conj, product = self.STAGES
-        recipe = dict(host=product["kind"], anchor=1, exports=[1], absorbed=["conjugated", "gram"],
-                      stages=[conj, dict(product, side_port=1)])
+        recipe = dict(host="algebra", exports=[1], absorbed=["conjugated", "gram"],
+                      stages=[dict(conj, args=[-1]), dict(product, args=[0, -2])])
         step = dict(name="gram", kind="CooperativeFusion", inputs=["input", "transposed"], settings=recipe)
         return explicit(program, dict(input=field), [view, step])
 

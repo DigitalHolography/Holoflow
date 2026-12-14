@@ -64,8 +64,9 @@ def test_continuous_average(tmp_path, hf, kind, products, profile, auto, monkeyp
     assert nodes["averaged_products"]["type"] == "Void"
     assert nodes["download_products"]["type"] == "Memcpy"
     if auto:
-        assert nodes["flatfield_divide"]["type"] == "numpy.divide_or_zero"
-        assert sum(n["type"] == "numpy.scale" for n in nodes.values()) == len(products) + int("pca_sum" in products)
+        assert nodes["flatfield_divide"]["type"] == "numpy.where"
+        for kind in ("numpy.min", "numpy.max"):
+            assert sum(n["type"] == kind for n in nodes.values()) == len(products) + int("pca_sum" in products)
         assert ("raw_bytes" in nodes) == ("pca_sum" in products)
     if "pca_sum" in products:
         assert nodes["products"]["type"] == "Void"
@@ -145,7 +146,7 @@ def test_recording_flatfield(tmp_path, hf, method, primary, window):
             assert not np.allclose(pre, expected[0], rtol=1e-3)
     if cfg.outputs.export_graphs:
         report, = tmp_path.glob("input_graphs/run-*/section_cuda_graphs.json")
-        for kind, count in (("scipy.ndimage.correlate1d", 2), ("numpy.divide_or_zero", 1)):
+        for kind, count in (("scipy.ndimage.correlate1d", 2), ("numpy.divide", 1), ("numpy.where", 1)):
             stages = [section for section in json.loads(report.read_text())
                       for task in section["tasks"] if task["kind"] == kind]
             assert len(stages) == count and all(s["launches"] > 0 for s in stages)

@@ -21,19 +21,12 @@ uint16 = DType.uint16
 uint32 = DType.uint32
 
 
-def scale(x, bounds=None, *, node_id=None):
-    """Map one float32 image to rounded float32 levels in [0, 255].
-
-    Omit bounds to use the finite extrema. Nonfinite samples and constant
-    auto-scaled images become zero. Use .astype(uint8) for byte storage.
-    """
-    settings = {} if bounds is None else {"range": list(bounds)}
-    return operation("numpy.scale", (x,), settings, node_id)
+def floor(x, *, node_id=None):
+    return operation("numpy.floor", (x,), {}, node_id)
 
 
-def divide_or_zero(x, denominator, *, node_id=None):
-    """Divide device tensors, returning zero wherever the float32 denominator is zero."""
-    return operation("numpy.divide_or_zero", (x, denominator), {}, node_id)
+def clip(a, a_min, a_max, *, node_id=None):
+    return operation("numpy.clip", (a, asarray(a_min), asarray(a_max)), {}, node_id)
 
 
 def sqrt(x):
@@ -107,6 +100,8 @@ def target():
              "Transpose": "numpy.transpose", "Concatenate": "numpy.concatenate", "Add": "numpy.add",
              "Abs": "numpy.abs", "Square": "numpy.square", "Conj": "numpy.conj",
              "Multiply": "numpy.multiply", "Divide": "numpy.divide", "Sum": "numpy.sum",
+             "Subtract": "numpy.subtract", "Isfinite": "numpy.isfinite", "Where": "numpy.where",
+             "Min": "numpy.min", "Max": "numpy.max",
              "Matmul": "numpy.matmul", "Correlate1d": "scipy.ndimage.correlate1d",
              "FFT": "numpy.fft.fft", "FFT2": "numpy.fft.fft2", "FFTShiftNp": "numpy.fft.fftshift",
              "Eigh": "numpy.linalg.eigh"}

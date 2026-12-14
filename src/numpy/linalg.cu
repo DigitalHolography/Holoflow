@@ -16,6 +16,7 @@
 #include "curaii/cusolver.hh"
 #include "detail.cuh"
 #include "eigh.hh"
+#include "metadata.hh"
 namespace numpy::linalg {
 struct Matrix {
   cublasOperation_t op;
@@ -29,10 +30,6 @@ Matrix matrix(const hc::TDesc &a) {
   require(a.strides[0] == size && a.strides[1] >= a.shape[0] * size, "unsupported matrix strides");
   return {CUBLAS_OP_T, narrow(a.strides[1] / size)};
 }
-struct Conjugate {
-  cuFloatComplex *values;
-  __device__ void operator()(size_t i) const { values[i] = cuConjf(values[i]); }
-};
 struct Matmul {
   static Result infer(Inputs in, const Json &) {
     require(in.size() == 2, "matmul operands");
@@ -44,24 +41,22 @@ struct Matmul {
             "incompatible matrices");
     return result(in, {dense({a.shape[0], b.shape[1]}, a.dtype)});
   }
-  static Launch prepare(const Result &r, const Json &, cudaStream_t s,
-                        bool conjugate_left = false) {
+  static Launch prepare(const Result &r, const Json &, cudaStream_t s, unsigned conjugations = 0) {
     auto a = r.input_descs[0], b = r.input_descs[1];
     auto x = matrix(a), y = matrix(b);
     int  m = narrow(a.shape[0]), n = narrow(b.shape[1]), k = narrow(a.shape[1]);
+    if (conjugations & 1)
+      x.op = CUBLAS_OP_C;
+    if (conjugations & 2)
+      y.op = CUBLAS_OP_C;
     auto h = std::make_shared<curaii::CublasHandle>();
     CUBLAS_CHECK(cublasSetStream(h->get(), s));
     return [=](Context &c) {
       if (a.dtype == D::CF32) {
         cuFloatComplex one{1, 0}, zero{};
-        CUBLAS_CHECK(cublasCgemm(h->get(), conjugate_left ? CUBLAS_OP_C : y.op, x.op, n, m, k, &one,
-                                 ptr<cuFloatComplex>(c.inputs[1]), y.ld,
-                                 ptr<cuFloatComplex>(c.inputs[0]), x.ld, &zero,
-                                 ptr<cuFloatComplex>(c.outputs[0]), n));
-        if (conjugate_left) {
-          // conj(A) B = conj(A conj(B)). Conjugate only the small output.
-          map(size_t(m) * n, s, Conjugate{ptr<cuFloatComplex>(c.outputs[0])});
-        }
+        CUBLAS_CHECK(cublasCgemm(
+            h->get(), y.op, x.op, n, m, k, &one, ptr<cuFloatComplex>(c.inputs[1]), y.ld,
+            ptr<cuFloatComplex>(c.inputs[0]), x.ld, &zero, ptr<cuFloatComplex>(c.outputs[0]), n));
       } else {
         float one = 1, zero = 0;
         CUBLAS_CHECK(cublasSgemm(h->get(), y.op, x.op, n, m, k, &one, ptr<float>(c.inputs[1]), y.ld,
@@ -71,36 +66,31 @@ struct Matmul {
     };
   }
 };
-struct ConjugatedProduct final : Task, hc::fusion::ExecutionPath {
-  using Task::Task;
-  std::string_view execution_path() const override { return "cublas-conjugate-output"; }
-};
-
-struct MatmulHost final : Factory<Matmul>, hc::fusion::Host {
+struct MatmulHost final : Factory<Matmul>, hc::fusion::Host, opt::ProductBackend {
+  bool absorbs(const hc::TDesc &a) const override {
+    return a.dtype == D::CF32 && matrix(a).op == CUBLAS_OP_T;
+  }
+  std::unique_ptr<hc::ISyncTask> product(Inputs in, unsigned transforms,
+                                         const hc::SyncCreateCtx &ctx) const override {
+    for (unsigned i = 0; i < 2; ++i)
+      require(!(transforms & (1u << i)) || absorbs(in[i]), "unsupported matrix transform");
+    return std::make_unique<Task>(Matmul::prepare(infer(in, {}), {}, ctx.stream, transforms));
+  }
   explicit MatmulHost(HostPtr host) : epilogue(std::move(host)) {}
   HostPtr epilogue;
 
-  Position position() const override { return Position::Last; }
-  bool supports_reduction_epilogue() const override { return bool(epilogue); }
+  Position    position() const override { return Position::Last; }
+  bool        supports_reduction_epilogue() const override { return bool(epilogue); }
   std::string decline(const hc::fusion::ScalarChain &chain, const hc::TDesc &a, const Json &j,
                       std::span<const int> exports) const override {
-    if (chain.reduction)
-      return epilogue->decline(chain, a, j, exports);
-    if (exports.size() != 1 || chain.stages.size() != 1 ||
-        chain.stages.front().entry != "numpy_conj" || !chain.side || a.dtype != D::CF32)
-      return "Expected a single conjugation on the left complex operand";
-    if (matrix(*chain.side).op != CUBLAS_OP_T || chain.side->shape[1] >= a.shape[1])
-      return "Requires a transposed right operand and a smaller result";
-    return {};
+    if (!chain.reduction || !epilogue)
+      return "Expected a matrix reduction";
+    return epilogue->decline(chain, a, j, exports);
   }
   std::unique_ptr<hc::ISyncTask> build(const hc::fusion::ScalarChain &chain, const Json &j,
-                                       std::span<const int> exports,
+                                       std::span<const int>     exports,
                                        const hc::SyncCreateCtx &ctx) const override {
-    if (chain.reduction)
-      return epilogue->build(chain, j, exports, ctx);
-    const std::array operands{chain.input, *chain.side};
-    return std::make_unique<ConjugatedProduct>(
-        Matmul::prepare(infer(operands, j), j, ctx.stream, true));
+    return epilogue->build(chain, j, exports, ctx);
   }
 };
 template <class T> struct Transpose {
@@ -169,7 +159,7 @@ struct EighFactory final : Factory<Eigh> {
     const auto &a = r.input_descs[0];
     if (a.dtype == D::F32 && a.shape[0] == Jacobi::n && a.strides == r.output_descs[1].strides)
       return std::make_unique<Jacobi>(ctx.stream, j.at("uplo") == "U" ? CUBLAS_FILL_MODE_UPPER
-                                                                     : CUBLAS_FILL_MODE_LOWER);
+                                                                      : CUBLAS_FILL_MODE_LOWER);
     return std::make_unique<Task>(Eigh::prepare(r, j, ctx.stream));
   }
 };

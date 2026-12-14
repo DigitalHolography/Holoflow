@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "detail.cuh"
+#include "scipy/nodes.hh"
 
-namespace numpy {
+namespace scipy {
 namespace {
+using namespace numpy;
 enum class Boundary { symmetric, reflect, edge, wrap, constant };
 
 Boundary boundary_mode(const std::string &name) {
@@ -94,5 +96,7 @@ struct Correlate1d {
 };
 } // namespace
 
-void register_filters(hc::Registry &r) { bind<Correlate1d>(r, "scipy.ndimage.correlate1d"); }
-} // namespace numpy
+void register_nodes(holoflow::core::Registry &r) {
+  numpy::bind<Correlate1d>(r, "scipy.ndimage.correlate1d");
+}
+} // namespace scipy

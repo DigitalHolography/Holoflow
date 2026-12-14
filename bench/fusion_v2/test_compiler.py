@@ -222,7 +222,7 @@ class CompilerTest(unittest.TestCase):
                     np.testing.assert_allclose(actual, expected, rtol=2e-5,
                                                atol=2e-5 * max(1, abs(expected).max()))
 
-    def test_numpy_conjugation_requires_a_transposed_rhs(self):
+    def test_numpy_conjugation_keeps_cheaper_original(self):
         x = np.array([[1+2j, 2+3j], [3-1j, -4j]], np.complex64)
         source = gpu.upload(x.shape, "CF32", x.tobytes())
         _, conj, product = numpy_pca.Gram.STAGES
@@ -240,10 +240,182 @@ class CompilerTest(unittest.TestCase):
         view, conj, product = numpy_pca.Gram.STAGES
         p = gpu.Program()
         out, raw = p.compiled_graph(inputs, json.dumps([dict(view, inputs=["rhs"]), conj, product]), True, set())
-        self.assertTrue(json.loads(raw)["cooperative_region_selected"])
+        plan = json.loads(raw)["stages"][-1]["settings"]
+        self.assertEqual(plan["transforms"], 6)
+        self.assertEqual(plan["extra_bytes"], 2 * 3 * 5 * a.itemsize)
+        self.assertEqual(plan["original_bytes"], 2 * a.nbytes)
+        self.assertEqual(plan["extra_launches"], 1)
         p.prepare()
         np.testing.assert_allclose(np.frombuffer(out.download(), np.complex64).reshape(3, 5),
                                    a.conj() @ b.T, rtol=2e-5, atol=2e-5)
+
+    def test_numpy_transform_placement(self):
+        op = numpy_pca.op
+        rng = np.random.default_rng(815)
+        a, b = [(rng.normal(size=(9, n)) + 1j * rng.normal(size=(9, n))).astype(np.complex64)
+                for n in (3, 5)]
+        inputs = {k: gpu.upload(v.shape, "CF32", v.tobytes()) for k, v in {"input": a, "rhs": b}.items()}
+        view = op("t", "transpose", "input", axes=[1, 0])
+        product = op("m", "matmul", "t", "rhs")
+        for stages, expected, mask in (
+            ([op("c", "conj", "input"), dict(view, inputs=["c"]), product], a.conj().T @ b, 1),
+            ([view, op("c", "conj", "rhs"), dict(product, inputs=["t", "c"])], a.T @ b.conj(), 5),
+            ([view, op("c", "conj", "t"), op("d", "conj", "rhs"),
+              op("m", "matmul", "c", "d"), op("result", "conj", "m")], a.T @ b, 0),
+        ):
+            with self.subTest(mask=mask):
+                p = gpu.Program()
+                out, raw = p.compiled_graph(inputs, json.dumps(stages), True, set())
+                self.assertEqual(json.loads(raw)["stages"][-1]["settings"]["transforms"], mask)
+                p.prepare()
+                np.testing.assert_allclose(np.frombuffer(out.download(), np.complex64).reshape(expected.shape),
+                                           expected, rtol=2e-5, atol=2e-5)
+
+    def test_numpy_conjugation_two_smaller_transforms(self):
+        op = numpy_pca.op
+        x = np.arange(221, dtype=np.float32).reshape(13, 17) + np.complex64(2j)
+        b = np.arange(34, dtype=np.float32).reshape(17, 2) - np.complex64(1j)
+        inputs = {k: gpu.upload(v.shape, "CF32", v.tobytes()) for k, v in {"input": x, "rhs": b}.items()}
+        stages = [op("c", "conj", "input"), op("m", "matmul", "c", "rhs")]
+        p = gpu.Program()
+        out, raw = p.compiled_graph(inputs, json.dumps(stages), True, set())
+        plan = json.loads(raw)["stages"][-1]["settings"]
+        self.assertEqual(plan["extra_launches"], 2)
+        self.assertLess(plan["extra_bytes"], plan["original_bytes"])
+        p.prepare()
+        p.sample(2)
+        np.testing.assert_array_equal(np.frombuffer(out.download(), np.complex64).reshape(13, 2),
+                                      x.conj() @ b)
+
+    def test_numpy_wrapping_cast_in_map(self):
+        op = numpy_pca.op
+        x = np.array([np.nan, np.inf, -np.inf, -259.5, 257.75, 2**31 - 128, -(2**31), 2**32], np.float32)
+        stages = [op("add", "add", "input", "zero"), op("cast", "astype", "add", target="U8")]
+        inputs = {"input": gpu.upload(x.shape, "F32", x.tobytes()),
+                  "zero": gpu.upload((1,), "F32", np.zeros(1, np.float32).tobytes())}
+        p = gpu.Program()
+        out, raw = p.compiled_graph(inputs, json.dumps(stages), True, set())
+        self.assertEqual(json.loads(raw)["stages"][0]["backend"], "cuda-map")
+        p.prepare()
+        np.testing.assert_array_equal(np.frombuffer(out.download(), np.uint8), [0, 0, 0, 253, 1, 128, 0, 0])
+
+    def test_numpy_pointwise_symmetry_through_view(self):
+        op = numpy_pca.op
+        x = np.arange(15, dtype=np.float32).reshape(3, 5) + np.complex64(2j)
+        stages = [op("c", "conj", "input"), op("t", "transpose", "c", axes=[1, 0]),
+                  op("sq", "square", "t"), op("m", "abs", "sq")]
+        p = gpu.Program()
+        out, raw = p.compiled_region(gpu.upload(x.shape, "CF32", x.tobytes()), json.dumps(stages), True)
+        self.assertEqual(len(json.loads(raw)["stages"]), 1)
+        p.prepare()
+        np.testing.assert_allclose(np.frombuffer(out.download(), np.float32).reshape(5, 3),
+                                   np.abs(x.conj().T ** 2), rtol=2e-6)
+
+    def test_numpy_shared_extrema_and_broadcast(self):
+        op = numpy_pca.op
+        a = np.arange(15, dtype=np.float32).reshape(3, 5)
+        a[1, 0] = np.nan
+        a[1, 1] = np.inf
+        b = np.array([0, 1, 2, 4, 8], np.float32)
+        inputs = {k: gpu.upload(v.shape, "F32", v.tobytes()) for k, v in {"input": a, "rhs": b}.items()}
+        stages = [op("sq", "square", "rhs"), op("s", "add", "input", "sq"),
+                  op("valid", "isfinite", "s"),
+                  op("low", "min", "s", "valid", initial=1000.0),
+                  op("high", "max", "s", "valid", initial=-1000.0),
+                  op("span", "subtract", "high", "low"),
+                  op("shift", "subtract", "s", "low"),
+                  op("unit", "divide", "shift", "span"),
+                  op("result", "where", "valid", "unit", "rhs")]
+        x = a + b**2
+        finite = x[np.isfinite(x)]
+        expected = np.where(np.isfinite(x), (x - finite.min()) / np.ptp(finite), b)
+        for enabled in (False, True):
+            p = gpu.Program()
+            out, raw = p.compiled_graph(inputs, json.dumps(stages), enabled, set())
+            if enabled:
+                emitted = json.loads(raw)["stages"]
+                self.assertEqual(len(emitted), 1)
+                self.assertIn(emitted[0]["backend"], ("extrema-grid", "extrema-two-pass"))
+                cost = emitted[0]["settings"]
+                self.assertLess(cost["estimated_bytes"], cost["original_bytes"])
+                self.assertEqual(cost["estimated_launches"], 1)
+            p.prepare()
+            p.sample(2)
+            np.testing.assert_array_equal(np.frombuffer(out.download(), np.float32).reshape(a.shape), expected)
+
+    def test_numpy_axis_and_masked_extrema(self):
+        op = numpy_pca.op
+        x = np.array([[np.inf, np.nan, -np.inf], [3, 2, 5], [-8, 8, 1]], np.float32)
+        source = gpu.upload(x.shape, "F32", x.tobytes())
+        for name, reduce, initial in (("min", np.min, 4.0), ("max", np.max, -7.0)):
+            for masked in (False, True):
+                stages = [op("view", "transpose", "input", axes=[1, 0])]
+                options = dict(axis=[0], keepdims=True)
+                args = ["view"]
+                if masked:
+                    stages.append(op("valid", "isfinite", "view"))
+                    args.append("valid")
+                    options["initial"] = initial
+                stages.append(op("reduced", name, *args, **options))
+                p = gpu.Program()
+                out, _ = p.compiled_region(source, json.dumps(stages), True)
+                p.prepare()
+                kwargs = dict(where=np.isfinite(x.T), initial=initial) if masked else {}
+                expected = reduce(x.T, axis=0, keepdims=True, **kwargs)
+                np.testing.assert_array_equal(np.frombuffer(out.download(), np.float32).reshape(out.shape), expected)
+
+    def test_numpy_extrema_independent_masks(self):
+        op = numpy_pca.op
+        x = np.arange(15, dtype=np.float32).reshape(3, 5)
+        mask = np.array([0, 1, 0, 1, 0], np.uint8)
+        inputs = {"input": gpu.upload(x.shape, "F32", x.tobytes()),
+                  "mask": gpu.upload(mask.shape, "U8", mask.tobytes())}
+        stages = [op("lo", "min", "input", "mask", initial=20),
+                  op("hi", "max", "input"), op("width", "subtract", "hi", "lo"),
+                  op("result", "add", "input", "width")]
+        for enabled in (False, True):
+            p = gpu.Program()
+            out, raw = p.compiled_graph(inputs, json.dumps(stages), enabled, set())
+            self.assertGreater(len(json.loads(raw)["stages"]), 1)
+            p.prepare()
+            np.testing.assert_array_equal(np.frombuffer(out.download(), np.float32).reshape(x.shape), x + 13)
+
+    def test_numpy_global_max_broadcast(self):
+        op = numpy_pca.op
+        for size in (32769, 262145):
+            x = np.arange(size, dtype=np.float32)
+            source = gpu.upload(x.shape, "F32", x.tobytes())
+            stages = [op("maximum", "max", "input"), op("shifted", "subtract", "input", "maximum")]
+            p = gpu.Program()
+            out, raw = p.compiled_region(source, json.dumps(stages), True)
+            emitted = json.loads(raw)["stages"]
+            self.assertEqual(len(emitted), 1)
+            if size > 262144:
+                self.assertEqual(emitted[0]["backend"], "extrema-two-pass")
+                self.assertEqual(emitted[0]["settings"]["estimated_launches"], 2)
+            p.prepare()
+            np.testing.assert_array_equal(np.frombuffer(out.download(), np.float32), x - x.max())
+            x[0] = np.nan
+            source.overwrite(x.tobytes())
+            p.sample(1)
+            self.assertTrue(np.isnan(np.frombuffer(out.download(), np.float32)).all())
+
+    def test_numpy_ternary_broadcast(self):
+        op = numpy_pca.op
+        a = np.array([[-4.5, 0, np.nan], [1.9, np.inf, -np.inf]], np.float32)
+        lo = np.array([[-3.1], [1.5]], np.float32)
+        hi = np.array([4.1, 2, 0], np.float32)
+        inputs = {k: gpu.upload(v.shape, "F32", v.tobytes()) for k, v in {"input": a, "lo": lo, "hi": hi}.items()}
+        stages = [op("clip", "clip", "input", "lo", "hi"), op("rounded", "floor", "clip"),
+                  op("result", "where", "input", "rounded", "hi")]
+        for enabled in (False, True):
+            p = gpu.Program()
+            out, raw = p.compiled_graph(inputs, json.dumps(stages), enabled, set())
+            if enabled:
+                self.assertEqual(len(json.loads(raw)["stages"]), 1)
+            p.prepare()
+            expected = np.where(a, np.floor(np.clip(a, lo, hi)), hi)
+            np.testing.assert_array_equal(np.frombuffer(out.download(), np.float32).reshape(a.shape), expected)
 
     def test_numpy_reduction_preserves_shared_magnitude(self):
         x = np.arange(21, dtype=np.float32).reshape(3, 7).astype(np.complex64)

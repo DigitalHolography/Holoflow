@@ -59,7 +59,7 @@ The raw conversion follows the completed Fresnel magnitude sum. Its float32 outp
 
 #### Compiler-controlled conversion
 
-The current graph uses separate `numpy.scale` and `numpy.astype` nodes per plane, followed by concatenation for grouped downloads. Run [pca_download.py](pca_download.py) with `--fusion` to compare the full compiler switch with standard CUDA copies. The benchmark overrides the profile switch in memory. Run `20261214T080423Z` used two alternating rounds on the RTX 3090.
+HoloDoppler now composes levels from NumPy primitives and casts each plane to uint8 before concatenating for grouped downloads. The measurements below used the earlier dedicated scale node. Run [pca_download.py](pca_download.py) with `--fusion` to compare the full compiler switch with standard CUDA copies. The benchmark overrides the profile switch in memory. Run `20261214T080423Z` used two alternating rounds on the RTX 3090.
 
 | Compiler fusion | Float32 packets/s | Auto uint8 packets/s |
 |---|---:|---:|
@@ -86,6 +86,24 @@ These [experiments](numpy_pca.py) register the same NumPy factories and cooperat
 | `numpy-pca-projection` | Time the complete projection, magnitude and sum for 32 complex frames and 16 components. Compare cuBLAS and the cooperative compiler with two register-tiled CUDA kernels. |
 
 Use `run --experiment numpy-pca-abs-sum` to archive all component counts. For a single matrix, `check --experiment numpy-pca-abs-sum --candidate subgroup --shape 1 163840 16 --compare --mode rotating` uses the leading 1 as a grid coordinate. Device tensors and archived shapes remain rank two. The RTX 3090 uses `FRESNEL_BENCH_CUDA_ARCH=86`.
+
+#### NumPy planner timings
+
+These local Release measurements on an RTX 3090 compare the baseline at `423034ff`, the first algebraic planner with a dedicated scale primitive, and the current planner with standard NumPy primitives. Values are median GPU microseconds over seven rounds of `conditions.time_programs` using rotating resident buffers. All three runs enabled cooperative fusion. Scaling used 320 × 512 float32 planes with uint8 output, either directly or after an equal-shape `divide_or_zero`. Fixed bounds were [−4, 4].
+
+| Workload | Baseline (µs) | Dedicated scale (µs) | Composed (µs) |
+|---|---:|---:|---:|
+| Fixed scale | 4.13 | 4.06 | 2.99 |
+| Divide and fixed scale | 4.34 | 4.31 | 3.93 |
+| Automatic scale | 5.75 | 5.46 | 6.25 |
+| Divide and automatic scale | 7.40 | 5.78 | 7.73 |
+| PCA Gram | 119.61 | 118.55 | 117.58 |
+| PCA projection | 59.02 | 59.63 | 59.78 |
+| `conj(A) @ B`, complex64, (2048, 1024) × (1024, 8) | 74.33 | 37.04 | 37.38 |
+
+All four composed scaling cases matched the float32 reference byte for byte. Fixed ranges ran as a single map. Automatic ranges used one cooperative grid, with slower rotating-buffer medians than the dedicated primitive. On repeated buffers the composed automatic cases measured 4.77 and 5.27 µs respectively.
+
+For the narrow product the planner replaced one 32 MiB conjugation pass with two passes moving 384 KiB in total. Small differences can reflect clock and cache variation. Timings exclude compilation. On this machine the composed scaling graphs took 73–270 ms to build on a cold kernel cache and 4–43 ms on a later run.
 
 #### Divisive flat-field correction
 

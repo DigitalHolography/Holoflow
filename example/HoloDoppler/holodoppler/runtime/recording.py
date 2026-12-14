@@ -13,7 +13,7 @@
 # limitations under the License.
 
 """Connect the recording source and product stream to the packet graph."""
-from ..computations.postprocessing import flatfield, sliding_average_outputs
+from ..computations.postprocessing import flatfield, scale, sliding_average_outputs
 from ..outputs.products import ProductStreams
 from ..pipeline import build_products
 from .bindings import load_holoflow
@@ -35,7 +35,7 @@ def output_planes(group, sources, names, settings, ranges=None):
                 plane = flatfield(plane, settings)
             if ranges:
                 bounds = None if ranges == "auto" else ranges.get(name, ranges[base])
-                plane = hnp.scale(plane, bounds).astype(hnp.uint8)
+                plane = scale(plane, bounds).astype(hnp.uint8)
                 plane = plane.reshape((1, 1, *plane.shape), copy=False)
             planes.append(plane)
         if len(planes) > 1:

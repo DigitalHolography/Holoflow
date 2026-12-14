@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "autoscale.cuh"
 #include "detail.cuh"
-#include "scale_scalars.hh"
+#include "metadata.hh"
 #include <cmath>
 namespace numpy {
 struct RangeKernel {
@@ -265,101 +264,15 @@ template <ArrayOp op> struct Array {
     };
   }
 };
-// Scale one image to float32 intensity levels. A standalone scale always writes floats.
-struct Scale {
-  static float2 bounds(const Json &j) {
-    if (!j.contains("range"))
-      return {};
-    const auto &range = j.at("range");
-    require(range.is_array() && range.size() == 2, "expected [low, high]");
-    const float low = range[0], high = range[1];
-    require(std::isfinite(low) && std::isfinite(high) && low < high,
-            "scale requires increasing finite float32 bounds");
-    return {low, high};
-  }
-
-  static Result infer(Inputs in, const Json &j) {
-    require(in.size() == 1 && in[0].dtype == D::F32 && compact(in[0]),
-            "scale expects a contiguous float32 image");
-    (void)bounds(j);
-    return result(in, {dense(in[0].shape, D::F32)});
-  }
-
-  template <class T>
-  static Launch launch(size_t pixels, const Json &j, cudaStream_t stream, bool single = false) {
-    const auto range = bounds(j);
-    std::shared_ptr<curaii::unique_device_ptr<float2>> partial;
-    if (!j.contains("range"))
-      partial = std::make_shared<curaii::unique_device_ptr<float2>>(
-          curaii::make_unique_device_ptr<float2>(autoscale::tiles, stream));
-    return [=](Context &c) {
-      autoscale::Planes planes;
-      planes.data[0] = ptr<float>(c.inputs[0]);
-      if (c.inputs.size() == 2)
-        planes.divisors[0] = ptr<float>(c.inputs[1]);
-      auto *out = ptr<T>(c.outputs[0]);
-      auto *table = partial ? partial->get() : nullptr;
-      if constexpr (std::is_same_v<T, uint8_t>) {
-        if (table) {
-          autoscale::launch(planes, 1, pixels, table, out, stream, autoscale::tiles, single);
-          return;
-        }
-      } else if (table) {
-        autoscale::extrema<<<autoscale::tiles, 256, 0, stream>>>(planes, pixels, table);
-        CUDA_CHECK(cudaGetLastError());
-      }
-      autoscale::scale<<<autoscale::tiles, 256, 0, stream>>>(planes, pixels, table, out, range);
-      CUDA_CHECK(cudaGetLastError());
-    };
-  }
-
-  static Launch prepare(const Result &r, const Json &j, cudaStream_t stream) {
-    return launch<float>(r.input_descs[0].num_elements(), j, stream);
-  }
-};
-
-struct ScaleHost final : Factory<Scale>, hc::fusion::Host {
-  using Chain = hc::fusion::ScalarChain;
-  Position position() const override { return Position::Both; }
-
-  std::string decline(const Chain &chain, const hc::TDesc &input, const Json &,
-                      std::span<const int> exports) const override {
-    if (exports.size() != 1 || exports.front() != int(chain.load.size() + 1) ||
-        chain.stages.size() != 1 || chain.stages.front().device_source != byte_scalar.device_source)
-      return "Scale requires one uint8 cast and no intermediate exports";
-    if (!chain.load.empty() &&
-        (chain.load.size() != 1 || !chain.load.front().side_operand ||
-         chain.load.front().scalar.device_source != divide_zero_scalar.device_source ||
-         !chain.side || chain.side->shape != input.shape || !chain.field ||
-         chain.field->shape != input.shape))
-      return "Scale only accepts an equal-shape divide_or_zero load";
-    return {};
-  }
-
-  struct Fused final : Task, hc::fusion::ExecutionPath {
-    Fused(Launch fn, const char *path) : Task(std::move(fn)), path(path) {}
-    std::string_view execution_path() const override { return path; }
-    const char *path;
-  };
-
-  std::unique_ptr<hc::ISyncTask> build(const Chain &chain, const Json &j, std::span<const int>,
-                                       const hc::SyncCreateCtx &ctx) const override {
-    const auto pixels = chain.input.num_elements();
-    const bool fixed = j.contains("range");
-    const bool single = !fixed && autoscale::fits(1, pixels);
-    return std::make_unique<Fused>(
-        Scale::launch<uint8_t>(pixels, j, ctx.stream, single),
-        fixed ? "scale-cast" : single ? "autoscale-cast-grid" : "autoscale-cast-two-pass");
-  }
-};
-
 void register_arrays(hc::Registry &r) {
-  r.register_sync("numpy.scale", std::make_unique<ScaleHost>());
   bind<Arange>(r, "numpy.arange");
-  bind<Constant<true>>(r, "numpy.scalar");
+  r.register_sync("numpy.scalar",
+                  std::make_unique<opt::Declared<Factory<Constant<true>>, opt::Law::literal>>());
   bind<Constant<false>>(r, "numpy.array");
   bind<Array<ArrayOp::reshape>>(r, "numpy.reshape");
-  bind<Array<ArrayOp::transpose>>(r, "numpy.transpose");
+  r.register_sync(
+      "numpy.transpose",
+      std::make_unique<opt::Declared<Factory<Array<ArrayOp::transpose>>, opt::Law::permutation>>());
   bind<Array<ArrayOp::slice>>(r, "numpy.slice");
   bind<Array<ArrayOp::copy>>(r, "numpy.copy");
   bind<Array<ArrayOp::concatenate>>(r, "numpy.concatenate");

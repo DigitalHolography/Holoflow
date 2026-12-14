@@ -22,6 +22,12 @@ struct Offer {
   std::string         rejection;
 };
 
+// Optional backend offers use the same boundary, conflict and cycle checks as host offers.
+struct OfferProvider {
+  virtual ~OfferProvider() = default;
+  virtual void propose_regions(const Graph &, std::span<const Vertex>, std::vector<Offer> &) const = 0;
+};
+
 void discover_tiles(const Graph &, const core::Registry &, std::span<const Vertex>,
                     std::vector<Offer> &);
 
@@ -150,6 +156,8 @@ inline std::vector<Offer> discover(const Graph &graph, const core::Registry &reg
     };
     visit(visit, start, host_start || reduce ? 0 : -1, graph[start].infer.input_descs.size() == 2);
   }
+  if (auto *provider = dynamic_cast<const OfferProvider *>(&factory))
+    provider->propose_regions(graph, order, offers);
   discover_tiles(graph, registry, order, offers);
   std::map<Vertex, size_t> rank;
   for (size_t i = 0; i < order.size(); ++i)

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_library(numpy STATIC nodes.cc arrays.cu elementwise.cu filters.cu reduction.cu fft.cu linalg.cu)
+add_library(numpy STATIC nodes.cc arrays.cu elementwise.cu reduction.cu fft.cu linalg.cu
+    algebra.cc optimizer.cc map.cc)
 target_include_directories(numpy PUBLIC include)
-target_link_libraries(numpy PUBLIC holoflow PRIVATE curaii)
+target_link_libraries(numpy PUBLIC holoflow PRIVATE curaii cuda)

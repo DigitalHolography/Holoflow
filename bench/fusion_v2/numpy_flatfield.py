@@ -11,11 +11,13 @@ SIGMA, RADIUS = 35, 140
 PADDED = (600, 800)
 METADATA = dict(matrix_input=True, sigma_px=SIGMA, radius=RADIUS, reflected_fft_shape=PADDED,
                 description="Divisive correction. Periodic FFT changes the boundary condition.")
-GRAPH_INPUTS = CONSTANT_INPUTS = {"weights"}
+GRAPH_INPUTS = CONSTANT_INPUTS = {"weights", "zero"}
 STAGES = [dict(name=name, kind="scipy.ndimage.correlate1d", inputs=[src, "weights"],
                settings=dict(axis=axis, mode="symmetric", cval=0., origin=0))
           for name, src, axis in (("vertical", "input", 0), ("background", "vertical", 1))]
-STAGES.append(dict(name="corrected", kind="numpy.divide_or_zero", inputs=["input", "background"], settings={}))
+CORRECTION = [dict(name="ratio", kind="numpy.divide", inputs=["input", "background"], settings={}),
+              dict(name="corrected", kind="numpy.where", inputs=["background", "ratio", "zero"], settings={})]
+STAGES.extend(CORRECTION)
 CANDIDATES = [dict(id=key, label=label, role=role, source="bench/fusion_v2/numpy_flatfield.py",
                    equivalent=key != "fft-periodic")
               for key, label, role in (
@@ -49,7 +51,7 @@ def prepare_inputs(shape, sigma=SIGMA, padded=PADDED):
         kernel[np.ix_(offsets, offsets)] = np.outer(weights.astype(np.float64), weights)
         return (np.fft.rfft2(kernel).real / kernel.size).astype(np.float32)
 
-    return dict(weights=weights, periodic=response(*shape), reflected=response(*padded))
+    return dict(weights=weights, zero=np.zeros(1, np.float32), periodic=response(*shape), reflected=response(*padded))
 
 
 def python_reference(x, weights, mode="symmetric", **unused):

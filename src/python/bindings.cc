@@ -91,6 +91,8 @@
 #include "holotask/syncs/zernike_from_slopes.hh"
 #include "holotask/syncs/zernike_phase.hh"
 #include "numpy/nodes.hh"
+#include "numpy/optimizer.hh"
+#include "scipy/nodes.hh"
 
 namespace py = pybind11;
 namespace hc = holoflow::core;
@@ -148,6 +150,7 @@ public:
 
 std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) {
   auto r = std::make_unique<hc::Registry>();
+  scipy::register_nodes(*r);
   numpy::register_nodes(*r, std::make_unique<holonp::FFT2Factory>(),
                         std::make_unique<holonp::SumFactory>(),
                         holonp::fusion::make_matmul_reduction_host());
@@ -156,7 +159,7 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
                      std::make_unique<holotask::syncs::FusedSpatialFlatfieldFactory>());
     r->register_sync("FusedPhaseCorrection",
                      std::make_unique<holotask::syncs::FusedPhaseCorrectionFactory>());
-    r->register_sync("CooperativeFusion", std::make_unique<holonp::fusion::Factory>(*r));
+    r->register_sync("CooperativeFusion", numpy::optimizer(*r, std::make_unique<holonp::fusion::Factory>(*r)));
     r->register_sync("FusedFFT2", std::make_unique<holoflow::python::FusedFft2Factory>(*r));
     r->register_sync("FusedMatmul", std::make_unique<holotask::syncs::FusedMatmulFactory>());
     r->register_sync("FusedFilter2D", std::make_unique<holotask::syncs::Filter2DFactory>(true));

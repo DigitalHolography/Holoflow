@@ -13,9 +13,38 @@
 # limitations under the License.
 
 """Temporal averaging and spatial flat-field correction of reconstructed planes."""
+from ctypes import c_float
+from math import isfinite
+
 from ..runtime.bindings import load_holoflow
 
 hf = load_holoflow()
+
+
+def divide_or_zero(x, denominator, *, node_id=None):
+    """Mask zero denominators in a device expression."""
+    np = hf.numpy
+    with np.target():
+        return np.where(denominator, np.divide(x, denominator), 0.0, node_id=node_id)
+
+
+def scale(x, bounds=None, *, node_id=None):
+    """Round finite samples to float32 intensity levels for recording."""
+    np = hf.numpy
+    with np.target():
+        finite = np.isfinite(x)
+        if bounds is None:
+            largest = float.fromhex("0x1.fffffep127")
+            low = np.min(x, where=finite, initial=largest)
+            high = np.max(x, where=finite, initial=-largest)
+        else:
+            low, high = (c_float(v).value for v in bounds)
+            if not (isfinite(low) and isfinite(high) and low < high):
+                raise ValueError("Expected increasing finite float32 bounds")
+            low, high = np.asarray(low), np.asarray(high)
+        gain = divide_or_zero(255.0, high - low)
+        levels = np.floor(np.clip((x - low) * gain, 0.0, 255.0) + 0.5)
+        return np.where(finite, levels, 0.0, node_id=node_id)
 
 
 def periodic_background(image, sigma):
@@ -62,7 +91,7 @@ def flatfield(image, settings):
             background = periodic_background(image, settings.sigma_px)
         else:
             background = gaussian_filter(image, settings.sigma_px, axes=(-2, -1))
-        return hf.numpy.divide_or_zero(image, background, node_id="flatfield_divide")
+        return divide_or_zero(image, background, node_id="flatfield_divide")
 
 
 def sliding_average_outputs(group, settings):

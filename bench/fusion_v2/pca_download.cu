@@ -1,14 +1,14 @@
 // Copyright 2026 Digital Holography Foundation
 // SPDX-License-Identifier: Apache-2.0
 
-#include "../../src/numpy/autoscale.cuh"
+#include "autoscale.cuh"
 #include "holoflow/core/registry.hh"
 #include <cstdint>
 #include <unordered_map>
 
 namespace download_study {
 namespace hc    = holoflow::core;
-namespace scale = numpy::autoscale;
+namespace scale = study::autoscale;
 using Json      = nlohmann::json;
 
 template <class T> __global__ void store_host(const T *src, T *dst, size_t count) {

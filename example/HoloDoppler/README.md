@@ -137,7 +137,7 @@ outputs:
 
 The GPU maps each image's finite minimum and maximum to 0 and 255 independently. Constant images and nonfinite pixels become zero. Raw, averaged and flat-field corrected images each get their own range on every frame, so the same byte can represent different intensities over time. Only the pixels are downloaded. The steady-state sinks discard them after transfer.
 
-With sliding averaging enabled, the raw download is converted before its device queue while the average still receives float32. Each output traces `hnp.scale(image, bounds).astype(hnp.uint8)`. With `cooperative_fusion: false`, division, float32 scaling and casting run separately. With `cooperative_fusion: true`, the planner can combine scaling and casting and absorb the preceding flat-field division. Look for `autoscale-cast-grid` or `autoscale-cast-two-pass` in the compiled region list. The averaged and corrected bytes are concatenated for download.
+With sliding averaging enabled, the raw download is converted before its device queue while the average still receives float32. The Python helpers in `computations/postprocessing.py` express zero-safe division with `where` and recording levels with standard NumPy arithmetic. Automatic levels use masked minimum and maximum reductions. Scaling stays in float32, so extreme bounds can overflow or underflow. The final uint8 cast remains a separate traced operation. With cooperative fusion enabled, look for `cuda-map` for fixed ranges and `extrema-grid` or `extrema-two-pass` for automatic ranges. The averaged and corrected bytes are concatenated for download.
 
 For a fixed intensity scale, replace `auto` with a mapping. These bounds were tested with the 32-frame temporal-first PCA recording and a 64-packet sliding mean.
 

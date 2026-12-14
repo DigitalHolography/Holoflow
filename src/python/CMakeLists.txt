@@ -22,7 +22,7 @@ else()
 endif()
 
 pybind11_add_module(holoflow_python MODULE bindings.cc)
-target_link_libraries(holoflow_python PRIVATE holoflow holonp holotask numpy)
+target_link_libraries(holoflow_python PRIVATE holoflow holonp holotask numpy scipy)
 if(ENABLE_BENCHMARKS)
     find_package(CUDAToolkit REQUIRED)
     target_sources(holoflow_python PRIVATE ../../bench/fusion_v2/pca_eigh.cc ../../bench/fusion_v2/pca_download.cu)

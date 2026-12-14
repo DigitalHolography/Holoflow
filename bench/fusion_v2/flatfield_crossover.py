@@ -57,10 +57,10 @@ class Crossover:
             dict(name="filtered", kind="numpy.multiply", inputs=["spectrum", "mask"], settings={}),
             dict(name="background", kind="IRFFT2", inputs=["filtered"],
                  settings=dict(axes=[-2, -1], norm="forward", s=image.shape)),
-            ff.STAGES[-1],
+            *ff.CORRECTION,
         ]
-        out, info = program.compiled_graph(dict(input=image, mask=params["periodic"]),
-                                           json.dumps(stages), True, {"mask"})
+        out, info = program.compiled_graph(dict(input=image, mask=params["periodic"], zero=params["zero"]),
+                                           json.dumps(stages), True, {"mask", "zero"})
         return out, json.loads(info)
 
 

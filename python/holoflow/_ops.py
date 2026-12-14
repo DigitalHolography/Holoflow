@@ -128,7 +128,7 @@ def mean(x: Tensor, axis=(), keepdims: bool = False,
     return operation("Mean", (x,), {"axis": axes, "keepdims": keepdims}, node_id)
 
 
-def _extrema(kind, x, axis, keepdims, node_id):
+def _extrema(kind, x, axis, keepdims, node_id, where, initial):
     axes = tuple(range(len(x.shape))) if axis is None else (
         tuple(map(index, axis)) if isinstance(axis, tuple) else (index(axis),)
     )
@@ -136,17 +136,23 @@ def _extrema(kind, x, axis, keepdims, node_id):
         return x
     if any(-len(x.shape) <= a < len(x.shape) and x.shape[a] == 0 for a in axes):
         raise ValueError(f"{kind} cannot reduce a zero-length axis")
-    return operation(kind, (x,), {"axis": list(axes), "keepdims": keepdims}, node_id)
+    settings = {"axis": list(axes), "keepdims": keepdims}
+    if where is not None and initial is None:
+        raise ValueError("A masked minimum or maximum requires initial")
+    if initial is not None:
+        settings["initial"] = float(initial)
+        kind = "numpy." + kind.lower()
+    return operation(kind, (x,) if where is None else (x, where), settings, node_id)
 
 
-def min(x, axis=None, keepdims=False, *, node_id=None):
+def min(x, axis=None, keepdims=False, *, where=None, initial=None, node_id=None):
     """Reduce the minimum along the given axes of a device tensor."""
-    return _extrema("Min", x, axis, keepdims, node_id)
+    return _extrema("Min", x, axis, keepdims, node_id, where, initial)
 
 
-def max(x, axis=None, keepdims=False, *, node_id=None):
+def max(x, axis=None, keepdims=False, *, where=None, initial=None, node_id=None):
     """Reduce the maximum along the given axes of a device tensor."""
-    return _extrema("Max", x, axis, keepdims, node_id)
+    return _extrema("Max", x, axis, keepdims, node_id, where, initial)
 
 
 def sliding_average(x: Tensor, target_capacity: int, window_size: int,
@@ -229,8 +235,8 @@ def greater(x, value):
     return operation("Greater", (x,), {"value": value})
 
 
-def where(condition, x, y):
-    return operation("Where", (condition, x, y), {})
+def where(condition, x, y, *, node_id=None):
+    return operation("Where", (condition, asarray(x), asarray(y)), {}, node_id)
 
 
 def argmax(x, axis, keepdims=False):

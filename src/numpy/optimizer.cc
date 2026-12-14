@@ -1,0 +1,399 @@
+// Copyright 2026 Digital Holography Foundation
+// SPDX-License-Identifier: Apache-2.0
+#include "numpy/optimizer.hh"
+#include "holoflow/runtime/cooperative_fusion.hh"
+#include "range.cuh"
+#include "region.hh"
+
+namespace numpy::opt {
+namespace {
+using namespace holoflow::runtime::cooperative;
+constexpr size_t limit = 64;
+
+void check(bool valid) {
+  if (!valid)
+    throw std::invalid_argument("Unsupported NumPy region");
+}
+
+struct Plan : Region {
+  const ProductBackend    *backend{};
+  std::array<int, 2>       ports{};
+  std::array<hc::TDesc, 2> operands;
+  unsigned                 absorbable{};
+  Cost                     baseline;
+  Placement                placement{};
+};
+
+uint64_t bytes(const hc::TDesc &desc) { return desc.num_elements() * hc::size_of(desc.dtype); }
+
+// Charge a buffer once per pass that consumes it. A two-pass reduction
+// rereads the inputs used to recompute shared pointwise expressions.
+Cost map_cost(const Region &r) {
+  const auto &out = r.stages.back().output;
+  Cost        cost;
+  if (r.reduction < 0 || out.num_elements() <= extrema::max_samples) {
+    uint64_t reads = 0;
+    for (const auto &input : r.inputs)
+      reads += bytes(input);
+    cost.pass(reads, bytes(out));
+    return cost;
+  }
+  auto reads = [&](int root, bool reduce) {
+    std::set<int> seen;
+    auto          visit = [&](auto &self, int ref) -> uint64_t {
+      if (!seen.insert(ref).second)
+        return 0;
+      if (ref < 0)
+        return bytes(r.desc(ref));
+      const auto &stage = r.stages[ref];
+      if (!reduce && is_extremum(stage.law))
+        return 0;
+      uint64_t traffic = 0;
+      for (int arg : stage.args)
+        traffic += self(self, arg);
+      return traffic;
+    };
+    return visit(visit, root);
+  };
+  constexpr auto partial = extrema::tiles * sizeof(float2);
+  cost.pass(reads(r.reduction, true), partial);
+  cost.pass(partial + reads(static_cast<int>(r.stages.size()) - 1, false), bytes(out));
+  return cost;
+}
+
+void plan_product(Plan &plan, int product, const hc::Registry &registry, const Json &steps) {
+  const auto &gemm = plan.stages[product];
+  check(gemm.output.dtype == hc::DType::CF32);
+  unsigned mask   = 0;
+  auto     toggle = [&](unsigned bit, const Stage &step) {
+    check(step.law == Law::conjugate);
+    mask ^= bit;
+    plan.baseline.pass(bytes(step.output), bytes(step.output));
+  };
+  for (int i = product + 1; i < static_cast<int>(plan.stages.size()); ++i)
+    toggle(4, plan.stages[i]);
+  for (unsigned i = 0; i < 2; ++i) {
+    int              ref = gemm.args[i];
+    std::vector<int> views;
+    while (ref >= 0) {
+      auto &stage = plan.stages[ref];
+      if (stage.law == Law::permutation)
+        views.push_back(ref);
+      else
+        toggle(1u << i, stage);
+      ref = stage.args.front();
+    }
+    plan.ports[i] = -1 - ref;
+    auto &desc = plan.operands[i] = plan.desc(ref);
+    // Removing a materialization changes strides. Replay views on the actual storage.
+    for (auto it = views.rbegin(); it != views.rend(); ++it) {
+      const auto &view = registry.get_sync(steps[*it].at("kind").get<std::string>());
+      desc             = view.infer({&desc, 1}, plan.stages[*it].settings).output_descs.front();
+    }
+    if (plan.backend->absorbs(desc))
+      plan.absorbable |= 1u << i;
+  }
+  plan.placement = choose({{bytes(plan.operands[0]), bytes(plan.operands[1]), bytes(gemm.output)},
+                           mask,
+                           plan.absorbable,
+                           plan.baseline});
+  check(plan.placement.improves);
+}
+
+Plan resolve(const hc::Registry &registry, Inputs inputs, const Json &recipe) {
+  Plan plan;
+  plan.inputs.assign(inputs.begin(), inputs.end());
+  const auto &steps = recipe.at("stages");
+  check(steps.is_array() && steps.size() >= 2 && steps.size() <= limit);
+  check(recipe.at("exports") == Json::array({steps.size() - 1}));
+  int               product = -1;
+  std::vector<bool> used(steps.size());
+  for (const auto &step : steps) {
+    const auto &factory = registry.get_sync(step.at("kind").get<std::string>());
+    auto       *meta    = dynamic_cast<const Metadata *>(&factory);
+    check(meta != nullptr);
+    auto                   args = step.at("args").get<std::vector<int>>();
+    std::vector<hc::TDesc> in;
+    for (int ref : args) {
+      if (ref >= 0) {
+        check(size_t(ref) < plan.stages.size());
+        used[ref] = true;
+      } else
+        check(size_t(-1 - ref) < inputs.size());
+      in.push_back(plan.desc(ref));
+    }
+    const auto &settings = step.at("settings");
+    auto        output   = factory.infer(in, settings).output_descs.at(0);
+    auto        scalar   = factory.pointwise(in, settings);
+    int         index    = static_cast<int>(plan.stages.size());
+
+    if (meta->law() == Law::product) {
+      check(product < 0);
+      product      = index;
+      plan.backend = dynamic_cast<const ProductBackend *>(meta);
+      check(plan.backend != nullptr);
+    } else if (meta->law() == Law::literal) {
+      check(output.dtype == hc::DType::F32 && args.empty());
+    } else if (is_extremum(meta->law())) {
+      check(output.num_elements() == 1);
+      if (plan.reduction < 0)
+        plan.reduction = index;
+      else
+        check(args == plan.stages[plan.reduction].args);
+    } else if (meta->law() != Law::permutation)
+      check(scalar.has_value());
+    plan.stages.push_back({meta->law(), std::move(args), output, scalar, settings});
+  }
+  check(std::all_of(used.begin(), used.end() - 1, [](bool b) { return b; }));
+  check(plan.stages.back().law != Law::permutation);
+  if (product >= 0)
+    plan_product(plan, product, registry, steps);
+  else if (plan.reduction >= 0)
+    check(plan.desc(plan.stages[plan.reduction].args.front()).shape ==
+          plan.stages.back().output.shape);
+  return plan;
+}
+
+struct ProductTask final : hc::ISyncTask, hc::fusion::ExecutionPath {
+  std::array<int, 2>                         ports;
+  std::array<TaskPtr, 3>                     maps;
+  std::array<std::unique_ptr<hc::Tensor>, 2> scratch;
+  TaskPtr                                    gemm;
+
+  ProductTask(const Plan &plan, const hc::SyncCreateCtx &ctx) : ports(plan.ports) {
+    auto           operands    = plan.operands;
+    const unsigned mask        = plan.placement.transforms;
+    auto           materialize = [&](unsigned i, const hc::TDesc &desc) {
+      hc::TDesc dense(desc.shape, desc.dtype, desc.mem_loc);
+      maps[i] = make_map({{desc}, {{Law::conjugate, {-1}, dense, {}, {}}}}, ctx);
+      return dense;
+    };
+    for (unsigned i = 0; i < 2; ++i)
+      if ((mask & ~plan.absorbable) & (1u << i)) {
+        operands[i] = materialize(i, operands[i]);
+        scratch[i]  = std::make_unique<hc::Tensor>(operands[i]);
+      }
+    gemm = plan.backend->product(operands, mask & plan.absorbable, ctx);
+    if (mask & 4)
+      materialize(2, plan.stages.back().output);
+  }
+  std::string_view execution_path() const override {
+    return maps[2] ? "cublas-conjugate-output" : "cublas-transform";
+  }
+  template <class Context> void run(Context &ctx) {
+    auto invoke = [&](TaskPtr &task, std::span<hc::TView> in, std::span<hc::TView> out) {
+      auto bindings    = ctx;
+      bindings.inputs  = in;
+      bindings.outputs = out;
+      if constexpr (std::is_same_v<Context, hc::CudaGraphCtx>)
+        task->record_cuda_graph(bindings);
+      else
+        (void)task->execute(bindings);
+    };
+    std::array<hc::TView, 2> inputs{ctx.inputs[ports[0]], ctx.inputs[ports[1]]};
+    for (size_t i = 0; i < 2; ++i)
+      if (maps[i]) {
+        auto temp = scratch[i]->view();
+        invoke(maps[i], {&inputs[i], 1}, {&temp, 1});
+        inputs[i] = temp;
+      }
+    invoke(gemm, inputs, ctx.outputs);
+    if (maps[2])
+      invoke(maps[2], ctx.outputs, ctx.outputs);
+  }
+  hc::OpResult execute(hc::SyncCtx &ctx) override {
+    run(ctx);
+    return hc::OpResult::Ok;
+  }
+  bool supports_cuda_graph() const noexcept override { return true; }
+  void record_cuda_graph(hc::CudaGraphCtx &ctx) override { run(ctx); }
+};
+
+class Optimizer final : public hc::ISyncTaskFactory, public OfferProvider {
+  const hc::Registry   &registry;
+  hc::Registry::SyncPtr fallback;
+
+public:
+  Optimizer(const hc::Registry &reg, hc::Registry::SyncPtr base)
+      : registry(reg), fallback(std::move(base)) {}
+  hc::InferResult infer(Inputs in, const Json &settings) const override {
+    if (settings.value("host", "") != "algebra")
+      return fallback->infer(in, settings);
+    auto plan = resolve(registry, in, settings);
+    return {plan.inputs, {plan.stages.back().output}, {}, std::vector<bool>(in.size()),
+            {false},     hc::TaskKind::Sync};
+  }
+  TaskPtr create(Inputs in, const Json &settings, const hc::SyncCreateCtx &ctx) const override {
+    if (settings.value("host", "") != "algebra")
+      return fallback->create(in, settings, ctx);
+    auto plan = resolve(registry, in, settings);
+    if (plan.backend)
+      return std::make_unique<ProductTask>(plan, ctx);
+    return make_map(plan, ctx);
+  }
+  void propose_regions(const Graph &, std::span<const Vertex>, std::vector<Offer> &) const override;
+};
+
+void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
+                                std::vector<Offer> &offers) const {
+  std::map<Vertex, Law>    laws;
+  std::map<Vertex, size_t> rank;
+  for (auto v : order) {
+    rank.emplace(v, rank.size());
+    const auto &node = g[v];
+    if (!registry.is_sync_registered(node.spec.kind) || node.infer.output_descs.size() != 1 ||
+        in_degree(v, g) != node.infer.input_descs.size())
+      continue;
+    const auto &f    = registry.get_sync(node.spec.kind);
+    auto       *meta = dynamic_cast<const Metadata *>(&f);
+    if (!meta)
+      continue;
+    auto law = meta->law();
+    if ((law == Law::literal && node.infer.output_descs.front().dtype == hc::DType::F32) ||
+        law == Law::product || law == Law::permutation || is_extremum(law) ||
+        f.pointwise(node.infer.input_descs, node.spec.settings))
+      laws[v] = law;
+  }
+  for (auto root : order) {
+    if (!laws.contains(root) || laws.at(root) == Law::literal ||
+        laws.at(root) == Law::permutation || is_extremum(laws.at(root)))
+      continue;
+    bool product = laws.at(root) == Law::product;
+    auto last    = root;
+    if (product) {
+      while (out_degree(last, g) == 1) {
+        auto next = target(*out_edges(last, g).first, g);
+        if (!laws.contains(next) || laws.at(next) != Law::conjugate)
+          break;
+        last = next;
+      }
+    }
+    auto earlier = [&](Vertex a, Vertex b) { return rank.at(a) < rank.at(b); };
+    std::set<Vertex, decltype(earlier)> members(earlier);
+    // Visit users before producers. An intermediate may be read repeatedly,
+    // provided every use is inside this offer.
+    std::set<Vertex, decltype(earlier)> frontier(earlier);
+    frontier.insert(root);
+    while (!frontier.empty() && members.size() < limit) {
+      auto v = *frontier.rbegin();
+      frontier.erase(v);
+      if (v != root) {
+        if (!laws.contains(v))
+          continue;
+        auto law = laws.at(v);
+        if (product ? law != Law::conjugate && law != Law::permutation : law == Law::product)
+          continue;
+        if (product && out_degree(v, g) != 1)
+          continue;
+        if (std::ranges::any_of(boost::make_iterator_range(out_edges(v, g)),
+                                [&](auto edge) { return !members.contains(target(edge, g)); }))
+          continue;
+        if (law == Law::permutation) {
+          auto u = source(*in_edges(v, g).first, g);
+          if (!laws.contains(u) || out_degree(u, g) != 1 ||
+              (product ? laws.at(u) != Law::conjugate && laws.at(u) != Law::permutation
+                       : laws.at(u) == Law::product))
+            continue;
+        }
+        if (is_extremum(law) &&
+            (g[v].infer.output_descs[0].num_elements() != 1 ||
+             g[v].infer.input_descs[0].shape != g[root].infer.output_descs[0].shape))
+          continue;
+      }
+      members.insert(v);
+      for (auto e : boost::make_iterator_range(in_edges(v, g)))
+        frontier.insert(source(e, g));
+    }
+    for (auto v = root; v != last && members.size() < limit;) {
+      v = target(*out_edges(v, g).first, g);
+      members.insert(v);
+    }
+    if (members.size() < 2 || !members.contains(last))
+      continue;
+    Offer offer;
+    offer.replacement      = g[last].spec;
+    offer.replacement.kind = "CooperativeFusion";
+    auto &recipe           = offer.replacement.settings =
+        Json{{"host", "algebra"}, {"exports", {members.size() - 1}}};
+    std::map<Vertex, int> indices;
+    for (auto v : members) {
+      indices[v] = static_cast<int>(offer.nodes.size());
+      offer.nodes.push_back(v);
+      std::vector<int> args(g[v].infer.input_descs.size());
+      for (auto e : boost::make_iterator_range(in_edges(v, g))) {
+        auto u = source(e, g);
+        int  p = g[e].spec.in_idx;
+        if (members.contains(u))
+          args[p] = indices.at(u);
+        else {
+          Port from{u, g[e].spec.out_idx};
+          auto pos  = std::ranges::find(offer.inputs, from);
+          int  port = static_cast<int>(pos - offer.inputs.begin());
+          if (pos == offer.inputs.end())
+            offer.inputs.push_back(from);
+          offer.bindings[{v, p}] = port;
+          args[p]                = -1 - port;
+        }
+      }
+      recipe["absorbed"].push_back(g[v].spec.name);
+      recipe["stages"].push_back(
+          {{"kind", g[v].spec.kind}, {"settings", g[v].spec.settings}, {"args", args}});
+    }
+    offer.outputs[{last, 0}] = 0;
+    if (offer.inputs.empty())
+      continue;
+    std::vector<hc::TDesc> inputs;
+    for (auto [v, p] : offer.inputs)
+      inputs.push_back(g[v].infer.output_descs.at(p));
+    try {
+      auto plan = resolve(registry, inputs, recipe);
+      if (product) {
+        recipe["transforms"]        = plan.placement.transforms;
+        recipe["extra_bytes"]       = plan.placement.cost.bytes;
+        recipe["extra_launches"]    = plan.placement.cost.launches;
+        recipe["original_bytes"]    = plan.baseline.bytes;
+        recipe["original_launches"] = plan.baseline.launches;
+      } else {
+        Cost original;
+        for (const auto &stage : plan.stages) {
+          if (stage.law == Law::permutation || stage.law == Law::literal)
+            continue;
+          uint64_t reads = 0;
+          for (int arg : stage.args)
+            reads += bytes(plan.desc(arg));
+          // A standalone global extremum first writes one float per block,
+          // then launches a second reduction over those partial results.
+          if (is_extremum(stage.law)) {
+            auto n = plan.desc(stage.args.front()).num_elements();
+            auto blocks = std::min<size_t>(1 + (n - 1) / 256, 1024);
+            if (blocks > 1) {
+              auto partial = blocks * sizeof(float);
+              original.pass(reads, partial);
+              reads = partial;
+            }
+          }
+          original.pass(reads, bytes(stage.output));
+        }
+        auto fused = map_cost(plan);
+        if (original.launches < 2 || !(fused < original))
+          continue;
+        recipe["original_bytes"]     = original.bytes;
+        recipe["original_launches"]  = original.launches;
+        recipe["estimated_bytes"]    = fused.bytes;
+        recipe["estimated_launches"] = fused.launches;
+      }
+      offers.push_back(std::move(offer));
+    } catch (const std::invalid_argument &) {
+      // Retain original nodes when layouts, reductions or costs rule out this offer.
+    }
+  }
+}
+} // namespace
+} // namespace numpy::opt
+
+namespace numpy {
+holoflow::core::Registry::SyncPtr optimizer(const holoflow::core::Registry   &registry,
+                                            holoflow::core::Registry::SyncPtr fallback) {
+  return std::make_unique<opt::Optimizer>(registry, std::move(fallback));
+}
+} // namespace numpy

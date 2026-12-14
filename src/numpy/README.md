@@ -6,7 +6,10 @@ Use `with holoflow.numpy.target():` during tracing to select qualified native fa
 |---|---|
 | abs, conj | Float32 and complex64 inputs, including positive-stride views. Magnitude uses float32 hypot and returns positive zero at zero. Infinity dominates NaN for hypot. Conjugation negates the imaginary component, including signed zero. |
 | arange | Generates a nonempty float32 device range with an exclusive stop. Bounds and step must be finite and the step nonzero. |
-| scale | Maps a contiguous float32 image to float32 levels in [0, 255], saturating and rounding half up. The default uses the finite extrema over the entire input. Constant auto-scaled images and nonfinite samples become zero. Supply `bounds=(low, high)` for a fixed range. |
+| isfinite, where | Finiteness returns a uint8 mask. Selection broadcasts its condition and both value arrays. Zero is false for float32 conditions. |
+| subtract, clip, floor | Float32 arithmetic. Clip broadcasts the bounds and propagates NaNs. |
+| divide | Float32 or complex64 numerators with float32 denominators. Division by zero follows CUDA floating-point arithmetic. |
+| min, max | Float32 axis or global reductions. NaNs propagate. A broadcast uint8 mask requires an initial value, which participates in the reduction. |
 | exp | Elementwise float32 or complex64 exponential. A purely imaginary input produces a unit-magnitude phasor to float32 precision. |
 | square | Float32 or complex64 multiplication. Real inputs use multiplication with float32 output, including positive zero for either zero sign, positive infinity on overflow, and propagation of NaN. Strided inputs are supported. |
 | add, multiply | Right-aligned singleton broadcasting on float32 and complex64 device tensors. Float32 and complex64 operands produce complex64 when either input is complex. CUDA floating-point arithmetic applies, including NaN for a real zero multiplied by infinity. |
@@ -19,12 +22,24 @@ Device arrays are nonempty. Holoflow represents a scalar, including a full reduc
 
 For contiguous 32 × 32 float32 inputs, `linalg.eigh` uses single-matrix cuSOLVER Jacobi for either stored triangle. Other sizes, strided views and complex64 inputs retain the padded cuSOLVER solver. The [RTX 3090 study](../../bench/fusion_v2/pca_eigh.md) reports throughput and image differences for the 16 weakest PCA modes.
 
-Inside `numpy.target()`, `scale(x).astype(uint8)` traces two nodes. A float32 to uint8 cast alone truncates finite values toward zero and wraps modulo 256. Nonfinite values become zero. The cooperative planner can combine a scale and cast, optionally absorbing a preceding equal-shape `divide_or_zero`. It keeps them separate when the intermediate is also requested. The single-launch automatic kernel requires at most 262,144 pixels per image, cooperative launch support and enough resident blocks. Otherwise the fused task uses two passes. Both paths support CUDA Graph capture.
+## Cooperative planning
 
-The standalone target also provides float32 spatial correlation for
-`holoflow.scipy.ndimage.gaussian_filter` inside `holoflow.numpy.target()`.
-The two spatial passes share one device weight vector. `divide_or_zero` masks
-zero denominators for flat-field correction. Both operations support CUDA Graph capture.
+The NumPy registry opts into additional offers with `numpy::optimizer`. A map can combine up to 64 stages, including shared expressions, transposes, and broadcast operands. It reuses intermediate values at the same coordinates and leaves externally observed values available to other consumers. Float32 literals can be passed as kernel arguments. A float32 to uint8 cast truncates finite values toward zero and wraps modulo 256. Nonfinite values become zero.
+
+Global minima and maxima with the same input and mask can share one reduction. The compiler generates the expressions before the reduction and after broadcasting the reduced values using ordinary scalar operations. The grid kernel retains samples across a grid synchronization for up to 262,144 pixels when cooperative launch and occupancy permit. Otherwise two kernels compute the extrema and then recompute the input expression while writing the result. Both paths support CUDA Graph capture.
+
+Complex conjugation can cancel another conjugation, commute with declared equivariant operations and transposes, or disappear at an invariant operation such as magnitude. For complex matrix multiplication, toggling conjugation on both inputs and the output gives an equivalent computation. cuBLAS can absorb a conjugation on a transposed operand. The planner compares remaining reads and writes in bytes, then additional kernel launches. It keeps the original graph on ties. The recipe records both costs and the selected transform mask (bits 0 and 1 for the operands, bit 2 for the output). Common matrix multiplication traffic is excluded. These estimates do not model cache residency or cuBLAS algorithm selection.
+
+For changes to the algebra and cost model, the CPU tests build independently of the CUDA targets.
+
+```powershell
+cmake --build --preset build-Release --target numpy_optimizer_test
+ctest --preset test-Release -R '^numpy::optimizer$'
+```
+
+For generated kernels, build `_fusion_gpu` and run `ctest --preset test-Release -R '^FusionV2Compiler$'`. The first execution compiles each new scalar expression with NVRTC. Dense maps reuse the compiled program across element counts and fixed bounds.
+
+The separate `scipy` target registers `scipy.ndimage.correlate1d`. Python applications can compose these operators with NumPy nodes. HoloDoppler defines recording levels and zero-safe division in its [postprocessing helpers](../../example/HoloDoppler/holodoppler/computations/postprocessing.py).
 
 With cooperative fusion enabled, forward `fft2(..., allow_atomic_sum=True)` can opt into a fused leading-axis float32 sum over a contiguous stack of spatial transforms. A unary chain converts the complex output to float32. The store callback applies normalization before this chain, then adds the result atomically to the corresponding pixel. The destination is cleared on each execution and floating-point addition order can vary. If callback setup fails, a separate kernel transforms and sums the planes.
 

@@ -23,6 +23,8 @@
 #include "holotask/syncs/filter2d.hh"
 #include "holotask/syncs/flatfield.hh"
 #include "numpy/nodes.hh"
+#include "numpy/optimizer.hh"
+#include "scipy/nodes.hh"
 #include <algorithm>
 #include <map>
 #include <set>
@@ -71,6 +73,7 @@ public:
   Json evidence;
   CompiledRegion(const std::map<std::string, core::TDesc> &descs, const Json &stages,
                  bool cooperative, const std::set<std::string> &constants) {
+    scipy::register_nodes(registry_);
     numpy::register_nodes(registry_, std::make_unique<holonp::FFT2Factory>(),
                           std::make_unique<holonp::SumFactory>(),
                           holonp::fusion::make_matmul_reduction_host());
@@ -109,7 +112,7 @@ public:
     registry_.register_sync("Exp", std::make_unique<holonp::ExpFactory>());
     registry_.register_sync("FFT2", std::make_unique<holonp::FFT2Factory>());
     registry_.register_sync("CooperativeFusion",
-                            std::make_unique<holonp::fusion::Factory>(registry_));
+                            numpy::optimizer(registry_, std::make_unique<holonp::fusion::Factory>(registry_)));
     core::GraphSpec                                           graph;
     std::map<std::string, core::GraphSpec::vertex_descriptor> nodes;
     for (const auto &[name, desc] : descs)

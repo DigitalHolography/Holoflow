@@ -68,13 +68,14 @@ def identity(binary, experiment):
                                                     "gpu.cc", "cache_study.hh", "study.py"))]
     if experiment in NUMPY_PCA:
         sources.extend(ROOT / "src/numpy" / name for name in (
-            "detail.cuh", "arrays.cu", "autoscale.cuh", "scale_scalars.hh", "elementwise.cu",
+            "detail.cuh", "arrays.cu", "elementwise.cu",
+            "algebra.hh", "algebra.cc", "optimizer.cc", "region.hh", "metadata.hh", "map.cc", "range.cuh",
             "linalg.cu", "eigh.hh", "fft.cu", "reduction.cu", "nodes.cc"))
         sources.extend(ROOT / "src/holonp/src" / name for name in ("cooperative.cc", "fft2.cu"))
     if isinstance(experiment, numpy_pca.Projection):
         sources.append(volume.HERE / "projection_reference.cu")
     if experiment is numpy_flatfield:
-        sources.extend((volume.HERE / "flatfield_fft.hh", ROOT / "src/numpy/filters.cu"))
+        sources.extend((volume.HERE / "flatfield_fft.hh", ROOT / "src/scipy/filters.cu"))
     if experiment is mean_abs:
         sources.append(volume.V1 / "abs_reduction_profile.py")
     if experiment in IMAGING:

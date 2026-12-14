@@ -19,7 +19,6 @@ void register_nodes(holoflow::core::Registry &registry, HostPtr fft2, HostPtr su
                     HostPtr matmul_reduction) {
   register_arrays(registry);
   register_elementwise(registry);
-  register_filters(registry);
   register_reduction(registry, std::move(sum));
   fft::register_nodes(registry, std::move(fft2));
   linalg::register_nodes(registry, std::move(matmul_reduction));
