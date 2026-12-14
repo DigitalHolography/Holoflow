@@ -92,7 +92,7 @@ def recording_graph(config, end):
     if config.input.load_kind == "live":
         frames = hf.batch_queue(frames, 2 * size, size, size, node_id="host_frames")
     frames = frames.to("device", node_id="upload_frames")
-    frames = hf.batch_queue(frames, 2 * size, size, size, node_id="device_frames")
+    frames = hf.batch_queue(frames, 4 * size, size, size, node_id="device_frames")
     with hnp.target():
         products = build_products(frames, config, streams.sources)
         planes = []
