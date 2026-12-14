@@ -29,9 +29,9 @@ def capture(config, folder, name):
     cmd = [nsight._executable(), "profile", "--trace=cuda,nvtx" if nvtx else "--trace=cuda",
            "--sample=none", "--cuda-graph-trace=node:nvtx-precapture" if nvtx else "--cuda-graph-trace=node",
            "--capture-range=cudaProfilerApi", "--capture-range-end=stop",
-           "--flush-on-cudaprofilerstop=false", "--output", str(dest / name).replace("%", "%%"),
+           "--flush-on-cudaprofilerstop=true", "--output", str(dest / name).replace("%", "%%"),
            sys.executable, "-m", "holodoppler.cli", "run", str(settings)]
-    env = dict(os.environ, _HOLODOPPLER_NSYS_CHILD="1", PYTHONUNBUFFERED="1",
+    env = dict(os.environ, _HOLODOPPLER_NSYS_CHILD="1", HOLOFLOW_NSYS_LIMIT_QUERIES="1", PYTHONUNBUFFERED="1",
                PYTHONPATH=os.pathsep.join(sys.path[:2] + [os.environ.get("PYTHONPATH", "")]))
     print(subprocess.list2cmdline(cmd), flush=True)
     with (dest / "capture.log").open("w") as log:

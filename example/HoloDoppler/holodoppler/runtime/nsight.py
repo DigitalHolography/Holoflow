@@ -43,11 +43,12 @@ def launch(config, settings):
     command = [
         executable, "profile", "--trace=cuda", "--sample=none", "--cuda-graph-trace=node",
         "--capture-range=cudaProfilerApi", "--capture-range-end=stop",
-        "--flush-on-cudaprofilerstop=false", "--output", prefix + "_%n",
+        "--flush-on-cudaprofilerstop=true", "--output", prefix + "_%n",
         sys.executable, "-m", "holodoppler.cli", "run", str(settings.resolve()),
     ]
     print(f"Nsight Systems reports will be saved in {directory}", flush=True)
-    env = dict(os.environ, _HOLODOPPLER_NSYS_CHILD="1")
+    env = dict(os.environ, _HOLODOPPLER_NSYS_CHILD="1", HOLOFLOW_NSYS_LIMIT_QUERIES="1",
+               PYTHONUNBUFFERED="1")
     with subprocess.Popen(command, env=env) as profiler:
         try:
             return profiler.wait()

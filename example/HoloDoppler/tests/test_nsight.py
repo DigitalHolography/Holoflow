@@ -36,6 +36,8 @@ def test_automatic_capture(tmp_path, monkeypatch, use_directory):
     assert command[command.index("--output") + 1] == str(directory / "my recording_pca_%n")
     assert "--capture-range=cudaProfilerApi" in command
     assert "--capture-range-end=stop" in command
+    assert "--flush-on-cudaprofilerstop=true" in command
+    assert start.call_args.kwargs["env"]["HOLOFLOW_NSYS_LIMIT_QUERIES"] == "1"
     monkeypatch.setenv("_HOLODOPPLER_NSYS_CHILD", start.call_args.kwargs["env"]["_HOLODOPPLER_NSYS_CHILD"])
     assert nsight.already_profiling()
 

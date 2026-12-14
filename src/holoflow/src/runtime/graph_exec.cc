@@ -1150,6 +1150,11 @@ bool Scheduler::Impl::run_prequeued_section(int section_id) {
     }
     return result == core::OpResult::Ok;
   };
+  // Under CUDA tracing each unsuccessful query can generate multiple records.
+  // Limit only idle retries. Queue acquisition and mandatory retirement stay immediate.
+  const bool limit_queries = GetEnvironmentVariableA("HOLOFLOW_NSYS_LIMIT_QUERIES", nullptr, 0) > 0;
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point next_query{};
   try {
     while (!stop_.load()) {
       if (state.size == depth) {
@@ -1261,6 +1266,10 @@ bool Scheduler::Impl::run_prequeued_section(int section_id) {
         if (!stop_.load() && state.size) {
           // A queue becoming ready can let us replace the retired slot while the other
           // iteration still runs. Only retire that remaining iteration once it is complete.
+          if (limit_queries && Clock::now() < next_query) {
+            std::this_thread::yield();
+            continue;
+          }
           const auto status = cudaEventQuery(state.slots[state.head].done);
           if (status == cudaSuccess) {
             ranges.end_operation();
@@ -1269,6 +1278,8 @@ bool Scheduler::Impl::run_prequeued_section(int section_id) {
           } else {
             if (status != cudaErrorNotReady)
               CUDA_CHECK(status);
+            if (limit_queries)
+              next_query = Clock::now() + std::chrono::microseconds(10);
             std::this_thread::yield();
           }
         } else if (!stop_.load())
