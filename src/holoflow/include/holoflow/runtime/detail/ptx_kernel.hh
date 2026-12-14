@@ -8,6 +8,7 @@
 #include <cuda.h>
 #include <map>
 #include <mutex>
+#include <tuple>
 
 namespace holoflow::runtime::detail {
 inline void check_driver(CUresult status) {
@@ -27,14 +28,16 @@ struct PtxKernel {
   }
 };
 
-inline std::shared_ptr<PtxKernel> compile_map(const std::string &source) {
+inline std::shared_ptr<PtxKernel> compile_map(const std::string &source,
+                                              const char        *entry = "map_kernel") {
   CUcontext context{};
   check_driver(cuCtxGetCurrent(&context));
-  static std::mutex                                                            mutex;
-  static std::map<std::pair<CUcontext, std::string>, std::weak_ptr<PtxKernel>> cache;
-  std::lock_guard                                                              lock(mutex);
-  std::erase_if(cache, [](const auto &entry) { return entry.second.expired(); });
-  auto &slot = cache[{context, source}];
+  static std::mutex mutex;
+  using Key = std::tuple<CUcontext, std::string, std::string>;
+  static std::map<Key, std::weak_ptr<PtxKernel>> cache;
+  std::lock_guard                                lock(mutex);
+  std::erase_if(cache, [](const auto &item) { return item.second.expired(); });
+  auto &slot = cache[{context, source, entry}];
   if (auto kernel = slot.lock())
     return kernel;
 
@@ -48,7 +51,7 @@ inline std::shared_ptr<PtxKernel> compile_map(const std::string &source) {
   const std::vector<std::string> options = {
       std::string("-I") + root + "/include",
       "-arch=compute_" + std::to_string(prop.major) + std::to_string(prop.minor), "--fmad=false"};
-  NvrtcCache disk("fusion-ptx", source, options, "map_kernel");
+  NvrtcCache disk("fusion-ptx", source, options, entry);
   auto       code     = disk.read();
   auto       compiled = std::make_shared<PtxKernel>();
   if (code.empty() || cuModuleLoadData(&compiled->handle, code.data()) != CUDA_SUCCESS) {
@@ -68,7 +71,7 @@ inline std::shared_ptr<PtxKernel> compile_map(const std::string &source) {
     check_driver(cuModuleLoadData(&compiled->handle, code.data()));
     disk.write(code);
   }
-  check_driver(cuModuleGetFunction(&compiled->kernel, compiled->handle, "map_kernel"));
+  check_driver(cuModuleGetFunction(&compiled->kernel, compiled->handle, entry));
   slot = compiled;
   return compiled;
 }

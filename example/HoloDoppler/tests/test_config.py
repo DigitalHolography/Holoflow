@@ -44,16 +44,53 @@ def test_fast_derived():
     assert d['output_stride_raw_frames']==64
     assert d['output_frequency_hz']==578.125
 
+def test_cooperative_fusion():
+    cfg=data()
+    del cfg['cooperative_fusion']
+    assert RunConfig.model_validate(cfg).cooperative_fusion is False
+    cfg['cooperative_fusion']=True
+    assert RunConfig.model_validate(cfg).cooperative_fusion is True
+
+def test_playback_defaults():
+    cfg = data()
+    del cfg['steady_state'], cfg['nsight']
+    model = RunConfig.model_validate(cfg)
+    assert not model.steady_state
+    assert model.nsight.model_dump() == dict(enabled=False, warmup_seconds=2.0, capture_seconds=5.0)
+    cfg.update(steady_state=True, nsight=dict(enabled=True, warmup_seconds=0, capture_seconds=0.25))
+    cfg['outputs']['export_hdf5'] = False
+    assert RunConfig.model_validate(cfg).nsight.enabled
+    Draft202012Validator(schema()).validate(cfg)
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_loop_requires_disabling_archive(explicit):
+    cfg = data()
+    cfg['steady_state'] = True
+    if not explicit:
+        del cfg['outputs']['export_hdf5']
+    assert not Draft202012Validator(schema()).is_valid(cfg)
+    with pytest.raises(ValidationError, match="export_hdf5"):
+        RunConfig.model_validate(cfg)
+
 def test_pca_has_no_spectral_grid():
     assert 'selected_bins' not in profiles()['fast_pca'].derived()
 
 @pytest.mark.parametrize('path,value',[
     (('prepare_cuda',), 'true'),
+    (('cooperative_fusion',), 'true'),
+    (('steady_state',), 'false'),
+    (('nsight','enabled'), 1),
+    (('nsight','warmup_seconds'), -1),
+    (('nsight','warmup_seconds'), '1'),
+    (('nsight','capture_seconds'), 0),
+    (('nsight','capture_seconds'), float('inf')),
     (('pipeline','postprocessing','flatfield','sigma_px'),0),
     (('pipeline','postprocessing','flatfield','sigma_px'),float('inf')),
+    (('pipeline','postprocessing','flatfield','method'),'invalid'),
     (('pipeline','partitioning','window_size'),32),
     (('pipeline','partitioning','sample_stride'),2),
     (('pipeline','propagation','distance_m'),0),
+    (('pipeline','propagation','normalization'),'invalid'),
     (('pipeline','propagation','output_kernel'),True),
     (('pipeline','propagation','padding_yx'),[0,1]),
     (('pipeline','temporal_analysis','frequency_selection','ranges'),[[4,65]]),
@@ -73,6 +110,17 @@ def test_reject_invalid_fast(path,value):
     for k in path[:-1]: target=target[k]
     target[path[-1]]=value
     with pytest.raises(ValidationError): RunConfig.model_validate(d)
+
+def test_pca_transform_order():
+    d = data('fast_pca')
+    a = d['pipeline']['temporal_analysis']
+    assert a.pop('transform_order') == 'temporal_first'
+    assert RunConfig.model_validate(d).pipeline.temporal_analysis.transform_order == 'spatial_first'
+    a['transform_order'] = 'other'
+    with pytest.raises(ValidationError):
+        RunConfig.model_validate(d)
+    assert not Draft202012Validator(schema()).is_valid(d)
+
 
 def test_fast_pca_exclusive():
     d=data('fast_pca'); d['pipeline']['temporal_analysis']['svd']={'method':'fixed_count','count':3}
@@ -100,6 +148,9 @@ def test_public_interface(name):
     assert 'execution' not in config
     assert 'shape_yx' not in config['acquisition']
     assert profiles()[name].derived()['output_stride_raw_frames'] == 64
+    expected = 'backward' if name == 'fast_pca' else 'ortho'
+    assert pipeline['propagation'].pop('normalization') == expected
+    assert RunConfig.model_validate(config).pipeline.propagation.normalization == 'ortho'
     assert pipeline['propagation'].pop('apply_output_phase_offset') is False
     assert RunConfig.model_validate(config).pipeline.propagation.apply_output_phase_offset is False
     for value in (True, False):

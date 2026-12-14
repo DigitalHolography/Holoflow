@@ -13,12 +13,12 @@ from holodoppler.config.models import RunConfig
 from holodoppler.config.profiles import profiles
 
 
-def corrected_image(image, sigma):
+def corrected_image(image, sigma, mode="symmetric"):
     radius = int(4 * sigma + 0.5)
     weights = np.exp(-0.5 * (np.arange(-radius, radius + 1) / sigma) ** 2)
     weights /= weights.sum()
     def blur(line):
-        return np.convolve(np.pad(line, radius, mode="symmetric"), weights, mode="valid")
+        return np.convolve(np.pad(line, radius, mode=mode), weights, mode="valid")
     background = np.apply_along_axis(blur, 1, np.apply_along_axis(blur, 0, image))
     return np.divide(image, background, out=np.zeros_like(background), where=background != 0)
 
@@ -43,6 +43,76 @@ def config_for(tmp_path, method, images, products, *, window=None, sigma=1.5):
     return RunConfig.model_validate(cfg)
 
 
+@pytest.mark.parametrize("kind,products,profile", [
+    ("live", ["pca_sum_ff"], False),
+    ("cpu_cached", ["pca_sum", "pca_sum_ff"], True),
+])
+def test_continuous_average(tmp_path, hf, kind, products, profile, monkeypatch, capsys):
+    from holodoppler.runtime import runner
+    raw = np.random.default_rng(42).integers(0, 100, (11, 5, 7), dtype=np.uint16)
+    cfg = config_for(tmp_path, "pca", raw, products, window=3)
+    cfg.input.first_frame = 1
+    cfg.input.load_kind = kind
+    cfg.outputs.export_hdf5 = False
+    cfg.steady_state = True
+    cfg.nsight.enabled = profile
+    cfg.nsight.warmup_seconds = 0
+    cfg.nsight.capture_seconds = 0.01
+    nodes = hf.trace(runner.recording_graph, cfg, 9).to_json()["nodes"]
+    assert nodes["averaged_products"]["type"] == "Void"
+    assert nodes["download_products"]["type"] == "Memcpy"
+    if "pca_sum" in products:
+        assert nodes["products"]["type"] == "Void"
+        assert nodes["download_averages"]["type"] == "Memcpy"
+    assert all(n["type"] != "ArrayStream" for n in nodes.values())
+
+    calls = []
+    monkeypatch.setattr(hf._native, "_profiler_start", lambda: calls.append("start"))
+    monkeypatch.setattr(hf._native, "_profiler_stop", lambda: calls.append("stop"))
+    receive = runner.RunMetrics.receive
+    polls = []
+
+    def interrupt(metrics, execution):
+        receive(metrics, execution)
+        polls.append(execution.progress()["successful_emissions"]["averaged_products"])
+        if metrics.final:
+            return
+        if len(polls) > 100:
+            pytest.fail("Continuous playback did not advance")
+        if polls[-1] > 2 and not profile:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner.RunMetrics, "receive", interrupt)
+    assert runner.run(cfg) is None
+    assert polls[-1] > 2
+    assert calls == (["start", "stop"] if profile else [])
+    report = capsys.readouterr().out
+    assert ("Nsight capture complete" in report) == profile
+    assert ("Stopping continuous playback" in report) == (not profile)
+    assert "Output packets" in report
+    assert not (tmp_path / "input.h5").exists()
+
+
+@pytest.mark.parametrize("export", [True, False])
+def test_nsight_stops_finite_recording(tmp_path, hf, export, monkeypatch, capsys):
+    from holodoppler.runtime import runner
+    raw = np.zeros((4000, 5, 7), dtype=np.uint16)
+    cfg = config_for(tmp_path, "fft", raw, ["moment0"], window=3)
+    cfg.nsight.enabled = True
+    cfg.nsight.warmup_seconds = 0
+    cfg.nsight.capture_seconds = 0.001
+    cfg.outputs.export_hdf5 = export
+    previous = tmp_path / "input.h5"
+    previous.write_bytes(b"previous run")
+    monkeypatch.setattr(hf._native, "_profiler_start", lambda: None)
+    monkeypatch.setattr(hf._native, "_profiler_stop", lambda: None)
+    assert runner.run(cfg, overwrite=True) is None
+    assert previous.read_bytes() == b"previous run"
+    report = capsys.readouterr().out
+    assert "Nsight capture complete" in report
+    assert ("Discarding partial HDF5 output" in report) == export
+
+
 @pytest.mark.parametrize("method,primary,window", [
     ("fft", "moment0", None), ("fft", "moment0", 3),
     ("pca", "pca_sum", None), ("pca", "pca_sum", 3),
@@ -60,6 +130,7 @@ def test_recording_flatfield(tmp_path, hf, method, primary, window):
         expected = np.stack([corrected_image(image, 1.5) for image in base])
         series = archive[corrected]
         assert series.attrs["sigma_px"] == 1.5
+        assert series.attrs["flatfield_method"] == "spatial_reflect"
         assert series.attrs["source"] == primary + ("_avg" if window else "")
         np.testing.assert_allclose(series[:], expected, rtol=2e-5, atol=1e-6)
         if window:
@@ -107,17 +178,50 @@ def test_empty_corrected_stream(tmp_path, hf):
         assert series.shape == (0, 3, 5) and "first_frame" not in series.attrs
 
 
-def test_constant_flatfield(tmp_path, hf):
+@pytest.mark.parametrize("method,primary,shape,window", [
+    ("pca", "pca_sum", (5, 7), 3),
+    ("pca", "pca_sum", (16, 24), 3),
+    ("fft", "moment0", (8, 12), None),
+])
+def test_periodic_flatfield(tmp_path, hf, method, primary, shape, window):
+    from holodoppler.runtime.runner import run
+    raw = np.random.default_rng(42).integers(0, 100, (28, *shape), dtype=np.uint16)
+    cfg = config_for(tmp_path, method, raw, [primary, primary + "_ff"], window=window)
+    cfg.pipeline.postprocessing.flatfield.method = "fft_periodic"
+    cfg.cooperative_fusion = True
+    with h5py.File(run(cfg)) as archive:
+        source = archive[primary + ("_avg" if window else "")][:]
+        corrected = archive[primary + "_ff"]
+        assert corrected.attrs["flatfield_method"] == "fft_periodic"
+        expected = np.stack([corrected_image(im, 1.5, "wrap") for im in source])
+        np.testing.assert_allclose(corrected[:], expected, rtol=2e-5, atol=1e-6)
+        assert not np.allclose(expected[0], corrected_image(source[0], 1.5))
+
+
+@pytest.mark.parametrize("method", ["spatial_reflect", "fft_periodic"])
+def test_constant_flatfield(tmp_path, hf, method):
     from holodoppler.computations.postprocessing import flatfield
     raw = np.stack((np.zeros((5, 7), "uint16"), np.full((5, 7), 23, "uint16")))
     cfg = config_for(tmp_path, "fft", raw, ["moment0_ff"], sigma=35)
+    cfg.pipeline.postprocessing.flatfield.method = method
     def graph():
         data = hf.sources.holofile(cfg.input.path, batch_size=1, loop=False).to("device")
         with hf.numpy.target():
             return hf.sinks.numpy(flatfield(data.astype(hf.numpy.float32),
                                             cfg.pipeline.postprocessing.flatfield))
-    with hf.trace(graph).compile(capture=False) as execution:
+    traced = hf.trace(graph)
+    if method == "fft_periodic":
+        kinds = [node["type"] for node in traced.to_json()["nodes"].values()]
+        assert "numpy.array" not in kinds
+        assert "numpy.arange" in kinds and kinds.count("numpy.fft.fft") == 2
+    with traced.compile(log_dir=tmp_path / "graphs", capture=False) as execution:
         execution.start()
         zero, constant = execution.result()
+    if method == "fft_periodic":
+        report = execution.artifacts.directory / "section_cuda_graphs.json"
+        live = [task["kind"] for section in json.loads(report.read_text()) for task in section["tasks"]]
+        assert "numpy.fft.fft" not in live and "numpy.exp" not in live
+        # Only the multiplication of the image spectrum by the resident mask repeats.
+        assert live.count("numpy.multiply") == 1
     np.testing.assert_array_equal(zero, 0)
     np.testing.assert_allclose(constant, 1, rtol=2e-5)

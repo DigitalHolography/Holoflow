@@ -10,6 +10,8 @@ import unittest
 import numpy as np
 
 import mean_abs
+import numpy_pca
+import numpy_flatfield
 import map_display
 from percentile_clip import PercentileClip
 from imaging_recipes import PhaseCorrection, Projection
@@ -25,6 +27,237 @@ from study import load_gpu
 
 
 class CompilerTest(unittest.TestCase):
+    def test_flatfield_boundaries_and_zero_background(self):
+        ff = numpy_flatfield
+        shape = ff.IMAGES[0]
+        image = np.ones(shape, np.float32)
+        image[:12, -9:] = 10
+        aux = ff.prepare_inputs(shape)
+        params = {name: gpu.upload(v.shape, "F32", v.tobytes()) for name, v in aux.items()}
+        reflected = ff.python_reference(image, **aux)
+        periodic = ff.python_reference(image, mode="wrap", **aux)
+        self.assertGreater(np.max(np.abs(reflected - periodic)), 0.1)
+        for key in ("spatial", "fft-periodic", "fft-reflect"):
+            with self.subTest(candidate=key):
+                source = gpu.upload(shape, "F32", image.tobytes())
+                p = gpu.Program()
+                out, _ = ff.local_candidate(p, source, params, key)
+                p.prepare()
+                expected = periodic if key == "fft-periodic" else reflected
+                np.testing.assert_allclose(np.frombuffer(out.download(), np.float32).reshape(shape),
+                                           expected, rtol=2e-5, atol=2e-5)
+                source.overwrite(bytes(image.nbytes))
+                self.assertEqual(source.download(), bytes(image.nbytes))
+                p.sample(1)
+                np.testing.assert_array_equal(np.frombuffer(out.download(), np.float32), 0)
+
+    def test_pca_projection_boundaries(self):
+        recipe = numpy_pca.Projection()
+        # A partial final block also exercises the shared-memory transpose.
+        rng = np.random.default_rng(42)
+        x = (rng.normal(size=(32, 257)) + 1j * rng.normal(size=(32, 257))).astype(np.complex64)
+        vectors = recipe.prepare_inputs(x.shape)["vectors"]
+        vectors[:, 16:] = np.nan  # Catch compact indexing of the strided coefficient view.
+        expected = recipe.python_reference(x, vectors)
+        inputs = {k: gpu.upload(v.shape, "CF32", v.tobytes()) for k, v in dict(input=x, vectors=vectors).items()}
+        for candidate in recipe.CANDIDATES:
+            key = candidate["id"]
+            with self.subTest(candidate=key):
+                p = gpu.Program()
+                if candidate["role"] == "local":
+                    out, info = recipe.local_candidate(p, inputs["input"], inputs, key)
+                else:
+                    out, raw = p.compiled_graph(inputs, json.dumps(recipe.STAGES), key == "cooperative", set())
+                    info = json.loads(raw)
+                evidence = recipe.execution_evidence(key, x.shape, info)
+                self.assertEqual(evidence["intermediate_bytes"] == 0, key in ("projection-abs-sum", "handwritten", "cooperative"))
+                self.assertEqual((tuple(out.shape), out.dtype), ((257,), "F32"))
+                p.prepare()
+                p.sample(2)
+                np.testing.assert_allclose(np.frombuffer(out.download(), np.float32), expected,
+                                           rtol=2e-5, atol=2e-5)
+                if key == "cooperative":
+                    vectors[:, :16] *= 0.25
+                    inputs["vectors"].overwrite(vectors.tobytes())
+                    p.sample(1)
+                    np.testing.assert_allclose(np.frombuffer(out.download(), np.float32), expected * 0.25,
+                                               rtol=2e-5, atol=2e-5)
+
+    def test_numpy_matmul_epilogue_selection(self):
+        rng = np.random.default_rng(814)
+        op = numpy_pca.op
+        for variant in ("offset", "fewer", "packed", "row-major", "axis", "keepdims",
+                        "shared-product", "shared-magnitude"):
+            with self.subTest(variant=variant):
+                def values(shape):
+                    return (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(np.complex64)
+
+                x = values((32, 16))
+                v = values((32, 16 if variant == "packed" else 32))
+                start, count = (4 if variant == "offset" else 0), (8 if variant == "fewer" else 16)
+                axis, keep = (0 if variant == "axis" else -1), variant == "keepdims"
+                a = x.T if variant == "row-major" else x
+                inputs = {k: gpu.upload(t.shape, "CF32", t.tobytes()) for k, t in dict(input=a, rhs=v).items()}
+                stages = [] if variant == "row-major" else [op("left", "transpose", "input", axes=[1, 0])]
+                left = "left" if stages else "input"
+                stages.extend([op("right", "slice", "rhs", slices=[{}, dict(start=start, stop=start+count)]),
+                               op("product", "matmul", left, "right", math_mode="default"),
+                               op("abs", "abs", "product"),
+                               op("result", "sum", "abs", axis=[axis], keepdims=keep)])
+                product = x.T @ v[:, start:start+count]
+                expected = np.abs(product).sum(axis=axis, keepdims=keep)
+                if variant.startswith("shared"):
+                    shared = "product" if variant == "shared-product" else "abs"
+                    stages.append(op("mix", "add", shared, "result"))
+                    expected = (product if shared == "product" else np.abs(product)) + expected
+                p = gpu.Program()
+                out, raw = p.compiled_graph(inputs, json.dumps(stages), True, set())
+                emitted = json.loads(raw)["stages"]
+                paths = [s.get("backend") for s in emitted]
+                fused = variant in ("offset", "fewer", "packed", "keepdims")
+                self.assertEqual("cuda-matmul-transform-reduce" in paths, fused)
+                self.assertEqual(any(s["kind"] == "numpy.matmul" for s in emitted), not fused)
+                if variant in ("row-major", "shared-product"):
+                    self.assertIn("cuda-transform-sum-row8", paths)
+                p.prepare()
+                actual = np.frombuffer(out.download(), expected.dtype).reshape(out.shape)
+                np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-5)
+
+    def test_generated_matmul_reductions(self):
+        rng = np.random.default_rng(815)
+        case = numpy_pca.MatmulReduction
+        for recipe in (*numpy_pca.MATMUL_CASES,
+                       case("complex64", 19, 7, ("conj", "abs", "square"), "mean", 3),
+                       case("float32", 11, 5, (), "mean"),
+                       case("float32", 65, 8, ("square",), "sum"),
+                       case("complex64", 17, 33, ("abs",), "sum")):
+            inner = recipe.IMAGES[0][0]
+            with self.subTest(case=recipe.ID):
+                x = rng.normal(size=(inner, 259))
+                if recipe.INPUT_DTYPE == "complex64":
+                    x = x + 1j * rng.normal(size=x.shape)
+                x = x.astype(recipe.INPUT_DTYPE)
+                aux = recipe.prepare_inputs(x.shape)
+                expected = recipe.python_reference(x, **aux)
+                dtype = "CF32" if np.iscomplexobj(x) else "F32"
+                inputs = {k: gpu.upload(v.shape, dtype, v.tobytes()) for k, v in dict(input=x, **aux).items()}
+                p = gpu.Program()
+                out, raw = p.compiled_graph(inputs, json.dumps(recipe.STAGES), True, set())
+                info = json.loads(raw)
+                evidence = recipe.execution_evidence("cooperative", x.shape, info)
+                fused = inner <= 64 and recipe.width <= 32
+                self.assertEqual(evidence["intermediate_bytes"] == 0, fused)
+                self.assertEqual(info["stages"][-1].get("backend") == "cuda-matmul-transform-reduce", fused)
+                self.assertEqual((tuple(out.shape), out.dtype), (expected.shape, "F32"))
+                p.prepare()
+                p.sample(1)
+                np.testing.assert_allclose(np.frombuffer(out.download(), np.float32), expected,
+                                           rtol=2e-5, atol=2e-5)
+
+    def test_fft_store_sum(self):
+        op = numpy_pca.op
+        rng = np.random.default_rng(814)
+        shape = (5, 16, 32)
+        x = rng.standard_normal(shape).astype(np.float32)
+        lens = np.exp(1j * rng.standard_normal(shape[-2:])).astype(np.complex64)
+        inputs = dict(input=gpu.upload(shape, "F32", x.tobytes()),
+                      lens=gpu.upload(lens.shape, "CF32", lens.tobytes()))
+        for mode, norm, axis in (("atomic", "backward", 0), ("atomic", "ortho", -3),
+                                 ("fallback", "ortho", 0), ("compact", "backward", 0),
+                                 ("wrong-axis", "backward", 1)):
+            with self.subTest(mode=mode, norm=norm):
+                inputs["input"].overwrite(x.tobytes())
+                stages = [op("lens_load", "multiply", "input", "lens"),
+                          op("fft", "fft.fft2", "lens_load", axes=[-2,-1], inverse=False, norm=norm,
+                             allow_atomic_sum=mode != "compact", allow_store_callback=mode != "fallback"),
+                          op("mag", "abs", "fft"), op("energy", "square", "mag"),
+                          op("image", "sum", "energy", axis=[axis], keepdims=True)]
+                program = gpu.Program()
+                out, raw = program.compiled_graph(inputs, json.dumps(stages), True, {"lens"})
+                paths = [s.get("backend") for s in json.loads(raw)["stages"]]
+                self.assertEqual("cufft2-atomic-sum" in paths, mode == "atomic")
+                self.assertEqual("fft2-separate-sum" in paths, mode == "fallback")
+                expected = np.square(np.abs(np.fft.fft2(x*lens, norm=norm))).sum(axis, keepdims=True)
+                self.assertEqual((tuple(out.shape), out.dtype), (expected.shape, "F32"))
+                program.prepare()
+                program.sample(3)
+                np.testing.assert_allclose(np.frombuffer(out.download(), np.float32), expected.ravel(),
+                                           rtol=2e-5, atol=2e-5*expected.max())
+                inputs["input"].overwrite(bytes(x.nbytes))
+                program.sample(1)
+                np.testing.assert_array_equal(np.frombuffer(out.download(), np.float32), 0)
+
+    def test_numpy_pca_regions(self):
+        rng = np.random.default_rng(42)
+        for recipe, shape in ((numpy_pca.Fresnel(), (3, 5, 7)),
+                              (numpy_pca.Gram(), (5, 37)),
+                              (numpy_pca.MagnitudeSum(), (33, 13)),
+                              (numpy_pca.MagnitudeSum(), (257, 16))):
+            with self.subTest(region=recipe.ID, shape=shape):
+                if isinstance(recipe, numpy_pca.Fresnel):
+                    x = rng.integers(0, 256, shape, dtype=np.uint8)
+                    aux = recipe.prepare_inputs(shape)
+                else:
+                    x = (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(np.complex64)
+                    aux = {}
+                inputs = {k: gpu.upload(v.shape, "CF32" if np.iscomplexobj(v) else "U8", v.tobytes())
+                          for k, v in dict(input=x, **aux).items()}
+                for enabled in (False, True):
+                    p = gpu.Program()
+                    out, raw = p.compiled_graph(inputs, json.dumps(recipe.STAGES), enabled, set(aux))
+                    stages = json.loads(raw)["stages"]
+                    regions = [s for s in stages if s["kind"] == "CooperativeFusion"]
+                    self.assertEqual(len(regions), int(enabled))
+                    if enabled:
+                        names = [s["name"] for s in recipe.STAGES if s["kind"] != "numpy.transpose"]
+                        self.assertEqual(regions[0]["settings"]["absorbed"], names)
+                        self.assertTrue(regions[0]["backend"])
+                        if isinstance(recipe, numpy_pca.MagnitudeSum):
+                            self.assertEqual(regions[0]["backend"], "cuda-transform-sum-row8")
+                    p.prepare()
+                    p.sample(2)
+                    expected = recipe.python_reference(x, **aux)
+                    self.assertEqual(tuple(out.shape), expected.shape)
+                    actual = np.frombuffer(out.download(), expected.dtype).reshape(out.shape)
+                    np.testing.assert_allclose(actual, expected, rtol=2e-5,
+                                               atol=2e-5 * max(1, abs(expected).max()))
+
+    def test_numpy_conjugation_requires_a_transposed_rhs(self):
+        x = np.array([[1+2j, 2+3j], [3-1j, -4j]], np.complex64)
+        source = gpu.upload(x.shape, "CF32", x.tobytes())
+        _, conj, product = numpy_pca.Gram.STAGES
+        p = gpu.Program()
+        out, raw = p.compiled_region(source, json.dumps([conj, dict(product, inputs=["conjugated", "input"])]), True)
+        self.assertFalse(json.loads(raw)["cooperative_region_selected"])
+        p.prepare()
+        np.testing.assert_allclose(np.frombuffer(out.download(), np.complex64).reshape(x.shape), x.conj() @ x)
+
+    def test_numpy_conjugation_with_distinct_operands(self):
+        rng = np.random.default_rng(814)
+        a, b = [(rng.normal(size=(n, 29)) + 1j * rng.normal(size=(n, 29))).astype(np.complex64)
+                for n in (3, 5)]
+        inputs = {k: gpu.upload(v.shape, "CF32", v.tobytes()) for k, v in {"input": a, "rhs": b}.items()}
+        view, conj, product = numpy_pca.Gram.STAGES
+        p = gpu.Program()
+        out, raw = p.compiled_graph(inputs, json.dumps([dict(view, inputs=["rhs"]), conj, product]), True, set())
+        self.assertTrue(json.loads(raw)["cooperative_region_selected"])
+        p.prepare()
+        np.testing.assert_allclose(np.frombuffer(out.download(), np.complex64).reshape(3, 5),
+                                   a.conj() @ b.T, rtol=2e-5, atol=2e-5)
+
+    def test_numpy_reduction_preserves_shared_magnitude(self):
+        x = np.arange(21, dtype=np.float32).reshape(3, 7).astype(np.complex64)
+        source = gpu.upload(x.shape, "CF32", x.tobytes())
+        magnitude, total = numpy_pca.MagnitudeSum.STAGES
+        stages = [magnitude, dict(total, settings=dict(axis=[-1], keepdims=True)),
+                  numpy_pca.op("combined", "add", "magnitude", "total")]
+        p = gpu.Program()
+        out, raw = p.compiled_region(source, json.dumps(stages), True)
+        self.assertFalse(json.loads(raw)["cooperative_region_selected"])
+        p.prepare()
+        np.testing.assert_array_equal(np.frombuffer(out.download(), np.float32).reshape(x.shape),
+                                      abs(x) + abs(x).sum(axis=-1, keepdims=True))
+
     def test_phase_views_follow_coefficient_updates_on_replay(self):
         recipe = PhaseCorrection()
         shape = (2, 5, 7)

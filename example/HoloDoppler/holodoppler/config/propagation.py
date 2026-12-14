@@ -19,7 +19,8 @@ from .common import Config
 class Fresnel(Config):
     method: Literal['fresnel'] = 'fresnel'
     distance_m: StrictFloat = Field(description='Signed propagation distance in metres; must be nonzero.')
-    normalization: Literal['ortho'] = Field('ortho', description='Orthonormal spatial FFT.')
+    normalization: Literal['ortho', 'backward'] = Field(
+        'ortho', description='Spatial FFT. backward leaves the forward transform unscaled. ortho preserves energy.')
     apply_output_phase_offset: StrictBool = Field(False, description='Apply the unit-magnitude Fresnel output phase factor.')
     padding_yx: tuple[Literal[0], Literal[0]] = (0,0)
 

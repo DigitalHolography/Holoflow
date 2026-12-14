@@ -13,7 +13,11 @@
 // limitations under the License.
 
 #pragma once
+#include "holoflow/core/cooperative_fusion.hh"
 #include "holoflow/core/registry.hh"
 namespace numpy {
-void register_nodes(holoflow::core::Registry &);
-}
+// The standalone backend does not depend on a particular fusion implementation.
+using HostPtr = std::unique_ptr<holoflow::core::fusion::Host>;
+void register_nodes(holoflow::core::Registry &, HostPtr fft2 = {}, HostPtr sum = {},
+                    HostPtr matmul_reduction = {});
+} // namespace numpy

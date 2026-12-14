@@ -20,7 +20,8 @@ from holodoppler.runtime.bindings import load_holoflow
 hnp = load_holoflow().numpy
 
 
-def propagate(frames, *, pixel_pitch_m, wavelength_m, distance_m, apply_output_phase_offset):
+def propagate(frames, *, pixel_pitch_m, wavelength_m, distance_m, apply_output_phase_offset,
+              normalization="ortho", allow_atomic_sum=False):
     height, width = frames.shape[-2:]
     dy, dx = pixel_pitch_m
     wavelength_z = wavelength_m * distance_m
@@ -31,7 +32,9 @@ def propagate(frames, *, pixel_pitch_m, wavelength_m, distance_m, apply_output_p
     x = hnp.arange(-cx, width - cx) * dx
     radius_squared = hnp.square(y) + hnp.square(x)
     Qin = hnp.exp(radius_squared * (1j * pi / wavelength_z), node_id="Qin")
-    field = hnp.fft.fft2(frames.astype(hnp.float32) * Qin, norm="ortho")
+    samples = frames if frames.dtype == hnp.float32 else frames.astype(hnp.float32)
+    options = {"allow_atomic_sum": True} if allow_atomic_sum else {}
+    field = hnp.fft.fft2(samples * Qin, norm=normalization, **options)
 
     if apply_output_phase_offset:
         # In native FFT order f = k / (N * pitch). Since k is integral, each

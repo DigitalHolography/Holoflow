@@ -23,6 +23,12 @@ endif()
 
 pybind11_add_module(holoflow_python MODULE bindings.cc)
 target_link_libraries(holoflow_python PRIVATE holoflow holonp holotask numpy)
+if(ENABLE_BENCHMARKS)
+    find_package(CUDAToolkit REQUIRED)
+    target_sources(holoflow_python PRIVATE ../../bench/fusion_v2/pca_eigh.cc)
+    target_compile_definitions(holoflow_python PRIVATE HOLOFLOW_EIGH_STUDY)
+    target_link_libraries(holoflow_python PRIVATE CUDA::cuda_driver)
+endif()
 set_target_properties(holoflow_python PROPERTIES
     OUTPUT_NAME _native
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python/$<CONFIG>/holoflow"

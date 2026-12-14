@@ -141,5 +141,16 @@ struct Sum {
     };
   }
 };
-void register_reduction(hc::Registry &r) { bind<Sum>(r, "numpy.sum"); }
+struct SumHost final : Hosted<Sum>, hc::fusion::Reduction {
+  using Hosted<Sum>::Hosted;
+  hc::fusion::AdditiveReduction reduction(const Json &j) const override {
+    return {j.value("axis", std::vector<int>{}), false, j.value("keepdims", false)};
+  }
+};
+void register_reduction(hc::Registry &r, HostPtr host) {
+  if (host)
+    r.register_sync("numpy.sum", std::make_unique<SumHost>(std::move(host)));
+  else
+    bind<Sum>(r, "numpy.sum");
+}
 } // namespace numpy

@@ -47,7 +47,10 @@ def measured_output(group, name, config, *, averaged=False):
                            first_frame=avg.discard_first * size if averaged else 0,
                            window_frames=avg.window_size * size if averaged else size,
                            stride_frames=size)
-    hf.sinks._array_stream(group, batch_size=config.outputs.batch_size, node_id=name)
+    if config.steady_state:
+        hf.sinks.void(group, node_id=name)
+    else:
+        hf.sinks._array_stream(group, batch_size=config.outputs.batch_size, node_id=name)
 
 
 def recording_graph(config, end):
@@ -56,12 +59,13 @@ def recording_graph(config, end):
     post = config.pipeline.postprocessing
     average = post.sliding_average
     count = (end - config.input.first_frame) // size
-    average_count = average.output_count(count) if average else 0
+    # A sliding window can span multiple passes over a short recording.
+    has_averages = average is not None and (config.steady_state or average.output_count(count) > 0)
     frames = hf.sources.holofile(
-        config.input.path, batch_size=size, load_kind=config.input.load_kind, loop=False,
+        config.input.path, batch_size=size, load_kind=config.input.load_kind, loop=config.steady_state,
         start_frame=config.input.first_frame, end_frame=end, node_id="recording",
     )
-    if streams.original or average_count:
+    if streams.original or has_averages:
         frames = hf.latency_start(frames, node_id="ingress")
     frames = hf.throughput(frames, node_id="input_fps")
     if config.input.load_kind == "live":
@@ -76,10 +80,10 @@ def recording_graph(config, end):
             planes.append(image.reshape((1, *image.shape), copy=False))
         group = hnp.concatenate(planes) if len(planes) > 1 else planes[0]
         group = group.reshape((1, *group.shape), copy=False)
-    if not streams.original and not average_count:
+    if not streams.original and not has_averages:
         hf.sinks.void(group)
         return
-    if not average_count:
+    if not has_averages:
         original = output_planes(group, streams.sources, streams.original, post.flatfield)
         original = hf.batch_queue(original, 2, 1, 1, node_id="device_products")
         measured_output(original, "products", config)
@@ -96,6 +100,9 @@ def recording_graph(config, end):
     if not streams.original:
         measured_output(averaged, "averaged_products", config, averaged=True)
         return
-    hf.sinks._array_stream(averaged, config.outputs.batch_size, node_id="averaged_products")
+    if config.steady_state:
+        hf.sinks.void(averaged.to("host", node_id="download_averages"), node_id="averaged_products")
+    else:
+        hf.sinks._array_stream(averaged, config.outputs.batch_size, node_id="averaged_products")
     original = output_planes(group, streams.sources, streams.original, post.flatfield)
     measured_output(original, "products", config)

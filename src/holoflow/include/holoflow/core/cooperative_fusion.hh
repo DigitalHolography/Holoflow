@@ -38,6 +38,7 @@ struct ScalarChain {
   std::vector<ITaskFactory::ScalarFunction> stages;
   std::optional<TDesc>                      field, side;
   std::vector<LoadStage>                    load;
+  std::optional<AdditiveReduction>           reduction;
 };
 
 // Each host examines its inferred scalar neighborhood. Exports are indices in
@@ -48,6 +49,9 @@ public:
   enum class Position { First, Last, Both };
   virtual ~Host()                      = default;
   virtual Position    position() const = 0;
+  // In addition to its normal position, a host can consume a scalar chain
+  // followed by a reduction. The host checks both input layouts in decline().
+  virtual bool supports_reduction_epilogue() const { return false; }
   virtual std::string decline(const ScalarChain &, const TDesc &anchor_input,
                               const nlohmann::json &anchor, std::span<const int> exports) const = 0;
   virtual std::unique_ptr<ISyncTask> build(const ScalarChain &, const nlohmann::json &anchor,

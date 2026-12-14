@@ -15,7 +15,7 @@
 from typing import Literal
 from pydantic import Field, StrictBool, model_validator
 from typing_extensions import Self
-from .common import Config, Input, Acquisition, FastPartition, PositiveFloat, PositiveInt, NonnegativeInt
+from .common import Config, Input, Acquisition, FastPartition, PositiveFloat, PositiveInt, NonnegativeInt, NonnegativeFloat
 from .propagation import Fresnel
 from .temporal import FastAnalysis, FastFFT, PCA
 from .output import Outputs, ScalarFigure
@@ -29,6 +29,8 @@ class SlidingAverage(Config):
 
 class Flatfield(Config):
     sigma_px: PositiveFloat = Field(35.0, description="Spatial Gaussian standard deviation in pixels for corrected intensity products.")
+    method: Literal["spatial_reflect", "fft_periodic"] = Field(
+        "spatial_reflect", description="Spatial filtering reflects edges. Periodic FFT wraps across opposite edges.")
 
 class Postprocessing(Config):
     sliding_average: SlidingAverage | None = None
@@ -58,6 +60,11 @@ class Provenance(Config):
     status: Literal['reference_subset','illustrative'] = Field(description='Reference subset reproduces reviewed mathematical conventions; illustrative is not a literal legacy preset.')
     description: str
 
+class Nsight(Config):
+    enabled: StrictBool = Field(False, description="Launch Nsight Systems from the CLI and save one timed capture in the output directory.")
+    warmup_seconds: NonnegativeFloat = Field(2.0, description="Seconds to run before starting capture.")
+    capture_seconds: PositiveFloat = Field(5.0, description="Seconds to capture before stopping execution automatically.")
+
 class RunConfig(Config):
     """Versioned scientific configuration; no CUDA or graph execution code."""
     schema_version: Literal[1] = 1
@@ -66,11 +73,16 @@ class RunConfig(Config):
     acquisition: Acquisition
     pipeline: FastPipeline
     prepare_cuda: StrictBool = Field(False, description="Run CUDA benchmark preparation after compilation and before processing the recording.")
+    cooperative_fusion: StrictBool = Field(False, description="Enable cooperative compiler fusion. Specialized fusion passes are always disabled in HoloDoppler.")
+    steady_state: StrictBool = Field(False, description="Loop complete packets until Ctrl+C or the end of Nsight capture. Requires outputs.export_hdf5 to be false.")
+    nsight: Nsight = Field(default_factory=Nsight)
     outputs: Outputs
     figures: dict[str,ScalarFigure] = Field(default_factory=dict)
     @model_validator(mode='after')
     def check_graph(self) -> Self:
         p = self.pipeline
+        if self.steady_state and self.outputs.export_hdf5:
+            raise ValueError("steady_state requires outputs.export_hdf5: false")
         if len(set(self.outputs.products)) != len(self.outputs.products):
             raise ValueError('duplicate output product')
         requested = set(self.outputs.products) | {f.source for f in self.figures.values()}

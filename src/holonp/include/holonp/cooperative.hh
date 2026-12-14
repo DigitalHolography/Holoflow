@@ -12,6 +12,8 @@ using core::fusion::ExecutionPath;
 using core::fusion::Host;
 using core::fusion::ScalarChain;
 
+std::unique_ptr<Host> make_matmul_reduction_host();
+
 // CUDA wrappers shared by map, reduction and callback implementations.
 std::string scalar_definitions(const ScalarChain &);
 std::string scalar_expression(const ScalarChain &, std::string input);

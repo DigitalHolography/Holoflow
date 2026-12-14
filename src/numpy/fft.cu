@@ -159,9 +159,12 @@ struct Shift {
     };
   }
 };
-void register_nodes(hc::Registry &r) {
+void register_nodes(hc::Registry &r, HostPtr fft2) {
   bind<Transform<false>>(r, "numpy.fft.fft");
-  bind<Transform<true>>(r, "numpy.fft.fft2");
+  if (fft2)
+    r.register_sync("numpy.fft.fft2", std::make_unique<Hosted<Transform<true>>>(std::move(fft2)));
+  else
+    bind<Transform<true>>(r, "numpy.fft.fft2");
   bind<Shift>(r, "numpy.fft.fftshift");
 }
 } // namespace numpy::fft

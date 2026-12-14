@@ -52,7 +52,9 @@ class RunMetrics:
                 print(f"{label:<16}{0:>12}")
                 return
             data = self.final[node]
-            rate = f"{data['average_fps']:,.1f} {unit}"
+            # Stopped loops have counts and elapsed time but no finite-run average.
+            elapsed = data["elapsed_seconds"]
+            rate = f"{data['total_frames'] / elapsed:,.1f} {unit}" if elapsed > 0 else "—"
             print(f"{label:<16}{data['total_frames']:>12,}{rate:>22}")
         latency = self.final["latency"]
         print(f"Host-ready latency ({latency['matched_outputs']:,} matched, "

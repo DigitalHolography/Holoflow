@@ -15,12 +15,13 @@
 #include "registry.hh"
 
 namespace numpy {
-void register_nodes(holoflow::core::Registry &registry) {
+void register_nodes(holoflow::core::Registry &registry, HostPtr fft2, HostPtr sum,
+                    HostPtr matmul_reduction) {
   register_arrays(registry);
   register_elementwise(registry);
   register_filters(registry);
-  register_reduction(registry);
-  fft::register_nodes(registry);
-  linalg::register_nodes(registry);
+  register_reduction(registry, std::move(sum));
+  fft::register_nodes(registry, std::move(fft2));
+  linalg::register_nodes(registry, std::move(matmul_reduction));
 }
 } // namespace numpy

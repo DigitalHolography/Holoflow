@@ -15,6 +15,7 @@
 #include "curaii/cublas.hh"
 #include "curaii/cusolver.hh"
 #include "detail.cuh"
+#include "eigh.hh"
 namespace numpy::linalg {
 struct Matrix {
   cublasOperation_t op;
@@ -28,6 +29,10 @@ Matrix matrix(const hc::TDesc &a) {
   require(a.strides[0] == size && a.strides[1] >= a.shape[0] * size, "unsupported matrix strides");
   return {CUBLAS_OP_T, narrow(a.strides[1] / size)};
 }
+struct Conjugate {
+  cuFloatComplex *values;
+  __device__ void operator()(size_t i) const { values[i] = cuConjf(values[i]); }
+};
 struct Matmul {
   static Result infer(Inputs in, const Json &) {
     require(in.size() == 2, "matmul operands");
@@ -39,7 +44,8 @@ struct Matmul {
             "incompatible matrices");
     return result(in, {dense({a.shape[0], b.shape[1]}, a.dtype)});
   }
-  static Launch prepare(const Result &r, const Json &, cudaStream_t s) {
+  static Launch prepare(const Result &r, const Json &, cudaStream_t s,
+                        bool conjugate_left = false) {
     auto a = r.input_descs[0], b = r.input_descs[1];
     auto x = matrix(a), y = matrix(b);
     int  m = narrow(a.shape[0]), n = narrow(b.shape[1]), k = narrow(a.shape[1]);
@@ -48,9 +54,14 @@ struct Matmul {
     return [=](Context &c) {
       if (a.dtype == D::CF32) {
         cuFloatComplex one{1, 0}, zero{};
-        CUBLAS_CHECK(cublasCgemm(
-            h->get(), y.op, x.op, n, m, k, &one, ptr<cuFloatComplex>(c.inputs[1]), y.ld,
-            ptr<cuFloatComplex>(c.inputs[0]), x.ld, &zero, ptr<cuFloatComplex>(c.outputs[0]), n));
+        CUBLAS_CHECK(cublasCgemm(h->get(), conjugate_left ? CUBLAS_OP_C : y.op, x.op, n, m, k, &one,
+                                 ptr<cuFloatComplex>(c.inputs[1]), y.ld,
+                                 ptr<cuFloatComplex>(c.inputs[0]), x.ld, &zero,
+                                 ptr<cuFloatComplex>(c.outputs[0]), n));
+        if (conjugate_left) {
+          // conj(A) B = conj(A conj(B)). Conjugate only the small output.
+          map(size_t(m) * n, s, Conjugate{ptr<cuFloatComplex>(c.outputs[0])});
+        }
       } else {
         float one = 1, zero = 0;
         CUBLAS_CHECK(cublasSgemm(h->get(), y.op, x.op, n, m, k, &one, ptr<float>(c.inputs[1]), y.ld,
@@ -60,63 +71,115 @@ struct Matmul {
     };
   }
 };
-struct Transpose {
-  const cuFloatComplex *x;
-  cuFloatComplex       *y;
-  size_t                n;
-  Layout                l;
-  __device__ void       operator()(size_t i) const { y[i] = x[l.offset((i % n) * n + i / n)]; }
+struct ConjugatedProduct final : Task, hc::fusion::ExecutionPath {
+  using Task::Task;
+  std::string_view execution_path() const override { return "cublas-conjugate-output"; }
+};
+
+struct MatmulHost final : Factory<Matmul>, hc::fusion::Host {
+  explicit MatmulHost(HostPtr host) : epilogue(std::move(host)) {}
+  HostPtr epilogue;
+
+  Position position() const override { return Position::Last; }
+  bool supports_reduction_epilogue() const override { return bool(epilogue); }
+  std::string decline(const hc::fusion::ScalarChain &chain, const hc::TDesc &a, const Json &j,
+                      std::span<const int> exports) const override {
+    if (chain.reduction)
+      return epilogue->decline(chain, a, j, exports);
+    if (exports.size() != 1 || chain.stages.size() != 1 ||
+        chain.stages.front().entry != "numpy_conj" || !chain.side || a.dtype != D::CF32)
+      return "Expected a single conjugation on the left complex operand";
+    if (matrix(*chain.side).op != CUBLAS_OP_T || chain.side->shape[1] >= a.shape[1])
+      return "Requires a transposed right operand and a smaller result";
+    return {};
+  }
+  std::unique_ptr<hc::ISyncTask> build(const hc::fusion::ScalarChain &chain, const Json &j,
+                                       std::span<const int> exports,
+                                       const hc::SyncCreateCtx &ctx) const override {
+    if (chain.reduction)
+      return epilogue->build(chain, j, exports, ctx);
+    const std::array operands{chain.input, *chain.side};
+    return std::make_unique<ConjugatedProduct>(
+        Matmul::prepare(infer(operands, j), j, ctx.stream, true));
+  }
+};
+template <class T> struct Transpose {
+  const T        *x;
+  T              *y;
+  size_t          n;
+  Layout          l;
+  __device__ void operator()(size_t i) const { y[i] = x[l.offset((i % n) * n + i / n)]; }
 };
 struct Eigh {
   static Result infer(Inputs in, const Json &j) {
-    require(in.size() == 1 && in[0].dtype == D::CF32, "eigh requires complex64");
+    require(in.size() == 1 && (in[0].dtype == D::CF32 || in[0].dtype == D::F32),
+            "eigh requires float32 or complex64");
     auto &a = in[0];
     require(a.shape.size() == 2 && a.shape[0] == a.shape[1], "expected square matrix");
     require(j.at("uplo") == "L" || j.at("uplo") == "U", "invalid triangle");
-    return result(in, {dense({a.shape[0]}, D::F32), dense(a.shape, D::CF32)});
+    return result(in, {dense({a.shape[0]}, D::F32), dense(a.shape, a.dtype)});
   }
   static Launch prepare(const Result &r, const Json &j, cudaStream_t s) {
-    auto a = r.input_descs[0];
-    auto h = std::make_shared<curaii::CusolverDnHandle>();
+    return r.input_descs[0].dtype == D::F32 ? solver<float>(r, j, s)
+                                            : solver<cuFloatComplex>(r, j, s);
+  }
+  template <class T> static Launch solver(const Result &r, const Json &j, cudaStream_t s) {
+    constexpr auto type = std::is_same_v<T, float> ? CUDA_R_32F : CUDA_C_32F;
+    auto           a    = r.input_descs[0];
+    auto           h    = std::make_shared<curaii::CusolverDnHandle>();
     CUSOLVER_CHECK(cusolverDnSetStream(h->get(), s));
     const int  n    = narrow(a.shape[0]);
     const auto mode = j.at("uplo") == "U" ? CUBLAS_FILL_MODE_UPPER : CUBLAS_FILL_MODE_LOWER;
     // Keep the batched solver path for one matrix, as in HoloVibes PCA.
     constexpr int batches = 2;
     auto          params  = std::make_shared<curaii::CusolverDnParams>();
-    auto          tmp     = std::make_shared<curaii::unique_device_ptr<cuFloatComplex>>(
-        curaii::make_unique_device_ptr<cuFloatComplex>(a.num_elements() * batches, s));
+    auto          tmp     = std::make_shared<curaii::unique_device_ptr<T>>(
+        curaii::make_unique_device_ptr<T>(a.num_elements() * batches, s));
     auto values = std::make_shared<curaii::unique_device_ptr<float>>(
         curaii::make_unique_device_ptr<float>(size_t(n) * batches, s));
     auto info = std::make_shared<curaii::unique_device_ptr<int>>(
         curaii::make_unique_device_ptr<int>(batches, s));
     size_t device_bytes{}, host_bytes{};
     CUSOLVER_CHECK(cusolverDnXsyevBatched_bufferSize(
-        h->get(), params->get(), CUSOLVER_EIG_MODE_VECTOR, mode, n, CUDA_C_32F, tmp->get(), n,
-        CUDA_R_32F, values->get(), CUDA_C_32F, &device_bytes, &host_bytes, batches));
+        h->get(), params->get(), CUSOLVER_EIG_MODE_VECTOR, mode, n, type, tmp->get(), n, CUDA_R_32F,
+        values->get(), type, &device_bytes, &host_bytes, batches));
     auto scratch = std::make_shared<curaii::unique_device_ptr<std::byte>>();
     if (device_bytes)
       *scratch = curaii::make_unique_device_ptr<std::byte>(device_bytes, s);
     auto host = std::make_shared<std::vector<std::byte>>(host_bytes);
     return [=](Context &c) {
-      map(a.num_elements(), s,
-          Transpose{ptr<cuFloatComplex>(c.inputs[0]), tmp->get(), size_t(n), layout(a)});
-      CUDA_CHECK(cudaMemsetAsync(tmp->get() + a.num_elements(), 0,
-                                 a.num_elements() * sizeof(cuFloatComplex), s));
+      map(a.num_elements(), s, Transpose<T>{ptr<T>(c.inputs[0]), tmp->get(), size_t(n), layout(a)});
+      CUDA_CHECK(
+          cudaMemsetAsync(tmp->get() + a.num_elements(), 0, a.num_elements() * sizeof(T), s));
       CUSOLVER_CHECK(cusolverDnXsyevBatched(h->get(), params->get(), CUSOLVER_EIG_MODE_VECTOR, mode,
-                                            n, CUDA_C_32F, tmp->get(), n, CUDA_R_32F, values->get(),
-                                            CUDA_C_32F, scratch->get(), device_bytes, host->data(),
-                                            host_bytes, info->get(), batches));
+                                            n, type, tmp->get(), n, CUDA_R_32F, values->get(), type,
+                                            scratch->get(), device_bytes, host->data(), host_bytes,
+                                            info->get(), batches));
       CUDA_CHECK(cudaMemcpyAsync(c.outputs[0].data(), values->get(), size_t(n) * sizeof(float),
                                  cudaMemcpyDeviceToDevice, s));
       map(a.num_elements(), s,
-          Transpose{tmp->get(), ptr<cuFloatComplex>(c.outputs[1]), size_t(n),
-                    layout(r.output_descs[1])});
+          Transpose<T>{tmp->get(), ptr<T>(c.outputs[1]), size_t(n), layout(r.output_descs[1])});
     };
   }
 };
-void register_nodes(hc::Registry &r) {
-  bind<Matmul>(r, "numpy.matmul");
-  bind<Eigh>(r, "numpy.linalg.eigh");
+struct EighFactory final : Factory<Eigh> {
+  std::unique_ptr<hc::ISyncTask> create(Inputs in, const Json &j,
+                                        const hc::SyncCreateCtx &ctx) const override {
+    auto        r = infer(in, j);
+    const auto &a = r.input_descs[0];
+    if (a.dtype == D::F32 && a.shape[0] == Jacobi::n && a.strides == r.output_descs[1].strides)
+      return std::make_unique<Jacobi>(ctx.stream, j.at("uplo") == "U" ? CUBLAS_FILL_MODE_UPPER
+                                                                     : CUBLAS_FILL_MODE_LOWER);
+    return std::make_unique<Task>(Eigh::prepare(r, j, ctx.stream));
+  }
+};
+
+std::unique_ptr<hc::ISyncTaskFactory> make_padded_eigh_factory() {
+  return std::make_unique<Factory<Eigh>>();
+}
+
+void register_nodes(hc::Registry &r, HostPtr epilogue) {
+  r.register_sync("numpy.matmul", std::make_unique<MatmulHost>(std::move(epilogue)));
+  r.register_sync("numpy.linalg.eigh", std::make_unique<EighFactory>());
 }
 } // namespace numpy::linalg

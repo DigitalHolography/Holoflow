@@ -3,8 +3,10 @@
 find_package(CUDAToolkit REQUIRED)
 find_package(cufftdx REQUIRED CONFIG PATHS "${mathdx_DIR}/../cufftdx")
 find_package(Python3 3.14 COMPONENTS Interpreter Development.Module REQUIRED)
-add_library(fusion_study_common OBJECT gpu.cc spatial_contrast_reference.cu pctclip_sort.cu abs_max.cu min_max_mean.cu)
-target_link_libraries(fusion_study_common PUBLIC holonp holotask CUDA::cuda_driver PRIVATE pybind11::module)
+add_library(fusion_study_common OBJECT gpu.cc ../fusion_v2/projection_reference.cu
+    spatial_contrast_reference.cu pctclip_sort.cu abs_max.cu min_max_mean.cu)
+target_link_libraries(fusion_study_common PUBLIC holonp holotask CUDA::cuda_driver
+    PRIVATE pybind11::module numpy INTERFACE "$<LINK_ONLY:numpy>")
 target_include_directories(fusion_study_common PRIVATE ${PROJECT_SOURCE_DIR}/src/holotask/src/syncs)
 target_compile_definitions(fusion_study_common PRIVATE FUSION_CUFFTDX_VERSION="${cufftdx_VERSION}")
 set_target_properties(fusion_study_common PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)

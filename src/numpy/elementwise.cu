@@ -82,7 +82,48 @@ template <Element op, bool linear> struct ElementKernel {
 template <Element op> struct Elementwise {
   static constexpr bool binary = op == Element::add || op == Element::multiply ||
                                  op == Element::divide || op == Element::divide_or_zero;
-  static Result         infer(Inputs in, const Json &j) {
+  static hc::ISyncTaskFactory::Pointwise pointwise(Inputs in, const Json &j) {
+    using Scalar = hc::ISyncTaskFactory::ScalarFunction;
+    if constexpr (op == Element::multiply) {
+      if (in.size() == 2 && j.empty() && in[0].dtype == D::F32 && in[1].dtype == D::CF32)
+        return Scalar{D::CF32, "eval",
+                      "__device__ cuFloatComplex eval(float x, cuFloatComplex y) { return "
+                      "make_cuFloatComplex(x*y.x, x*y.y); }"};
+    }
+    if constexpr (op == Element::cast) {
+      if (in.size() == 1 && j.value("target", "") == "F32" &&
+          j.value("strategy", "Real") == "Real") {
+        if (in[0].dtype == D::U8)
+          return Scalar{D::F32, "eval",
+                        "__device__ float eval(unsigned char x) { return float(x); }"};
+        if (in[0].dtype == D::U16)
+          return Scalar{D::F32, "eval",
+                        "__device__ float eval(unsigned short x) { return float(x); }"};
+      }
+    }
+    if (in.size() != 1 || !j.empty())
+      return std::nullopt;
+    if constexpr (op == Element::conj) {
+      if (in[0].dtype == D::CF32)
+        return Scalar{
+            D::CF32, "numpy_conj",
+            "__device__ cuFloatComplex numpy_conj(cuFloatComplex x) { return cuConjf(x); }"};
+    }
+    if constexpr (op == Element::abs) {
+      // Match ElementKernel's scaled magnitude for large and subnormal complex inputs.
+      if (in[0].dtype == D::CF32)
+        return Scalar{D::F32, "numpy_abs",
+                      "__device__ float numpy_abs(cuFloatComplex x) { return hypotf(x.x, x.y); }"};
+      if (in[0].dtype == D::F32)
+        return Scalar{D::F32, "eval", "__device__ float eval(float x) { return fabsf(x); }"};
+    }
+    if constexpr (op == Element::square) {
+      if (in[0].dtype == D::F32)
+        return Scalar{D::F32, "eval", "__device__ float eval(float x) { return x * x; }"};
+    }
+    return std::nullopt;
+  }
+  static Result infer(Inputs in, const Json &j) {
     require(in.size() == (binary ? 2 : 1), "wrong operand count");
     auto shape = in[0].shape;
     D    t     = in[0].dtype;

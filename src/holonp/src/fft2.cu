@@ -204,8 +204,14 @@ __device__ void store_projection(void *, unsigned long long offset, cuFloatCompl
                                  void *caller_info, void *) {
   const auto *info = static_cast<const CallbackBuffers *>(caller_info);
   auto value = make_cuFloatComplex(element.x * info->scale, element.y * info->scale);
-  info->output[offset] = )" +
-               fusion::scalar_expression(*chain, "value") + ";}";
+  const float sample = )" +
+               fusion::scalar_expression(*chain, "value") + ";";
+    if (chain->reduction) {
+      auto pixels = chain->input.num_elements() / chain->input.shape.front();
+      src += "atomicAdd(info->output + offset % " + std::to_string(pixels) + "ULL, sample);}";
+    } else {
+      src += "info->output[offset] = sample;}";
+    }
     return utils::compile_fft_callback(src, "fft2_store_chain.cu");
   }
   std::string src = magnitude ? "#define FFT_MAGNITUDE\n" : "";
@@ -269,6 +275,8 @@ public:
   }
 
   std::string_view execution_path() const override {
+    if (reduce_)
+      return callback_buffers_ ? "cufft2-atomic-sum" : "fft2-separate-sum";
     if (has_load_chain_) {
       if (!callback_buffers_)
         return "fft2-separate-map";
@@ -283,12 +291,12 @@ public:
        curaii::unique_device_ptr<cuFloatComplex>  projection_scratch,
        curaii::unique_device_ptr<CallbackBuffers> callback_buffers,
        std::array<std::vector<char>, 2> lto, std::unique_ptr<fusion::core::ISyncTask> post,
-       bool has_load_chain, std::unique_ptr<fusion::core::ISyncTask> pre)
+       bool has_load_chain, std::unique_ptr<fusion::core::ISyncTask> pre, bool reduce)
       : settings_(std::move(settings)), idesc_(std::move(idesc)), plan_(std::move(plan)),
         n_fft_(n_fft), offsets_(std::move(offsets)), stream_(stream), load_(load_op(settings_)),
         load_scratch_(std::move(load_scratch)), projection_scratch_(std::move(projection_scratch)),
         callback_buffers_(std::move(callback_buffers)), lto_(std::move(lto)),
-        post_(std::move(post)), has_load_chain_(has_load_chain), pre_(std::move(pre)) {}
+        post_(std::move(post)), has_load_chain_(has_load_chain), pre_(std::move(pre)), reduce_(reduce) {}
 
   const holoflow::core::TDesc &idesc() const { return idesc_; }
   const FFT2Settings          &settings() const { return settings_; }
@@ -310,6 +318,7 @@ private:
   std::unique_ptr<fusion::core::ISyncTask>   post_;
   bool                                       has_load_chain_;
   std::unique_ptr<fusion::core::ISyncTask>   pre_;
+  bool                                       reduce_;
 };
 
 } // namespace
@@ -333,7 +342,10 @@ void FFT2::enqueue(std::span<holoflow::core::TView> inputs, holoflow::core::TVie
   const void *operand = inputs.size() > 1 ? inputs[1].data() : nullptr;
   const auto *mean =
       inputs.size() > 2 ? reinterpret_cast<const float *>(inputs[2].data()) : nullptr;
-  const auto    total = output.desc.num_elements();
+  // The graph can rebind the destination on every replay. Clear the current plane in-stream.
+  if (reduce_ && callback_buffers_)
+    CUDA_CHECK(cudaMemsetAsync(projected, 0, output.desc.num_bytes(), stream_));
+  const auto    total = idesc_.num_elements();
   constexpr int block = 256;
   const auto    grid  = static_cast<unsigned int>((total + block - 1) / block);
 
@@ -632,7 +644,8 @@ __device__ cuFloatComplex load_registration(void *field, unsigned long long offs
   return std::unique_ptr<holoflow::core::ISyncTask>(
       new FFT2(settings, idesc, std::move(plan), n_fft_elems, std::move(offsets), ctx.stream,
                std::move(load_scratch), std::move(projection_scratch), std::move(callback_buffers),
-               {load_lto.take(), store_lto.take()}, std::move(post), pre_chain, std::move(pre)));
+               {load_lto.take(), store_lto.take()}, std::move(post), pre_chain, std::move(pre),
+               chain && chain->reduction.has_value()));
 }
 
 std::unique_ptr<holoflow::core::ISyncTask>
@@ -650,6 +663,13 @@ std::string FFT2Factory::decline(const fusion::ScalarChain &chain, const fusion:
     return "FFT2 host requires a plain CF32 transform with any post-chain ending in F32";
   if (exports.size() != 1)
     return "FFT2 host exports only the terminal value";
+  if (chain.reduction) {
+    const auto &r = *chain.reduction;
+    if (!json.value("allow_atomic_sum", false) || settings.inverse || input.rank() != 3 ||
+        chain.stages.empty() || r.mean || r.axes.size() != 1 ||
+        (r.axes[0] != 0 && r.axes[0] != -3))
+      return "FFT2 atomic stores require an opted-in forward batch and leading float32 sum";
+  }
   return {};
 }
 std::unique_ptr<fusion::core::ISyncTask>

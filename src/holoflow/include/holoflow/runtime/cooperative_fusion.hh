@@ -109,7 +109,8 @@ inline std::vector<Offer> discover(const Graph &graph, const core::Registry &reg
   using Position = core::fusion::Host::Position;
   for (auto start : order) {
     const bool host_start = hosts.contains(start) && hosts.at(start)->position() != Position::Last;
-    if (!host_start && !scalars.contains(start))
+    const bool reduce = hosts.contains(start) && hosts.at(start)->supports_reduction_epilogue();
+    if (!host_start && !reduce && !scalars.contains(start))
       continue;
     std::vector<Vertex> path{start};
     auto                visit = [&](auto &self, Vertex v, int anchor, bool binary) -> void {
@@ -122,9 +123,16 @@ inline std::vector<Offer> discover(const Graph &graph, const core::Registry &reg
           if (side && (anchor >= 0 || binary))
             continue;
           path.push_back(next);
-          if (anchor >= 0 || !(binary || side))
+          if ((anchor >= 0 || !(binary || side)) && (!reduce || host_start))
             propose(path, anchor);
           self(self, next, anchor, binary || side);
+          path.pop_back();
+        }
+        if (anchor >= 0 && hosts.at(path[anchor])->supports_reduction_epilogue() &&
+            hosts.contains(next) &&
+            dynamic_cast<const core::fusion::Reduction *>(hosts.at(next))) {
+          path.push_back(next);
+          propose(path, anchor);
           path.pop_back();
         }
         if (anchor < 0 && hosts.contains(next)) {
@@ -140,7 +148,7 @@ inline std::vector<Offer> discover(const Graph &graph, const core::Registry &reg
         }
       }
     };
-    visit(visit, start, host_start ? 0 : -1, graph[start].infer.input_descs.size() == 2);
+    visit(visit, start, host_start || reduce ? 0 : -1, graph[start].infer.input_descs.size() == 2);
   }
   discover_tiles(graph, registry, order, offers);
   std::map<Vertex, size_t> rank;

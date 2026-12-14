@@ -43,7 +43,10 @@ def measure(experiment, binary, freq, h, w, mode, *, candidate_ids=None, validat
 
     gpu = load_gpu(binary)
     target = dict(gpu.target())
-    shape = (freq, h, w)
+    matrix = getattr(experiment, "METADATA", {}).get("matrix_input", False)
+    if matrix and freq != 1:
+        raise ValueError("A rank-two experiment requires a single matrix")
+    shape = (h, w) if matrix else (freq, h, w)
     aux = experiment.prepare_inputs(shape) if hasattr(experiment, "prepare_inputs") else {}
     types = {np.dtype(np.float32): "F32", np.dtype(np.complex64): "CF32",
              np.dtype(np.uint32): "U32", np.dtype(np.uint8): "U8", np.dtype(np.float16): "F16"}
@@ -53,7 +56,9 @@ def measure(experiment, binary, freq, h, w, mode, *, candidate_ids=None, validat
     input_dtype = np.dtype(getattr(experiment, "INPUT_DTYPE", "complex64"))
     for seed in SEEDS:
         rng = np.random.default_rng(seed)
-        if input_dtype == np.float32:
+        if hasattr(experiment, "generate_frame"):
+            x = experiment.generate_frame(rng, shape)
+        elif input_dtype == np.float32:
             x = rng.standard_normal(shape, dtype=np.float32)
         elif input_dtype == np.complex64:
             x = rng.standard_normal(shape + (2,), dtype=np.float32).view(np.complex64).reshape(shape)
@@ -76,14 +81,17 @@ def measure(experiment, binary, freq, h, w, mode, *, candidate_ids=None, validat
 
     def verify(raw, index):
         actual = np.frombuffer(raw, out_type).reshape(out_shape)
+        expected = oracle[index]
+        if hasattr(experiment, "validation_reference"):
+            expected = experiment.validation_reference(key, frames[index], aux, expected, actual, info, index)
         if np.issubdtype(out_type, np.integer):
-            np.testing.assert_array_equal(actual, oracle[index])
+            np.testing.assert_array_equal(actual, expected)
             return 0
         atol = getattr(experiment, "ATOL", ATOL)
         if peak_atol:
-            atol = max(atol, peak_atol * float(np.abs(oracle[index]).max()))
-        np.testing.assert_allclose(actual, oracle[index], rtol=getattr(experiment, "RTOL", RTOL), atol=atol)
-        return float(np.max(np.abs(actual - oracle[index])))
+            atol = max(atol, peak_atol * float(np.abs(expected).max()))
+        np.testing.assert_allclose(actual, expected, rtol=getattr(experiment, "RTOL", RTOL), atol=atol)
+        return float(np.max(np.abs(actual - expected)))
 
     def bind_frame(index):
         payload = frames[index].tobytes()
@@ -107,7 +115,8 @@ def measure(experiment, binary, freq, h, w, mode, *, candidate_ids=None, validat
         else:
             stages = json.dumps(experiment.STAGES)
             if resident:
-                output, details = program.compiled_graph(dict(input=inputs[0], **resident), stages,
+                params = {name: resident[name] for name in getattr(experiment, "GRAPH_INPUTS", resident)}
+                output, details = program.compiled_graph(dict(input=inputs[0], **params), stages,
                                                          key == "cooperative", experiment.CONSTANT_INPUTS)
             else:
                 output, details = program.compiled_region(inputs[0], stages, key == "cooperative")
@@ -118,6 +127,8 @@ def measure(experiment, binary, freq, h, w, mode, *, candidate_ids=None, validat
                 raise RuntimeError("Compiler changed decomposed reference")
         if tuple(output.shape) != out_shape or output.dtype != types[out_type]:
             raise RuntimeError(f"Incorrect output descriptor for {key}")
+        if hasattr(experiment, "execution_evidence"):
+            info.update(experiment.execution_evidence(key, shape, info))
         program.prepare()
         errors = [verify(output.download(), 0)]
         if bank is not None:

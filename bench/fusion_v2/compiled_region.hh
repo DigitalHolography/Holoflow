@@ -22,6 +22,7 @@
 #include "holotask/syncs/correct_phase.hh"
 #include "holotask/syncs/filter2d.hh"
 #include "holotask/syncs/flatfield.hh"
+#include "numpy/nodes.hh"
 #include <algorithm>
 #include <map>
 #include <set>
@@ -70,6 +71,9 @@ public:
   Json evidence;
   CompiledRegion(const std::map<std::string, core::TDesc> &descs, const Json &stages,
                  bool cooperative, const std::set<std::string> &constants) {
+    numpy::register_nodes(registry_, std::make_unique<holonp::FFT2Factory>(),
+                          std::make_unique<holonp::SumFactory>(),
+                          holonp::fusion::make_matmul_reduction_host());
     registry_.register_sync("FrameBoundary", std::make_unique<BoundaryFactory>());
     for (auto [name, op] : {std::pair{"Take", holonp::ArrayOperation::Take},
                             std::pair{"Cast", holonp::ArrayOperation::Cast},
@@ -119,9 +123,11 @@ public:
       auto name = stage.at("name").get<std::string>();
       auto v    = add_vertex(core::NodeSpec{name, stage.at("kind"), stage.at("settings")}, graph);
       auto sources = stage.value("inputs", std::vector<std::string>{previous});
-      int  port    = 0;
-      for (const auto &source : sources)
-        add_edge(nodes.at(source), v, core::EdgeSpec{0, port++}, graph);
+      auto ports = stage.value("source_ports", std::vector<int>(sources.size(), 0));
+      if (ports.size() != sources.size())
+        throw std::invalid_argument("Expected one output port per study input");
+      for (size_t port = 0; port < sources.size(); ++port)
+        add_edge(nodes.at(sources[port]), v, core::EdgeSpec{ports[port], int(port)}, graph);
       if (!nodes.emplace(name, v).second)
         throw std::invalid_argument("Duplicate study graph node: " + name);
       previous = name;

@@ -48,9 +48,13 @@ def main(argv=None):
         else:
             cfg=load(args.path)
             if args.command=='run':
-                from .runtime.runner import run
                 from .outputs.hdf5 import output_path
                 path = output_path(cfg)
+                if cfg.nsight.enabled:
+                    from .runtime import nsight
+                    if not nsight.already_profiling():
+                        return nsight.launch(cfg, args.path)
+                from .runtime.runner import run
                 overwrite = path is not None and path.is_file()
                 if overwrite and not confirm_overwrite(path):
                     print("Run cancelled.")

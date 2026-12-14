@@ -168,6 +168,16 @@
           "exclusiveMinimum": 0,
           "title": "Sigma Px",
           "type": "number"
+        },
+        "method": {
+          "default": "spatial_reflect",
+          "description": "Spatial filtering reflects edges. Periodic FFT wraps across opposite edges.",
+          "enum": [
+            "spatial_reflect",
+            "fft_periodic"
+          ],
+          "title": "Method",
+          "type": "string"
         }
       },
       "title": "Flatfield",
@@ -188,9 +198,12 @@
           "type": "number"
         },
         "normalization": {
-          "const": "ortho",
           "default": "ortho",
-          "description": "Orthonormal spatial FFT.",
+          "description": "Spatial FFT. backward leaves the forward transform unscaled. ortho preserves energy.",
+          "enum": [
+            "ortho",
+            "backward"
+          ],
           "title": "Normalization",
           "type": "string"
         },
@@ -351,6 +364,33 @@
       "title": "NativeBins",
       "type": "object"
     },
+    "Nsight": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Launch Nsight Systems from the CLI and save one timed capture in the output directory.",
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "warmup_seconds": {
+          "default": 2.0,
+          "description": "Seconds to run before starting capture.",
+          "minimum": 0,
+          "title": "Warmup Seconds",
+          "type": "number"
+        },
+        "capture_seconds": {
+          "default": 5.0,
+          "description": "Seconds to capture before stopping execution automatically.",
+          "exclusiveMinimum": 0,
+          "title": "Capture Seconds",
+          "type": "number"
+        }
+      },
+      "title": "Nsight",
+      "type": "object"
+    },
     "Outputs": {
       "additionalProperties": false,
       "properties": {
@@ -434,6 +474,16 @@
           "const": "pca",
           "default": "pca",
           "title": "Method",
+          "type": "string"
+        },
+        "transform_order": {
+          "default": "spatial_first",
+          "description": "Temporal-first PCA projects real frames before propagating the selected components.",
+          "enum": [
+            "spatial_first",
+            "temporal_first"
+          ],
+          "title": "Transform Order",
           "type": "string"
         },
         "components": {
@@ -682,6 +732,21 @@
       "title": "Prepare Cuda",
       "type": "boolean"
     },
+    "cooperative_fusion": {
+      "default": false,
+      "description": "Enable cooperative compiler fusion. Specialized fusion passes are always disabled in HoloDoppler.",
+      "title": "Cooperative Fusion",
+      "type": "boolean"
+    },
+    "steady_state": {
+      "default": false,
+      "description": "Loop complete packets until Ctrl+C or the end of Nsight capture. Requires outputs.export_hdf5 to be false.",
+      "title": "Steady State",
+      "type": "boolean"
+    },
+    "nsight": {
+      "$ref": "#/$defs/Nsight"
+    },
     "outputs": {
       "$ref": "#/$defs/Outputs"
     },
@@ -701,5 +766,29 @@
   ],
   "title": "RunConfig",
   "type": "object",
-  "$schema": "https://json-schema.org/draft/2020-12/schema"
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "if": {
+    "required": [
+      "steady_state"
+    ],
+    "properties": {
+      "steady_state": {
+        "const": true
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "outputs": {
+        "required": [
+          "export_hdf5"
+        ],
+        "properties": {
+          "export_hdf5": {
+            "const": false
+          }
+        }
+      }
+    }
+  }
 }

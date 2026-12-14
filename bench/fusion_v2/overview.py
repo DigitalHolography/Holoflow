@@ -45,7 +45,7 @@ def archive_cases(con):
         manifest = json.loads(raw)
         spec = manifest["experiment"]
         roles = {c["role"]: c["id"] for c in spec["candidates"]}
-        locals_ = [c["id"] for c in spec["candidates"] if c["role"] == "local"]
+        locals_ = [c["id"] for c in spec["candidates"] if c["role"] == "local" and c.get("equivalent", True)]
         tags = [r[0] for r in con.execute("SELECT tag FROM experiment_tags WHERE experiment=? ORDER BY tag",
                                           (spec["id"],))] or ["untagged"]
         timings = {}
@@ -58,10 +58,10 @@ def archive_cases(con):
         grid = list(itertools.product(spec["frequencies"], spec["images"], spec["modes"]))
         requested = spec.get("full_grid_requested", not prefix and set(volume.FREQUENCIES).issubset(spec["frequencies"])
                              and set(map(tuple, spec["images"])) == set(volume.IMAGES))
-        full_grid = (requested and set(spec["modes"]) == set(volume.MODES)
+        full_grid = (requested and not spec.get("matrix_input") and set(spec["modes"]) == set(volume.MODES)
                      and len(timings) == len(grid) * len(spec["candidates"]))
         for f, image, mode in grid:
-            shape = (*prefix, f, *image)
+            shape = tuple(image) if spec.get("matrix_input") else (*prefix, f, *image)
             case = dict(run=run, pattern=spec["id"], tags=tags, full_grid=full_grid,
                         dtype=spec["dtype"],
                         gpu=manifest["environment"]["target"]["gpu"],

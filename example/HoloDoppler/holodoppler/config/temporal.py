@@ -41,6 +41,8 @@ class FastFFT(FFT):
 
 class PCA(Config):
     method: Literal['pca'] = 'pca'
+    transform_order: Literal['spatial_first', 'temporal_first'] = Field(
+        'spatial_first', description='Temporal-first PCA projects real frames before propagating the selected components.')
     components: tuple[NonnegativeInt, PositiveInt] = Field((0,16), description='Half-open ascending eigenvalue index interval; starts at weakest mode.')
     eigenvalue_order: Literal['ascending'] = 'ascending'
     @model_validator(mode='after')

@@ -10,16 +10,20 @@ Use `with holoflow.numpy.target():` during tracing to select qualified native fa
 | square | Float32 or complex64 multiplication. Real inputs use multiplication with float32 output, including positive zero for either zero sign, positive infinity on overflow, and propagation of NaN. Strided inputs are supported. |
 | add, multiply | Right-aligned singleton broadcasting on float32 and complex64 device tensors. Float32 and complex64 operands produce complex64 when either input is complex. CUDA floating-point arithmetic applies, including NaN for a real zero multiplied by infinity. |
 | sum | Reduce float32 input along the specified axes, accumulating in float32. Parallel summation can differ in rounding from NumPy. NaNs propagate, as does NaN from combining opposite infinities. |
-| fft.fft, fft.fft2 | The recording graph uses complex64 input and output and orthonormal scaling. The 1-D transform accepts a selected axis; the spatial transform uses the last two axes. Nonfinite inputs can contaminate an entire transform. |
+| fft.fft, fft.fft2 | The recording graph uses complex64 input and output with the configured normalization. The 1-D transform accepts a selected axis; the spatial transform uses the last two axes. Nonfinite inputs can contaminate an entire transform. |
 | fft.fftshift | Circularly shift selected axes by half their extent rounded down, preserving dtype and values. |
-| matmul, linalg.eigh | Matmul accepts two 2-D float32 or complex64 matrices of matching dtype, including transposed matrices and leading-dimension padding. Eigh accepts 2-D complex64 matrices. Eigh consumes the selected triangle of a finite Hermitian matrix and returns ascending float32 eigenvalues and complex64 eigenvector columns. CUDA and cuSOLVER API errors propagate. Per-matrix convergence status stays on the device, so nonconvergence does not raise an exception. Vector phases and bases in repeated eigenspaces are implementation dependent. |
+| matmul, linalg.eigh | Matmul accepts two 2-D float32 or complex64 matrices of matching dtype, including transposed matrices and leading-dimension padding. Eigh consumes the selected triangle of a finite 2-D symmetric float32 or Hermitian complex64 matrix. It returns ascending float32 eigenvalues and eigenvector columns of the input dtype. CUDA and cuSOLVER API errors propagate. Per-matrix convergence status stays on the device, so nonconvergence does not raise an exception. Vector phases and bases in repeated eigenspaces are implementation dependent. |
 
 Device arrays are nonempty. Holoflow represents a scalar, including a full reduction result, with shape (1,). No NumPy floating-point warning or `seterr` API is implemented. Device literals accept rectangular float32, uint8 and uint32 arrays and float32 or complex64 scalars. Casts support camera uint8/uint16/uint32 and floating-point inputs with float32 or complex64 output. Complex-to-real casting takes the real component. Arrays support up to twelve axes. Slice accepts integer indices and nonempty slices with positive steps. Reshape and transpose preserve storage where strides permit. Copy and concatenate materialize contiguous device outputs.
+
+For contiguous 32 × 32 float32 inputs, `linalg.eigh` uses single-matrix cuSOLVER Jacobi for either stored triangle. Other sizes, strided views and complex64 inputs retain the padded cuSOLVER solver. The [RTX 3090 study](../../bench/fusion_v2/pca_eigh.md) reports throughput and image differences for the 16 weakest PCA modes.
 
 The standalone target also provides float32 spatial correlation for
 `holoflow.scipy.ndimage.gaussian_filter` inside `holoflow.numpy.target()`.
 The two spatial passes share one device weight vector. `divide_or_zero` masks
 zero denominators for flat-field correction. Both operations support CUDA Graph capture.
+
+With cooperative fusion enabled, forward `fft2(..., allow_atomic_sum=True)` can opt into a fused leading-axis float32 sum over a contiguous stack of spatial transforms. A unary chain converts the complex output to float32. The store callback applies normalization before this chain, then adds the result atomically to the corresponding pixel. The destination is cleared on each execution and floating-point addition order can vary. If callback setup fails, a separate kernel transforms and sums the planes.
 
 ## Reduction implementation
 

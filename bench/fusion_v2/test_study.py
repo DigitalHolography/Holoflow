@@ -14,6 +14,7 @@ from zipfile import ZipFile
 from archive import backup_v1, seal
 import fresnel_mean_abs
 import mean_abs
+import numpy_pca
 import square_abs
 from volume import declaration
 from overview import archive_cases, fusion_status
@@ -22,6 +23,27 @@ from run import FRESNEL, FRESNEL_F32, collect_cells, guarded_cell, main
 
 
 class StudyTest(unittest.TestCase):
+    def test_matrix_cells_keep_their_physical_shape(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            run = root / "runs" / "rows"
+            spec = declaration(numpy_pca.MagnitudeSum())
+            manifest = dict(schema=1, run=run.name, experiment=spec, protocol="test",
+                            environment={"target": {"gpu": "test GPU"}})
+            seal(run / "manifest.json", json.dumps(manifest))
+            rows = [dict(candidate=c["id"], samples_us=[10] * 7, repetitions=[10] * 7,
+                         run=run.name, shape=[163840, 16], mode="rotating", graph_replay=True,
+                         experiment=spec["id"], ci_window={"overlap": False}, status="validated", evidence={})
+                    for c in spec["candidates"]]
+            seal(run / "cells/f1-163840x16-rotating.jsonl", "\n".join(map(json.dumps, rows)))
+            db = root / "index.sqlite"
+            build_index(run.parent, db)
+            with closing(sqlite3.connect(db)) as con:
+                cases = archive_cases(con)
+            measured, = [c for c in cases if c["status"] != "Pending"]
+            self.assertEqual((measured["rank"], measured["shape"]), ("2D", "163840 × 16"))
+            self.assertEqual(len(cases), 9)
+
     def test_float32_fresnel_grid_matches_each_complex_experiment(self):
         bases = (*FRESNEL, fresnel_mean_abs)
         self.assertEqual(len(FRESNEL_F32), len(bases))

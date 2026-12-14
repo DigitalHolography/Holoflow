@@ -41,9 +41,12 @@ def build_index(runs, db):
                     raise ValueError(f"Incomplete comparison: {path}")
                 shape, mode = rows[0]["shape"], rows[0]["mode"]
                 batch_prefix = [spec["batches"]] if "batches" in spec else []
-                if len(shape) != len(batch_prefix) + 3 or shape[:-3] != batch_prefix:
+                if spec.get("matrix_input") and len(shape) == 2:
+                    f, h, w = 1, *shape
+                elif not spec.get("matrix_input") and len(shape) == len(batch_prefix) + 3 and shape[:-3] == batch_prefix:
+                    f, h, w = shape[-3:]
+                else:
                     raise ValueError(f"Unexpected input shape {shape} in {path}")
-                f, h, w = shape[-3:]
                 if (f not in spec["frequencies"] or [h, w] not in spec["images"]
                         or mode not in spec["modes"]):
                     raise ValueError(f"Unknown measurement point in {path}")
@@ -103,14 +106,16 @@ def render_run(run_dir, index):
     ref, = (c["id"] for c in candidates if c["role"] == "reference")
     compiler, = (c["id"] for c in candidates if c["role"] == "compiler")
     locals_ = [c["id"] for c in candidates if c["role"] == "local"]
+    comparable = [c["id"] for c in candidates if c["role"] == "local" and c.get("equivalent", True)]
     matrix = spec.get("axes", [None])[0] == "batch" and "batches" not in spec
     fig = make_subplots(rows=1, cols=len(images), subplot_titles=[
+        f"{h} {spec['axes'][0]} × {w} {spec['axes'][1]}" if spec.get("matrix_input") else
         f"{h} frames × {w} pixels" if matrix else f"{h} × {w} pixels" for h,w in images])
     colors = dict(zip(locals_, itertools.cycle(["#97752b", "#238978", "#496abd", "#c65c2b", "#7362ad"])))
     colors.update({ref: "#5d6772", compiler: "#9d3c75"})
     points, comparison, modes = [], [], []
     batched = "batches" in spec
-    axis_title = "Frequency count" if batched else "Batch count" if matrix else "Depth (z)"
+    axis_title = "Frequency count" if batched else "Batch count" if matrix or spec.get("matrix_input") else "Depth (z)"
     for mode in spec["modes"]:
         for col, (h, w) in enumerate(images, 1):
             for c in candidates:
@@ -126,7 +131,7 @@ def render_run(run_dir, index):
                     points.append(dict(**row, frequency=f, image=[h,w], mode=mode, label=c["label"],
                                        source=c["source"], speed=speed, role=c["role"]))
                     if c["id"] == compiler:
-                        best = min(locals_, key=lambda k: rows[f,h,w,mode,k]["us"])
+                        best = min(comparable, key=lambda k: rows[f,h,w,mode,k]["us"])
                         stages = row["evidence"].get("stages", [])
                         comparison.append(dict(mode=mode, f=f, h=h, w=w, ref=rows[f,h,w,mode,ref]["us"],
                                                auto=row["us"], best=best, local=rows[f,h,w,mode,best]["us"],

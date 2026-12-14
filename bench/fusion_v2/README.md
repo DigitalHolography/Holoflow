@@ -4,6 +4,90 @@ The first experiment takes a contiguous complex64 volume in `(z, y, x)` order an
 
 The `square-abs` experiment uses the same twelve inputs and returns a float32 volume of the same shape. Its reference runs Holonp Abs followed by Square. The two local kernels compute magnitude followed by multiplication, or evaluate `real² + imag²` directly. The latter can round differently. The automatic candidate compiles the original two-node graph with cooperative lowering enabled. [Experiment definition](square_abs.py)
 
+### HoloDoppler PCA on the standalone NumPy backend
+
+The [FP32 eigensolver study](pca_eigh.md) ranks the temporal-first pipeline costs from Nsight Systems. The NumPy backend now uses single-matrix cuSOLVER Jacobi for contiguous 32 × 32 FP32 inputs. Integration raised median throughput by 13.30% on the RTX 3090.
+
+The [FP32 PCA order study](pca_order.md) compares spatial-first and temporal-first execution on the RTX 3090. Propagating the 16 selected components and accumulating magnitudes in a cuFFT store callback raised steady-state throughput from 2,003 to 2,902 packets/s. Relative L2 changed by 3.42% for the raw sum and 0.61% after flat-field correction.
+
+The earlier spatial-first [Nsight Systems study](nsys_pca.md) measures the full steady-state PCA pipeline on the RTX 3090. It connects the kernel summary to compiled tasks and checks three possible optimizations against output accuracy and unprofiled throughput.
+
+These [experiments](numpy_pca.py) register the same NumPy factories and cooperative hosts as the Python runner. The input field and lens stay on the GPU. Each comparison includes the unfused NumPy graph, explicit candidates and the compiler result. Inspect the emitted backend to detect a cuFFT fallback.
+
+| Experiment | Computation and candidates |
+| --- | --- |
+| `numpy-fresnel` | Cast 32 × 320 × 512 U8 samples to float32, apply the resident complex lens and run orthonormal FFT2. Compare a separate fused input map with a cuFFT load callback. |
+| `numpy-pca-gram` | Form `conj(X) @ X.T` for 32 × 163840 complex64 samples. The explicit candidate conjugates the transposed operand in cuBLAS and corrects the small output. The transpose remains a view. |
+| `numpy-pca-abs-sum` | Sum complex magnitudes over the last axis of a contiguous 163840 × K projection for K of 8, 16 and 32. Compare one thread, eight lanes and one warp per row. |
+| `numpy-pca-projection` | Time the complete projection, magnitude and sum for 32 complex frames and 16 components. Compare cuBLAS and the cooperative compiler with two register-tiled CUDA kernels. |
+
+Use `run --experiment numpy-pca-abs-sum` to archive all component counts. For a single matrix, `check --experiment numpy-pca-abs-sum --candidate subgroup --shape 1 163840 16 --compare --mode rotating` uses the leading 1 as a grid coordinate. Device tensors and archived shapes remain rank two. The RTX 3090 uses `FRESNEL_BENCH_CUDA_ARCH=86`.
+
+#### Divisive flat-field correction
+
+Run `.venv/Scripts/python bench/fusion_v2/run.py run --experiment numpy-flatfield`. The [experiment](numpy_flatfield.py) uses one reduced 320 × 512 float32 plane, σ = 35 px and the same finite 281-tap Gaussian on each axis. Two positive synthetic images include a gradient to expose boundary differences. The reference uses two NumPy backend correlations and a zero-safe division.
+
+The spatial kernels reuse shared-memory tiles and pair symmetric taps. The final pass also divides. Both FFT candidates use a resident spectrum of the finite kernel. The [inverse cuFFT callbacks](flatfield_fft.hh) apply the spectrum on load and divide on store. Timings include address binding and any padding and cropping. The reflected transform uses a 600 × 800 plane with at least 140 pixels of halo on every side. The periodic transform wraps at the image edges. It has its own wrap-mode oracle and is excluded from equivalent schedule rankings. Each candidate records edge and interior errors against the reflected reference under `vs_reflected`.
+
+RTX 3090 run `20261213T192451Z-d71a1dc6`. Values are median microseconds per resident graph replay across seven interleaved rounds.
+
+| Candidate | Rotating | Same | Evicted |
+| --- | ---: | ---: | ---: |
+| NumPy primitives | 348.46 | 344.98 | 344.05 |
+| Cooperative compiler | 350.71 | 344.98 | 340.79 |
+| Tiled spatial | 70.33 | 69.94 | 70.11 |
+| Reflected FFT | 41.98 | 39.49 | 40.33 |
+| Periodic FFT (changed edges) | 19.05 | 18.58 | 20.13 |
+
+##### Crossover by Gaussian width
+
+Run `.venv/Scripts/python bench/fusion_v2/flatfield_crossover.py` for the rotating-buffer sweep. Use `--sigma 7.5 8 9 9.5 11 11.5 18 35` to select widths or `--mode same` or `--mode evicted` to change the cache condition. The [sweep](flatfield_crossover.py) saves its manifest, per-width replay samples and `medians_us.csv` in the study archive under `v2/crossovers/<timestamp>/`. Each replay includes division. The two boundary conditions have separate spatial baselines and NumPy oracles.
+
+On the RTX 3090 at 320 × 512, runs `20261213T193608Z` and `20261213T193702Z` gave these first observed wins against the corresponding tiled spatial implementation. The graph uses the HoloDoppler real FFT primitives with a resident mask. The callback implementations are study prototypes.
+
+| FFT path | Last spatial win (σ in px) | First FFT win (σ in px) | Taps at first win |
+| --- | ---: | ---: | ---: |
+| Periodic callbacks | 7.5 | 8 | 65 |
+| Periodic graph | 9 | 9.5 | 77 |
+| Reflected callbacks | 11 | 11.5 | 93 |
+
+Reflected padding rounds each dimension up to the nearest length with prime factors 2, 3 and 5. This can reverse the ranking. At σ = 18 a follow-up comparison measured 37.45 µs spatially, 40.50 µs for 480 × 675, 33.96 µs for 480 × 720 and 29.39 µs for 512 × 720. A selector should account for transform dimensions. These crossovers apply to the study tiles, while the default HoloDoppler reflected graph still uses generic correlations.
+
+#### PCA projection through magnitude sum
+
+Run `.venv/Scripts/python bench/fusion_v2/run.py run --experiment numpy-pca-projection` from the repository root. This covers nodes 22–24 of fast PCA. It projects a transposed 32 × 163840 complex64 field onto columns 0–15 of a resident 32 × 32 complex64 orthonormal basis. The coefficient row stride remains 32 elements. Both inputs are runtime data.
+
+RTX 3090 run `20261213T222520Z-6957510a` measured these median microseconds per resident graph replay over seven interleaved rounds. Intermediate sizes count materialized projection and magnitude matrices only. The `handwritten` candidate preserves the original compiled CUDA kernel in the benchmark. The `projection-abs-sum` candidate is the earlier NVRTC prototype.
+
+| Candidate | Kernels | Intermediate | Rotating | Same | Evicted |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decomposed | 3 | 30 MiB | 172.94 | 172.84 | 170.19 |
+| `cublas-row8` | 2 | 20 MiB | 123.93 | 122.05 | 120.59 |
+| `projection-abs` | 2 | 10 MiB | 84.75 | 85.32 | 82.86 |
+| `projection-abs-sum` | 1 | 0 MiB | 57.73 | 58.17 | 57.06 |
+| `handwritten` | 1 | 0 MiB | 58.39 | 58.64 | 56.95 |
+| Cooperative `cuda-matmul-transform-reduce` | 1 | 0 MiB | 57.37 | 57.46 | 56.77 |
+
+The generated kernel met the replacement criterion in every cache condition (at most 1.05 times the handwritten median). Maximum absolute error against the complex128 NumPy reference rounded to float32 was 7.63e-6 across seeds 17 and 18. Comparisons with cuBLAS also change the multiplication kernel. Replay timings exclude compilation, the eigensolver, transfers and other pipeline stages.
+
+For the projection graph alone, three paired calls to `Program.compiled_graph` with resident inputs took a median 28.3 ms with an empty Holoflow NVRTC disk cache and 7.8 ms with a populated cache. Each pair used a fresh cache directory in the same process, with the first program released before recompiling. This includes graph construction and module loading. The CUDA driver cache was left enabled.
+
+#### Generated matmul reductions
+
+The cooperative host stages the right matrix in shared memory and assigns a row to each thread. It generates zero or more unary operations from the nodes' scalar contributions, then reduces their float32 results by sum or mean. For example, run `.venv/Scripts/python bench/fusion_v2/run.py check --experiment numpy-matmul-complex64-32x16-abs-square-sum --candidate cublas-transform --compare`. Use `--candidate cooperative` for direct sums, where the decomposed graph already provides the cuBLAS baseline.
+
+These additional same-buffer checks used 163840 output rows and the same two seeds. Columns show median microseconds. The right operand has a row stride of LD elements.
+
+| Type | K × N | LD | Transform and reduction | Decomposed | cuBLAS + fused reduction | Generated |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| float32 | 16 × 4 | 4 | sum | 63.92 | — | 15.32 |
+| float32 | 32 × 16 | 32 | square, mean | 104.03 | 56.01 | 31.11 |
+| complex64 | 16 × 8 | 8 | abs, mean | 76.88 | 67.53 | 28.35 |
+| complex64 | 32 × 16 | 32 | abs, square, sum | 205.74 | 122.74 | 57.28 |
+| complex64 | 64 × 32 | 64 | abs, sum | 298.14 | 228.92 | 189.67 |
+
+The widest tested case retained a speedup of 1.21× over cuBLAS with a fused reduction. The implementation uses conservative limits of K ≤ 64 and N ≤ 32. These checks do not establish a crossover for every shape or GPU.
+
 ### Shipped imaging specializations
 
 These experiments use the local-candidate slot for an explicitly selected production task. The decomposed reference uses Holonp primitives, and the automatic candidate applies cooperative lowering to that same graph. The Python references show coefficient casts, selected components and output dtypes. [Experiment definitions](imaging_recipes.py)

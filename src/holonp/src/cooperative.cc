@@ -57,15 +57,22 @@ Recipe resolve(const core::Registry &registry, std::span<const core::TDesc> inpu
       anchor >= static_cast<int>(stages.size()))
     throw std::invalid_argument("Invalid cooperative recipe");
   auto value = inputs.front();
-  if (!std::ranges::all_of(inputs, compact_device))
-    throw std::invalid_argument("Requires contiguous device input");
   const Host *anchor_host =
       anchor < 0 ? nullptr
                  : dynamic_cast<const Host *>(&registry.get_sync(stages.at(anchor).at("kind")));
   if (anchor >= 0 && !anchor_host)
     throw std::invalid_argument("Anchor has no host contract");
+  const auto *reduction = anchor_host && anchor_host->supports_reduction_epilogue()
+                              ? dynamic_cast<const core::fusion::Reduction *>(
+                                    &registry.get_sync(stages.back().at("kind")))
+                              : nullptr;
+  if (reduction && anchor_host->position() == Host::Position::Last
+          ? value.mem_loc != core::MemLoc::Device
+          : !compact_device(value))
+    throw std::invalid_argument("Unsupported cooperative input layout");
   const bool two_sided = anchor_host && anchor_host->position() == Host::Position::Both;
-  if (two_sided && (anchor > 0 || dynamic_cast<const core::fusion::Reduction *>(anchor_host)))
+  if (reduction ||
+      (two_sided && (anchor > 0 || dynamic_cast<const core::fusion::Reduction *>(anchor_host))))
     r.chain.field = value;
   for (int i = 0; i < static_cast<int>(stages.size()); ++i) {
     const auto              &stage    = stages[i];
@@ -74,14 +81,20 @@ Recipe resolve(const core::Registry &registry, std::span<const core::TDesc> inpu
     const bool               side     = stage.contains("side_port");
     std::vector<core::TDesc> args{value};
     if (side) {
-      if (!two_sided || i >= anchor || inputs.size() != 2 || stage.at("side_port") != 1 ||
-          r.chain.side)
+      if (inputs.size() != 2 || stage.at("side_port") != 1 || r.chain.side)
         throw std::invalid_argument("Unsupported side operand binding");
       const auto &operand = inputs[1];
       (void)cuda_type(operand.dtype);
-      if (operand.rank() > value.rank() ||
-          !std::equal(operand.shape.rbegin(), operand.shape.rend(), value.shape.rbegin()))
-        throw std::invalid_argument("Side operand must match the trailing field dimensions");
+      // A binary host validates its own second port, including view strides.
+      // Only scalar load operands use the compact trailing-dimension indexing rule.
+      if (i == anchor && anchor_host->position() == Host::Position::Last) {
+        if (operand.mem_loc != core::MemLoc::Device)
+          throw std::invalid_argument("Host operand must be on the device");
+      } else if (!two_sided || i >= anchor || !compact_device(operand) ||
+                 operand.rank() > value.rank() ||
+                 !std::equal(operand.shape.rbegin(), operand.shape.rend(), value.shape.rbegin())) {
+        throw std::invalid_argument("Expected a compact trailing field operand before the host");
+      }
       args.push_back(operand);
       r.chain.side = operand;
     }
@@ -92,12 +105,16 @@ Recipe resolve(const core::Registry &registry, std::span<const core::TDesc> inpu
     if (i == anchor) {
       r.host = anchor_host;
       if ((r.host->position() == Host::Position::First && i != 0) ||
-          (r.host->position() == Host::Position::Last && i + 1 != stages.size()))
+          (r.host->position() == Host::Position::Last && i + 1 != stages.size() && !reduction))
         throw std::invalid_argument("Invalid cooperative anchor");
       r.settings     = settings;
       r.anchor_input = value;
       if (i == 0 || two_sided)
         r.chain.input = output;
+    } else if (reduction && i + 1 == stages.size()) {
+      if (side)
+        throw std::invalid_argument("Expected a unary reduction");
+      r.chain.reduction = reduction->reduction(settings);
     } else {
       auto scalar = factory.pointwise(args, settings);
       if (!scalar || output.shape != value.shape || scalar->output != output.dtype)
@@ -115,7 +132,7 @@ Recipe resolve(const core::Registry &registry, std::span<const core::TDesc> inpu
   }
   if (inputs.size() != 1 + size_t(r.chain.side.has_value()))
     throw std::invalid_argument("Unbound cooperative input");
-  if ((r.chain.stages.empty() && r.chain.load.empty()) || r.exports.empty() ||
+  if ((r.chain.stages.empty() && r.chain.load.empty() && !r.chain.reduction) || r.exports.empty() ||
       r.outputs.size() != r.exports.size() || !std::ranges::is_sorted(r.exports) ||
       r.exports.back() != static_cast<int>(stages.size()) - 1)
     throw std::invalid_argument("Incomplete cooperative port mapping");
@@ -129,8 +146,10 @@ Recipe resolve(const core::Registry &registry, std::span<const core::TDesc> inpu
 
 class KernelTask final : public core::ISyncTask, public ExecutionPath {
 public:
-  KernelTask(std::string source, size_t count, cudaStream_t stream, std::string path)
-      : kernel_(compile_map(source)), count_(count), stream_(stream), path_(std::move(path)) {}
+  KernelTask(std::string source, size_t count, cudaStream_t stream, std::string path,
+             const char *entry = "map_kernel")
+      : kernel_(compile_map(source, entry)), count_(count), stream_(stream),
+        path_(std::move(path)) {}
   std::string_view execution_path() const override { return path_; }
   core::OpResult   execute(core::SyncCtx &ctx) override {
     launch(ctx.inputs, ctx.outputs, stream_);
@@ -171,6 +190,94 @@ std::string scalar_expression(const ScalarChain &chain, std::string value) {
   for (size_t i = 0; i < chain.stages.size(); ++i)
     value = std::format("op{}::{}({})", i, chain.stages[i].entry, value);
   return value;
+}
+
+// ---- Matrix product with a generated row reduction ----------------------------------------------
+
+namespace {
+class MatmulReductionHost final : public Host {
+public:
+  Position position() const override { return Position::Last; }
+  bool     supports_reduction_epilogue() const override { return true; }
+
+  std::string decline(const ScalarChain &chain, const core::TDesc &a,
+                      const nlohmann::json &settings, std::span<const int> exports) const override {
+    using core::DType;
+    if (!chain.reduction || !chain.side || !chain.field || !chain.load.empty() ||
+        exports.size() != 1 || exports.front() != int(chain.stages.size()) + 1)
+      return "Matrix reduction requires a single final export";
+    const auto &axes   = chain.reduction->axes;
+    auto        sample = chain.stages.empty() ? chain.input.dtype : chain.stages.back().output;
+    if (axes.size() != 1 || (axes.front() != 1 && axes.front() != -1) || sample != DType::F32)
+      return "Expected a float32 row reduction";
+    const auto &b = *chain.side;
+    if (settings.value("math_mode", "default") != "default" || a.rank() != 2 || b.rank() != 2 ||
+        (a.dtype != DType::CF32 && a.dtype != DType::F32) || b.dtype != a.dtype)
+      return "Expected default precision real or complex matrices";
+    const size_t size = core::size_of(a.dtype);
+    if (a.strides[0] != size || b.strides[1] != size || a.strides[1] % size ||
+        b.strides[0] % size || a.offset % size || b.offset % size)
+      return "Expected a column-major left and row-major right matrix";
+    const size_t k = a.shape[1], n = b.shape[1];
+    // One register accumulator per column and one shared coefficient tile per block.
+    if (!k || !n || k > 64 || n > 32 || a.strides[1] / size > INT_MAX / k ||
+        b.strides[0] / size > INT_MAX / k)
+      return "Matrix tile exceeds register, shared memory or indexing limits";
+    return {};
+  }
+
+  std::unique_ptr<core::ISyncTask> build(const ScalarChain &chain, const nlohmann::json &,
+                                         std::span<const int>,
+                                         const core::SyncCreateCtx &ctx) const override {
+    const auto &a = *chain.field, &b = *chain.side;
+    const auto  size = core::size_of(a.dtype);
+    // Keep explicit FMAs even though the scalar program disables implicit contraction.
+    const char *product = a.dtype == core::DType::CF32 ? R"(
+      acc[j].x = fmaf(x.x, v.x, acc[j].x);
+      acc[j].y = fmaf(x.y, v.x, acc[j].y);
+      acc[j].x = fmaf(-x.y, v.y, acc[j].x);
+      acc[j].y = fmaf(x.x, v.y, acc[j].y);)"
+                                                       : "acc[j] = fmaf(x, v, acc[j]);";
+    auto        source =
+        scalar_definitions(chain) +
+        std::format(R"(
+using Element = {};
+extern "C" __global__ void matmul_transform_reduce(const Element *__restrict__ a,
+                                                   const Element *__restrict__ b, float *out) {{
+  constexpr int rows = {}, K = {}, N = {}, lda = {}, ldb = {};
+  __shared__ Element basis[K][N];
+  int t = threadIdx.x, row = blockIdx.x * blockDim.x + t;
+  for (int i = t; i < K * N; i += 256)
+    basis[i / N][i % N] = b[(i / N) * ldb + i % N];
+  __syncthreads();
+  if (row >= rows) return;
+  Element acc[N] = {{}};
+  #pragma unroll 4
+  for (int k = 0; k < K; ++k) {{
+    Element x = a[k * lda + row];
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {{
+      Element v = basis[k][j];
+      {}
+    }}
+  }}
+  float sum = 0;
+  #pragma unroll
+  for (int j = 0; j < N; ++j)
+    sum += {};
+  out[row] = {};
+}})",
+                    cuda_type(a.dtype), a.shape[0], a.shape[1], b.shape[1], a.strides[1] / size,
+                    b.strides[0] / size, product, scalar_expression(chain, "acc[j]"),
+                    chain.reduction->mean ? "sum / float(N)" : "sum");
+    return std::make_unique<KernelTask>(source, a.shape[0], ctx.stream,
+                                        "cuda-matmul-transform-reduce", "matmul_transform_reduce");
+  }
+};
+} // namespace
+
+std::unique_ptr<Host> make_matmul_reduction_host() {
+  return std::make_unique<MatmulReductionHost>();
 }
 
 std::unique_ptr<core::ISyncTask> make_map(const ScalarChain &chain, std::span<const int> exports,
@@ -230,6 +337,26 @@ std::unique_ptr<core::ISyncTask> make_fft_post(const ScalarChain &chain, float s
                                                const core::SyncCreateCtx &ctx) {
   auto source = scalar_definitions(chain) +
                 "extern \"C\" __global__ void map_kernel(const cuFloatComplex* input, ";
+  if (chain.reduction) {
+    // When the cuFFT callbacks are unavailable, reduce the full complex result by pixel.
+    const auto depth = chain.input.shape.front(), pixels = chain.input.num_elements() / depth;
+    source += std::format(R"(
+float* out) {{
+  size_t p=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+  if (p>={}ULL) return;
+  const float scale=__uint_as_float({}u);
+  float sum=0;
+  for (size_t z=0;z<{}ULL;++z) {{
+    auto x=input[z*{}ULL+p];
+    auto v=make_cuFloatComplex(x.x*scale,x.y*scale);
+    sum+={};
+  }}
+  out[p]=sum;
+}})",
+                          pixels, std::bit_cast<unsigned>(scale), depth, pixels,
+                          scalar_expression(chain, "v"));
+    return std::make_unique<KernelTask>(source, pixels, ctx.stream, "fft2-separate-sum");
+  }
   if (spectrum)
     source += "cuFloatComplex* spectrum, ";
   source += std::format(
@@ -267,6 +394,26 @@ static std::unique_ptr<core::ISyncTask> make_reduction(const ScalarChain &chain,
     auto &op = chain.load[i].scalar;
     prologue += std::format("namespace pre{} {{ {} }}\n", i, op.device_source);
     sample = std::format("pre{}::{}({})", i, op.entry, sample);
+  }
+  // The v2 NumPy row study favors eight contiguous loads per group. Keep
+  // inactive tail groups in the shuffle so every lane in the mask participates.
+  if (!mean && field.dtype == core::DType::CF32 && stride == 1 && extent >= 8 && extent <= 32) {
+    auto source =
+        prologue +
+        std::format(R"(
+extern "C" __global__ void map_kernel(const cuFloatComplex* input, {}* output) {{
+  constexpr size_t stride=1, extent={}ULL, rows={}ULL;
+  size_t thread=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+  size_t row=thread/8, lane=thread%8, base=row*extent;
+  float sum=0;
+  if(row<rows)
+    for(size_t j=lane;j<extent;j+=8) sum += {};
+  for(int d=4;d;d/=2) sum += __shfl_down_sync(0xffffffff, sum, d, 8);
+  if(row<rows && !lane) output[row]={};
+}})",
+                    cuda_type(chain.stages.empty() ? core::DType::F32 : chain.stages.back().output),
+                    extent, count, sample, scalar_expression(chain, "sum"));
+    return std::make_unique<KernelTask>(source, count * 8, ctx.stream, "cuda-transform-sum-row8");
   }
   auto source =
       prologue +

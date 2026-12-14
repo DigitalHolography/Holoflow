@@ -1,6 +1,6 @@
 # HoloDoppler
 
-Run finite recordings through the Holoflow CUDA implementation of fast FFT or PCA.
+Run a recording once or continuously through the Holoflow CUDA implementation of fast FFT or PCA.
 
 ## Run from this directory
 
@@ -22,10 +22,10 @@ Use `uv run holodoppler validate recording.yaml` to validate configuration, `res
 
 ## Where the pipeline lives
 
-Start with [the packet pipeline](holodoppler/pipeline.py). It propagates one packet, selects the temporal analysis, and returns centered maps by product name.
+Start with [the packet pipeline](holodoppler/pipeline.py). It applies spatial and temporal processing to each packet and returns centered maps by product name.
 
-- [Fresnel propagation](holodoppler/computations/spatial_propagation/fresnel.py) builds the input chirp `Qin`, applies the orthonormal spatial FFT, and multiplies by `Qout` when output phase is enabled. Both chirps appear by name in the exported descriptor graph when enabled.
-- [FFT moments](holodoppler/computations/temporal_analysis/fft.py) and [PCA magnitude sum](holodoppler/computations/temporal_analysis/pca.py) operate on the reconstructed field.
+- [Fresnel propagation](holodoppler/computations/spatial_propagation/fresnel.py) builds the input chirp `Qin`, applies the spatial FFT, and multiplies by `Qout` when output phase is enabled. Both chirps appear by name in the exported descriptor graph when enabled.
+- [FFT moments](holodoppler/computations/temporal_analysis/fft.py) operate on the reconstructed field. [PCA](holodoppler/computations/temporal_analysis/pca.py) can project the sensor data before propagation or the complex field after propagation.
 - [Recording graph](holodoppler/runtime/recording.py) connects the packet pipeline to Holoflow's source, queue, and sink. [Recording execution](holodoppler/runtime/runner.py) drains the stream into [HDF5](holodoppler/outputs/hdf5.py) and optionally [exports graphs](holodoppler/outputs/graphs.py).
 
 ## Configuration
@@ -34,7 +34,9 @@ The Pydantic models in `holodoppler.config` define the interface and generate th
 
 By default, `input.load_kind: live` reads the file on demand. Two-packet queues before and after the host-to-device upload allow disk reads, uploads, and GPU processing to overlap. With `input.load_kind: cpu_cached`, the source preloads the selected frames into host memory and feeds the upload directly.
 
-Each complete packet produces one output. Both profiles use 64 contiguous frames, giving 578.125 outputs/s at the example sampling frequency of 37 kHz. Fresnel propagation uses an orthonormal transform. Enable `pipeline.propagation.apply_output_phase_offset` to request the unit-magnitude output phase factor. It defaults to false.
+Each complete packet produces one output. A 64-frame packet gives 578.125 outputs/s at the example sampling frequency of 37 kHz. Enable `pipeline.propagation.apply_output_phase_offset` to request the unit-magnitude output phase factor. It defaults to false.
+
+The fast PCA profile sets `pipeline.propagation.normalization: backward` to skip scaling the forward Fresnel FFT. Compared with `ortho`, the ideal field, `pca_sum` and `pca_sum_avg` gain a factor of √(height × width). The gain cancels in `pca_sum_ff` in exact arithmetic, but rounding can change the PCA basis and corrected images. Use `ortho` to reproduce the earlier convention. The fast FFT profile and configurations that omit the setting retain `ortho`.
 
 | Profile | Temporal analysis | Available products |
 |---|---|---|
@@ -50,6 +52,7 @@ For a performance run, set `prepare_cuda` at the top level and select the export
 
 ```yaml
 prepare_cuda: true
+cooperative_fusion: false
 outputs:
   products: [pca_sum]
   batch_size: 8
@@ -57,6 +60,27 @@ outputs:
   export_graphs: false
   export_perfetto: false
 ```
+
+Set `cooperative_fusion: true` to let the compiler combine compatible operations. The default `false` disables fusion. HoloDoppler disables specialized fusion passes in both modes. The runner reports graph compilation time and lists the backend and original nodes for each cooperative region when enabled. A fallback backend can still execute separate kernels. Use `export_graphs` to inspect the corresponding operations.
+
+### PCA transform order
+
+The fast PCA profile selects `temporal_first`. Set the order explicitly in the PCA section to compare both paths. Omitting `transform_order` preserves `spatial_first` for existing configurations.
+
+```yaml
+pipeline:
+  temporal_analysis:
+    method: pca
+    transform_order: temporal_first
+    components: [0, 16]
+```
+
+- `temporal_first` converts the sensor packet to float32, forms the real Gram matrix and projects onto the selected eigenvectors. Only those component planes go through Fresnel propagation. With cooperative fusion and no output phase, look for `cufft2-atomic-sum`. It applies the lens on load and sums magnitudes into a cleared output plane on store. Atomic accumulation can change the last bits. The `fft2-separate-sum` fallback runs when callbacks are unavailable.
+- `spatial_first` propagates every frame. Look for `cufft2-load-callback`, `cublas-conjugate-output` and `cuda-matmul-transform-reduce` on the 32-frame profile. This path computes the complex Gram matrix and fuses projection through magnitude sum where supported.
+
+Both orders use the same ascending eigenvalue indices. The current unpadded Fresnel operator preserves the Gram matrix up to a common scale in exact arithmetic. FP32 rounding can change the weak eigenvectors. The [3090 study](../../bench/fusion_v2/pca_order.md) measured 44.85% higher throughput with temporal-first, with relative L2 differences of 3.42% on the raw sum and 0.61% after flat-field correction.
+
+### CUDA preparation
 
 With `prepare_cuda: true`, the runner allocates a four-byte device word before compilation. After compilation it writes to the word and synchronizes the device, then starts the recording. The CLI reports this preparation time separately from throughput and latency. This setting defaults to false and works with any combination of exports.
 
@@ -66,6 +90,34 @@ Keep the same product selection as the recording you are comparing. The runner s
 
 HDF5 export defaults to true. The runner writes one float32 dataset per requested product in `<recording-stem>.h5`. Each dataset has axes (packet, y, x), with the spatial origin centered. Relative paths resolve from the working directory. The destination defaults to the recording directory. When the output archive exists, the CLI prompts before starting an HDF5 export. Enter y to replace it after a successful run, or press Enter to cancel. An incomplete final packet is discarded. Scalar figure rendering is deferred.
 
+
+### Continuous playback and Nsight Systems
+
+Both switches default to false. For a steady-state PCA trace, set these top-level fields in your copy of the profile and set `export_hdf5: false` in the existing `outputs` mapping.
+
+```yaml
+steady_state: true
+nsight:
+  enabled: true
+  warmup_seconds: 2.0
+  capture_seconds: 5.0
+```
+
+`steady_state` repeats the complete packets in the selected frame interval until the Nsight capture ends or you press Ctrl+C. With Nsight disabled, playback continues until Ctrl+C. Both `live` and `cpu_cached` work. Sliding averages span wraps and apply `discard_first` once. The graph still downloads all selected outputs to the host. Native sinks discard them, so Python batch delivery is bypassed and HDF5 must be off.
+
+`nsight.enabled: true` makes the CLI launch Nsight Systems automatically. Use the usual command.
+
+```powershell
+uv run holodoppler run recording.yaml
+```
+
+The CLI prints the report directory. Nsight saves `<recording-stem>_<method>_<number>.nsys-rep` in `outputs.directory`, defaulting to the recording directory. The number increments to preserve existing reports. At the end of the capture window, HoloDoppler stops processing automatically, finishes any graph and Perfetto exports, and exits. Wait for Nsight to print the generated path. A run that ends during warm-up produces no capture.
+
+The CLI looks for the executable in `NSYS_PATH`, then on `PATH`, then in the latest standard Windows installation under `Program Files\NVIDIA Corporation`. Set `NSYS_PATH` to the full executable path to choose a specific version. When launched under an existing Nsight session, HoloDoppler issues the capture markers and leaves report naming to that session.
+
+Warm-up starts after graph compilation, optional CUDA preparation and execution startup. It can be zero. Choose a positive capture duration and allow enough warm-up for any sliding window to fill. The runner reports elapsed time and rates from the change in probe counts during capture. Profiler shutdown time is separate and can be substantial on Windows. Start with a short capture such as 0.25 s to check trace size and overhead. If EOF or Ctrl+C arrives early, the runner reports an incomplete window.
+
+With `steady_state: false`, execution stops at EOF or the end of the capture, whichever comes first. If capture ends before EOF, HoloDoppler discards the partial HDF5 archive and preserves any previous file. Perfetto is independent and covers the entire run.
 
 ### Export the processing graphs
 
@@ -105,7 +157,12 @@ initial discard, and (when nonempty) the first contributing raw-frame index.
 
 Select `moment0_ff` for FFT or `pca_sum_ff` for PCA in `outputs.products`.
 Each corrected image divides the primary intensity by its spatial Gaussian blur.
-The filter reflects at image boundaries and returns zero where the blur is zero.
+The default `method: spatial_reflect` reflects at image boundaries. Set
+`method: fft_periodic` to apply the same finite Gaussian by real 2D FFT with
+wraparound. Opposite edges contribute to one another within the filter radius
+(140 pixels at σ = 35). Both methods return zero where the blur is zero.
+The periodic graph builds the Gaussian weights and their two frequency responses
+once per scheduler. Each image reuses the resulting mask.
 With a sliding average, correction runs once per complete window on its mean image.
 Otherwise it runs once per reconstruction. For example:
 
@@ -116,12 +173,13 @@ pipeline:
       window_size: 64
     flatfield:
       sigma_px: 35.0
+      method: fft_periodic
 outputs:
   products: [pca_sum, pca_sum_ff]
 ```
 
 This selection produces `pca_sum`, `pca_sum_avg` and `pca_sum_ff`.
 Selecting only `pca_sum_ff` exports just the corrected series. Its HDF5 attributes
-identify the source and sigma, plus the window alignment when averaging is enabled.
+identify the source, `sigma_px` and `flatfield_method`, plus the window alignment when averaging is enabled.
 The default sigma is 35 pixels. Selecting a corrected product also runs the filter
 when `export_hdf5: false`.

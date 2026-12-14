@@ -80,6 +80,9 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
                                            "numpy.fft.fftshift",
                                            "Matmul",
                                            "Eigh",
+#ifdef HOLOFLOW_EIGH_STUDY
+                                           "study.Xsyev",
+#endif
                                            "Pca",
                                            "PcaDecompositionQueue",
                                            "PcaProjection",

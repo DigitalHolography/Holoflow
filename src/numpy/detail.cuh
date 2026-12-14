@@ -66,7 +66,7 @@ inline Result result(Inputs in, std::vector<hc::TDesc> out, bool alias = false) 
   return r;
 }
 template <class T> T *ptr(hc::TView &v) { return reinterpret_cast<T *>(v.data()); }
-struct Task final : hc::ISyncTask {
+struct Task : hc::ISyncTask {
   explicit Task(Launch f) : launch(std::move(f)) {}
   hc::OpResult execute(Context &c) override {
     launch(c);
@@ -79,7 +79,12 @@ struct Task final : hc::ISyncTask {
   }
   Launch launch;
 };
-template <class Op> struct Factory final : hc::ISyncTaskFactory {
+template <class Op> struct Factory : hc::ISyncTaskFactory {
+  Pointwise pointwise(Inputs in, const Json &j) const override {
+    if constexpr (requires { Op::pointwise(in, j); })
+      return Op::pointwise(in, j);
+    return std::nullopt;
+  }
   Result infer(Inputs in, const Json &j) const override {
     for (auto &a : in)
       require(a.mem_loc == hc::MemLoc::Device && a.shape.size() <= 12 && a.num_elements() > 0,
@@ -90,6 +95,22 @@ template <class Op> struct Factory final : hc::ISyncTaskFactory {
                                         const hc::SyncCreateCtx &c) const override {
     return std::make_unique<Task>(Op::prepare(infer(in, j), j, c.stream));
   }
+};
+// Keep inference and unfused execution with the NumPy primitive.
+template <class Op> struct Hosted : Factory<Op>, hc::fusion::Host {
+  explicit Hosted(HostPtr h) : host(std::move(h)) {}
+  Position    position() const override { return host->position(); }
+  bool supports_reduction_epilogue() const override { return host->supports_reduction_epilogue(); }
+  std::string decline(const hc::fusion::ScalarChain &chain, const hc::TDesc &input,
+                      const Json &settings, std::span<const int> exports) const override {
+    return host->decline(chain, input, settings, exports);
+  }
+  std::unique_ptr<hc::ISyncTask> build(const hc::fusion::ScalarChain &chain, const Json &settings,
+                                       std::span<const int>     exports,
+                                       const hc::SyncCreateCtx &ctx) const override {
+    return host->build(chain, settings, exports, ctx);
+  }
+  HostPtr host;
 };
 template <class Op> void bind(hc::Registry &r, const char *n) {
   r.register_sync(n, std::make_unique<Factory<Op>>());

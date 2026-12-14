@@ -19,6 +19,8 @@ import uuid
 
 from archive import DEFAULT, ROOT, backup_v1, digest, seal
 import mean_abs
+import numpy_pca
+import numpy_flatfield
 import map_display
 from percentile_clip import PercentileClip
 from imaging_recipes import Gram, Projection, PhaseCorrection, SpatialFlatfield, Filter2D
@@ -35,8 +37,10 @@ FRESNEL = (fresnel_const, fresnel_recomputed, fresnel_const_phase, fresnel_recom
 FRESNEL_F32 = tuple(Float32Field(base) for base in (*FRESNEL, fresnel_mean_abs))
 PCTCLIP = (PercentileClip(ellipse=False), PercentileClip(ellipse=True))
 IMAGING = (Gram(), Projection(), PhaseCorrection(), SpatialFlatfield(), Filter2D())
+NUMPY_PCA = (numpy_pca.Fresnel(), numpy_pca.Gram(), numpy_pca.MagnitudeSum(), numpy_pca.Projection(),
+             *numpy_pca.MATMUL_CASES, numpy_flatfield)
 EXPERIMENTS = {module.ID: module for module in (mean_abs, square_abs, map_display, *PCTCLIP, *IMAGING,
-                                                *FRESNEL, fresnel_mean_abs, *FRESNEL_F32)}
+                                                *FRESNEL, fresnel_mean_abs, *FRESNEL_F32, *NUMPY_PCA)}
 
 
 def utc():
@@ -62,6 +66,14 @@ def identity(binary, experiment):
     sources = [Path(__file__), Path(definition), Path(volume.__file__), volume.HERE / "compiled_region.hh",
                *(volume.V1 / name for name in ("conditions.py",
                                                     "gpu.cc", "cache_study.hh", "study.py"))]
+    if experiment in NUMPY_PCA:
+        sources.extend(ROOT / "src/numpy" / name for name in (
+            "detail.cuh", "arrays.cu", "elementwise.cu", "linalg.cu", "eigh.hh", "fft.cu", "reduction.cu", "nodes.cc"))
+        sources.extend(ROOT / "src/holonp/src" / name for name in ("cooperative.cc", "fft2.cu"))
+    if isinstance(experiment, numpy_pca.Projection):
+        sources.append(volume.HERE / "projection_reference.cu")
+    if experiment is numpy_flatfield:
+        sources.extend((volume.HERE / "flatfield_fft.hh", ROOT / "src/numpy/filters.cu"))
     if experiment is mean_abs:
         sources.append(volume.V1 / "abs_reduction_profile.py")
     if experiment in IMAGING:

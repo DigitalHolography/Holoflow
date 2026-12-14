@@ -60,8 +60,8 @@ pipeline:
     method: fresnel
     # Signed propagation distance in metres; must be nonzero.
     distance_m: 0.386
-    # Orthonormal spatial FFT.
-    # Fixed: ortho
+    # Spatial FFT. backward leaves the forward transform unscaled. ortho preserves energy.
+    # Allowed: ortho, backward
     # Default: "ortho"
     normalization: ortho
     # Apply the unit-magnitude Fresnel output phase factor.
@@ -99,9 +99,31 @@ pipeline:
       # Default: 35.0
       # Constraints: exclusiveMinimum=0
       sigma_px: 35.0
+      # Spatial filtering reflects edges. Periodic FFT wraps across opposite edges.
+      # Allowed: spatial_reflect, fft_periodic
+      # Default: "spatial_reflect"
+      method: spatial_reflect
 # Run CUDA benchmark preparation after compilation and before processing the recording.
 # Default: false
 prepare_cuda: false
+# Enable cooperative compiler fusion. Specialized fusion passes are always disabled in HoloDoppler.
+# Default: false
+cooperative_fusion: false
+# Loop complete packets until Ctrl+C or the end of Nsight capture. Requires outputs.export_hdf5 to be false.
+# Default: false
+steady_state: false
+nsight:
+  # Launch Nsight Systems from the CLI and save one timed capture in the output directory.
+  # Default: false
+  enabled: false
+  # Seconds to run before starting capture.
+  # Default: 2.0
+  # Constraints: minimum=0
+  warmup_seconds: 2.0
+  # Seconds to capture before stopping execution automatically.
+  # Default: 5.0
+  # Constraints: exclusiveMinimum=0
+  capture_seconds: 5.0
 outputs:
   # Default: null
   directory: null

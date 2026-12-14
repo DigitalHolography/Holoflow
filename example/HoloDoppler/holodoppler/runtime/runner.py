@@ -12,17 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Execute a finite recording and publish its outputs."""
-from contextlib import contextmanager, nullcontext
+"""Run finite recordings or continuous playback with optional profiling."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import perf_counter
+from threading import Event
+from time import perf_counter, sleep
 
 from ..outputs.graphs import graphviz_executable, render_graphs
 from ..outputs.hdf5 import output_path, product_archive
 from .bindings import load_holoflow
 from .metrics import RunMetrics
 from .recording import recording_graph
+
+
+class _DiscardPartialRecording(Exception):
+    """Unwind the staged archive without publishing a truncated recording."""
 
 
 @contextmanager
@@ -41,10 +47,102 @@ def perfetto_trace(hf, directory):
         print(f"Perfetto trace written to {destination}")
 
 
+def _capture_window(native, execution, settings, packet_size, finished):
+    if finished.wait(settings.warmup_seconds) or execution.completed():
+        print("Nsight capture incomplete: execution ended during warm-up.", flush=True)
+        return
+    print(f"Starting Nsight capture for {settings.capture_seconds:g} s.", flush=True)
+    try:
+        native._profiler_start()
+        try:
+            start = execution.progress()
+            interrupted = finished.wait(settings.capture_seconds) or execution.completed()
+            end = execution.progress()
+            if not interrupted:
+                # Stop submitting work before the profiler starts flushing its buffers.
+                execution.stop()
+        finally:
+            # Nsight can spend considerably longer flushing a trace than collecting it.
+            stopping = perf_counter()
+            native._profiler_stop()
+            stop_seconds = perf_counter() - stopping
+    except Exception:
+        print("Nsight capture incomplete due to an error.", flush=True)
+        raise
+    seconds = end["timestamp_seconds"] - start["timestamp_seconds"]
+    status = "incomplete" if interrupted else "complete"
+    print(f"Nsight capture {status}: {seconds:.3f} s (profiler stop took {stop_seconds:.3f} s)", flush=True)
+    if seconds > 0:
+        for node, scale, unit in (("input_fps", packet_size, "frames/s"), ("output_fps", 1, "packets/s")):
+            if node in end["successful_emissions"]:
+                count = end["successful_emissions"][node] - start["successful_emissions"][node]
+                print(f"  {node}: {count * scale / seconds:,.1f} {unit}", flush=True)
+
+
+@contextmanager
+def nsight_capture(native, execution, config):
+    if not config.nsight.enabled:
+        yield None
+        return
+    # Keep both markers on one thread, independent of Python batch delivery and disk I/O.
+    finished = Event()
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="nsight") as pool:
+        capture = pool.submit(_capture_window, native, execution, config.nsight,
+                              config.pipeline.partitioning.window_size, finished)
+        try:
+            yield capture
+        finally:
+            finished.set()
+            capture.result()
+
+
+def _drain_recording(execution, metrics, writer, capture):
+    streams = ["products"] if writer.count else []
+    if writer.average_count:
+        streams.append("averaged_products")
+    while streams:
+        # A timed stop leaves array streams without an EOF marker.
+        if capture is not None and execution._get().stop_requested() and not execution.completed():
+            break
+        for stream in tuple(streams):
+            if stream == "averaged_products" and "products" in streams:
+                if writer.average.output_count(writer.written) <= writer.averages_written:
+                    continue
+            finished, batch = execution._read_array_batch(stream)
+            if batch is not None:
+                writer.append(batch, averaged=stream == "averaged_products")
+            if finished:
+                streams.remove(stream)
+        metrics.receive(execution)
+    execution.wait()
+
+
+def _play_continuously(execution, metrics, capture):
+    if capture is None:
+        print("Continuous playback. Press Ctrl+C to stop.", flush=True)
+    else:
+        print("Continuous playback until Nsight capture ends. Press Ctrl+C to stop early.", flush=True)
+    try:
+        while not execution._get().stop_requested():
+            metrics.receive(execution)
+            if capture is not None and capture.done():
+                capture.result()
+                break
+            sleep(0.02)
+    except KeyboardInterrupt:
+        print("\nStopping continuous playback.", flush=True)
+    finally:
+        if not execution._get().stop_requested():
+            execution.stop()
+        execution.wait()
+
+
 def run(config, *, overwrite=False):
     if config.figures:
         raise ValueError("Figure rendering is pending; run requires an empty figures mapping")
     destination = output_path(config)
+    if config.steady_state and destination is not None:
+        raise ValueError("steady_state requires outputs.export_hdf5: false")
     source = Path(config.input.path)
     with source.open("rb") as stream:
         if stream.read(4) != b"HOLO":
@@ -71,40 +169,47 @@ def run(config, *, overwrite=False):
     graph_dir = directory / (source.stem + "_graphs") if dot else None
     metrics = RunMetrics()
     preparation_ms = None
-    with product_archive(destination, config, count, overwrite=overwrite) as writer:
+    archive = nullcontext() if config.steady_state else product_archive(destination, config, count, overwrite=overwrite)
+    with suppress(_DiscardPartialRecording), archive as writer:
         if destination is not None and not writer.count and not writer.average_count:
             writer.create_datasets(hf._native.file_frame_shape(str(source)))
         with (perfetto_trace(hf, directory) if config.outputs.export_perfetto else nullcontext()):
             graph = hf.trace(recording_graph, config, config.input.first_frame + count * size)
             preparation = hf._native._BenchmarkPreparation() if config.prepare_cuda else None
-            with graph.compile(log_dir=graph_dir, capture=False) as execution:
+            started = perf_counter()
+            with graph.compile(log_dir=graph_dir, capture=False,
+                               fuse_tasks=config.cooperative_fusion,
+                               cooperative_fusion=config.cooperative_fusion,
+                               fuse_specialized_tasks=False) as execution:
+                compilation_ms = (perf_counter() - started) * 1000
+                if config.cooperative_fusion:
+                    print(f"Cooperative regions: {len(execution.cooperative_stages)}")
+                    for name, nodes in execution.cooperative_stages.items():
+                        print(f"  {name} ({execution.cooperative_paths[name]}): {', '.join(nodes)}")
                 if preparation is not None:
                     started = perf_counter()
                     preparation.complete()
                     preparation_ms = (perf_counter() - started) * 1000
                 execution.start()
-                streams = ["products"] if writer.count else []
-                if writer.average_count:
-                    streams.append("averaged_products")
-                while streams:
-                    for stream in tuple(streams):
-                        if stream == "averaged_products" and "products" in streams:
-                            if writer.average.output_count(writer.written) <= writer.averages_written:
-                                continue
-                        finished, batch = execution._read_array_batch(stream)
-                        if batch is not None:
-                            writer.append(batch, averaged=stream == "averaged_products")
-                        if finished:
-                            streams.remove(stream)
-                    metrics.receive(execution)
-                execution.wait()
+                with nsight_capture(hf._native, execution, config) as capture:
+                    if config.steady_state:
+                        _play_continuously(execution, metrics, capture)
+                    else:
+                        _drain_recording(execution, metrics, writer, capture)
+                truncated = writer is not None and capture is not None and not execution.completed()
                 metrics.receive(execution)
         if dot:
             hf._native.flush_diagnostics()
             render_graphs(execution.artifacts, dot, directory)
-    metrics.report(has_outputs=bool(writer.count or writer.average_count))
+        if truncated:
+            if destination is not None:
+                print("Nsight capture ended before EOF. Discarding partial HDF5 output.")
+                destination = None
+            raise _DiscardPartialRecording
+    metrics.report(has_outputs=writer is None or bool(writer.count or writer.average_count))
+    print(f"Graph compilation: {compilation_ms:.3f} ms")
     if preparation_ms is not None:
         print(f"CUDA preparation: {preparation_ms:.3f} ms")
-    if writer.average:
+    if writer is not None and writer.average:
         print(f"Averaged images per product: {writer.averages_written:,}")
     return destination

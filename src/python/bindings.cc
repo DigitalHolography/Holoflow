@@ -7,6 +7,8 @@
 #include "finite_graph.hh"
 #include "holoflow/runtime/cooperative_fusion.hh"
 #include "holonp/cooperative.hh"
+#include "holonp/fft2.hh"
+#include "holonp/sum.hh"
 #include "latency.hh"
 #include "phase_fusion.hh"
 #include "slope_fusion.hh"
@@ -15,6 +17,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstdint>
+#include <cuda_profiler_api.h>
 #include <cuda_runtime_api.h>
 #include <limits>
 #include <pybind11/pybind11.h>
@@ -94,6 +97,13 @@ namespace hc = holoflow::core;
 namespace hr = holoflow::runtime;
 using Json   = nlohmann::json;
 
+#ifdef HOLOFLOW_EIGH_STUDY
+namespace eigh_study {
+void register_tasks(hc::Registry &);
+void bind(py::module_ &, std::unique_ptr<hc::Registry> (*)(bool));
+} // namespace eigh_study
+#endif
+
 namespace {
 class BenchmarkPreparation {
 public:
@@ -135,7 +145,9 @@ public:
 
 std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) {
   auto r = std::make_unique<hc::Registry>();
-  numpy::register_nodes(*r);
+  numpy::register_nodes(*r, std::make_unique<holonp::FFT2Factory>(),
+                        std::make_unique<holonp::SumFactory>(),
+                        holonp::fusion::make_matmul_reduction_host());
   if (include_lowered_tasks) {
     r->register_sync("FusedSpatialFlatfield",
                      std::make_unique<holotask::syncs::FusedSpatialFlatfieldFactory>());
@@ -177,6 +189,9 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
   r->register_sync("Flatfield", std::make_unique<holotask::syncs::FlatfieldFactory>());
   r->register_sync("Matmul", std::make_unique<holonp::MatmulFactory>());
   r->register_sync("Eigh", std::make_unique<holotask::syncs::EighFactory>());
+#ifdef HOLOFLOW_EIGH_STUDY
+  eigh_study::register_tasks(*r);
+#endif
   r->register_sync("Pca", std::make_unique<holotask::syncs::PcaFactory>());
   r->register_sync("PcaProjection", std::make_unique<holotask::syncs::PcaProjectionFactory>());
   r->register_async("PcaDecompositionQueue",
@@ -299,7 +314,8 @@ class Executable {
 public:
   explicit Executable(const hc::GraphSpec &spec, const std::string &log_dir, bool capture,
                       std::unique_ptr<hr::CompilerOutput> previous = {}, bool fuse_tasks = true,
-                      bool cooperative_fusion = false, bool fuse_specialized_fft = true)
+                      bool cooperative_fusion = false, bool fuse_specialized_fft = true,
+                      bool fuse_specialized_tasks = true)
       : capture_(!log_dir.empty() && capture ? std::make_unique<ProfileCapture>(log_dir) : nullptr),
         log_dir_(log_dir), registry_(make_registry(true)),
         compiler_(std::make_unique<hr::Compiler>(
@@ -310,15 +326,23 @@ public:
                 .verbose_tracing     = false,
                 .enable_profiling    = false,
                 .lower_tasks =
-                    fuse_tasks && fuse_specialized_fft
+                    fuse_tasks && fuse_specialized_tasks && fuse_specialized_fft
                         ? (cooperative_fusion ? holoflow::python::lower_specialized_fft_tasks
                                               : holoflow::python::lower_fft_tasks)
                         : nullptr,
-                .lower_matmul_tasks = fuse_tasks ? holotask::syncs::lower_matmul_tasks : nullptr,
-                .lower_phase_tasks  = fuse_tasks ? holoflow::python::lower_phase_tasks : nullptr,
+                .lower_matmul_tasks = fuse_tasks && fuse_specialized_tasks
+                                          ? holotask::syncs::lower_matmul_tasks
+                                          : nullptr,
+                .lower_phase_tasks  = fuse_tasks && fuse_specialized_tasks
+                                          ? holoflow::python::lower_phase_tasks
+                                          : nullptr,
                 .lower_spatial_flatfield_tasks =
-                    fuse_tasks ? holoflow::python::lower_spatial_flatfield_tasks : nullptr,
-                .lower_slope_tasks = fuse_tasks ? holoflow::python::lower_slope_tasks : nullptr,
+                    fuse_tasks && fuse_specialized_tasks
+                        ? holoflow::python::lower_spatial_flatfield_tasks
+                        : nullptr,
+                .lower_slope_tasks       = fuse_tasks && fuse_specialized_tasks
+                                               ? holoflow::python::lower_slope_tasks
+                                               : nullptr,
                 .lower_cooperative_tasks = fuse_tasks && cooperative_fusion
                                                ? holoflow::runtime::cooperative::lower
                                                : nullptr})) {
@@ -679,10 +703,12 @@ public:
   std::string                 dot() const { return hc::to_dot(spec_); }
   std::unique_ptr<Executable> compile(const std::string &log_dir, bool capture,
                                       Executable *previous, bool fuse_tasks,
-                                      bool cooperative_fusion, bool fuse_specialized_fft) const {
+                                      bool cooperative_fusion, bool fuse_specialized_fft,
+                                      bool fuse_specialized_tasks) const {
     auto output = previous ? previous->take_compilation() : nullptr;
     return std::make_unique<Executable>(spec_, log_dir, capture, std::move(output), fuse_tasks,
-                                        cooperative_fusion, fuse_specialized_fft);
+                                        cooperative_fusion, fuse_specialized_fft,
+                                        fuse_specialized_tasks);
   }
 
 private:
@@ -775,9 +801,16 @@ private:
 } // namespace
 
 PYBIND11_MODULE(_native, m) {
+#ifdef HOLOFLOW_EIGH_STUDY
+  eigh_study::bind(m, make_registry);
+#endif
   m.doc()               = "Native Holoflow graph tracing and execution";
   m.attr("__version__") = HOLOFLOW_PYTHON_VERSION;
   py::register_exception<ExecutionError>(m, "ExecutionError");
+  m.def("_profiler_start", [] { CUDA_CHECK(cudaProfilerStart()); },
+        py::call_guard<py::gil_scoped_release>());
+  m.def("_profiler_stop", [] { CUDA_CHECK(cudaProfilerStop()); },
+        py::call_guard<py::gil_scoped_release>());
   py::enum_<holoflow::core::DType>(m, "DType")
       .value("uint8", holoflow::core::DType::U8)
       .value("uint16", holoflow::core::DType::U16)
@@ -829,6 +862,7 @@ PYBIND11_MODULE(_native, m) {
       .def("compile", &Graph::compile, py::arg("log_dir") = "", py::arg("capture") = true,
            py::arg("previous") = nullptr, py::arg("fuse_tasks") = true,
            py::arg("cooperative_fusion") = false, py::arg("fuse_specialized_fft") = true,
+           py::arg("fuse_specialized_tasks") = true,
            py::call_guard<py::gil_scoped_release>());
   py::class_<Executable>(m, "Executable", py::release_gil_before_calling_cpp_dtor())
       .def_property_readonly("cooperative_stages", &Executable::cooperative_stages)

@@ -61,6 +61,7 @@ void from_json(const nlohmann::json &j, FFT2Settings &s);
 class FFT2Factory : public holoflow::core::ISyncTaskFactory, public fusion::Host {
 public:
   Position    position() const override { return Position::Both; }
+  bool supports_reduction_epilogue() const override { return true; }
   std::string decline(const fusion::ScalarChain &, const holoflow::core::TDesc &,
                       const nlohmann::json &, std::span<const int>) const override;
   std::unique_ptr<holoflow::core::ISyncTask>

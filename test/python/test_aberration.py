@@ -1280,11 +1280,16 @@ class HolographyDemoTest(unittest.TestCase):
             return (gram, hf.sinks.numpy(x[:, :1, :1])) if shared else gram
 
         outputs = []
-        for fuse_tasks, shared, smaller in ((False, False, False), (True, False, False),
-                                             (True, True, False), (True, False, True)):
-            with self.subTest(fuse_tasks=fuse_tasks, shared=shared, smaller=smaller):
+        for fuse_tasks, shared, smaller, cooperative_only in (
+            (False, False, False, False), (True, False, False, False),
+            (True, True, False, False), (True, False, True, False),
+            (True, False, False, True),
+        ):
+            with self.subTest(fuse_tasks=fuse_tasks, shared=shared, smaller=smaller,
+                              cooperative_only=cooperative_only):
                 with hf.trace(graph, shared, smaller).compile(
                     self.root / "gram", fuse_tasks=fuse_tasks,
+                    cooperative_fusion=cooperative_only, fuse_specialized_tasks=not cooperative_only,
                 ) as run:
                     run.start()
                     result = run.result()
@@ -1292,7 +1297,7 @@ class HolographyDemoTest(unittest.TestCase):
                     if not smaller:
                         outputs.append(matrix)
                 compiled = run.artifacts.compiled_dot.read_text(encoding="utf-8")
-                fused = fuse_tasks and not smaller
+                fused = fuse_tasks and not smaller and not cooperative_only
                 self.assertEqual("FusedMatmul" in compiled, fused)
                 self.assertEqual("gram_cast" in compiled, shared or not fused)
                 np.testing.assert_allclose(matrix, matrix.transpose(0, 2, 1), rtol=2e-5)

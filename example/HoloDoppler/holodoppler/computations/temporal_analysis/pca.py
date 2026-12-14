@@ -19,7 +19,7 @@ hf = load_holoflow()
 hnp = hf.numpy
 
 
-def magnitude_sum(field, components):
+def _projection_inputs(field, components):
     n, height, width = field.shape
     # These queues give eigh its own CUDA stream so it can overlap work on adjacent
     # packets. The runtime should infer this placement in the future.
@@ -27,11 +27,24 @@ def magnitude_sum(field, components):
         field, 4 * n, n, n, 2, node_id="pca_input",
     )
     samples = gram_field.reshape((n, height * width), copy=False)
-    covariance = hnp.conj(samples) @ samples.T
+    left = hnp.conj(samples) if field.dtype == hnp.complex64 else samples
+    covariance = left @ samples.T
     covariance = hf.batch_queue(covariance, 2 * n, n, n, node_id="pca_covariance_queue")
     _, vectors = hnp.linalg.eigh(covariance, node_id="pca_eigensolver")
     vectors = hf.batch_queue(vectors, 2 * n, n, n, node_id="pca_vectors_queue")
-    pixels = projection_field.reshape((n, height * width), copy=False).T
+    samples = projection_field.reshape((n, height * width), copy=False)
     start, end = components
-    image = hnp.sum(hnp.abs(pixels @ vectors[:, start:end]), axis=1)
-    return image.reshape((height, width), copy=False)
+    return samples, vectors, start, end
+
+
+def magnitude_sum(field, components):
+    samples, vectors, start, end = _projection_inputs(field, components)
+    image = hnp.sum(hnp.abs(samples.T @ vectors[:, start:end]), axis=1)
+    return image.reshape(field.shape[-2:], copy=False)
+
+
+def project_frames(frames, components):
+    """Output one contiguous float32 sensor plane per selected eigenvector."""
+    samples, vectors, start, end = _projection_inputs(frames.astype(hnp.float32), components)
+    projected = vectors[:, start:end].T @ samples
+    return projected.reshape((end - start, *frames.shape[-2:]), copy=False)

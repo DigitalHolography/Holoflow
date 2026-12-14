@@ -89,10 +89,15 @@ static py::bytes download_bytes(const void *source, size_t size) {
 }
 
 #include "../fusion_v2/compiled_region.hh"
+#include "../fusion_v2/flatfield_fft.hh"
 #include "../fusion_v2/fresnel_atomic.hh"
 #include "../fusion_v2/fresnel_dx.hh"
 #include "cache_study.hh"
 #include "min_schedules.hh"
+
+namespace fusion_study {
+void projection_reference(const void *, const void *, void *, int, cudaStream_t);
+}
 
 using Graph = ht::detail::FresnelCudaGraph;
 using Rings = std::vector<std::shared_ptr<Ring>>;
@@ -252,6 +257,19 @@ class Program {
   }
 
 public:
+  Buffer projection_reference(const Buffer &field, const Buffer &basis) {
+    const auto &a = field->desc(), &b = basis->desc();
+    if (a.rank() != 2 || a.shape[0] != 32 || !a.shape[1] || a.shape[1] > INT_MAX / 32 ||
+        b.shape != std::vector<size_t>{32, 32} || a.dtype != core::DType::CF32 || b.dtype != a.dtype)
+      throw std::invalid_argument("Expected complex64 projection inputs (32, rows) and (32, 32)");
+    auto output = allocate({a.shape[1]}, "F32");
+    steps_.push_back([this, field, basis, output, rows = int(a.shape[1])] {
+      fusion_study::projection_reference(view(field).data(), view(basis).data(), view(output).data(),
+                                         rows, stream_.get());
+    });
+    return output;
+  }
+
   std::pair<Buffer, std::string> compiled_region(const Buffer &input, const std::string &stages,
                                                  bool cooperative) {
     return compiled_graph({{"input", input}}, stages, cooperative, {});
@@ -312,6 +330,36 @@ public:
       driver(cuLaunchKernel(module->kernel, static_cast<unsigned>(blocks), 1, 1, 256, 1, 1, 0,
                             stream, args.data(), nullptr));
     });
+  }
+
+  Buffer flatfield_fft(const Buffer &image, const Buffer &padded, const Buffer &response) {
+    const auto &s = image->desc().shape, &p = padded->desc().shape;
+    if (s.size() != 2 || p.size() != 2 || !s[0] || !s[1] || p[0] < s[0] || p[1] < s[1] ||
+        padded->desc().num_elements() > INT_MAX || image->desc().dtype != core::DType::F32 ||
+        padded->desc().dtype != core::DType::F32 || response->desc().dtype != core::DType::F32 ||
+        response->desc().shape != std::vector<size_t>{p[0], p[1] / 2 + 1})
+      throw std::invalid_argument("Expected FP32 image, padded plane and matching R2C response");
+    auto output   = allocate(s, "F32");
+    auto spectrum = allocate(response->desc().shape, "CF32");
+    auto nominal  = allocate(p, "F32");
+    // Bind the rotating graph's actual addresses on device before each replay.
+    auto io = map(R"(extern "C" __global__ void map_kernel(float *in, float *out, float **io) {
+      if (threadIdx.x == 0) { io[0] = in; io[1] = out; }
+    })", {image, output}, {2}, "CF32");
+    auto forward = std::make_shared<curaii::CufftHandle>();
+    CUFFT_CHECK(cufftSetStream(forward->get(), stream_.get()));
+    size_t work{};
+    CUFFT_CHECK(cufftMakePlan2d(forward->get(), int(p[0]), int(p[1]), CUFFT_R2C, &work));
+    auto inverse = fusion_study::flatfield_inverse_plan(
+        int(s[0]), int(s[1]), int(p[0]), int(p[1]), response->data(), io->data(), stream_.get());
+    steps_.push_back([this, padded, response, io, forward, inverse, spectrum, nominal] {
+      if (view(response).data() != response->data())
+        throw std::invalid_argument("The Gaussian spectrum must stay resident");
+      auto *freq = reinterpret_cast<cufftComplex *>(spectrum->data());
+      CUFFT_CHECK(cufftExecR2C(forward->get(), reinterpret_cast<float *>(view(padded).data()), freq));
+      CUFFT_CHECK(cufftExecC2R(inverse->get(), freq, reinterpret_cast<float *>(nominal->data())));
+    });
+    return output;
   }
 
   Buffer fresnel_mean(const Buffer &field, const Buffer &lens, int strategy) {
@@ -866,9 +914,11 @@ PYBIND11_MODULE(_fusion_gpu, m) {
   py::class_<Program>(m, "Program")
       .def(py::init<>())
       .def("task", &Program::task)
+      .def("projection_reference", &Program::projection_reference)
       .def("compiled_region", &Program::compiled_region)
       .def("compiled_graph", &Program::compiled_graph)
       .def("fresnel_mean", &Program::fresnel_mean)
+      .def("flatfield_fft", &Program::flatfield_fft)
       .def("direct_contrast", &Program::direct_contrast)
       .def("sort_samples", &Program::sort_samples)
       .def("cub_abs_max", &Program::cub_abs_max, py::arg("input"), py::arg("use_iterator"),

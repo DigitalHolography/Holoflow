@@ -27,7 +27,7 @@ class ProductWriter:
         self.count = packet_count if self.streams.original else 0
         self.written = 0
         self.average = config.pipeline.postprocessing.sliding_average
-        self.sigma_px = config.pipeline.postprocessing.flatfield.sigma_px
+        self.flatfield = config.pipeline.postprocessing.flatfield
         self.average_count = self.average.output_count(packet_count) if self.average else 0
         self.averages_written = 0
         if archive is None:
@@ -61,7 +61,8 @@ class ProductWriter:
                 series = self.archive.create_dataset(name, (count, *shape), dtype="float32")
                 if name.endswith("_ff"):
                     source = name.removesuffix("_ff") + ("_avg" if averaged else "")
-                    series.attrs.update(source=source, sigma_px=self.sigma_px)
+                    series.attrs.update(source=source, sigma_px=self.flatfield.sigma_px,
+                                        flatfield_method=self.flatfield.method)
                 if averaged:
                     series.attrs.update(window_size=self.average.window_size,
                                         discard_first=self.average.discard_first)

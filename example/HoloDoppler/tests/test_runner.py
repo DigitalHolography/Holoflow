@@ -15,6 +15,7 @@
 import json
 import shutil
 import struct
+from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 import yaml
 
@@ -25,9 +26,64 @@ from holodoppler.config.models import RunConfig
 from holodoppler.config.profiles import profiles
 
 
+@pytest.mark.parametrize("waits,expected", [
+    ([True], []), ([False, True], ["start", "stop"]),
+    ([False, False], ["start", "stop playback", "stop"]),
+])
+def test_nsight_window(hf, capsys, waits, expected):
+    from holodoppler.runtime.runner import _capture_window
+    settings = profiles()["fast_pca"].nsight
+    timings = []
+    calls = []
+    snapshots = iter([
+        dict(timestamp_seconds=1, successful_emissions=dict(input_fps=20, output_fps=16)),
+        dict(timestamp_seconds=6, successful_emissions=dict(input_fps=30, output_fps=21)),
+    ])
+    native = SimpleNamespace(_profiler_start=lambda: calls.append("start"),
+                             _profiler_stop=lambda: calls.append("stop"))
+    execution = SimpleNamespace(completed=lambda: False, progress=lambda: next(snapshots),
+                                stop=lambda: calls.append("stop playback"))
+
+    def wait(seconds):
+        timings.append(seconds)
+        return waits[len(timings) - 1]
+
+    _capture_window(native, execution, settings, 32, SimpleNamespace(wait=wait))
+    assert timings == [2.0, 5.0][:len(waits)]
+    assert calls == expected
+    report = capsys.readouterr().out
+    assert ("incomplete" in report) == any(waits)
+    if expected:
+        assert "64.0 frames/s" in report and "1.0 packets/s" in report
+
+
+def test_nsight_failure_closes_range(hf, capsys):
+    from holodoppler.runtime.runner import nsight_capture
+    config = profiles()["fast_pca"]
+    config.nsight.enabled = True
+    config.nsight.warmup_seconds = 0
+    calls = []
+    native = SimpleNamespace(_profiler_start=lambda: calls.append("start"),
+                             _profiler_stop=lambda: calls.append("stop"))
+
+    def failed_progress():
+        raise RuntimeError("progress unavailable")
+
+    execution = SimpleNamespace(completed=lambda: False, progress=failed_progress)
+    with pytest.raises(RuntimeError, match="progress unavailable"):
+        with nsight_capture(native, execution, config) as capture:
+            capture.result(timeout=2)
+    assert calls == ["start", "stop"]
+    assert "Nsight capture incomplete" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("load_kind", ["live", "cpu_cached"])
-@pytest.mark.parametrize("profile,subset", [("fast_fft", False), ("fast_fft", True), ("fast_pca", False)])
-def test_recording(tmp_path, profile, subset, load_kind, hf, monkeypatch, capsys):
+@pytest.mark.parametrize("profile,subset,fusion,order", [
+    ("fast_fft", False, False, None), ("fast_fft", True, False, None), ("fast_fft", False, True, None),
+    ("fast_pca", False, False, "spatial_first"), ("fast_pca", False, True, "spatial_first"),
+    ("fast_pca", False, False, "temporal_first"), ("fast_pca", False, True, "temporal_first"),
+])
+def test_recording(tmp_path, profile, subset, fusion, order, load_kind, hf, monkeypatch, capsys):
     np = pytest.importorskip("numpy")
     h5py = pytest.importorskip("h5py")
     from holodoppler.runtime.recording import recording_graph
@@ -38,6 +94,7 @@ def test_recording(tmp_path, profile, subset, load_kind, hf, monkeypatch, capsys
     source.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 7, 5, 27,
                                    raw.nbytes, 0, bytes(35)) + raw.tobytes())
     data = profiles()[profile].model_dump()
+    data["cooperative_fusion"] = fusion
     data["input"].update(path=str(source), first_frame=1, end_frame=27, load_kind=load_kind)
     data["outputs"]["export_perfetto"] = load_kind == "live" and hf._native.perfetto_available()
     if (subset or profile == "fast_pca") and shutil.which("dot"):
@@ -50,13 +107,15 @@ def test_recording(tmp_path, profile, subset, load_kind, hf, monkeypatch, capsys
         if subset:
             analysis["frequency_selection"]["ranges"] = [(1, 2), (3, 4)]
     else:
-        analysis["components"] = (1, 3)
+        analysis.update(components=(1, 3), transform_order=order)
     data["acquisition"]["pixel_pitch_m"] = (2e-5, 3e-5)
     data["pipeline"]["propagation"].update(distance_m=-0.386, apply_output_phase_offset=True)
     config = RunConfig.model_validate(data)
     graph = hf.trace(recording_graph, config, 25)
     descriptor = graph.to_json()
     nodes = descriptor["nodes"]
+    spatial_fft, = (node for node in nodes.values() if node["type"] == "numpy.fft.fft2")
+    assert spatial_fft["params"]["norm"] == ("backward" if profile == "fast_pca" else "ortho")
     path = ["recording", "ingress", "input_fps", "upload_frames", "device_frames"]
     if load_kind == "live":
         path.insert(3, "host_frames")
@@ -74,6 +133,12 @@ def test_recording(tmp_path, profile, subset, load_kind, hf, monkeypatch, capsys
     settings.write_text(yaml.safe_dump(config.model_dump(mode="json")))
     assert main(["run", str(settings)]) == 0
     report = capsys.readouterr().out
+    assert ("Cooperative regions:" in report) == fusion
+    if fusion and profile == "fast_fft":
+        assert "(cuda-map)" in report
+    if fusion and order == "spatial_first":
+        assert "(cublas-conjugate-output)" in report
+        assert "(cuda-matmul-transform-reduce)" in report
     assert "Input frames" in report and "Output packets" in report
     assert "6 matched, 0 unmatched" in report
     assert any(line.split()[:3] == ["Input", "frames", "24"] for line in report.splitlines())
@@ -86,12 +151,17 @@ def test_recording(tmp_path, profile, subset, load_kind, hf, monkeypatch, capsys
     if config.outputs.export_graphs:
         report, = graphs.glob("run-*/section_cuda_graphs.json")
         sections = json.loads(report.read_text())
+        # A cooperative replacement retains its terminal node's name.
+        fft_name, = (name for name, node in nodes.items() if node["type"] == "numpy.fft.fft2")
         compute, = (section for section in sections
-                    if any(task["kind"] == "numpy.fft.fft2" for task in section["tasks"]))
+                    if any(task["name"] == fft_name for task in section["tasks"]))
         assert compute["launches"] > 0, compute["blockers"]
         if profile == "fast_pca":
             solver, = (s for s in sections if any(t["name"] == "pca_eigensolver" for t in s["tasks"]))
-            matrices = [s for s in sections if any(t["kind"] == "numpy.matmul" for t in s["tasks"])]
+            products = {name for name, node in nodes.items() if node["type"] == "numpy.matmul"}
+            if fusion and order == "spatial_first":
+                products.update(name for name, node in nodes.items() if node["type"] == "numpy.sum")
+            matrices = [s for s in sections if any(t["name"] in products for t in s["tasks"])]
             assert len(matrices) == 2 and solver not in matrices
             for stage in [solver, *matrices]:
                 assert stage["launches"] > 0, stage["blockers"]
@@ -110,7 +180,8 @@ def test_recording(tmp_path, profile, subset, load_kind, hf, monkeypatch, capsys
         assert output.attrs["first_frame"] == 1
         for packet in range(6):
             start = 1 + packet * 4
-            field = np.fft.fft2(raw[start:start+4] * np.exp(1j * phase), norm="ortho")
+            field = np.fft.fft2(raw[start:start+4] * np.exp(1j * phase),
+                                norm=config.pipeline.propagation.normalization)
             if profile == "fast_fft":
                 bins = [1, 3] if subset else [1, 2, 3]
                 power = abs(np.fft.fft(field, axis=0, norm="ortho")[bins]) ** 2
@@ -211,6 +282,9 @@ def test_run_without_hdf5(tmp_path, hf, diagnostics, capsys, monkeypatch):
     graphs = diagnostics and shutil.which("dot") is not None
     trace = diagnostics and hf._native.perfetto_available()
     data["prepare_cuda"] = diagnostics
+    data["nsight"].update(enabled=diagnostics, warmup_seconds=60)
+    if diagnostics:
+        monkeypatch.setenv("NSYS_PROFILING_SESSION_ID", "test")
     data["outputs"].update(directory=str(directory), export_hdf5=False, batch_size=2,
                            export_graphs=graphs, export_perfetto=trace)
     archive = directory / "input.h5"
@@ -233,6 +307,7 @@ def test_run_without_hdf5(tmp_path, hf, diagnostics, capsys, monkeypatch):
     assert "3 matched, 0 unmatched" in report
     assert "Averaged images per product: 2" in report
     assert ("CUDA preparation:" in report) == diagnostics
+    assert ("Nsight capture incomplete" in report) == diagnostics
     assert batches == {False: [2, 1], True: [2]}
     assert str(archive) not in report
     assert (directory / "compilation_success.svg").exists() == graphs
@@ -292,7 +367,8 @@ def test_complex_propagation(tmp_path, offset, z, shape, hf):
     np.testing.assert_allclose(actual, reference, rtol=2e-5, atol=1e-5)
 
 @pytest.mark.parametrize("uplo", ["L", "U"])
-def test_numpy_eigenpairs_and_reduction(tmp_path, hf, uplo):
+@pytest.mark.parametrize("real", [True, False])
+def test_numpy_eigenpairs_and_reduction(tmp_path, hf, uplo, real):
     np = pytest.importorskip("numpy")
     from holoflow import numpy as hnp
 
@@ -305,8 +381,11 @@ def test_numpy_eigenpairs_and_reduction(tmp_path, hf, uplo):
         values = hf.sources.holofile(str(source), batch_size=1, loop=False).to("device")
         with hnp.target():
             matrix = values.astype(hnp.float32).reshape((3, 3), copy=False)
-            complex_matrix = matrix.astype(hnp.complex64) + hnp.copy(matrix.T) * 1j
-            gram = hnp.conj(complex_matrix).T @ complex_matrix
+            if real:
+                gram = matrix.T @ matrix
+            else:
+                complex_matrix = matrix.astype(hnp.complex64) + hnp.copy(matrix.T) * 1j
+                gram = hnp.conj(complex_matrix).T @ complex_matrix
             eigenvalues, vectors = hnp.linalg.eigh((gram + matrix).T, UPLO=uplo)
             column_sums = hnp.sum(hnp.square(matrix.T), axis=1)
             return tuple(hf.sinks.numpy(x) for x in (eigenvalues, vectors, column_sums))
@@ -314,7 +393,8 @@ def test_numpy_eigenpairs_and_reduction(tmp_path, hf, uplo):
     with hf.trace(graph).compile(capture=False) as execution:
         execution.start()
         eigenvalues, vectors, sums = execution.result()
-    matrix = raw[0] + 1j * raw[0].T
+    assert vectors.dtype == (np.float32 if real else np.complex64)
+    matrix = raw[0].astype(np.float32) if real else raw[0] + 1j * raw[0].T
     gram = matrix.conj().T @ matrix
     triangle = (gram + raw[0]).T
     half = np.tril(triangle, -1) if uplo == "L" else np.triu(triangle, 1)
@@ -322,6 +402,39 @@ def test_numpy_eigenpairs_and_reduction(tmp_path, hf, uplo):
     np.testing.assert_allclose(eigenvalues, np.linalg.eigvalsh(gram), atol=1e-4)
     np.testing.assert_allclose(gram @ vectors, vectors * eigenvalues, atol=1e-4)
     np.testing.assert_array_equal(sums, (raw[0] ** 2).sum(axis=0))
+
+@pytest.mark.parametrize("uplo", ["L", "U"])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_numpy_eigh_32(tmp_path, hf, uplo, transposed):
+    np = pytest.importorskip("numpy")
+    from holoflow import numpy as hnp
+
+    # Distinct triangles exercise both the dense Jacobi path and the strided fallback.
+    raw = np.random.default_rng(17).integers(0, 100, (3, 32, 32), dtype=np.uint16)
+    source = tmp_path / "matrices.holo"
+    source.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 32, 32, len(raw),
+                                   raw.nbytes, 0, bytes(35)) + raw.tobytes())
+
+    def graph():
+        frames = hf.sources.holofile(str(source), batch_size=1, loop=False).to("device")
+        with hnp.target():
+            a = frames.astype(hnp.float32).reshape((32, 32), copy=False)
+            w, v = hnp.linalg.eigh(a.T if transposed else a, UPLO=uplo)
+            return hf.sinks.numpy(w), hf.sinks.numpy(v)
+
+    with hf.trace(graph).compile(capture=False) as execution:
+        execution.start()
+        values, vectors = execution.result()
+    assert values.dtype == vectors.dtype == np.float32
+    for matrix, w, v in zip(raw, values.reshape(-1, 32), vectors.reshape(-1, 32, 32), strict=True):
+        a = (matrix.T if transposed else matrix).astype(np.float64)
+        half = np.tril(a, -1) if uplo == "L" else np.triu(a, 1)
+        a = half + half.T + np.diag(a.diagonal())
+        assert np.all(np.diff(w) >= 0)
+        np.testing.assert_allclose(w, np.linalg.eigvalsh(a), atol=0.005, rtol=1e-5)
+        assert np.linalg.norm(a @ v - v * w) / np.linalg.norm(a) < 1e-4
+        np.testing.assert_allclose(v.T @ v, np.eye(32), atol=1e-4)
+
 
 def test_numpy_exceptional_values(tmp_path, hf):
     np = pytest.importorskip("numpy")

@@ -29,6 +29,7 @@ def profiles() -> dict[str,RunConfig]:
         if products is not None: data['outputs']['products']=products
         out[name]=RunConfig.model_validate(data)
     add('fast_fft',fast,'Dedicated 64-frame FFT packets with asymmetric native bins; review §7.')
-    pca=deepcopy(fast); pca['temporal_analysis']=dict(method='pca',components=[0,16])
+    pca=deepcopy(fast); pca['temporal_analysis']=dict(method='pca',transform_order='temporal_first',components=[0,16])
+    pca['propagation']['normalization']='backward'
     add('fast_pca',pca,'Dedicated fast PCA, 16 weakest modes, magnitude sum; review §7.5.',products=['pca_sum'])
     return out
