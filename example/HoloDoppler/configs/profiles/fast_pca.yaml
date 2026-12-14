@@ -14,7 +14,8 @@ provenance:
 input:
   # Recording path; null in reusable profiles. Required for run.
   # Default: null
-  path: null
+  # path: null
+  path: "C:\\Users\\Nizhnevartovsk\\Downloads\\250527_GUJ_L_2.holo"
   # Raw recording format.
   # Allowed: auto, holo
   # Default: "auto"
@@ -22,7 +23,7 @@ input:
   # Read packets on demand or preload the selected frames into CPU memory.
   # Allowed: live, cpu_cached
   # Default: "live"
-  load_kind: live
+  load_kind: cpu_cached
   # First raw frame, inclusive.
   # Default: 0
   # Constraints: minimum=0
@@ -45,7 +46,7 @@ pipeline:
     # Contiguous samples per independent packet.
     # Default: 64
     # Constraints: exclusiveMinimum=0
-    window_size: 64
+    window_size: 32
     # Dedicated fast path does not decimate.
     # Fixed: 1
     # Default: 1
@@ -88,7 +89,8 @@ pipeline:
     eigenvalue_order: ascending
   postprocessing:
     # Default: null
-    sliding_average: null
+    sliding_average:
+      window_size: 64
     flatfield:
       # Spatial Gaussian standard deviation in pixels for corrected intensity products.
       # Default: 35.0
@@ -97,16 +99,16 @@ pipeline:
       # Spatial filtering reflects edges. Periodic FFT wraps across opposite edges.
       # Allowed: spatial_reflect, fft_periodic
       # Default: "spatial_reflect"
-      method: spatial_reflect
+      method: fft_periodic
 # Run CUDA benchmark preparation after compilation and before processing the recording.
 # Default: false
-prepare_cuda: false
+prepare_cuda: true
 # Enable cooperative compiler fusion. Specialized fusion passes are always disabled in HoloDoppler.
 # Default: false
-cooperative_fusion: false
+cooperative_fusion: true
 # Loop complete packets until Ctrl+C or the end of Nsight capture. Requires outputs.export_hdf5 to be false.
 # Default: false
-steady_state: false
+steady_state: true
 nsight:
   # Launch Nsight Systems from the CLI and save one timed capture in the output directory.
   # Default: false
@@ -117,27 +119,28 @@ nsight:
   # Seconds to run before starting capture.
   # Default: 2.0
   # Constraints: minimum=0
-  warmup_seconds: 2.0
+  warmup_seconds: 5.0
   # Seconds to capture before stopping execution automatically.
   # Default: 5.0
   # Constraints: exclusiveMinimum=0
-  capture_seconds: 5.0
+  capture_seconds: 1.5
 outputs:
   # Default: null
-  directory: null
+  # directory: null
+  directory: "D:\\tmp"
   # Reconstructed time points per batch delivered by each output stream.
   # Default: 1
   # Constraints: exclusiveMinimum=0
-  batch_size: 1
+  batch_size: 8
   # Write the selected product streams to an HDF5 archive.
   # Default: true
-  export_hdf5: true
+  export_hdf5: false
   # Export descriptor and compiled graphs as DOT and SVG beside the recording output.
   # Default: false
-  export_graphs: false
+  export_graphs: true
   # Save the Holoflow runtime trace beside the recording output.
   # Default: false
-  export_perfetto: false
+  export_perfetto: true
   # Fixed: hdf5
   # Default: "hdf5"
   format: hdf5
@@ -145,8 +148,8 @@ outputs:
   # Default: "float32"
   dtype: float32
   # Steady-state downloads only. Use auto for per-image min/max or [low, high] per product. Empty keeps float32.
-  uint8_ranges: {}
+  uint8_ranges: auto
   # Products to compute and stream. Select a primary intensity with the _ff suffix for flat-field correction.
   # Constraints: minItems=1
-  products: [pca_sum]
+  products: [pca_sum, pca_sum_ff]
 figures: {}
