@@ -21,7 +21,9 @@
 #include <filesystem>
 #include <format>
 #include <limits>
+#include <optional>
 #include <system_error>
+#include <utility>
 
 namespace holovibes::pipeline {
 
@@ -54,6 +56,20 @@ int max_time_z_end(const Settings &settings) {
   }
 
   return settings.time_window;
+}
+
+// Width and height of the image the 3D cuts are taken from, when the source size is known. Fresnel
+// output sizes are left to the graph builder.
+std::optional<std::pair<int, int>> processed_image_extent(const Settings          &settings,
+                                                          const ValidationContext &context) {
+  if (!context.source_width || !context.source_height ||
+      settings.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION) {
+    return std::nullopt;
+  }
+  if (settings.spacial_method == SpacialMethod::ANGULAR_SPECTRUM && settings.asp_padding_enabled) {
+    return std::pair{settings.asp_padded_width, settings.asp_padded_height};
+  }
+  return std::pair{*context.source_width, *context.source_height};
 }
 
 } // namespace
@@ -392,7 +408,6 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
                 {SettingsField::TimeWindow, SettingsField::TimeZBegin, SettingsField::TimeZEnd});
     }
 
-    // Upper bounds depend on the propagated image size and are checked by the graph builder.
     const bool invalid_cut_range =
         settings.time_x_begin < 0 || settings.time_x_end <= settings.time_x_begin ||
         settings.time_y_begin < 0 || settings.time_y_end <= settings.time_y_begin;
@@ -400,6 +415,18 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
       add_issue(result, ValidationSeverity::Error, "view_3d_cuts_range_invalid",
                 "3D cut X and Y ranges must start at zero or above and have a strictly positive "
                 "width.",
+                {SettingsField::View3DCuts});
+    }
+
+    // The OCT bands follow the volume once it exists, so only live cuts have a fixed image.
+    const auto extent = processed_image_extent(settings, context);
+    if (settings.view_3d_cuts && !oct && !invalid_cut_range && extent &&
+        (settings.time_x_end > extent->first || settings.time_y_end > extent->second)) {
+      add_issue(result, ValidationSeverity::Error, "view_3d_cuts_range_out_of_bounds",
+                std::format("3D cut X and Y range ends ({}, {}) must not exceed the processed "
+                            "image size ({} x {}).",
+                            settings.time_x_end, settings.time_y_end, extent->first,
+                            extent->second),
                 {SettingsField::View3DCuts});
     }
   }

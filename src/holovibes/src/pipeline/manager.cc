@@ -1386,8 +1386,17 @@ void Manager::queue_oct_present() {
   const auto present = [this]() {
     oct_present_queued_ = false;
     const std::lock_guard lock(mtx_);
-    if (oct_session_) {
+    if (!oct_session_) {
+      return;
+    }
+    try {
       present_oct();
+    } catch (const std::exception &e) {
+      // Same outcome as a failed update: close the viewer and tell the UI.
+      stop_oct();
+      const QString msg = QString("Failed to present the OCT volume: %1").arg(e.what());
+      logger()->error("[Manager::queue_oct_present] {}", msg.toStdString());
+      emit update_pipeline_failure(msg);
     }
   };
   HOLOVIBES_CHECK(QMetaObject::invokeMethod(this, present, Qt::QueuedConnection));

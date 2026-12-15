@@ -2911,10 +2911,11 @@ void MainWindow::update_if_running() {
   if (loading_holofile_) {
     return;
   }
-  // A paused OCT viewer only stops playback: its volume can still be sliced. Any other change
-  // while paused, including a switch of image mode, is applied on the next Start.
+  // A paused OCT viewer keeps its volume sliceable, so its changes apply at once, including the
+  // switch to another image mode that releases the session. Without a viewer, changes made while
+  // paused are applied on the next Start.
   const bool oct = render_widget_->is_oct_mode();
-  if (pipeline_paused_ && !(oct && oct_viewer_open_)) {
+  if (pipeline_paused_ && !oct_viewer_open_) {
     paused_settings_dirty_ = true;
     return;
   }
@@ -2935,8 +2936,12 @@ void MainWindow::update_if_running() {
 
   display_workspace_->reset_visualization_content();
   update_in_progress_ = true;
-  // The paused viewer is now in sync with every setting, including earlier non-OCT edits.
-  paused_settings_dirty_ = false;
+  if (!oct) {
+    close_oct_viewer();
+  }
+  // A paused OCT viewer is now in sync with every setting. Leaving OCT released it instead: the
+  // live graph is not built yet, so the next Start must rebuild it.
+  paused_settings_dirty_ = pipeline_paused_ && !oct;
   import_widget_->set_start_enabled(false);
   refresh_command_bar();
   pipeline::Settings settings = get_pipeline_settings();

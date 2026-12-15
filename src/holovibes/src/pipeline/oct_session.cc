@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <string>
 
 #include "holoflow/runtime/compiler.hh"
@@ -28,6 +29,7 @@
 #include "holotask/syncs/conversion.hh"
 #include "holotask/syncs/memcpy.hh"
 #include "holotask/syncs/volume_slice.hh"
+#include "logger.hh"
 
 namespace holovibes::pipeline {
 
@@ -56,7 +58,14 @@ void register_oct_tasks(holoflow::core::Registry &registry, tasks::sinks::OctVol
 
 OctSession::OctSession() { register_oct_tasks(registry_, &volume_); }
 
-OctSession::~OctSession() { stop(); }
+OctSession::~OctSession() {
+  // A failed stream synchronization must not escape a destructor.
+  try {
+    stop();
+  } catch (const std::exception &e) {
+    logger()->error("[OctSession::~OctSession] Could not stop the OCT graph cleanly: {}", e.what());
+  }
+}
 
 void OctSession::start(const std::filesystem::path &path, const OctSettings &settings,
                        float wavelength_m, VolumeCallback on_volume) {

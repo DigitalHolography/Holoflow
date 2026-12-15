@@ -69,6 +69,14 @@ constexpr int kFrameSideMultiple = 2;
 // Time is the batch axis of the [window, height, width] stack.
 constexpr int kTimeAxis = 0;
 
+// Bytes per pixel of the tensors alive at once. Each is window x height x width and none is
+// computed in place: the raw frames (up to 16 bits), the F32 input, the CF32 Angular Spectrum and
+// FFT outputs, the F32 magnitude and the F32 volume kept by the sink.
+constexpr std::uint64_t kRawFrameBytesPerPixel = 2;
+const std::uint64_t     kWorkingBytesPerPixel =
+    kRawFrameBytesPerPixel + 3 * holoflow::core::size_of(holoflow::core::DType::F32) +
+    2 * holoflow::core::size_of(holoflow::core::DType::CF32);
+
 /// The reader paces frames, the viewer windows.
 int frames_per_second(const OctSettings &settings) {
   const std::int64_t frames = std::int64_t{settings.playback_fps} * settings.window;
@@ -139,8 +147,7 @@ void validate_oct_settings(const OctSettings &settings, const OctSource &source)
         std::format("OCT window must be between {} and {} frames.", kOctMinWindow, source.frames));
   }
   const std::uint64_t working_bytes = std::uint64_t(settings.window) * std::uint64_t(source.width) *
-                                      std::uint64_t(source.height) *
-                                      holoflow::core::size_of(holoflow::core::DType::CF32);
+                                      std::uint64_t(source.height) * kWorkingBytesPerPixel;
   if (working_bytes > kOctMaxWorkingBytes) {
     throw std::invalid_argument(
         std::format("OCT window of {} frames needs {} MiB of GPU memory, the limit is {} MiB.",

@@ -108,6 +108,16 @@ TEST(OctPipelineTest, RejectsWorkingSetAboveCap) {
       std::invalid_argument);
 }
 
+TEST(OctPipelineTest, CountsEveryStageOfTheWorkingSet) {
+  // The Angular Spectrum output alone is exactly at the cap; the FFT output, the F32 input and the
+  // volumes come on top of it.
+  constexpr int kSide       = 1024;
+  constexpr int kLongWindow = 512;
+  EXPECT_THROW(validate_oct_settings({.window = kLongWindow},
+                                     {.width = kSide, .height = kSide, .frames = kLongWindow}),
+               std::invalid_argument);
+}
+
 TEST(OctPipelineTest, SettingsRoundTripThroughJson) {
   const OctSettings settings{.window           = 256,
                              .temporal_focus_m = 0.003,

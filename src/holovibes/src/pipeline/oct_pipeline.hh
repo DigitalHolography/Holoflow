@@ -69,7 +69,7 @@ inline constexpr int kOctMinWindow = 2;
 /// Fastest window playback the OCT viewer offers.
 inline constexpr int kMaxOctPlaybackFps = 240;
 
-/// Largest complex working tensor (window x height x width CF32) the reconstruction may allocate.
+/// Most GPU memory the reconstruction's tensors may hold together, see validate_oct_settings.
 inline constexpr std::uint64_t kOctMaxWorkingBytes = std::uint64_t{4} << 30;
 
 /// Registry kind of the sink that receives the reconstructed [window, height, width] F32 volume.
