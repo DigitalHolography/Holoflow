@@ -13,9 +13,11 @@
 # limitations under the License.
 
 """Check the temporal computations directly on a packet before spatial centering."""
+import json
 import struct
 
 import numpy as np
+import pytest
 
 
 def test_temporal_maps(tmp_path, hf):
@@ -52,3 +54,134 @@ def test_temporal_maps(tmp_path, hf):
                 "pca_sum": abs(pixels @ vectors[:, 1:3]).sum(1).reshape(3, 7)}
     for name, reference in expected.items():
         np.testing.assert_allclose(actual[name], reference, rtol=2e-4, atol=1e-5 * abs(reference).max())
+
+
+def write_packets(tmp_path, raw):
+    source = tmp_path / "sensor.holo"
+    count, height, width = raw.shape
+    with source.open("wb") as stream:
+        stream.write(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, raw.itemsize * 8, width, height,
+                                 count, raw.nbytes, 0, bytes(35)))
+        raw.tofile(stream)
+    return str(source)
+
+
+def test_u8_projection_replay(tmp_path, hf):
+    from holodoppler.computations.temporal_analysis.pca import project_frames
+
+    # Disjoint supports and strictly increasing energies give a known basis
+    # up to sign. Change both amplitude and location across the queue wrap.
+    packets = 8
+    raw = np.zeros((packets, 32, 320, 512), np.uint8)
+    for packet, frames in enumerate(raw):
+        for i, frame in enumerate(frames):
+            frame[i * 10 + packet, :] = i + packet + 1
+    shuffled = np.stack([np.roll(frames, i, axis=0) for i, frames in enumerate(raw)])
+    source = write_packets(tmp_path, shuffled.reshape(-1, 320, 512))
+
+    def graph():
+        frames = hf.sources.holofile(source, batch_size=32, loop=False).to("device")
+        with hf.numpy.target():
+            y = project_frames(frames, (7, 23), queue_packets=4, direct_u8=True)
+            return hf.sinks.numpy(hf.batch_queue(y, 64, 16, 16))
+
+    trace = hf.trace(graph)
+    casts = {k for k, node in trace.to_json()["nodes"].items() if node["type"] == "numpy.astype"}
+    assert len(casts) == 2
+    with trace.compile(log_dir=tmp_path, capture=False, cooperative_fusion=True,
+                       fuse_specialized_tasks=False) as execution:
+        products = {path: set(execution.cooperative_stages[name])
+                    for name, path in execution.cooperative_paths.items()}
+        matrices = {name for name, path in execution.cooperative_paths.items() if path.startswith("cuda-u8-")}
+        assert len(products["cuda-u8-gram"] & casts) == 1
+        assert len(products["cuda-u8-projection"] & casts) == 1
+        assert casts <= products["cuda-u8-gram"] | products["cuda-u8-projection"]
+        execution.start()
+        actual = execution.result()
+    hf._native.flush_diagnostics()
+    report, = tmp_path.glob("run-*/section_cuda_graphs.json")
+    sections = [section for section in json.loads(report.read_text())
+                if any(task["name"] in matrices for task in section["tasks"])]
+    assert len(sections) == 2
+    for section in sections:
+        assert section["launches"] > 0, section["blockers"]
+    assert actual.dtype == np.float32
+    for packet, y in enumerate(actual.reshape(packets, 16, 320, 512)):
+        np.testing.assert_array_equal(np.abs(y), raw[packet, 7:23])
+
+
+@pytest.mark.parametrize("export", [False, True])
+def test_u8_gram_saturated_and_exported(tmp_path, hf, export):
+    raw = np.full((32, 320, 512), 255, np.uint8)
+    source = write_packets(tmp_path, raw)
+
+    def graph():
+        frames = hf.sources.holofile(source, batch_size=32, loop=False).to("device")
+        with hf.numpy.target():
+            x = frames.reshape((32, 320 * 512), copy=False).astype(hf.numpy.float32)
+            gram = hf.sinks.numpy(x @ x.T)
+            return (gram, hf.sinks.numpy(x)) if export else gram
+
+    with hf.trace(graph).compile(capture=False, cooperative_fusion=True,
+                                 fuse_specialized_tasks=False) as execution:
+        assert ("cuda-u8-gram" in execution.cooperative_paths.values()) == (not export)
+        execution.start()
+        result = execution.result()
+    if export:
+        result, values = result
+        np.testing.assert_array_equal(values, raw.reshape(32, -1))
+    expected = np.full((32, 32), 320 * 512 * 255**2, np.float32)
+    assert result.dtype == np.float32
+    if export:
+        np.testing.assert_allclose(result, expected, rtol=2e-4)
+    else:
+        np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("dtype,width,order,fusion,modes,direct", [
+    (np.uint8, 512, "temporal_first", True, 16, True),
+    (np.uint8, 512, "temporal_first", False, 16, False),
+    (np.uint8, 511, "temporal_first", True, 16, False),
+    (np.uint8, 512, "temporal_first", True, 15, False),
+    (np.uint16, 512, "temporal_first", True, 16, False),
+    (np.uint8, 512, "spatial_first", True, 16, False),
+])
+def test_fast_pca_upload(tmp_path, hf, dtype, width, order, fusion, modes, direct):
+    from holodoppler.config.profiles import profiles
+    from holodoppler.runtime.recording import recording_graph
+
+    cfg = profiles()["fast_pca"]
+    cfg.input.path = write_packets(tmp_path, np.zeros((32, 320, width), dtype))
+    cfg.pipeline.partitioning.window_size = 32
+    cfg.pipeline.temporal_analysis.transform_order = order
+    cfg.pipeline.temporal_analysis.components = (0, modes)
+    cfg.cooperative_fusion = fusion
+    graph = hf.trace(recording_graph, cfg, 32).to_json()
+    successor, = (e["to"] for e in graph["edges"] if e["from"] == "upload_frames")
+    assert successor == ("pca_input" if direct else "device_frames")
+    assert graph["nodes"]["pca_input"]["params"]["target_capacity"] == 128
+    if order == "temporal_first":
+        casts = [node for node in graph["nodes"].values() if node["type"] == "numpy.astype"]
+        assert len(casts) == (2 if direct else 1)
+
+
+@pytest.mark.parametrize("mode,step", [("fast_f16", 1), (1, 1), ("default", 2)])
+def test_u8_gram_declines_unknown_math_mode_or_stride(tmp_path, hf, mode, step):
+    raw = np.full((32, 320, 512 * step), 1, np.uint8)
+    if step == 2:
+        raw[:, :, 1::2] = 9
+    source = write_packets(tmp_path, raw)
+
+    def graph():
+        frames = hf.sources.holofile(source, batch_size=32, loop=False).to("device")
+        with hf.numpy.target():
+            samples = frames.reshape((32, 320 * 512 * step), copy=False)
+            x = samples[:, ::step].astype(hf.numpy.float32)
+            return hf.sinks.numpy(hf.numpy.matmul(x, x.T, math_mode=mode))
+
+    with hf.trace(graph).compile(capture=False, cooperative_fusion=True,
+                                 fuse_specialized_tasks=False) as execution:
+        assert "cuda-u8-gram" not in execution.cooperative_paths.values()
+        execution.start()
+        result = execution.result()
+    np.testing.assert_array_equal(result, np.full((32, 32), 320 * 512, np.float32))

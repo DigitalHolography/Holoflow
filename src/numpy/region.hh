@@ -32,4 +32,6 @@ struct Region {
 inline bool is_extremum(Law law) { return law == Law::minimum || law == Law::maximum; }
 
 TaskPtr make_map(const Region &, const hc::SyncCreateCtx &);
+Cost    u8_product_cost(Inputs);
+TaskPtr make_u8_product(Inputs, const hc::SyncCreateCtx &);
 } // namespace numpy::opt

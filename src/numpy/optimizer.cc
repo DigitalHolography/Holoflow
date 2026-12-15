@@ -17,6 +17,7 @@ void check(bool valid) {
 
 struct Plan : Region {
   const ProductBackend    *backend{};
+  bool                     u8_product{};
   std::array<int, 2>       ports{};
   std::array<hc::TDesc, 2> operands;
   unsigned                 absorbable{};
@@ -63,6 +64,30 @@ Cost map_cost(const Region &r) {
 
 void plan_product(Plan &plan, int product, const hc::Registry &registry, const Json &steps) {
   const auto &gemm = plan.stages[product];
+  if (gemm.output.dtype == hc::DType::F32) {
+    // The first external input is the U8 matrix X. Keep a transposed coefficient
+    // slice as the second external input so the task sees its real offset and strides.
+    const auto &cast = plan.stages.front();
+    check(product + 1 == int(plan.stages.size()) && steps[product].at("kind") == "numpy.matmul" &&
+          gemm.settings.is_object() &&
+          (!gemm.settings.contains("math_mode") || gemm.settings.at("math_mode") == "default") &&
+          steps[0].at("kind") == "numpy.astype" &&
+          cast.settings.value("strategy", "Real") == "Real" &&
+          cast.output.dtype == hc::DType::F32 && cast.args == std::vector<int>{-1});
+    if (product == 2) {
+      const auto &view = plan.stages[1];
+      check(plan.inputs.size() == 1 && steps[1].at("kind") == "numpy.transpose" &&
+            view.args == std::vector<int>{0} && view.settings.at("axes") == Json::array({1, 0}) &&
+            gemm.args == std::vector<int>{0, 1});
+    } else {
+      check(product == 1 && plan.inputs.size() == 2 && gemm.args == std::vector<int>{-2, 0});
+    }
+    plan.baseline.pass(bytes(plan.inputs.front()), bytes(cast.output));
+    plan.placement.cost = u8_product_cost(plan.inputs);
+    check(plan.placement.cost < plan.baseline);
+    plan.u8_product = true;
+    return;
+  }
   check(gemm.output.dtype == hc::DType::CF32);
   unsigned mask   = 0;
   auto     toggle = [&](unsigned bit, const Stage &step) {
@@ -227,6 +252,8 @@ public:
     if (settings.value("host", "") != "algebra")
       return fallback->create(in, settings, ctx);
     auto plan = resolve(registry, in, settings);
+    if (plan.u8_product)
+      return make_u8_product(in, ctx);
     if (plan.backend)
       return std::make_unique<ProductTask>(plan, ctx);
     return make_map(plan, ctx);
@@ -259,6 +286,15 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
         laws.at(root) == Law::permutation || is_extremum(laws.at(root)))
       continue;
     bool product = laws.at(root) == Law::product;
+    bool real_product = product && g[root].infer.output_descs.front().dtype == hc::DType::F32;
+    auto can_absorb   = [&](Vertex v) {
+      auto law = laws.at(v);
+      if (!product)
+        return law != Law::product;
+      if (real_product && g[v].spec.kind == "numpy.astype")
+        return g[v].infer.input_descs.front().dtype == hc::DType::U8;
+      return out_degree(v, g) == 1 && (law == Law::conjugate || law == Law::permutation);
+    };
     auto last    = root;
     if (product) {
       while (out_degree(last, g) == 1) {
@@ -281,18 +317,14 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
         if (!laws.contains(v))
           continue;
         auto law = laws.at(v);
-        if (product ? law != Law::conjugate && law != Law::permutation : law == Law::product)
-          continue;
-        if (product && out_degree(v, g) != 1)
+        if (!can_absorb(v))
           continue;
         if (std::ranges::any_of(boost::make_iterator_range(out_edges(v, g)),
                                 [&](auto edge) { return !members.contains(target(edge, g)); }))
           continue;
         if (law == Law::permutation) {
           auto u = source(*in_edges(v, g).first, g);
-          if (!laws.contains(u) || out_degree(u, g) != 1 ||
-              (product ? laws.at(u) != Law::conjugate && laws.at(u) != Law::permutation
-                       : laws.at(u) == Law::product))
+          if (!laws.contains(u) || !can_absorb(u) || (!product && out_degree(u, g) != 1))
             continue;
         }
         if (is_extremum(law) &&

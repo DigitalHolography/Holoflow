@@ -20,14 +20,15 @@ from .runtime.bindings import load_holoflow
 from .outputs.products import ProductStreams
 
 
-def build_products(frames, config, names=None, *, queue_packets=2):
+def build_products(frames, config, names=None, *, queue_packets=2, direct_u8=False):
     acquisition = config.acquisition
     propagation = config.pipeline.propagation
     analysis = config.pipeline.temporal_analysis
     hnp = load_holoflow().numpy
     temporal_first = analysis.method == "pca" and analysis.transform_order == "temporal_first"
     if temporal_first:
-        frames = project_frames(frames, analysis.components, queue_packets=queue_packets)
+        frames = project_frames(frames, analysis.components, queue_packets=queue_packets,
+                                direct_u8=direct_u8)
     field = propagate(frames, pixel_pitch_m=acquisition.pixel_pitch_m,
                       allow_atomic_sum=temporal_first and not propagation.apply_output_phase_offset,
                       wavelength_m=acquisition.wavelength_m, distance_m=propagation.distance_m,

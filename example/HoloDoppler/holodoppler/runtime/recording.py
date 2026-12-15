@@ -73,6 +73,16 @@ def output_branches(group, streams, settings, ranges, *, queue_packets):
     return original, source
 
 
+def use_u8_pca(frames, config):
+    """Keep the original shared cast unless both products can fuse their input conversion."""
+    analysis = config.pipeline.temporal_analysis
+    return (config.cooperative_fusion and analysis.method == "pca"
+            and analysis.transform_order == "temporal_first"
+            and analysis.components[1] - analysis.components[0] == 16
+            and frames.dtype == hnp.uint8 and frames.shape == (32, 320, 512)
+            and frames.strides == (320 * 512, 512, 1) and frames.offset % 16 == 0)
+
+
 def recording_graph(config, end):
     size = config.pipeline.partitioning.window_size
     streams = ProductStreams(config)
@@ -97,9 +107,13 @@ def recording_graph(config, end):
     if config.input.load_kind == "live":
         frames = hf.batch_queue(frames, 2 * size, size, size, node_id="host_frames")
     frames = frames.to("device", node_id="upload_frames")
-    frames = hf.batch_queue(frames, 4 * size, size, size, node_id="device_frames")
+    direct_u8 = use_u8_pca(frames, config)
+    if not direct_u8:
+        # With direct U8 products, the four-packet PCA input queue owns the upload buffer.
+        frames = hf.batch_queue(frames, 4 * size, size, size, node_id="device_frames")
     with hnp.target():
-        products = build_products(frames, config, streams.sources, queue_packets=queue_packets)
+        products = build_products(frames, config, streams.sources, queue_packets=queue_packets,
+                                  direct_u8=direct_u8)
         planes = []
         for name in streams.sources:
             image = products[name]

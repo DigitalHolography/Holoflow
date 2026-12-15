@@ -75,10 +75,14 @@ pipeline:
     components: [0, 16]
 ```
 
-- `temporal_first` converts the sensor packet to float32, forms the real Gram matrix and projects onto the selected eigenvectors. Only those component planes go through Fresnel propagation. With cooperative fusion and no output phase, look for `cufft2-atomic-sum`. It applies the lens on load and sums magnitudes into a cleared output plane on store. Atomic accumulation can change the last bits. The `fft2-separate-sum` fallback runs when callbacks are unavailable.
+- `temporal_first` forms the real Gram matrix and projects onto the selected eigenvectors. Only those component planes go through Fresnel propagation. With cooperative fusion and no output phase, look for `cufft2-atomic-sum`. It applies the lens on load and sums magnitudes into a cleared output plane on store. Atomic accumulation can change the last bits. The `fft2-separate-sum` fallback runs when callbacks are unavailable.
 - `spatial_first` propagates every frame. Look for `cufft2-load-callback`, `cublas-conjugate-output` and `cuda-matmul-transform-reduce` on the 32-frame profile. This path computes the complex Gram matrix and fuses projection through magnitude sum where supported.
 
-Both orders use the same ascending eigenvalue indices. The current unpadded Fresnel operator preserves the Gram matrix up to a common scale in exact arithmetic. FP32 rounding can change the weak eigenvectors. The [3090 study](../../bench/fusion_v2/pca_order.md) measured 44.85% higher throughput with temporal-first, with relative L2 differences of 3.42% on the raw sum and 0.61% after flat-field correction.
+For contiguous 32 × 320 × 512 uint8 packets with 16 selected components and cooperative fusion enabled, temporal-first PCA uploads directly into the shared `pca_input` queue. Look for `cuda-u8-gram` and `cuda-u8-projection` in the runner output. The descriptor still shows two casts. The compiler absorbs one into each matrix product. Other packet formats, component counts and runs with fusion disabled keep the shared float32 conversion.
+
+The direct path computes exact integer dot products and rounds once to float32 before `eigh`. The projection uses float32 coefficients and accumulation. Rounding can rotate weak eigenvectors. On one [RTX 3090 recording](../../bench/fusion_v2/pca_u8.md), relative L2 differences from the shared conversion were 2.65% for raw images and 0.47% for both averaged and corrected images. Set `cooperative_fusion: false` to use the original Gram computation. This also disables other cooperative optimizations.
+
+Both orders use the same ascending eigenvalue indices. The current unpadded Fresnel operator preserves the Gram matrix up to a common scale in exact arithmetic. The earlier [FP32 study](../../bench/fusion_v2/pca_order.md) measured 44.85% higher throughput with temporal-first, with relative L2 differences of 3.42% on the raw sum and 0.61% after flat-field correction.
 
 ### CUDA preparation
 

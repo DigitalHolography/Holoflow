@@ -14,6 +14,7 @@ from zipfile import ZipFile
 from archive import backup_v1, seal
 import fresnel_mean_abs
 import mean_abs
+import nsys_pca_report
 import numpy_pca
 import square_abs
 from volume import declaration
@@ -23,6 +24,43 @@ from run import FRESNEL, FRESNEL_F32, collect_cells, guarded_cell, main
 
 
 class StudyTest(unittest.TestCase):
+    def test_direct_pca_counts_projections(self):
+        types = {0: "numpy.reshape", 1: "numpy.astype", 3: "numpy.matmul", 5: "numpy.astype",
+                 8: "numpy.matmul", 23: "numpy.fft.fft2", 24: "numpy.abs", 25: "numpy.sum",
+                 26: "numpy.fft.fftshift"}
+        for auto, partial in ((False, False), (True, False), (True, True)):
+            with self.subTest(auto=auto, partial=partial), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                tail = ({48: "numpy.astype", 51: "numpy.copy", 72: "numpy.astype", 97: "RFFT2",
+                         98: "numpy.multiply", 99: "IRFFT2", 120: "numpy.astype", 122: "numpy.concatenate"}
+                        if auto else {30: "numpy.copy", 56: "RFFT2", 57: "numpy.multiply",
+                                      58: "IRFFT2", 61: "numpy.concatenate"})
+                nodes = {f"node_{k}": dict(type=v) for k, v in (types | tail).items()}
+                if auto:
+                    nodes["raw_bytes"] = dict(type="BatchQueue")
+                for mode, name in (("attribution", "slots"), ("standard", "details")):
+                    folder = root / mode
+                    seal(folder / "pca_graphs/run-1/graph_spec.json", json.dumps(dict(nodes=nodes)))
+                    launches = [("gram", 3, 5), ("finish_gram", 3, 5), ("project", 8, 2), ("project", 8, 3)]
+                    rows = [dict(stream=1, slot=i, kernel=kernel, calls=calls, total_ns=10*calls,
+                                 task=f"graph: node_{task} (CooperativeFusion)")
+                            for i, (kernel, task, calls) in enumerate(launches)]
+                    if partial and mode == "attribution":
+                        rows[-1]["task"] = None
+                    timeline = [dict(kernel_count=15, summed_kernel_duration_ns=150)]
+                    for stem, data in ((name, rows), ("summary", rows), ("timeline_summary", timeline)):
+                        seal(folder / f"{stem}.json", json.dumps(dict(ok=True, data=dict(rows=data))))
+                if partial:
+                    with self.assertRaisesRegex(ValueError, "Incomplete U8 projection attribution"):
+                        nsys_pca_report.attribute(root)
+                    continue
+                _, packets, groups, _, labels, counter = nsys_pca_report.attribute(root)
+                self.assertEqual((packets, counter), (5, "node_8"))
+                self.assertEqual(len(groups[counter]), 2)
+                self.assertEqual(len(groups["node_3"]), 2)
+                self.assertIn("projection", labels[counter])
+                self.assertNotIn("node_0", labels)
+
     def test_matrix_cells_keep_their_physical_shape(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

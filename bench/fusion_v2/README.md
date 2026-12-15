@@ -86,6 +86,8 @@ In matched Nsight Systems captures (10–1,500 ms), the share of launch calls th
 
 ### HoloDoppler PCA on the standalone NumPy backend
 
+The [direct U8 study](pca_u8.md) compares the original shared float32 conversion with `cuda-u8-gram` and `cuda-u8-projection`. It measures complete temporal-first playback and separate CUDA Graph timings, including the effect of Gram rounding on weak components.
+
 The [FP32 eigensolver study](pca_eigh.md) ranks the temporal-first pipeline costs from Nsight Systems. The NumPy backend now uses single-matrix cuSOLVER Jacobi for contiguous 32 × 32 FP32 inputs. Integration raised median throughput by 13.30% on the RTX 3090.
 
 The [FP32 PCA order study](pca_order.md) compares spatial-first and temporal-first execution on the RTX 3090. Propagating the 16 selected components and accumulating magnitudes in a cuFFT store callback raised steady-state throughput from 2,003 to 2,902 packets/s. Relative L2 changed by 3.42% for the raw sum and 0.61% after flat-field correction.

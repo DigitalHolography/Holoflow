@@ -80,9 +80,45 @@ TEMPORAL_TASKS = {
 }
 
 
-def temporal_first(folder):
-    spec, = (folder / "standard").glob("*_graphs/*/graph_spec.json")
-    return json.loads(spec.read_text(encoding="utf-8"))["nodes"]["node_0"]["type"] == "numpy.astype"
+def task_layout(nodes):
+    """Return checked descriptor types, task labels and a single-launch packet counter."""
+    first = nodes["node_0"]["type"]
+    if first == "numpy.reshape":
+        # Both reader-local casts disappear. The two-launch Gram cannot count packets.
+        expected = {"node_0": "numpy.reshape", "node_1": "numpy.astype", "node_3": "numpy.matmul",
+                    "node_5": "numpy.astype", "node_8": "numpy.matmul", "node_23": "numpy.fft.fft2",
+                    "node_24": "numpy.abs", "node_25": "numpy.sum", "node_26": "numpy.fft.fftshift"}
+        labels = {"node_3": "U8 PCA Gram matrix", "node_8": "U8 PCA projection",
+                  "node_23": "Fresnel propagation", "node_24": "Fresnel with compact magnitudes",
+                  "node_25": "Fresnel magnitude sum", "node_26": "FFT shift",
+                  "pca_eigensolver": "Real PCA eigensolver", "output_sliding_average": "Sliding average",
+                  "flatfield_divide": "Flat-field division"}
+        if "raw_bytes" in nodes:
+            expected.update(raw_bytes="BatchQueue", node_48="numpy.astype", node_72="numpy.astype",
+                            node_120="numpy.astype")
+            labels.update(node_48="Scale raw image", node_72="Scale averaged image",
+                          node_120="Flat-field division and scaling")
+            copy, fft, pack = 51, 97, 122
+        else:
+            copy, fft, pack = 30, 56, 61
+        for index, kind, label in ((copy, "numpy.copy", "Copy before averaging"),
+                                   (fft, "RFFT2", "Flat-field forward FFT"),
+                                   (fft+1, "numpy.multiply", "Flat-field mask"),
+                                   (fft+2, "IRFFT2", "Flat-field inverse FFT"),
+                                   (pack, "numpy.concatenate", "Pack averaged outputs")):
+            expected[f"node_{index}"] = kind
+            labels[f"node_{index}"] = label
+        return expected, labels, "node_8"
+    if first == "numpy.astype":
+        expected = {"node_0": "numpy.astype", "node_3": "numpy.matmul", "node_7": "numpy.matmul",
+                    "node_22": "numpy.fft.fft2", "node_23": "numpy.abs", "node_24": "numpy.sum",
+                    "node_25": "numpy.fft.fftshift", "node_29": "numpy.copy", "node_55": "RFFT2",
+                    "node_56": "numpy.multiply", "node_57": "IRFFT2", "node_58": "numpy.concatenate"}
+        return expected, TEMPORAL_TASKS, "node_0"
+    expected = {"node_14": "numpy.fft.fft2", "node_18": "numpy.matmul", "node_24": "numpy.sum",
+                "node_26": "numpy.fft.fftshift", "node_30": "numpy.copy", "node_56": "RFFT2",
+                "node_57": "numpy.multiply", "node_58": "IRFFT2", "node_59": "numpy.concatenate"}
+    return expected, TASKS, "node_24"
 
 
 def data(path):
@@ -139,15 +175,8 @@ def recorded_task_name(label):
 def attribute(folder):
     standard = folder / "standard"
     by_key = defaultdict(set)
-    expected = {"node_14": "numpy.fft.fft2", "node_18": "numpy.matmul", "node_24": "numpy.sum",
-                "node_26": "numpy.fft.fftshift", "node_30": "numpy.copy", "node_56": "RFFT2",
-                "node_57": "numpy.multiply", "node_58": "IRFFT2", "node_59": "numpy.concatenate"}
-    temporal = temporal_first(folder)
-    if temporal:
-        expected = {"node_0": "numpy.astype", "node_3": "numpy.matmul", "node_7": "numpy.matmul",
-                    "node_22": "numpy.fft.fft2", "node_23": "numpy.abs", "node_24": "numpy.sum",
-                    "node_25": "numpy.fft.fftshift", "node_29": "numpy.copy", "node_55": "RFFT2",
-                    "node_56": "numpy.multiply", "node_57": "IRFFT2", "node_58": "numpy.concatenate"}
+    spec, = standard.glob("*_graphs/*/graph_spec.json")
+    expected, labels, counter = task_layout(json.loads(spec.read_text(encoding="utf-8"))["nodes"])
     for mode, file in (("attribution", "slots"), ("standard", "details")):
         spec, = (folder / mode).glob("*_graphs/*/graph_spec.json")
         nodes = json.loads(spec.read_text(encoding="utf-8"))["nodes"]
@@ -169,16 +198,19 @@ def attribute(folder):
             if "f32_update_avg_kernel" in row["kernel"]:
                 task = "output_sliding_average"
             row["task"] = task
-    # Count a single-launch task. The temporal-first FFT can issue several kernels per packet.
-    counter = "node_0" if temporal else "node_24"
-    packets, = [r["calls"] for r in rows if r["task"] == counter]
     groups = defaultdict(list)
     for row in rows:
         groups[row["task"]].append(row)
+    kernels = {r["kernel"] for r in groups[counter]}
+    if len(kernels) != 1:
+        raise ValueError(f"Expected a single kernel for packet counter {counter}")
+    if counter == "node_8" and any(r["kernel"] in kernels for r in groups.get("unmapped", ())):
+        raise ValueError("Incomplete U8 projection attribution")
+    packets = sum(r["calls"] for r in groups[counter])
     summary = data(standard / "summary.json")["rows"]
     if sum(r["calls"] for r in summary) != timeline["kernel_count"]:
         raise ValueError("Incomplete kernel summary")
-    return timeline, packets, groups, summary
+    return timeline, packets, groups, summary, labels, counter
 
 
 def kernel_table(rows, total):
@@ -222,8 +254,7 @@ def comparisons(path):
 
 
 def render(folder):
-    timeline, packets, groups, summary = attribute(folder)
-    labels = TEMPORAL_TASKS if temporal_first(folder) else TASKS
+    timeline, packets, groups, summary, labels, counter = attribute(folder)
     total = timeline["summed_kernel_duration_ns"]
     bins = data(folder / "util_bins.json")["rows"]
     if len(bins) != 60:
@@ -250,7 +281,7 @@ font-variant-numeric:tabular-nums;text-align:right}}.row b{{text-align:left}}
 in <b>{span:.3f} s</b> · <b>{timeline["kernel_count"]:,}</b> launches · <b>{packets:,}</b> packets</aside>
 <p>CUDA GPU Time Utilization Heatmap, 60 equal bins. Activity measures time with a kernel running.
 Different streams overlap, so the percentages below divide by summed kernel time. Per-packet figures
-use the camera conversion count for temporal-first PCA and the projection count for spatial-first PCA. In-flight work at the capture boundaries can shift counts slightly.</p>
+use the launch count for {labels[counter]} ({counter}). In-flight work at the capture boundaries can shift counts slightly.</p>
 <details><summary><b>CUDA GPU Kernel Summary · {len(summary)} names</b></summary>
 {kernel_table(summary,total)}</details>
 <h2>Task ranking</h2><p>Expand any task to inspect launches by graph slot. A shared kernel can appear in several slots.</p>

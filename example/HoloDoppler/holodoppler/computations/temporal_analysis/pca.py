@@ -21,18 +21,24 @@ hnp = hf.numpy
 
 def _projection_inputs(field, components, *, queue_packets=2):
     n, height, width = field.shape
+
+    def matrix(packet):
+        samples = packet.reshape((n, height * width), copy=False)
+        # Keep each cast next to its product so the compiler can convert on load.
+        return samples.astype(hnp.float32) if samples.dtype == hnp.uint8 else samples
+
     # These queues give eigh its own CUDA stream so it can overlap work on adjacent
     # packets. The runtime should infer this placement in the future.
     gram_field, projection_field = hf.multi_reader_batch_queue(
         field, 4 * n, n, n, 2, node_id="pca_input",
     )
-    samples = gram_field.reshape((n, height * width), copy=False)
+    samples = matrix(gram_field)
     left = hnp.conj(samples) if field.dtype == hnp.complex64 else samples
     covariance = left @ samples.T
     covariance = hf.batch_queue(covariance, queue_packets * n, n, n, node_id="pca_covariance_queue")
     _, vectors = hnp.linalg.eigh(covariance, node_id="pca_eigensolver")
     vectors = hf.batch_queue(vectors, queue_packets * n, n, n, node_id="pca_vectors_queue")
-    samples = projection_field.reshape((n, height * width), copy=False)
+    samples = matrix(projection_field)
     start, end = components
     return samples, vectors, start, end
 
@@ -43,9 +49,9 @@ def magnitude_sum(field, components):
     return image.reshape(field.shape[-2:], copy=False)
 
 
-def project_frames(frames, components, *, queue_packets=2):
+def project_frames(frames, components, *, queue_packets=2, direct_u8=False):
     """Output one contiguous float32 sensor plane per selected eigenvector."""
-    samples, vectors, start, end = _projection_inputs(frames.astype(hnp.float32), components,
-                                                      queue_packets=queue_packets)
+    field = frames if direct_u8 else frames.astype(hnp.float32)
+    samples, vectors, start, end = _projection_inputs(field, components, queue_packets=queue_packets)
     projected = vectors[:, start:end].T @ samples
     return projected.reshape((end - start, *frames.shape[-2:]), copy=False)
