@@ -105,6 +105,10 @@ B improved both metrics over baseline in all seven pairs. Both candidates passed
 
 In matched Nsight Systems captures (10–1,500 ms), the share of launch calls that started before the previous iteration finished on the same section's GPU stream rose from 3.0% to 84.2% for projection and Fresnel, 4.0% to 74.2% for the eigensolver and 0% to 66.9% for flat-field correction. The union of GPU activity intervals covered 95.43% of the baseline window and 99.52% with B. SM occupancy is a separate metric.
 
+### HoloDoppler FFT
+
+The [bidirectional Fresnel study](bidirectional_fresnel.md) compares full and real temporal FFTs, cuFFT callbacks and paired cuFFTDx propagation for seven frequency pairs. It measures resident packet-to-moment and spectrum-to-moment GPU time separately.
+
 ### HoloDoppler PCA on the standalone NumPy backend
 
 The [direct U8 study](pca_u8.md) compares the original shared float32 conversion with `cuda-u8-gram` and `cuda-u8-projection`. It measures complete temporal-first playback and separate CUDA Graph timings, including the effect of Gram rounding on weak components.

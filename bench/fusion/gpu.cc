@@ -88,6 +88,7 @@ static py::bytes download_bytes(const void *source, size_t size) {
   return bytes;
 }
 
+#include "../fusion_v2/bidirectional_plans.hh"
 #include "../fusion_v2/compiled_region.hh"
 #include "../fusion_v2/flatfield_fft.hh"
 #include "../fusion_v2/fresnel_atomic.hh"
@@ -257,6 +258,56 @@ class Program {
   }
 
 public:
+  size_t kernel_count() {
+    size_t count = 0;
+    Graph  probe(stream_.get(), Graph::Addresses{}, [&] {
+      for (auto &step : steps_)
+        step();
+      cudaStreamCaptureStatus status;
+      cudaGraph_t             graph{};
+      CUDA_CHECK(cudaStreamGetCaptureInfo(stream_.get(), &status, nullptr, &graph));
+      size_t n{};
+      CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &n));
+      std::vector<cudaGraphNode_t> nodes(n);
+      CUDA_CHECK(cudaGraphGetNodes(graph, nodes.data(), &n));
+      for (auto node : nodes) {
+        cudaGraphNodeType type;
+        CUDA_CHECK(cudaGraphNodeGetType(node, &type));
+        count += type == cudaGraphNodeTypeKernel;
+      }
+    });
+    return count;
+  }
+
+  std::pair<Buffer, std::string> bidirectional(const Buffer &input, const Buffer &lens,
+                                               const std::string &front, int method, int maps) {
+    using namespace fusion_study::doppler;
+    const bool   raw = !front.empty(), full = method == 0;
+    const size_t depth = full ? 32 : 17;
+    if (!input || !lens || lens->desc().dtype != core::DType::CF32 ||
+        lens->desc().shape != std::vector<size_t>{H, W} ||
+        input->desc().dtype != (raw ? core::DType::U8 : core::DType::CF32) ||
+        input->desc().shape != std::vector<size_t>{raw ? 32 : depth, H, W} ||
+        (raw && full != (front == "c2c")) || (maps != 3 && maps != 4 && !(raw && maps == 0)))
+      throw std::invalid_argument("Invalid Doppler input, method or map count");
+    Json   info;
+    Buffer spectrum = input;
+    if (raw) {
+      auto launch = temporal(front, stream_.get(), info);
+      spectrum    = allocate({depth, H, W}, "CF32");
+      steps_.push_back(
+          [this, launch, input, spectrum] { launch(view(input).data(), view(spectrum).data()); });
+    }
+    if (!maps)
+      return {spectrum, info.dump()};
+    auto output = allocate({size_t(maps), H, W}, "F32");
+    auto launch = method < 6 ? spatial(lens, method, maps, stream_.get(), info)
+                             : specialized(lens, method - 6, maps, stream_.get(), info);
+    steps_.push_back(
+        [this, launch, spectrum, output] { launch(view(spectrum).data(), view(output).data()); });
+    return {output, info.dump()};
+  }
+
   Buffer projection_reference(const Buffer &field, const Buffer &basis) {
     const auto &a = field->desc(), &b = basis->desc();
     if (a.rank() != 2 || a.shape[0] != 32 || !a.shape[1] || a.shape[1] > INT_MAX / 32 ||
@@ -858,6 +909,8 @@ PYBIND11_MODULE(_fusion_gpu, m) {
                throw std::invalid_argument(
                    "Expected contiguous backing allocation of matching size");
              CUDA_CHECK(cudaMemcpy(t.data(), b.ptr, t.desc().num_bytes(), cudaMemcpyHostToDevice));
+             // Pageable uploads may return after staging. Replays use nonblocking streams.
+             CUDA_CHECK(cudaStreamSynchronize(nullptr));
            })
       .def_property_readonly("shape", [](const core::Tensor &t) { return t.desc().shape; })
       .def_property_readonly(
@@ -917,6 +970,8 @@ PYBIND11_MODULE(_fusion_gpu, m) {
       .def("projection_reference", &Program::projection_reference)
       .def("compiled_region", &Program::compiled_region)
       .def("compiled_graph", &Program::compiled_graph)
+      .def("bidirectional", &Program::bidirectional)
+      .def("kernel_count", &Program::kernel_count)
       .def("fresnel_mean", &Program::fresnel_mean)
       .def("flatfield_fft", &Program::flatfield_fft)
       .def("direct_contrast", &Program::direct_contrast)
