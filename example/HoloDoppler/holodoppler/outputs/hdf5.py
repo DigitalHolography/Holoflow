@@ -75,6 +75,8 @@ class ProductWriter:
 def output_path(config):
     if not config.input.path:
         raise ValueError("run requires input.path")
+    # Python callers can change the playback mode after validation.
+    config.resolve_hdf5()
     if not config.outputs.export_hdf5:
         return None
     source = Path(config.input.path)

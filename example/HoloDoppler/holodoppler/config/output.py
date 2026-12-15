@@ -46,7 +46,7 @@ ProductName = Literal['moment0', 'moment1', 'moment2', 'pca_sum', 'moment0_ff', 
 class Outputs(Config):
     directory: str | None = None
     batch_size: PositiveInt = Field(1, description='Reconstructed time points per batch delivered by each output stream.')
-    export_hdf5: StrictBool = Field(True, description='Write the selected product streams to an HDF5 archive.')
+    export_hdf5: StrictBool = Field(True, description='Write the selected product streams to an HDF5 archive. Disabled automatically in steady-state mode.')
     export_graphs: StrictBool = Field(False, description='Export descriptor and compiled graphs as DOT and SVG beside the recording output.')
     export_perfetto: StrictBool = Field(False, description='Save the Holoflow runtime trace beside the recording output.')
     format: Literal['hdf5'] = 'hdf5'

@@ -24,8 +24,6 @@ def schema() -> dict:
     data = RunConfig.model_json_schema(mode='validation')
     data['$schema']='https://json-schema.org/draft/2020-12/schema'
     data['if'] = {'required': ['steady_state'], 'properties': {'steady_state': {'const': True}}}
-    data['then'] = {'properties': {'outputs': {
-        'required': ['export_hdf5'], 'properties': {'export_hdf5': {'const': False}}}}}
     data['else'] = {'properties': {'outputs': {'properties': {'uint8_ranges': {'const': {}}}}}}
     # Tagged unions require the tag to be present in input even if a member
     # model has a convenient Python default. Reflect this in editor validation.

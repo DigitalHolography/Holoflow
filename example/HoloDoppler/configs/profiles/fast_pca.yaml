@@ -106,7 +106,7 @@ prepare_cuda: true
 # Enable cooperative compiler fusion. Specialized fusion passes are always disabled in HoloDoppler.
 # Default: false
 cooperative_fusion: true
-# Loop complete packets until Ctrl+C or the end of Nsight capture. Requires outputs.export_hdf5 to be false.
+# Loop complete packets until Ctrl+C or the end of Nsight capture. Automatically disables HDF5 output.
 # Default: false
 steady_state: true
 nsight:
@@ -132,7 +132,7 @@ outputs:
   # Default: 1
   # Constraints: exclusiveMinimum=0
   batch_size: 8
-  # Write the selected product streams to an HDF5 archive.
+  # Write the selected product streams to an HDF5 archive. Disabled automatically in steady-state mode.
   # Default: true
   export_hdf5: false
   # Export descriptor and compiled graphs as DOT and SVG beside the recording output.

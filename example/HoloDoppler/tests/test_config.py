@@ -14,12 +14,15 @@
 
 from pathlib import Path
 import pytest
+import yaml
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
+from holodoppler.cli import main
 from holodoppler.config.profiles import profiles
 from holodoppler.config.generate import schema, generate
 from holodoppler.config.loading import load
 from holodoppler.config.models import RunConfig
+from holodoppler.outputs.hdf5 import output_path
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -90,15 +93,47 @@ def test_uint8_download_ranges():
             RunConfig.model_validate(cfg)
 
 
-@pytest.mark.parametrize("explicit", [True, False])
-def test_loop_requires_disabling_archive(explicit):
+@pytest.mark.parametrize("steady", [True, False])
+@pytest.mark.parametrize("export", [True, False, None])
+def test_hdf5_playback_modes(steady, export, capsys):
     cfg = data()
-    cfg['steady_state'] = True
-    if not explicit:
+    cfg['steady_state'] = steady
+    if export is None:
         del cfg['outputs']['export_hdf5']
-    assert not Draft202012Validator(schema()).is_valid(cfg)
-    with pytest.raises(ValidationError, match="export_hdf5"):
-        RunConfig.model_validate(cfg)
+    else:
+        cfg['outputs']['export_hdf5'] = export
+    Draft202012Validator(schema()).validate(cfg)
+    model = RunConfig.model_validate(cfg)
+    requested = export is not False
+    assert model.outputs.export_hdf5 is (requested and not steady)
+    warning = "Warning: steady_state is enabled. HDF5 output has been disabled.\n"
+    assert capsys.readouterr().err == (warning if requested and steady else "")
+
+
+def test_steady_state_output_path(tmp_path, capsys):
+    cfg = profiles()['fast_fft']
+    shared = cfg.outputs
+    cfg.steady_state = True
+    with pytest.raises(ValueError, match="requires input.path"):
+        output_path(cfg)
+    cfg.input.path = str(tmp_path / "input.holo")
+    assert output_path(cfg) is None
+    assert cfg.outputs.export_hdf5 is False
+    assert shared.export_hdf5 is True
+    assert output_path(cfg) is None
+    assert capsys.readouterr().err.count("Warning:") == 1
+
+
+def test_resolve_steady_state(tmp_path, capsys, monkeypatch):
+    settings = tmp_path / "loop.yaml"
+    settings.write_text(yaml.safe_dump(dict(data(), steady_state=True)))
+    assert main(["resolve", str(settings)]) == 0
+    result = capsys.readouterr()
+    assert yaml.safe_load(result.out)["outputs"]["export_hdf5"] is False
+    assert result.err.count("Warning:") == 1
+    monkeypatch.setenv("_HOLODOPPLER_NSYS_CHILD", "1")
+    assert load(settings).outputs.export_hdf5 is False
+    assert not capsys.readouterr().err
 
 def test_pca_has_no_spectral_grid():
     assert 'selected_bins' not in profiles()['fast_pca'].derived()
@@ -107,6 +142,7 @@ def test_pca_has_no_spectral_grid():
     (('prepare_cuda',), 'true'),
     (('cooperative_fusion',), 'true'),
     (('steady_state',), 'false'),
+    (('outputs','export_hdf5'), 'false'),
     (('nsight','enabled'), 1),
     (('nsight','task_attribution'), 'false'),
     (('nsight','warmup_seconds'), -1),

@@ -141,8 +141,6 @@ def run(config, *, overwrite=False):
     if config.figures:
         raise ValueError("Figure rendering is pending; run requires an empty figures mapping")
     destination = output_path(config)
-    if config.steady_state and destination is not None:
-        raise ValueError("steady_state requires outputs.export_hdf5: false")
     source = Path(config.input.path)
     with source.open("rb") as stream:
         if stream.read(4) != b"HOLO":

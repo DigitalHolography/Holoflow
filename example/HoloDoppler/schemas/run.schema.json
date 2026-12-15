@@ -421,7 +421,7 @@
         },
         "export_hdf5": {
           "default": true,
-          "description": "Write the selected product streams to an HDF5 archive.",
+          "description": "Write the selected product streams to an HDF5 archive. Disabled automatically in steady-state mode.",
           "title": "Export Hdf5",
           "type": "boolean"
         },
@@ -772,7 +772,7 @@
     },
     "steady_state": {
       "default": false,
-      "description": "Loop complete packets until Ctrl+C or the end of Nsight capture. Requires outputs.export_hdf5 to be false.",
+      "description": "Loop complete packets until Ctrl+C or the end of Nsight capture. Automatically disables HDF5 output.",
       "title": "Steady State",
       "type": "boolean"
     },
@@ -806,20 +806,6 @@
     "properties": {
       "steady_state": {
         "const": true
-      }
-    }
-  },
-  "then": {
-    "properties": {
-      "outputs": {
-        "required": [
-          "export_hdf5"
-        ],
-        "properties": {
-          "export_hdf5": {
-            "const": false
-          }
-        }
       }
     }
   },

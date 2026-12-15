@@ -26,6 +26,29 @@ from holodoppler.config.models import RunConfig
 from holodoppler.config.profiles import profiles
 
 
+def test_steady_state_skips_overwrite_prompt(tmp_path, hf, monkeypatch, capsys):
+    from holodoppler.runtime import runner
+
+    cfg = profiles()["fast_fft"]
+    cfg.input.path = str(tmp_path / "input.holo")
+    cfg.steady_state = True
+    settings = tmp_path / "loop.yaml"
+    settings.write_text(yaml.safe_dump(cfg.model_dump(mode="json")))
+    archive = tmp_path / "input.h5"
+    archive.write_bytes(b"existing recording")
+    calls = []
+
+    def run(config, *, overwrite):
+        calls.append((config.steady_state, config.outputs.export_hdf5, overwrite))
+
+    monkeypatch.setattr(runner, "run", run)
+    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail(prompt))
+    assert main(["run", str(settings)]) == 0
+    assert calls == [(True, False, False)]
+    assert capsys.readouterr().err.count("Warning:") == 1
+    assert archive.read_bytes() == b"existing recording"
+
+
 @pytest.mark.parametrize("waits,expected", [
     ([True], []), ([False, True], ["start", "stop"]),
     ([False, False], ["start", "stop playback", "stop"]),

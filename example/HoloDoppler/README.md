@@ -103,12 +103,12 @@ Each product stream delivers up to `outputs.batch_size` reconstructed time point
 
 Keep the same product selection as the recording you are comparing. The runner still reconstructs, transfers, and drains every selected image and sliding average, and reports throughput and latency. Each export is independent, so you can also enable Perfetto or graph export while HDF5 is disabled.
 
-HDF5 export defaults to true. The runner writes one float32 dataset per requested product in `<recording-stem>.h5`. Each dataset has axes (packet, y, x), with the spatial origin centered. Relative paths resolve from the working directory. The destination defaults to the recording directory. When the output archive exists, the CLI prompts before starting an HDF5 export. Enter y to replace it after a successful run, or press Enter to cancel. An incomplete final packet is discarded. Scalar figure rendering is deferred.
+HDF5 export defaults to true for finite runs. The runner writes one float32 dataset per requested product in `<recording-stem>.h5`. Each dataset has axes (packet, y, x), with the spatial origin centered. Relative paths resolve from the working directory. The destination defaults to the recording directory. When the output archive exists, the CLI prompts before starting an HDF5 export. Enter y to replace it after a successful run, or press Enter to cancel. An incomplete final packet is discarded. Scalar figure rendering is deferred.
 
 
 ### Continuous playback and Nsight Systems
 
-Both switches default to false. For a steady-state PCA trace, set these top-level fields in your copy of the profile and set `export_hdf5: false` in the existing `outputs` mapping.
+Both switches default to false. For a steady-state PCA trace, set these top-level fields in your copy of the profile.
 
 ```yaml
 steady_state: true
@@ -119,7 +119,9 @@ nsight:
   capture_seconds: 5.0
 ```
 
-`steady_state` repeats the complete packets in the selected frame interval until the Nsight capture ends or you press Ctrl+C. With Nsight disabled, playback continues until Ctrl+C. Both `live` and `cpu_cached` work. Sliding averages span wraps and apply `discard_first` once. The graph still downloads all selected outputs to the host. Native sinks discard them, so Python batch delivery is bypassed and HDF5 must be off.
+`steady_state: true` automatically disables HDF5 writing. If `outputs.export_hdf5` is true or omitted, HoloDoppler warns on stderr and `resolve` shows `export_hdf5: false`. Set it to false explicitly to silence the warning. Existing HDF5 files stay untouched. Graph exports, Perfetto traces and Nsight captures remain available.
+
+`steady_state` repeats the complete packets in the selected frame interval until the Nsight capture ends or you press Ctrl+C. With Nsight disabled, playback continues until Ctrl+C. Both `live` and `cpu_cached` work. Sliding averages span wraps and apply `discard_first` once. The graph still downloads all selected outputs to the host. Native sinks discard them before Python batch delivery.
 
 Continuous temporal-first PCA with a sliding average reserves room for four packets at the covariance, eigenvector and device product queues. The sliding average uses a target of five because one slot must stay empty. This lets a producer queue two packets while its consumer holds two. The averaging window stays unchanged. See the [queue study](../../bench/fusion_v2/README.md#pca-queue-capacity) for measured throughput, latency and memory costs.
 

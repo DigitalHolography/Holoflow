@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import sys
 from typing import Literal
 from pydantic import Field, StrictBool, model_validator
 from typing_extensions import Self
@@ -75,15 +77,13 @@ class RunConfig(Config):
     pipeline: FastPipeline
     prepare_cuda: StrictBool = Field(False, description="Run CUDA benchmark preparation after compilation and before processing the recording.")
     cooperative_fusion: StrictBool = Field(False, description="Enable cooperative compiler fusion. Specialized fusion passes are always disabled in HoloDoppler.")
-    steady_state: StrictBool = Field(False, description="Loop complete packets until Ctrl+C or the end of Nsight capture. Requires outputs.export_hdf5 to be false.")
+    steady_state: StrictBool = Field(False, description="Loop complete packets until Ctrl+C or the end of Nsight capture. Automatically disables HDF5 output.")
     nsight: Nsight = Field(default_factory=Nsight)
     outputs: Outputs
     figures: dict[str,ScalarFigure] = Field(default_factory=dict)
     @model_validator(mode='after')
     def check_graph(self) -> Self:
         p = self.pipeline
-        if self.steady_state and self.outputs.export_hdf5:
-            raise ValueError("steady_state requires outputs.export_hdf5: false")
         if len(set(self.outputs.products)) != len(self.outputs.products):
             raise ValueError('duplicate output product')
         requested = set(self.outputs.products) | {f.source for f in self.figures.values()}
@@ -102,7 +102,15 @@ class RunConfig(Config):
                 raise ValueError("uint8_ranges must cover every product, with optional _avg overrides")
             if any(low >= high for low, high in ranges.values()):
                 raise ValueError("uint8_ranges requires low < high")
+        self.resolve_hdf5()
         return self
+
+    def resolve_hdf5(self) -> None:
+        if self.steady_state and self.outputs.export_hdf5:
+            self.outputs = self.outputs.model_copy(update={"export_hdf5": False})
+            # The Nsight launcher already warned before its child reloads the same file.
+            if not os.environ.get("_HOLODOPPLER_NSYS_CHILD"):
+                print("Warning: steady_state is enabled. HDF5 output has been disabled.", file=sys.stderr)
 
     def derived(self) -> dict:
         p = self.pipeline
