@@ -320,7 +320,7 @@ var assemblies = [
     "name": "holotask",
     "classes": [
       { "name": "include", "rp": "holotask_include.html", "cl": 21, "ucl": 57, "cal": 78, "tl": 1398, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "src", "rp": "holotask_src.html", "cl": 2258, "ucl": 683, "cal": 2941, "tl": 6576, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "src", "rp": "holotask_src.html", "cl": 2300, "ucl": 769, "cal": 3069, "tl": 6785, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "holovibes",
