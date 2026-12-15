@@ -36,16 +36,16 @@
 <div class="card">
 <div class="card-header">Line coverage</div>
 <div class="card-body">
-<div class="large cardpercentagebar cardpercentagebar10">90%</div>
+<div class="large cardpercentagebar cardpercentagebar9">90%</div>
 <div class="table">
 <table>
 <tr>
 <th>Covered lines:</th>
-<td class="limit-width right" title="3052">3052</td>
+<td class="limit-width right" title="3064">3064</td>
 </tr>
 <tr>
 <th>Uncovered lines:</th>
-<td class="limit-width right" title="329">329</td>
+<td class="limit-width right" title="317">317</td>
 </tr>
 <tr>
 <th>Coverable lines:</th>
@@ -57,7 +57,7 @@
 </tr>
 <tr>
 <th>Line coverage:</th>
-<td class="limit-width right" title="3052 of 3381">90.2%</td>
+<td class="limit-width right" title="3064 of 3381">90.6%</td>
 </tr>
 </table>
 </div>
@@ -3910,13 +3910,13 @@
 <tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line633"></a><code>633</code></td><td></td><td class="lightred"><code>&nbsp;&nbsp;return&nbsp;detail::current_node_name();</code></td></tr>
 <tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line634"></a><code>634</code></td><td></td><td class="lightred"><code>}</code></td></tr>
 <tr class="" title="Not coverable" data-coverage="{'AllTestMethods': {'VC': '', 'LVS': 'gray'}}"><td class="gray">&nbsp;</td><td class="leftmargin rightmargin right"></td><td class="rightmargin right"><a id="file11_line635"></a><code>635</code></td><td></td><td class="lightgray"><code></code></td></tr>
-<tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line636"></a><code>636</code></td><td></td><td class="lightred"><code>bool&nbsp;Scheduler::Impl::ui_try_send(const&nbsp;std::string&nbsp;&amp;node_id,&nbsp;nlohmann::json&nbsp;&amp;&amp;data)&nbsp;noexcept&nbsp;{</code></td></tr>
-<tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line637"></a><code>637</code></td><td></td><td class="lightred"><code>&nbsp;&nbsp;return&nbsp;router_.ui_try_send(node_id,&nbsp;std::move(data));</code></td></tr>
-<tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line638"></a><code>638</code></td><td></td><td class="lightred"><code>}</code></td></tr>
+<tr class="coverableline" title="Covered (1 visits)" data-coverage="{'AllTestMethods': {'VC': '1', 'LVS': 'green'}}"><td class="green">&nbsp;</td><td class="leftmargin rightmargin right">1</td><td class="rightmargin right"><a id="file11_line636"></a><code>636</code></td><td></td><td class="lightgreen"><code>bool&nbsp;Scheduler::Impl::ui_try_send(const&nbsp;std::string&nbsp;&amp;node_id,&nbsp;nlohmann::json&nbsp;&amp;&amp;data)&nbsp;noexcept&nbsp;{</code></td></tr>
+<tr class="coverableline" title="Covered (1 visits)" data-coverage="{'AllTestMethods': {'VC': '1', 'LVS': 'green'}}"><td class="green">&nbsp;</td><td class="leftmargin rightmargin right">1</td><td class="rightmargin right"><a id="file11_line637"></a><code>637</code></td><td></td><td class="lightgreen"><code>&nbsp;&nbsp;return&nbsp;router_.ui_try_send(node_id,&nbsp;std::move(data));</code></td></tr>
+<tr class="coverableline" title="Covered (1 visits)" data-coverage="{'AllTestMethods': {'VC': '1', 'LVS': 'green'}}"><td class="green">&nbsp;</td><td class="leftmargin rightmargin right">1</td><td class="rightmargin right"><a id="file11_line638"></a><code>638</code></td><td></td><td class="lightgreen"><code>}</code></td></tr>
 <tr class="" title="Not coverable" data-coverage="{'AllTestMethods': {'VC': '', 'LVS': 'gray'}}"><td class="gray">&nbsp;</td><td class="leftmargin rightmargin right"></td><td class="rightmargin right"><a id="file11_line639"></a><code>639</code></td><td></td><td class="lightgray"><code></code></td></tr>
-<tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line640"></a><code>640</code></td><td></td><td class="lightred"><code>std::optional&lt;holoflow_event::Event&gt;&nbsp;Scheduler::Impl::ui_try_receive()&nbsp;noexcept&nbsp;{</code></td></tr>
-<tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line641"></a><code>641</code></td><td></td><td class="lightred"><code>&nbsp;&nbsp;return&nbsp;router_.ui_try_receive();</code></td></tr>
-<tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line642"></a><code>642</code></td><td></td><td class="lightred"><code>}</code></td></tr>
+<tr class="coverableline" title="Covered (1 visits)" data-coverage="{'AllTestMethods': {'VC': '1', 'LVS': 'green'}}"><td class="green">&nbsp;</td><td class="leftmargin rightmargin right">1</td><td class="rightmargin right"><a id="file11_line640"></a><code>640</code></td><td></td><td class="lightgreen"><code>std::optional&lt;holoflow_event::Event&gt;&nbsp;Scheduler::Impl::ui_try_receive()&nbsp;noexcept&nbsp;{</code></td></tr>
+<tr class="coverableline" title="Covered (1 visits)" data-coverage="{'AllTestMethods': {'VC': '1', 'LVS': 'green'}}"><td class="green">&nbsp;</td><td class="leftmargin rightmargin right">1</td><td class="rightmargin right"><a id="file11_line641"></a><code>641</code></td><td></td><td class="lightgreen"><code>&nbsp;&nbsp;return&nbsp;router_.ui_try_receive();</code></td></tr>
+<tr class="coverableline" title="Covered (1 visits)" data-coverage="{'AllTestMethods': {'VC': '1', 'LVS': 'green'}}"><td class="green">&nbsp;</td><td class="leftmargin rightmargin right">1</td><td class="rightmargin right"><a id="file11_line642"></a><code>642</code></td><td></td><td class="lightgreen"><code>}</code></td></tr>
 <tr class="" title="Not coverable" data-coverage="{'AllTestMethods': {'VC': '', 'LVS': 'gray'}}"><td class="gray">&nbsp;</td><td class="leftmargin rightmargin right"></td><td class="rightmargin right"><a id="file11_line643"></a><code>643</code></td><td></td><td class="lightgray"><code></code></td></tr>
 <tr class="coverableline" title="Covered (1 visits)" data-coverage="{'AllTestMethods': {'VC': '1', 'LVS': 'green'}}"><td class="green">&nbsp;</td><td class="leftmargin rightmargin right">1</td><td class="rightmargin right"><a id="file11_line644"></a><code>644</code></td><td></td><td class="lightgreen"><code>void&nbsp;Scheduler::Impl::init_tviews()&nbsp;{</code></td></tr>
 <tr class="coverableline" title="Covered (1 visits)" data-coverage="{'AllTestMethods': {'VC': '1', 'LVS': 'green'}}"><td class="green">&nbsp;</td><td class="leftmargin rightmargin right">1</td><td class="rightmargin right"><a id="file11_line645"></a><code>645</code></td><td></td><td class="lightgreen"><code>&nbsp;&nbsp;auto&nbsp;nb_tids&nbsp;=&nbsp;count_distinct_tids(graph_);</code></td></tr>
@@ -4765,13 +4765,13 @@
 <tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line1488"></a><code>1488</code></td><td></td><td class="lightred"><code>&nbsp;&nbsp;return&nbsp;impl_-&gt;current_node_name();</code></td></tr>
 <tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line1489"></a><code>1489</code></td><td></td><td class="lightred"><code>}</code></td></tr>
 <tr class="" title="Not coverable" data-coverage="{'AllTestMethods': {'VC': '', 'LVS': 'gray'}}"><td class="gray">&nbsp;</td><td class="leftmargin rightmargin right"></td><td class="rightmargin right"><a id="file11_line1490"></a><code>1490</code></td><td></td><td class="lightgray"><code></code></td></tr>
-<tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line1491"></a><code>1491</code></td><td></td><td class="lightred"><code>bool&nbsp;Scheduler::ui_try_send(const&nbsp;std::string&nbsp;&amp;node_id,&nbsp;nlohmann::json&nbsp;&amp;&amp;data)&nbsp;noexcept&nbsp;{</code></td></tr>
-<tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line1492"></a><code>1492</code></td><td></td><td class="lightred"><code>&nbsp;&nbsp;return&nbsp;impl_-&gt;ui_try_send(node_id,&nbsp;std::move(data));</code></td></tr>
-<tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line1493"></a><code>1493</code></td><td></td><td class="lightred"><code>}</code></td></tr>
+<tr class="coverableline" title="Covered (1 visits)" data-coverage="{'AllTestMethods': {'VC': '1', 'LVS': 'green'}}"><td class="green">&nbsp;</td><td class="leftmargin rightmargin right">1</td><td class="rightmargin right"><a id="file11_line1491"></a><code>1491</code></td><td></td><td class="lightgreen"><code>bool&nbsp;Scheduler::ui_try_send(const&nbsp;std::string&nbsp;&amp;node_id,&nbsp;nlohmann::json&nbsp;&amp;&amp;data)&nbsp;noexcept&nbsp;{</code></td></tr>
+<tr class="coverableline" title="Covered (1 visits)" data-coverage="{'AllTestMethods': {'VC': '1', 'LVS': 'green'}}"><td class="green">&nbsp;</td><td class="leftmargin rightmargin right">1</td><td class="rightmargin right"><a id="file11_line1492"></a><code>1492</code></td><td></td><td class="lightgreen"><code>&nbsp;&nbsp;return&nbsp;impl_-&gt;ui_try_send(node_id,&nbsp;std::move(data));</code></td></tr>
+<tr class="coverableline" title="Covered (1 visits)" data-coverage="{'AllTestMethods': {'VC': '1', 'LVS': 'green'}}"><td class="green">&nbsp;</td><td class="leftmargin rightmargin right">1</td><td class="rightmargin right"><a id="file11_line1493"></a><code>1493</code></td><td></td><td class="lightgreen"><code>}</code></td></tr>
 <tr class="" title="Not coverable" data-coverage="{'AllTestMethods': {'VC': '', 'LVS': 'gray'}}"><td class="gray">&nbsp;</td><td class="leftmargin rightmargin right"></td><td class="rightmargin right"><a id="file11_line1494"></a><code>1494</code></td><td></td><td class="lightgray"><code></code></td></tr>
-<tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line1495"></a><code>1495</code></td><td></td><td class="lightred"><code>std::optional&lt;holoflow_event::Event&gt;&nbsp;Scheduler::ui_try_receive()&nbsp;noexcept&nbsp;{</code></td></tr>
-<tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line1496"></a><code>1496</code></td><td></td><td class="lightred"><code>&nbsp;&nbsp;return&nbsp;impl_-&gt;ui_try_receive();</code></td></tr>
-<tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line1497"></a><code>1497</code></td><td></td><td class="lightred"><code>}</code></td></tr>
+<tr class="coverableline" title="Covered (1 visits)" data-coverage="{'AllTestMethods': {'VC': '1', 'LVS': 'green'}}"><td class="green">&nbsp;</td><td class="leftmargin rightmargin right">1</td><td class="rightmargin right"><a id="file11_line1495"></a><code>1495</code></td><td></td><td class="lightgreen"><code>std::optional&lt;holoflow_event::Event&gt;&nbsp;Scheduler::ui_try_receive()&nbsp;noexcept&nbsp;{</code></td></tr>
+<tr class="coverableline" title="Covered (1 visits)" data-coverage="{'AllTestMethods': {'VC': '1', 'LVS': 'green'}}"><td class="green">&nbsp;</td><td class="leftmargin rightmargin right">1</td><td class="rightmargin right"><a id="file11_line1496"></a><code>1496</code></td><td></td><td class="lightgreen"><code>&nbsp;&nbsp;return&nbsp;impl_-&gt;ui_try_receive();</code></td></tr>
+<tr class="coverableline" title="Covered (1 visits)" data-coverage="{'AllTestMethods': {'VC': '1', 'LVS': 'green'}}"><td class="green">&nbsp;</td><td class="leftmargin rightmargin right">1</td><td class="rightmargin right"><a id="file11_line1497"></a><code>1497</code></td><td></td><td class="lightgreen"><code>}</code></td></tr>
 <tr class="" title="Not coverable" data-coverage="{'AllTestMethods': {'VC': '', 'LVS': 'gray'}}"><td class="gray">&nbsp;</td><td class="leftmargin rightmargin right"></td><td class="rightmargin right"><a id="file11_line1498"></a><code>1498</code></td><td></td><td class="lightgray"><code></code></td></tr>
 <tr class="coverableline" title="Not covered (0 visits)" data-coverage="{'AllTestMethods': {'VC': '0', 'LVS': 'red'}}"><td class="red">&nbsp;</td><td class="leftmargin rightmargin right">0</td><td class="rightmargin right"><a id="file11_line1499"></a><code>1499</code></td><td></td><td class="lightred"><code>void&nbsp;Scheduler::cancel_sync(GraphPlan::vertex_descriptor&nbsp;v)&nbsp;{&nbsp;impl_-&gt;cancel_sync(v);&nbsp;}</code></td></tr>
 <tr class="" title="Not coverable" data-coverage="{'AllTestMethods': {'VC': '', 'LVS': 'gray'}}"><td class="gray">&nbsp;</td><td class="leftmargin rightmargin right"></td><td class="rightmargin right"><a id="file11_line1500"></a><code>1500</code></td><td></td><td class="lightgray"><code></code></td></tr>
@@ -6856,7 +6856,7 @@
 </tbody>
 </table>
 </div>
-<div class="footer">Generated by: ReportGenerator 5.5.10.0<br />12/10/2026 - 3:49:43 PM<br /><a href="https://github.com/danielpalme/ReportGenerator">GitHub</a> | <a href="https://reportgenerator.io">reportgenerator.io</a></div></div>
+<div class="footer">Generated by: ReportGenerator 5.5.10.0<br />12/15/2026 - 11:27:07 AM<br /><a href="https://github.com/danielpalme/ReportGenerator">GitHub</a> | <a href="https://reportgenerator.io">reportgenerator.io</a></div></div>
 <div class="containerright">
 <div class="containerrightfixed">
 <h1>Methods/Properties</h1>
