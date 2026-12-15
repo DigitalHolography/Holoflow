@@ -6,6 +6,49 @@ The `v0.1.0-dev.6` through `v0.1.0-dev.8` releases were produced from the former
 `refactor` branch. The current `main` release line diverged after
 `v0.1.0-dev.5`; `v0.2.0-dev.1` establishes the new common release baseline.
 
+## v0.2.0-dev.10 (2026-12-15)
+
+### Feat
+
+- **ui**: warning added, needs testing
+- **camera**: pausing camera pauses acquisition (with new pause callback)
+- **merge**: merge main into this branch. not main, but a branch that will be on main and that was merged with main
+- add registration ellipse configuration for image export motion compensation
+- **export**: finalized average image export with motion compensation
+- **export**: add export of averaged image and started working on motion compensation
+- **export**: added PNG and JPG format in UI dropdown
+- **merge**: main into this branch
+- **ui**: theme personalizable + displacement of UI + pop up + default values
+
+### Fix
+
+- **tests**: timeout from 10 sec to 20 sec
+- **ffmpeg.cc**: make h264 limits clear with comments and better name
+- reduce writer batch_size for better queue UI update + fix vp9 encoding with multithreading to make it usable
+- codec not working for big images
+- **camera**: removed the cancel in execute since the scheduler already call it. This call was making pause cancel before pausing sometimes.
+- reuse unchanged average image tasks
+- reject undersized export registration images
+- complete averaged image export
+- wip (switching repo)
+- convert processed frames before recording
+- **registration**: remove invalid registration correlation display
+- prevent drift in long image averages
+- **motion-compensation**: changed reference to avoid drifting on long image averaging
+- **export**: handle idle paths and long-run motion shifts
+- remove undefined path from recording success log
+- correct FFmpeg archive root path
+- pin FFmpeg to retained Windows release
+- **ui**: default to Mono8 + clean of methods and attributs in main_window.cc
+- **ui**: power mode stuck in hover mode
+
+### Refactor
+
+- consolidate registration device buffers, bc guilhem said so
+- **ui**: first window removed, reload button added and dropdown for loading settings file
+- **ui**: images added
+- **ui**: whole refactor of the UI based on the branch refactor-ui-application
+
 ## v0.2.0-dev.9 (2026-12-10)
 
 ### Fix
