@@ -15,7 +15,7 @@ input:
   # Recording path; null in reusable profiles. Required for run.
   # Default: null
   # path: null
-  path: "C:\\Users\\Nizhnevartovsk\\Downloads\\250527_GUJ_L_2.holo"
+  path: "C:\\Users\\guill\\Documents\\holofiles_data\\260108_test.holo"
   # Raw recording format.
   # Allowed: auto, holo
   # Default: "auto"
@@ -60,7 +60,7 @@ pipeline:
     # Default: "fresnel"
     method: fresnel
     # Signed propagation distance in metres; must be nonzero.
-    distance_m: 0.386
+    distance_m: 0.490
     # Spatial FFT. backward leaves the forward transform unscaled. ortho preserves energy.
     # Allowed: ortho, backward
     # Default: "ortho"
@@ -108,7 +108,7 @@ prepare_cuda: true
 cooperative_fusion: true
 # Loop complete packets until Ctrl+C or the end of Nsight capture. Automatically disables HDF5 output.
 # Default: false
-steady_state: true
+steady_state: false
 nsight:
   # Launch Nsight Systems from the CLI and save one timed capture in the output directory.
   # Default: false
@@ -127,14 +127,14 @@ nsight:
 outputs:
   # Default: null
   # directory: null
-  directory: "D:\\tmp"
+  directory: "C:\\Users\\guill\\Documents\\holofiles_data\\holoflow_holodoppler_out"
   # Reconstructed time points per batch delivered by each output stream.
   # Default: 1
   # Constraints: exclusiveMinimum=0
   batch_size: 8
   # Write the selected product streams to an HDF5 archive. Disabled automatically in steady-state mode.
   # Default: true
-  export_hdf5: false
+  export_hdf5: true
   # Export descriptor and compiled graphs as DOT and SVG beside the recording output.
   # Default: false
   export_graphs: true
@@ -148,7 +148,7 @@ outputs:
   # Default: "float32"
   dtype: float32
   # Steady-state downloads only. Use auto for per-image min/max or [low, high] per product. Empty keeps float32.
-  uint8_ranges: auto
+  uint8_ranges: {}
   # Products to compute and stream. Select a primary intensity with the _ff suffix for flat-field correction.
   # Constraints: minItems=1
   products: [pca_sum, pca_sum_ff]

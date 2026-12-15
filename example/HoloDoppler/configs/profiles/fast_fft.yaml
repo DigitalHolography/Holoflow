@@ -14,7 +14,7 @@ provenance:
 input:
   # Recording path; null in reusable profiles. Required for run.
   # Default: null
-  path: null
+  path: "C:\\Users\\guill\\Documents\\holofiles_data\\260108_test.holo"
   # Raw recording format.
   # Allowed: auto, holo
   # Default: "auto"
@@ -81,7 +81,10 @@ pipeline:
     normalization: backward
     # Optional packet-wide SVD clutter rejection before frequency selection.
     # Default: null
-    svd: null
+    svd:
+      mode: number_of_values
+      threshold: 4
+      remove_dc: true
     # Temporal-first FFT propagates only the selected complex frequency planes.
     # Allowed: spatial_first, temporal_first
     # Default: "spatial_first"
@@ -124,7 +127,7 @@ prepare_cuda: true
 cooperative_fusion: true
 # Loop complete packets until Ctrl+C or the end of Nsight capture. Automatically disables HDF5 output.
 # Default: false
-steady_state: false
+steady_state: true
 nsight:
   # Launch Nsight Systems from the CLI and save one timed capture in the output directory.
   # Default: false
@@ -142,7 +145,7 @@ nsight:
   capture_seconds: 1.5
 outputs:
   # Default: null
-  directory: null
+  directory: "C:\\Users\\guill\\Documents\\holofiles_data\\holoflow_holodoppler_out"
   # Reconstructed time points per batch delivered by each output stream.
   # Default: 1
   # Constraints: exclusiveMinimum=0
