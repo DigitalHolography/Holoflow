@@ -14,6 +14,9 @@
 
 #include <gtest/gtest.h>
 
+#include <QFile>
+#include <QTemporaryDir>
+
 #include <algorithm>
 #include <limits>
 #include <string_view>
@@ -58,6 +61,45 @@ TEST(SignalPlotSettingsTest, LegacyJsonRoundTripPreservesValues) {
   EXPECT_TRUE(restored.autofocus_use_graph_laplacian);
 }
 
+TEST(ExportSettingsTest, CheckingTheRecordingPathPreservesExistingFiles) {
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  QFile file(directory.filePath("capture.png"));
+  ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+  ASSERT_EQ(file.write("previous capture"), 16);
+  file.close();
+
+  EXPECT_TRUE(validate_recording_path(file.filesystemFileName()).has_value());
+  ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+  EXPECT_EQ(file.readAll(), "previous capture");
+
+  const auto unused = directory.filePath("available.png").toStdWString();
+  EXPECT_FALSE(validate_recording_path(unused).has_value());
+  EXPECT_FALSE(std::filesystem::exists(unused));
+}
+
+TEST(ExportSettingsTest, MotionCompensationRoundTripPreservesValue) {
+  Settings settings{};
+  settings.recording_motion_compensation = true;
+
+  const auto restored = old_json_to_settings(settings_to_old_json(settings), Settings{});
+
+  EXPECT_TRUE(restored.recording_motion_compensation);
+}
+
+TEST(ExportSettingsTest, MotionCompensationRejectsNonImageFormat) {
+  Settings settings{};
+  settings.recording_method              = RecordingMethod::RAW;
+  settings.recording_path                = "capture.mp4";
+  settings.recording_count               = 1;
+  settings.recording_format              = "mp4";
+  settings.recording_motion_compensation = true;
+
+  const auto result = validate_settings(settings, {});
+
+  EXPECT_TRUE(has_issue(result, "recording_motion_compensation_invalid"));
+}
+
 TEST(AngularSpectrumPaddingSettingsTest, LegacyJsonRoundTripPreservesValues) {
   Settings settings{};
   settings.asp_padding_enabled = true;
@@ -99,6 +141,15 @@ TEST(FresnelImplementationSettingsTest, LegacyJsonRoundTripPreservesImplementati
 
   EXPECT_TRUE(json.at("compute_settings").at("image_rendering").at("fresnel_use_numpy"));
   EXPECT_TRUE(restored.fresnel_use_numpy);
+}
+
+TEST(FresnelImplementationSettingsTest, MissingLegacyFieldKeepsDefault) {
+  Settings defaults{};
+  defaults.fresnel_use_numpy = false;
+
+  const auto restored = old_json_to_settings(nlohmann::json::object(), defaults);
+
+  EXPECT_FALSE(restored.fresnel_use_numpy);
 }
 
 TEST(AngularSpectrumPaddingSettingsTest, ValidationRejectsInvalidResolution) {
@@ -169,6 +220,17 @@ TEST(RecordingSettingsTest, ProcessedCountDoesNotNeedToMatchQueueCapacity) {
   settings.recording_method = RecordingMethod::RAW;
   settings.load_batch       = 8;
   EXPECT_TRUE(has_issue(validate_settings(settings, {}), "recording_count_batch_mismatch"));
+}
+
+TEST(RecordingSettingsTest, SingleRawImageCanUsePartOfASourceBatch) {
+  Settings settings{};
+  settings.recording_method = RecordingMethod::RAW;
+  settings.recording_count = 1;
+  settings.load_batch = 32;
+  for (const auto *format : {"png", "jpg"}) {
+    settings.recording_format = format;
+    EXPECT_FALSE(has_issue(validate_settings(settings, {}), "recording_count_batch_mismatch"));
+  }
 }
 
 TEST(SlidingAverageSettingsTest, RejectsMultipleAutofocusIterationsForNonUnitWindow) {

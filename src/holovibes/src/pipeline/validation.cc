@@ -15,13 +15,16 @@
 #include "pipeline/validation.hh"
 
 #include <algorithm>
-#include <cerrno>
 #include <cmath>
-#include <cstdio>
 #include <filesystem>
 #include <format>
 #include <limits>
 #include <system_error>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 namespace holovibes::pipeline {
 
@@ -120,21 +123,15 @@ std::optional<std::string> validate_recording_path(const std::filesystem::path &
     return std::string{"Recording path must include a file name."};
   }
 
-  FILE *fp = nullptr;
-  if (fopen_s(&fp, path_str.c_str(), "wb") != 0 || !fp) {
-    std::error_code open_ec(errno, std::generic_category());
-    return std::format("Cannot write recording file \"{}\": {}.", record_path.string(),
-                       open_ec.message());
+  // Probe this exact name without opening an existing capture or unlinking a replacement.
+  const HANDLE probe =
+      CreateFileW(record_path.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+                  FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+  if (probe == INVALID_HANDLE_VALUE) {
+    const std::error_code error(static_cast<int>(GetLastError()), std::system_category());
+    return std::format("Cannot create recording file \"{}\": {}.", path_str, error.message());
   }
-
-  std::fclose(fp);
-
-  if (std::remove(path_str.c_str()) != 0) {
-    std::error_code remove_ec(errno, std::generic_category());
-    return std::format("Recording file probe succeeded, but cleanup failed for \"{}\": {}.",
-                       record_path.string(), remove_ec.message());
-  }
-
+  CloseHandle(probe);
   return std::nullopt;
 }
 
@@ -377,6 +374,12 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
   }
 
   if (settings.recording_method != RecordingMethod::NONE) {
+    if (settings.recording_motion_compensation && settings.recording_format != "png" &&
+        settings.recording_format != "jpg") {
+      add_issue(result, ValidationSeverity::Error, "recording_motion_compensation_invalid",
+                "Motion compensation is only available for PNG and JPG image exports.",
+                {SettingsField::RecordingMotionCompensation});
+    }
     if (settings.recording_path.empty()) {
       add_issue(result, ValidationSeverity::Error, "recording_path_empty",
                 "A recording output path must be selected.", {SettingsField::RecordingPath});
@@ -391,7 +394,8 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
                 {SettingsField::RecordingCount});
     } else {
       const int batch_size = recording_batch_size(settings);
-      if (batch_size > 0 && (settings.recording_count % batch_size != 0)) {
+      if (settings.recording_format != "png" && settings.recording_format != "jpg" &&
+          batch_size > 0 && (settings.recording_count % batch_size != 0)) {
         add_issue(
             result, ValidationSeverity::Error, "recording_count_batch_mismatch",
             std::format(

@@ -169,6 +169,34 @@ GraphBuilderTasks::TDesc GraphBuilderTasks::slide_avg(const TDesc &X, const TDes
 }
 
 std::vector<GraphBuilderTasks::TDesc>
+GraphBuilderTasks::registration_for_export(const TDesc &X,
+                                           holotask::syncs::RegistrationSettings s) {
+  // Registration receives recording lifecycle events from Manager using this stable node id.
+  // The generic tracer appends a unique suffix to node names, which would make those events
+  // address a non-existent node (and leave the registration task permanently inactive).
+  HOLOVIBES_CHECK(X.producer.has_value());
+  HOLOVIBES_CHECK(reg_.is_sync_registered("ExportRegistration"));
+
+  constexpr std::string_view node_name = "registration";
+  holoflow::core::NodeSpec node_spec{
+      .name = std::string{node_name}, .kind = "ExportRegistration", .settings = nlohmann::json(s),
+      .debug = true};
+  auto v = boost::add_vertex(node_spec, g_);
+  boost::add_edge(X.producer->vertex, v, {X.producer->out_idx, 0}, g_);
+
+  const auto &factory = reg_.get_sync("ExportRegistration");
+  const auto core_inputs = to_core_descs(std::span{&X, 1});
+  const auto infer = factory.infer(core_inputs, nlohmann::json(s));
+  return wrap_infer_outputs(node_name, v, infer);
+}
+
+std::vector<GraphBuilderTasks::TDesc>
+GraphBuilderTasks::registration_outputs(const TDesc &X,
+                                       holotask::syncs::RegistrationSettings s) {
+  return make_unary_sync_node("registration", "Registration", "Registration", X, s);
+}
+
+std::vector<GraphBuilderTasks::TDesc>
 GraphBuilderTasks::shack_hartmann_slopes(const TDesc                                &X,
                                          holotask::syncs::ShackHartmannSlopeSettings s) {
   return make_unary_sync_node("shack_hartmann_slopes", "ShackHartmannSlopes", "ShackHartmannSlopes",
@@ -237,12 +265,6 @@ GraphBuilderTasks::TDesc GraphBuilderTasks::norm(const TDesc &X, holonp::NormSet
 std::vector<GraphBuilderTasks::TDesc> GraphBuilderTasks::meshgrid(std::span<const TDesc>   Xs,
                                                                   holonp::MeshgridSettings s) {
   return make_nary_sync_node("meshgrid", "Meshgrid", "Meshgrid", Xs, s);
-}
-
-std::vector<GraphBuilderTasks::TDesc>
-GraphBuilderTasks::registration_outputs(const TDesc &X,
-                                        holotask::syncs::RegistrationSettings s) {
-  return make_unary_sync_node("registration", "Registration", "Registration", X, s);
 }
 
 GraphBuilderTasks::TDesc
@@ -361,6 +383,21 @@ void GraphBuilderTasks::ffmpeg_write(const TDesc &X, holotask::sinks::FfmpegSett
   const auto &factory = reg_.get_sync(node_kind);
   const auto  inputs  = to_core_descs(std::span{&X, 1});
   (void)factory.infer(inputs, nlohmann::json(s));
+}
+
+void GraphBuilderTasks::average_image_write(std::span<const TDesc> inputs,
+                                            tasks::sinks::AverageImageSettings settings) {
+  constexpr auto node_kind = "AverageImageWriter";
+  HOLOVIBES_CHECK(reg_.is_sync_registered(node_kind));
+  const holoflow::core::NodeSpec spec{
+      .name = "record", .kind = node_kind, .settings = nlohmann::json(settings), .debug = false};
+  const auto v = boost::add_vertex(spec, g_);
+  for (size_t port = 0; port < inputs.size(); ++port) {
+    const auto &producer = inputs[port].producer.value();
+    boost::add_edge(producer.vertex, v, {producer.out_idx, static_cast<int>(port)}, g_);
+  }
+  const auto core_inputs = to_core_descs(inputs);
+  (void)infer_node(v, inputs, [&] { return reg_.get_sync(node_kind).infer(core_inputs, spec.settings); });
 }
 
 } // namespace holovibes::pipeline
