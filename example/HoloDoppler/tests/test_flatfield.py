@@ -54,7 +54,9 @@ def config_for(tmp_path, method, images, products, *, window=None, sigma=1.5):
     ("pca", "temporal_first", False, 3),
     ("pca", "temporal_first", True, None),
     ("pca", "spatial_first", True, 3),
-    ("fft", None, True, 3),
+    ("fft", "temporal_first", False, 3),
+    ("fft", "temporal_first", True, None),
+    ("fft", "spatial_first", True, 3),
 ])
 def test_default_queue_capacities(tmp_path, hf, method, order, continuous, window):
     from holodoppler.runtime.recording import recording_graph
@@ -63,15 +65,34 @@ def test_default_queue_capacities(tmp_path, hf, method, order, continuous, windo
     cfg = config_for(tmp_path, method, raw, products, window=window)
     cfg.steady_state = continuous
     cfg.outputs.export_hdf5 = False
-    if order:
-        cfg.pipeline.temporal_analysis.transform_order = order
+    cfg.pipeline.temporal_analysis.transform_order = order
     nodes = hf.trace(recording_graph, cfg, len(raw)).to_json()["nodes"]
     assert nodes["device_products"]["params"]["target_capacity"] == 2
     if window:
         assert nodes["output_sliding_average"]["params"]["target_capacity"] == 2
-    if order:
+    if method == "pca":
         for name in ("pca_covariance_queue", "pca_vectors_queue"):
             assert nodes[name]["params"]["target_capacity"] == 2 * cfg.pipeline.partitioning.window_size
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_continuous_fft_queue_capacities(tmp_path, hf, auto):
+    from holodoppler.runtime.recording import recording_graph
+    raw = np.zeros((24, 5, 7), dtype=np.uint16)
+    cfg = config_for(tmp_path, "fft", raw, ["moment0", "moment0_ff"], window=3)
+    cfg.pipeline.temporal_analysis.transform_order = "temporal_first"
+    cfg.steady_state = True
+    cfg.outputs.export_hdf5 = False
+    cfg.outputs.uint8_ranges = "auto" if auto else {}
+    nodes = hf.trace(recording_graph, cfg, len(raw)).to_json()["nodes"]
+    assert nodes["device_frames"]["params"]["target_capacity"] == 4 * cfg.pipeline.partitioning.window_size
+    assert nodes["device_products"]["params"]["target_capacity"] == 2
+    assert nodes["output_sliding_average"]["params"]["target_capacity"] == 5
+    assert nodes["device_flatfield_products"]["params"]["target_capacity"] == 2
+    assert nodes["host_products"]["params"]["target_capacity"] == 2
+    assert ("raw_bytes" in nodes) == auto
+    if auto:
+        assert nodes["raw_bytes"]["params"]["target_capacity"] == 2
 
 
 @pytest.mark.parametrize("auto", [False, True])

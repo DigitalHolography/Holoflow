@@ -21,12 +21,15 @@ hnp = hf.numpy
 
 
 def queue_capacity(config, *, sliding_average=False):
-    """Allow two producer reservations while the consumer still holds two packets."""
+    """Reserve room for two writes and two reads at the sliding average and PCA queues."""
     analysis = config.pipeline.temporal_analysis
     if (config.steady_state and config.pipeline.postprocessing.sliding_average is not None
-            and analysis.method == "pca" and analysis.transform_order == "temporal_first"):
+            and analysis.transform_order == "temporal_first"):
         # SlidingAverage counts the ring's empty slot in its target.
-        return 5 if sliding_average else 4
+        if sliding_average:
+            return 5
+        if analysis.method == "pca":
+            return 4
     return 2
 
 
