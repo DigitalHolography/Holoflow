@@ -14,11 +14,119 @@
 
 #include "curaii/cuda.hh"
 #include "numpy/nodes.hh"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <iostream>
 
 namespace hc = holoflow::core;
+
+// Each reference entry is the byte address of an element in the common source buffer.
+void check_transfer(hc::Registry &registry, const std::string &kind,
+                    const std::vector<hc::TDesc> &descs, const nlohmann::json &settings,
+                    const std::vector<size_t> &addresses, size_t copies, size_t kernels) {
+  const auto &factory = registry.get_sync(kind);
+  const auto  result  = factory.infer(descs, settings);
+  const auto &output  = result.output_descs.at(0);
+  const bool  alias   = addresses.empty();
+  if (output.dtype != descs[0].dtype ||
+      (alias ? result.in_place.size() != 1 || !result.in_place[0].read_only_alias
+             : !result.in_place.empty() || output.num_elements() != addresses.size()))
+    throw std::runtime_error(kind + " incorrect materialization");
+
+  curaii::CudaStream     stream(cudaStreamNonBlocking);
+  auto                   s        = stream.get();
+  auto                   task     = factory.create(descs, settings, {s});
+  constexpr size_t       capacity = 128, guard = 16;
+  hc::TDesc              backing({capacity}, hc::DType::U8, hc::MemLoc::Device);
+  hc::Tensor             source(backing), destination(backing);
+  std::vector<hc::TView> in;
+  for (const auto &desc : descs)
+    in.push_back({desc, source.view().storage});
+  auto storage = *destination.view().storage;
+  storage.ptr += guard;
+  storage.bytes -= 2 * guard;
+  std::array out{hc::TView{output, alias ? in[0].storage : &storage}};
+
+  cudaGraph_t graph{};
+  CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+  hc::CudaGraphCtx recording{in, out, s, nullptr};
+  task->record_cuda_graph(recording);
+  CUDA_CHECK(cudaStreamEndCapture(s, &graph));
+  std::unique_ptr<CUgraph_st, decltype(&cudaGraphDestroy)> owner(graph, cudaGraphDestroy);
+  size_t                                                   count{};
+  CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &count));
+  std::vector<cudaGraphNode_t> nodes(count);
+  CUDA_CHECK(cudaGraphGetNodes(graph, nodes.data(), &count));
+  size_t found = 0;
+  for (auto node : nodes) {
+    cudaGraphNodeType type;
+    CUDA_CHECK(cudaGraphNodeGetType(node, &type));
+    if (type == cudaGraphNodeTypeMemcpy)
+      ++found;
+    else if (type != cudaGraphNodeTypeKernel)
+      throw std::runtime_error(kind + " unexpected CUDA Graph node");
+  }
+  if (found != copies || count - found != kernels)
+    throw std::runtime_error(kind + " incorrect transfer path");
+  if (alias)
+    return;
+
+  cudaGraphExec_t exec{};
+  CUDA_CHECK(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+  std::unique_ptr<CUgraphExec_st, decltype(&cudaGraphExecDestroy)> executable(exec,
+                                                                              cudaGraphExecDestroy);
+  for (int pass = 0; pass < 3; ++pass) {
+    std::array<uint8_t, capacity> input, expected, actual;
+    for (size_t i = 0; i < capacity; ++i)
+      input[i] = static_cast<uint8_t>(i * 37 + pass * 53);
+    expected.fill(0xa5);
+    const auto bytes = hc::size_of(output.dtype);
+    for (size_t i = 0; i < addresses.size(); ++i)
+      std::copy_n(input.data() + addresses[i], bytes, expected.data() + guard + i * bytes);
+    CUDA_CHECK(cudaMemcpyAsync(source.data(), input.data(), capacity, cudaMemcpyHostToDevice, s));
+    CUDA_CHECK(cudaMemsetAsync(destination.data(), 0xa5, capacity, s));
+    if (pass == 0) {
+      hc::SyncCtx ctx{in, out};
+      if (task->execute(ctx) != hc::OpResult::Ok)
+        throw std::runtime_error(kind + " failed");
+    } else {
+      CUDA_CHECK(cudaGraphLaunch(exec, s));
+    }
+    CUDA_CHECK(
+        cudaMemcpyAsync(actual.data(), destination.data(), capacity, cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    if (actual != expected)
+      throw std::runtime_error(kind + " incorrect bytes or overwritten guards");
+  }
+}
+
+void check_transfers(hc::Registry &registry) {
+  using D               = hc::DType;
+  constexpr auto device = hc::MemLoc::Device;
+  hc::TDesc      scalar({}, D::F32, device, std::vector<size_t>{4}, 4);
+  check_transfer(registry, "numpy.copy", {scalar}, {}, {4}, 1, 0);
+  // Singleton strides need not be multiples of the element size.
+  hc::TDesc                 packed({1, 2, 1, 3}, D::CF32, device, {121, 24, 1, 8}, 8);
+  const std::vector<size_t> complex{8, 16, 24, 32, 40, 48};
+  check_transfer(registry, "numpy.copy", {packed}, {}, complex, 1, 0);
+  check_transfer(registry, "numpy.reshape", {packed}, {{"shape", {3, 2}}, {"copy", true}}, complex,
+                 1, 0);
+  check_transfer(registry, "numpy.reshape", {packed}, {{"shape", {3, 2}}, {"copy", false}}, {}, 0,
+                 0);
+  hc::TDesc transposed({3, 2}, D::F32, device, {4, 12}, 4);
+  check_transfer(registry, "numpy.reshape", {transposed}, {{"shape", {6}}}, {4, 16, 8, 20, 12, 24},
+                 0, 1);
+  hc::TDesc a({1, 2, 2}, D::U16, device, {0, 4, 2}, 2);
+  hc::TDesc b({1, 1, 2}, D::U16, device, {0, 0, 4}, 24);
+  hc::TDesc c({1, 1, 2}, D::U16, device, {0, 0, 2}, 48);
+  check_transfer(registry, "numpy.concatenate", {a, b, c}, {{"axis", -2}},
+                 {2, 4, 6, 8, 24, 28, 48, 50}, 2, 1);
+  // Both sources are contiguous, but the two output subviews interleave rows.
+  hc::TDesc left({2, 2}, D::U8, device, 1), right({2, 1}, D::U8, device, 10);
+  check_transfer(registry, "numpy.concatenate", {left, right}, {{"axis", 1}}, {1, 2, 10, 3, 4, 11},
+                 0, 2);
+}
 
 void check_sum(hc::Registry &registry, std::vector<size_t> shape, int axis, bool measure) {
   const hc::TDesc      desc(shape, hc::DType::F32, hc::MemLoc::Device);
@@ -53,6 +161,7 @@ void check_sum(hc::Registry &registry, std::vector<size_t> shape, int axis, bool
 int main(int argc, char **) {
   hc::Registry registry;
   numpy::register_nodes(registry);
+  check_transfers(registry);
   check_sum(registry, {17, 63, 65}, 0, false);
   check_sum(registry, {65, 127}, 1, false);
   if (argc > 1) {

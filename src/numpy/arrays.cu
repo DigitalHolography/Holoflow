@@ -15,6 +15,7 @@
 #include "detail.cuh"
 #include "metadata.hh"
 #include <cmath>
+#include <limits>
 namespace numpy {
 struct RangeKernel {
   float          *output;
@@ -83,6 +84,21 @@ template <bool scalar> struct Constant {
     };
   }
 };
+// Check byte strides before converting them to element strides. A singleton
+// dimension never advances an address and can have any stride.
+static bool contiguous(const hc::TDesc &a) {
+  // Scalar descriptors may carry one storage stride despite having no axes.
+  if (a.rank() == 0)
+    return true;
+  require(a.rank() <= 12 && a.strides.size() == a.rank(), "invalid transfer layout");
+  size_t stride = hc::size_of(a.dtype);
+  for (size_t d = a.rank(); d-- > 0;) {
+    if (a.shape[d] > 1 && a.strides[d] != stride)
+      return false;
+    stride *= a.shape[d];
+  }
+  return true;
+}
 struct Transfer {
   const uint8_t  *src;
   uint8_t        *dst;
@@ -233,33 +249,55 @@ template <ArrayOp op> struct Array {
         for (size_t k = 0; k < shape.size(); ++k)
           if (k != size_t(d))
             require(a.shape[k] == b.shape[k], "concatenate shape");
+        require(b.shape[d] <= std::numeric_limits<size_t>::max() - shape[d],
+                "concatenate axis overflow");
         shape[d] += b.shape[d];
       }
       o     = dense(shape, a.dtype);
       alias = false;
     }
+    if (!alias)
+      require(o.num_elements() <= std::numeric_limits<size_t>::max() / hc::size_of(o.dtype),
+              "array byte count overflow");
     return result(in, {o}, alias);
   }
   static Launch prepare(const Result &r, const Json &j, cudaStream_t s) {
     if (!r.in_place.empty())
       return [](Context &) {};
-    auto o = r.output_descs[0];
-    return [=](Context &c) {
-      size_t offset = 0;
-      for (size_t i = 0; i < c.inputs.size(); ++i) {
-        auto a  = r.input_descs[i];
-        auto to = layout(o);
-        if constexpr (op == ArrayOp::concatenate) {
-          int d       = axis(j.value("axis", 0), o.shape.size());
-          to.shape[d] = a.shape[d];
-        }
-        map(a.num_elements(), s,
-            Transfer{ptr<uint8_t>(c.inputs[i]), ptr<uint8_t>(c.outputs[0]) + offset, layout(a), to,
-                     hc::size_of(a.dtype)});
-        if constexpr (op == ArrayOp::concatenate) {
-          int d = axis(j.value("axis", 0), o.shape.size());
-          offset += a.shape[d] * o.strides[d];
-        }
+    struct Segment {
+      size_t offset, count;
+      bool   linear;
+      Layout from, to;
+    };
+    auto       o     = r.output_descs[0];
+    const auto bytes = hc::size_of(o.dtype);
+    size_t     d = 0, offset = 0;
+    if constexpr (op == ArrayOp::concatenate)
+      d = static_cast<size_t>(axis(j.value("axis", 0), o.shape.size()));
+    std::vector<Segment> segments;
+    segments.reserve(r.input_descs.size());
+    for (const auto &a : r.input_descs) {
+      // Narrow only the destination shape, keeping the full output strides.
+      if constexpr (op == ArrayOp::concatenate)
+        o.shape[d] = a.shape[d];
+      auto &part = segments.emplace_back(
+          Segment{offset, a.num_elements(), contiguous(a) && contiguous(o), {}, {}});
+      if (!part.linear) {
+        part.from = layout(a);
+        part.to   = layout(o);
+      }
+      if constexpr (op == ArrayOp::concatenate)
+        offset += a.shape[d] * o.strides[d];
+    }
+    return [segments = std::move(segments), bytes, s](Context &c) {
+      for (size_t i = 0; i < segments.size(); ++i) {
+        const auto &part = segments[i];
+        auto       *src  = ptr<uint8_t>(c.inputs[i]);
+        auto       *dst  = ptr<uint8_t>(c.outputs[0]) + part.offset;
+        if (part.linear)
+          CUDA_CHECK(cudaMemcpyAsync(dst, src, part.count * bytes, cudaMemcpyDeviceToDevice, s));
+        else
+          map(part.count, s, Transfer{src, dst, part.from, part.to, bytes});
       }
     };
   }

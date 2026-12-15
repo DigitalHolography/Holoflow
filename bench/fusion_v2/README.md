@@ -25,6 +25,27 @@ The quarter-buffer control intentionally discards pixels to isolate copy size. D
 
 The [example windows](../../example/HoloDoppler/README.md#reduce-pcie-traffic-during-continuous-playback) clipped no pixels on 72 raw sums and nine full sliding windows of `260108_test.holo`. Decoding the bytes gave relative L2 errors of 0.320% for raw sums, 0.161% for averages and 0.080% after correction. Different recordings can clip. The setting is optional and confined to steady-state downloads.
 
+#### Device copies in fast PCA
+
+The NumPy backend uses a stream-ordered `cudaMemcpyAsync` when the source and destination slice both occupy contiguous byte ranges in C order. Singleton strides do not affect that test. Materializing reshapes use the same rule, views keep their aliases, and concatenation checks each input against the full output strides. Strided transfers still use the elementwise `numpy::Transfer` kernel.
+
+On an RTX 3090 (WDDM, driver 621.47, CUDA 13.5), Nsight Systems showed one 640 KiB D2D copy before averaging (`node_51`, 345 graph pointer combinations) and two 160 KiB D2D copies for the packed output (`node_122`). The original transfer kernels disappeared. Uploads stayed at 5 MiB and downloads at 480 KiB per packet. These measurements do not establish PCIe saturation.
+
+**The driver still used SMs.** CUPTI recorded all 4,133 pre-average copies and 8,138 output slices on compute channels. Nsight Compute measured 640 and 320 thread blocks respectively in isolated graph replays. The [CUDA overlap preference](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__MEMORY.html) is a hint. The driver used compute channels even with that hint and split batches. A graph memcpy node or overlap with a kernel alone cannot establish DMA.
+
+Release run `20261215T120509Z` compared the candidate with `744330b6` on the same buffers. Each result is the median of seven interleaved timing rounds. Payload throughput counts each byte once. Nsight Compute counters came from seven separate graph replays per case with `--graph-profiling graph`, using `sm__cycles_active.sum` across SMs and `smsp__inst_executed.sum` across warp schedulers. The counters measure isolated work per replay. Device utilization during playback is a separate metric.
+
+| Operation | Replay µs, original → CUDA | Payload GB/s | SM active cycles | Warp instructions | Blocks |
+|---|---:|---:|---:|---:|---:|
+| F32 copy | 5.631 → 2.378 | 116.4 → 275.6 | 941,440 → 270,032 | 1,684,480 → 92,160 | 640 → 640 |
+| Two U8 planes concatenated | 11.484 → 3.146 | 28.5 → 104.2 | 1,749,324 → 226,155 | 3,973,120 → 46,080 | 1,280 → 320 |
+
+The copy delivered 2.37× the payload throughput with 71.3% fewer SM active cycles. Concatenation delivered 3.65× the throughput with 87.1% fewer SM active cycles. Both improved in all seven rounds, including slower early samples. The copy ranged from 5.61–27.14 µs originally and 2.36–8.71 µs with CUDA. The concatenation ranged from 11.39–57.24 µs and 3.14–11.25 µs respectively.
+
+Four unprofiled pairs alternated order on 128 CPU-cached packets of `260108_test.holo`, using the [queue study](#pca-queue-capacity) configuration B with automatic uint8 scaling, 0.5 s warm-up and 1 s measurement. Median throughput rose 0.50% from 4,186 to 4,207 packets/s (paired changes +0.11% to +1.05%). The averaged sink rose from 4,189 to 4,208 packets/s. Median whole-run mean raw latency changed from 1.181 to 1.183 ms. We adopted the CUDA path because it reduced SM work and maintained pipeline throughput, even though the driver still scheduled the transfers on SMs.
+
+Changed-input resident replays matched byte for byte. Across 754 raw, 691 averaged and 691 corrected images, the maximum absolute F32 differences were 0.00293, 0.00684 and 1.07e−6 respectively, within the [queue study tolerances](pca_queues.py). Automatic uint8 output differed by at most one level.
+
 #### SM downloads and automatic scaling
 
 Run `example/HoloDoppler/.venv/Scripts/python.exe bench/fusion_v2/pca_download.py --profile <path>` with the same profile and a Release binding built with `ENABLE_BENCHMARKS`. The benchmark screens 4, 32 and 128 blocks for each SM variant, then alternates order over four rounds with 0.5 s warm-up and 1 s measurement. These are end-to-end medians from RTX 3090 run `v2/pca-download/20261214T073834Z`.
