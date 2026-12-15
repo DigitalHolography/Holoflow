@@ -43,6 +43,30 @@ def config_for(tmp_path, method, images, products, *, window=None, sigma=1.5):
     return RunConfig.model_validate(cfg)
 
 
+@pytest.mark.parametrize("method,order,continuous,window", [
+    ("pca", "temporal_first", False, 3),
+    ("pca", "temporal_first", True, None),
+    ("pca", "spatial_first", True, 3),
+    ("fft", None, True, 3),
+])
+def test_default_queue_capacities(tmp_path, hf, method, order, continuous, window):
+    from holodoppler.runtime.recording import recording_graph
+    raw = np.zeros((24, 5, 7), dtype=np.uint16)
+    products = ["pca_sum"] if method == "pca" else ["moment0"]
+    cfg = config_for(tmp_path, method, raw, products, window=window)
+    cfg.steady_state = continuous
+    cfg.outputs.export_hdf5 = False
+    if order:
+        cfg.pipeline.temporal_analysis.transform_order = order
+    nodes = hf.trace(recording_graph, cfg, len(raw)).to_json()["nodes"]
+    assert nodes["device_products"]["params"]["target_capacity"] == 2
+    if window:
+        assert nodes["output_sliding_average"]["params"]["target_capacity"] == 2
+    if order:
+        for name in ("pca_covariance_queue", "pca_vectors_queue"):
+            assert nodes[name]["params"]["target_capacity"] == 2 * cfg.pipeline.partitioning.window_size
+
+
 @pytest.mark.parametrize("auto", [False, True])
 @pytest.mark.parametrize("kind,products,profile", [
     ("live", ["pca_sum_ff"], False),
@@ -61,6 +85,10 @@ def test_continuous_average(tmp_path, hf, kind, products, profile, auto, monkeyp
     cfg.nsight.warmup_seconds = 0
     cfg.nsight.capture_seconds = 0.01
     nodes = hf.trace(runner.recording_graph, cfg, 9).to_json()["nodes"]
+    assert nodes["device_products"]["params"]["target_capacity"] == 4
+    assert nodes["output_sliding_average"]["params"]["target_capacity"] == 5
+    for name in ("pca_covariance_queue", "pca_vectors_queue"):
+        assert nodes[name]["params"]["target_capacity"] == 4 * cfg.pipeline.partitioning.window_size
     assert nodes["averaged_products"]["type"] == "Void"
     assert nodes["download_products"]["type"] == "Memcpy"
     if auto:

@@ -59,16 +59,16 @@ def measured_output(group, name, config, *, averaged=False):
         hf.sinks._array_stream(group, batch_size=config.outputs.batch_size, node_id=name)
 
 
-def output_branches(group, streams, settings, ranges):
+def output_branches(group, streams, settings, ranges, *, queue_packets):
     if not streams.original:
-        return None, hf.batch_queue(group, 2, 1, 1, node_id="device_products")
+        return None, hf.batch_queue(group, queue_packets, 1, 1, node_id="device_products")
     if ranges == "auto":
         # Pack in the reconstruction section. Averaging still consumes the original floats.
         raw = output_planes(group, streams.sources, streams.original, settings, ranges)
         original = hf.batch_queue(raw, 2, 1, 1, node_id="raw_bytes")
-        source = hf.batch_queue(group, 2, 1, 1, node_id="device_products")
+        source = hf.batch_queue(group, queue_packets, 1, 1, node_id="device_products")
     else:
-        raw, source = hf.multi_reader_batch_queue(group, 2, 1, 1, 2, node_id="device_products")
+        raw, source = hf.multi_reader_batch_queue(group, queue_packets, 1, 1, 2, node_id="device_products")
         original = output_planes(raw, streams.sources, streams.original, settings, ranges)
     return original, source
 
@@ -82,6 +82,11 @@ def recording_graph(config, end):
     count = (end - config.input.first_frame) // size
     # A sliding window can span multiple passes over a short recording.
     has_averages = average is not None and (config.steady_state or average.output_count(count) > 0)
+    analysis = config.pipeline.temporal_analysis
+    continuous_pca = (config.steady_state and has_averages and analysis.method == "pca"
+                      and analysis.transform_order == "temporal_first")
+    # Allow two producer reservations while the consumer still holds two packets.
+    queue_packets = 4 if continuous_pca else 2
     frames = hf.sources.holofile(
         config.input.path, batch_size=size, load_kind=config.input.load_kind, loop=config.steady_state,
         start_frame=config.input.first_frame, end_frame=end, node_id="recording",
@@ -94,7 +99,7 @@ def recording_graph(config, end):
     frames = frames.to("device", node_id="upload_frames")
     frames = hf.batch_queue(frames, 4 * size, size, size, node_id="device_frames")
     with hnp.target():
-        products = build_products(frames, config, streams.sources)
+        products = build_products(frames, config, streams.sources, queue_packets=queue_packets)
         planes = []
         for name in streams.sources:
             image = products[name]
@@ -109,8 +114,9 @@ def recording_graph(config, end):
         original = hf.batch_queue(original, 2, 1, 1, node_id="device_products")
         measured_output(original, "products", config)
         return
-    original, source = output_branches(group, streams, post.flatfield, ranges)
-    averaged = sliding_average_outputs(source, average)
+    original, source = output_branches(group, streams, post.flatfield, ranges, queue_packets=queue_packets)
+    # Unlike BatchQueue, SlidingAverage counts the ring's empty slot in its target.
+    averaged = sliding_average_outputs(source, average, target_capacity=queue_packets + 1 if continuous_pca else 2)
     averaged = output_planes(averaged, streams.sources, streams.averaged, post.flatfield, ranges)
     if any(name.endswith("_ff") for name in streams.averaged):
         # Host transfer requires ordinary execution. Keep it outside the filter's CUDA graph.

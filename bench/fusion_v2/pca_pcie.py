@@ -40,8 +40,8 @@ def collect(cfg, ranges, packets=72):
     def render(group, sources, names, settings, _ranges):
         return planes(group, sources, names, settings, ranges)
 
-    def split(group, streams, settings, _ranges):
-        return branches(group, streams, settings, ranges)
+    def split(group, streams, settings, _ranges, **kwargs):
+        return branches(group, streams, settings, ranges, **kwargs)
 
     def graph():
         with (patch.object(hf.sinks, "_array_stream", capture),

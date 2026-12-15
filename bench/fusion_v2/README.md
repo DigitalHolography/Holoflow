@@ -68,6 +68,22 @@ HoloDoppler now composes levels from NumPy primitives and casts each plane to ui
 
 The switch affects upstream PCA and Fresnel operations too. Compare columns within a row to estimate the cost of changing the output. With fusion enabled, the compiler reported three `autoscale-cast-grid` regions, including one that absorbed `flatfield_divide`. Both settings passed the per-image checks against their respective float32 controls. These short runs give lower fused throughput than the earlier explicit grouped kernel. The current planner handles each plane separately.
 
+### PCA queue capacity
+
+Run `example/HoloDoppler/.venv/Scripts/python.exe bench/fusion_v2/pca_queues.py <new-folder> --profile <path>` from the repository root. The [driver](pca_queues.py) checks finite outputs, times seven alternating rounds and collects separate Nsight Systems traces. Use `--mode time` to skip profiling.
+
+RTX 3090 run `v2/pca-queues/20261215T110410Z` looped the full CPU-cached `260108_test.holo` with 32-frame packets, temporal-first PCA, cooperative fusion, a 64-packet sliding mean, periodic flat-field correction and automatic uint8 scaling for `[pca_sum, pca_sum_ff]`. Throughput uses a 1.5 s unprofiled interval after 5 s of warm-up. Latency is the median of whole-run mean times from ingress to the raw sum becoming host-ready, including warm-up. Averaged outputs have no latency probe in this configuration.
+
+| Queue targets | Median packets/s (min–max) | Raw latency (ms) |
+|---|---:|---:|
+| Baseline, sliding average at 2 and three two-packet queues | 3,403 (3,381–3,429) | 2.424 |
+| A, sliding average at 5 | 3,675 (3,651–3,687) | 2.253 |
+| B, A plus covariance, eigenvectors and device products at 4 packets | 3,957 (3,945–3,962) | 2.122 |
+
+B improved both metrics over baseline in all seven pairs. Both candidates passed the FP32 tolerances and stayed within one uint8 level over 754 raw images and 691 images per averaged product. On this profile B added 3.141 MiB of queue storage and increased the total CUDA graph variant count from 173 to 447. Larger windows can exceed the 4,096-variant limit per section and trigger fallback. Check the compiled graphs and remeasure for other profiles.
+
+In matched Nsight Systems captures (10–1,500 ms), the share of launch calls that started before the previous iteration finished on the same section's GPU stream rose from 3.0% to 84.2% for projection and Fresnel, 4.0% to 74.2% for the eigensolver and 0% to 66.9% for flat-field correction. The union of GPU activity intervals covered 95.43% of the baseline window and 99.52% with B. SM occupancy is a separate metric.
+
 ### HoloDoppler PCA on the standalone NumPy backend
 
 The [FP32 eigensolver study](pca_eigh.md) ranks the temporal-first pipeline costs from Nsight Systems. The NumPy backend now uses single-matrix cuSOLVER Jacobi for contiguous 32 × 32 FP32 inputs. Integration raised median throughput by 13.30% on the RTX 3090.

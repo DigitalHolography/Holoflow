@@ -19,7 +19,7 @@ from holodoppler.config.loading import load
 from holodoppler.runtime import nsight
 
 
-def capture(config, folder, name):
+def capture(config, folder, name, *, child=("-m", "holodoppler.cli", "run")):
     dest = folder / name
     dest.mkdir(parents=True, exist_ok=False)
     config.outputs.directory = str(dest)
@@ -30,7 +30,7 @@ def capture(config, folder, name):
            "--sample=none", "--cuda-graph-trace=node:nvtx-precapture" if nvtx else "--cuda-graph-trace=node",
            "--capture-range=cudaProfilerApi", "--capture-range-end=stop",
            "--flush-on-cudaprofilerstop=true", "--output", str(dest / name).replace("%", "%%"),
-           sys.executable, "-m", "holodoppler.cli", "run", str(settings)]
+           sys.executable, *child, str(settings)]
     env = dict(os.environ, _HOLODOPPLER_NSYS_CHILD="1", HOLOFLOW_NSYS_LIMIT_QUERIES="1", PYTHONUNBUFFERED="1",
                PYTHONPATH=os.pathsep.join(sys.path[:2] + [os.environ.get("PYTHONPATH", "")]))
     print(subprocess.list2cmdline(cmd), flush=True)

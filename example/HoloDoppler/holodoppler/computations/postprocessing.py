@@ -94,13 +94,13 @@ def flatfield(image, settings):
         return divide_or_zero(image, background, node_id="flatfield_divide")
 
 
-def sliding_average_outputs(group, settings):
+def sliding_average_outputs(group, settings, *, target_capacity):
     _, products, height, width = group.shape
     with hf.numpy.target():
         # Stack rows so the image kernel averages every product independently.
         planes = group.reshape((1, products * height, width), copy=False)
         planes = hf.numpy.copy(planes)
-        averaged = hf.sliding_average(planes, 2, settings.window_size,
+        averaged = hf.sliding_average(planes, target_capacity, settings.window_size,
                                       discard_first=settings.discard_first,
                                       node_id="output_sliding_average")
         return averaged.reshape(group.shape, copy=False)

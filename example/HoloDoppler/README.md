@@ -106,6 +106,8 @@ nsight:
 
 `steady_state` repeats the complete packets in the selected frame interval until the Nsight capture ends or you press Ctrl+C. With Nsight disabled, playback continues until Ctrl+C. Both `live` and `cpu_cached` work. Sliding averages span wraps and apply `discard_first` once. The graph still downloads all selected outputs to the host. Native sinks discard them, so Python batch delivery is bypassed and HDF5 must be off.
 
+Continuous temporal-first PCA with a sliding average reserves room for four packets at the covariance, eigenvector and device product queues. The sliding average uses a target of five because one slot must stay empty. This lets a producer queue two packets while its consumer holds two. The averaging window stays unchanged. See the [queue study](../../bench/fusion_v2/README.md#pca-queue-capacity) for measured throughput, latency and memory costs.
+
 `nsight.enabled: true` makes the CLI launch Nsight Systems automatically. Use the usual command.
 
 ```powershell

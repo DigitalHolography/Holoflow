@@ -48,9 +48,9 @@ def variant(name):
         if "no-copy" in name:
             average = recording.sliding_average_outputs
 
-            def direct(group, settings):
+            def direct(group, settings, **kwargs):
                 with patch.object(hnp, "copy", lambda planes: planes):
-                    return average(group, settings)
+                    return average(group, settings, **kwargs)
 
             edits.enter_context(patch.object(recording, "sliding_average_outputs", direct))
         yield
