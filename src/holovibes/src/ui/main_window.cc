@@ -2098,6 +2098,7 @@ void MainWindow::on_memory_metrics_updated(qulonglong used_vram, qulonglong tota
   monitor_widget_->set_vram_usage(QStringLiteral("%1 / %2 GB")
                                       .arg(static_cast<double>(used_vram) / gb, 0, 'f', 2)
                                       .arg(static_cast<double>(total_vram) / gb, 0, 'f', 2));
+  monitor_widget_->set_vram_warning(pipeline_running_ ? used_vram : 0, total_vram);
   monitor_widget_->set_ram_usage(QStringLiteral("%1 / %2 GB")
                                      .arg(static_cast<double>(used_ram) / gb, 0, 'f', 2)
                                      .arg(static_cast<double>(total_ram) / gb, 0, 'f', 2));
@@ -2117,6 +2118,9 @@ void MainWindow::on_metrics_updated(double input_fps) {
     fps_status_label_->setText(text);
   }
   monitor_widget_->set_input_throughput_fps(text);
+
+  if (!pipeline_running_)
+    monitor_widget_->set_vram_warning(0, 0);
 
   monitor_widget_->set_gpu_load("N/A");
   monitor_widget_->set_cpu_load("N/A");
