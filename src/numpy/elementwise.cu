@@ -17,7 +17,7 @@
 #include <math_constants.h>
 namespace numpy {
 enum class Element { abs, square, conj, exp, add, multiply, divide, subtract, finite, floor, cast };
-__device__ cuFloatComplex load(const void *p, D t, size_t i) {
+__device__ cuFloatComplex load(const void *p, D t, std::ptrdiff_t i) {
   switch (t) {
   case D::CF32:
     return static_cast<const cuFloatComplex *>(p)[i];
@@ -37,7 +37,7 @@ template <Element op, bool linear> struct ElementKernel {
   D               at, bt, ot;
   Layout          left, right;
   __device__ void operator()(size_t i) const {
-    auto x = load(a, at, linear ? i : left.offset(i));
+    auto x = load(a, at, linear ? std::ptrdiff_t(i) : left.offset(i));
     auto v = x;
     if constexpr (op == Element::abs)
       v = {at == D::CF32 ? hypotf(x.x, x.y) : fabsf(x.x), 0};
@@ -56,11 +56,11 @@ template <Element op, bool linear> struct ElementKernel {
     if constexpr (op == Element::conj)
       v = cuConjf(x);
     if constexpr (op == Element::divide) {
-      float denominator = load(b, bt, linear ? i : right.offset(i)).x;
+      float denominator = load(b, bt, linear ? std::ptrdiff_t(i) : right.offset(i)).x;
       v                 = {x.x / denominator, x.y / denominator};
     }
     if constexpr (op == Element::subtract)
-      v = {x.x - load(b, bt, linear ? i : right.offset(i)).x, 0};
+      v = {x.x - load(b, bt, linear ? std::ptrdiff_t(i) : right.offset(i)).x, 0};
     if constexpr (op == Element::finite) {
       static_cast<uint8_t *>(out)[i] = isfinite(x.x) && isfinite(x.y);
       return;
@@ -68,7 +68,7 @@ template <Element op, bool linear> struct ElementKernel {
     if constexpr (op == Element::floor)
       v = {floorf(x.x), 0};
     if constexpr (op == Element::multiply || op == Element::add) {
-      auto y = load(b, bt, linear ? i : right.offset(i));
+      auto y = load(b, bt, linear ? std::ptrdiff_t(i) : right.offset(i));
       if constexpr (op == Element::add)
         v = cuCaddf(x, y);
       else if (at == D::CF32 && bt == D::CF32)
@@ -94,6 +94,7 @@ template <Element op, bool linear> struct ElementKernel {
   }
 };
 template <Element op> struct Elementwise {
+  static constexpr bool signed_strides = true;
   static constexpr bool                  binary = op == Element::add || op == Element::multiply ||
                                                   op == Element::divide || op == Element::subtract;
   static hc::ISyncTaskFactory::Pointwise pointwise(Inputs in, const Json &j) {
@@ -244,6 +245,7 @@ template <bool select> struct TernaryKernel {
   }
 };
 template <bool select> struct Ternary {
+  static constexpr bool signed_strides = true;
   static hc::ITaskFactory::Pointwise pointwise(Inputs in, const Json &) {
     using Scalar = hc::ITaskFactory::ScalarFunction;
     if (in.size() != 3 || in[1].dtype != D::F32 || in[2].dtype != D::F32)

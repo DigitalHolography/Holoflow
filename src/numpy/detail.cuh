@@ -86,15 +86,30 @@ struct Task : hc::ISyncTask {
   Launch launch;
 };
 template <class Op> struct Factory : hc::ISyncTaskFactory {
+  bool supports_negative_strides() const noexcept override {
+    if constexpr (requires { Op::signed_strides; })
+      return Op::signed_strides;
+    return false;
+  }
   Pointwise pointwise(Inputs in, const Json &j) const override {
     if constexpr (requires { Op::pointwise(in, j); })
       return Op::pointwise(in, j);
     return std::nullopt;
   }
   Result infer(Inputs in, const Json &j) const override {
-    for (auto &a : in)
+    validate_strides("NumPy operation", in);
+    for (const auto &a : in) {
       require(a.mem_loc == hc::MemLoc::Device && a.shape.size() <= 12 && a.num_elements() > 0,
               "expected nonempty device array, rank <=12");
+      // Validate before reading individual strides or computing a new logical origin.
+      (void)a.storage_end();
+      if (a.has_negative_strides()) {
+        const auto item = std::ptrdiff_t(hc::size_of(a.dtype));
+        require(a.offset % size_t(item) == 0, "unaligned view origin");
+        for (size_t d = 0; d < a.rank(); ++d)
+          require(a.shape[d] == 1 || a.strides[d] % item == 0, "unaligned view stride");
+      }
+    }
     return Op::infer(in, j);
   }
   std::unique_ptr<hc::ISyncTask> create(Inputs in, const Json &j,
@@ -123,11 +138,12 @@ template <class Op> void bind(hc::Registry &r, const char *n) {
 }
 struct Layout {
   int               rank = 0;
-  size_t            shape[12]{}, stride[12]{};
-  __device__ size_t offset(size_t i) const {
-    size_t off = 0;
+  size_t         shape[12]{};
+  std::ptrdiff_t stride[12]{};
+  __device__ std::ptrdiff_t offset(size_t i) const {
+    std::ptrdiff_t off = 0;
     for (int d = rank - 1; d >= 0; --d) {
-      off += i % shape[d] * stride[d];
+      off += std::ptrdiff_t(i % shape[d]) * stride[d];
       i /= shape[d];
     }
     return off;
@@ -143,7 +159,7 @@ inline Layout layout(const hc::TDesc &a, const Shape &out) {
     if (k >= 0) {
       require(a.shape[k] == out[d] || a.shape[k] == 1, "incompatible broadcast");
       if (a.shape[k] != 1)
-        l.stride[d] = a.strides[k] / hc::size_of(a.dtype);
+        l.stride[d] = a.strides[k] / std::ptrdiff_t(hc::size_of(a.dtype));
     }
   }
   return l;

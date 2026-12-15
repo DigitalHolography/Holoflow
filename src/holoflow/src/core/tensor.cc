@@ -14,8 +14,10 @@
 
 #include "holoflow/core/tensor.hh"
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 #include "bug.hh"
 
@@ -121,18 +123,28 @@ void from_json(const nlohmann::json &j, TDesc &desc) {
   j.at("shape").get_to(desc.shape);
   j.at("dtype").get_to(desc.dtype);
   j.at("mem_loc").get_to(desc.mem_loc);
+  for (const auto &s : j.at("strides"))
+    if (!s.is_number_integer() || (s.is_number_unsigned() && s.get<uint64_t>() > PTRDIFF_MAX) ||
+        (!s.is_number_unsigned() && !std::in_range<std::ptrdiff_t>(s.get<int64_t>())))
+      throw std::invalid_argument("invalid byte stride");
   j.at("strides").get_to(desc.strides);
+  if (j.contains("offset") && (!j.at("offset").is_number_integer() || j.at("offset") < 0))
+    throw std::invalid_argument("invalid tensor offset");
   desc.offset = j.value("offset", size_t{0});
 }
 
 namespace {
-std::vector<std::size_t> make_default_strides(const std::vector<std::size_t> &shape, DType dtype) {
-  std::vector<std::size_t> strides(shape.size());
+TDesc::Strides make_default_strides(const std::vector<std::size_t> &shape, DType dtype) {
+  TDesc::Strides strides(shape.size());
 
   std::size_t stride = size_of(dtype);
   for (std::size_t i = shape.size(); i-- > 0;) {
-    strides[i] = stride;
-    stride *= shape[i];
+    strides[i] = static_cast<std::ptrdiff_t>(stride);
+    if (i > 0) {
+      if (stride && shape[i] > PTRDIFF_MAX / stride)
+        throw std::overflow_error("default stride overflow");
+      stride *= shape[i];
+    }
   }
 
   return strides;
@@ -143,7 +155,7 @@ TDesc::TDesc(std::vector<size_t> shape, DType dtype, MemLoc mem_loc)
     : shape(std::move(shape)), dtype(dtype), mem_loc(mem_loc),
       strides(make_default_strides(this->shape, this->dtype)), offset(0) {}
 
-TDesc::TDesc(std::vector<size_t> shape, DType dtype, MemLoc mem_loc, std::vector<size_t> strides)
+TDesc::TDesc(std::vector<size_t> shape, DType dtype, MemLoc mem_loc, Strides strides)
     : shape(std::move(shape)), dtype(dtype), mem_loc(mem_loc), strides(std::move(strides)),
       offset(0) {}
 
@@ -151,8 +163,7 @@ TDesc::TDesc(std::vector<size_t> shape, DType dtype, MemLoc mem_loc, size_t offs
     : shape(std::move(shape)), dtype(dtype), mem_loc(mem_loc),
       strides(make_default_strides(this->shape, this->dtype)), offset(offset) {}
 
-TDesc::TDesc(std::vector<size_t> shape, DType dtype, MemLoc mem_loc, std::vector<size_t> strides,
-             size_t offset)
+TDesc::TDesc(std::vector<size_t> shape, DType dtype, MemLoc mem_loc, Strides strides, size_t offset)
     : shape(std::move(shape)), dtype(dtype), mem_loc(mem_loc), strides(std::move(strides)),
       offset(offset) {}
 
@@ -172,11 +183,56 @@ size_t TDesc::num_elements() const {
   return n;
 }
 
-size_t TDesc::num_bytes() const {
-  if (shape.empty())
-    return strides.empty() ? 0 : strides[0];
+bool TDesc::has_negative_strides() const noexcept {
+  return std::any_of(strides.begin(), strides.end(), [](auto s) { return s < 0; });
+}
 
-  return strides[0] * shape[0];
+size_t TDesc::logical_bytes() const {
+  const size_t count = num_elements(), item = size_of(dtype);
+  if (count && item > SIZE_MAX / count)
+    throw std::overflow_error("logical byte count overflow");
+  return count * item;
+}
+
+size_t TDesc::storage_end() const {
+  if (shape.empty() && strides.empty())
+    return 0;
+  if (!shape.empty() && strides.size() != rank())
+    throw std::invalid_argument("invalid tensor stride count");
+  if (num_elements() == 0)
+    return 0;
+  size_t lo = offset, hi = offset;
+  for (size_t i = 0; i < rank(); ++i) {
+    const auto s = strides[i];
+    // Unsigned magnitude also represents |PTRDIFF_MIN|.
+    const size_t magnitude = s < 0 ? 0 - size_t(s) : size_t(s);
+    if (magnitude && shape[i] - 1 > PTRDIFF_MAX / magnitude)
+      throw std::overflow_error("tensor displacement overflow");
+    const auto delta = (shape[i] - 1) * magnitude;
+    if (s < 0) {
+      if (delta > lo)
+        throw std::invalid_argument("tensor view precedes storage");
+      lo -= delta;
+    } else {
+      if (delta > SIZE_MAX - hi)
+        throw std::overflow_error("tensor view overflow");
+      hi += delta;
+    }
+  }
+  if (hi > PTRDIFF_MAX - size_of(dtype))
+    throw std::overflow_error("tensor byte range overflow");
+  return hi + size_of(dtype);
+}
+
+size_t TDesc::num_bytes() const {
+  if (has_negative_strides())
+    return logical_bytes();
+  if (shape.empty())
+    return strides.empty() ? 0 : size_t(strides[0]);
+  const auto stride = size_t(strides.at(0));
+  if (stride && shape[0] > SIZE_MAX / stride)
+    throw std::overflow_error("padded byte count overflow");
+  return stride * shape[0];
 }
 
 std::byte *TView::data() {
@@ -188,18 +244,19 @@ std::byte *TView::data() {
 bool TView::is_nullptr() { return storage == nullptr || storage->ptr == nullptr; }
 
 Tensor::Tensor(const TDesc &desc) : desc_(desc), data_(nullptr) {
+  const auto bytes = std::max(desc_.num_bytes(), desc_.storage_end());
   switch (desc_.mem_loc) {
   case MemLoc::Host:
-    h_data_ = curaii::make_unique_host_ptr<std::byte>(desc_.num_bytes());
+    h_data_ = curaii::make_unique_host_ptr<std::byte>(bytes);
     data_   = h_data_.get();
     break;
   case MemLoc::Device:
-    d_data_ = curaii::make_unique_device_ptr<std::byte>(desc_.num_bytes());
+    d_data_ = curaii::make_unique_device_ptr<std::byte>(bytes);
     data_   = d_data_.get();
     break;
   }
 
-  storage_ = std::make_unique<Storage>(Storage{desc_.mem_loc, desc_.num_bytes(), data_});
+  storage_ = std::make_unique<Storage>(Storage{desc_.mem_loc, bytes, data_});
 }
 
 void *Tensor::data() noexcept { return data_; }

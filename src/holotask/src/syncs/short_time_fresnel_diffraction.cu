@@ -14,6 +14,7 @@
 
 #include "holotask/syncs/short_time_fresnel_diffraction.hh"
 
+#include <utility>
 #include <algorithm>
 #include <cstdlib>
 #include <list>
@@ -249,7 +250,7 @@ struct BatchGroup {
 
 std::vector<size_t> strides_bytes(const holoflow::core::TDesc &d) {
   if (!d.strides.empty())
-    return d.strides;
+    return {d.strides.begin(), d.strides.end()};
   std::vector<size_t> s(d.shape.size());
   size_t              acc = holoflow::core::size_of(d.dtype);
   for (size_t i = d.shape.size(); i-- > 0;) {
@@ -458,7 +459,7 @@ std::pair<int, int> normalize_axes(const ShortTimeFresnelDiffractionSettings &s,
 bool is_c_contiguous(const holoflow::core::TDesc &desc) {
   size_t expected = size_of(desc.dtype);
   for (size_t i = desc.rank(); i-- > 0;) {
-    if (desc.strides[i] != expected)
+    if (!std::cmp_equal(desc.strides[i], expected))
       return false;
     expected *= desc.shape[i];
   }

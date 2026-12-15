@@ -212,7 +212,7 @@ struct Sum {
         CUDA_CHECK(cudaGetLastError());
       };
     }
-    bool planes = compact(a) && plan.reduced.rank == 1 && plan.reduced.stride[0] == plan.rows;
+    bool planes = compact(a) && plan.reduced.rank == 1 && size_t(plan.reduced.stride[0]) == plan.rows;
     bool rows   = compact(a) && plan.reduced.rank == 1 && plan.reduced.stride[0] == 1;
     return [=](Context &c) {
       auto    *x    = ptr<float>(c.inputs[0]);

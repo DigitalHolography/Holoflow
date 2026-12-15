@@ -24,10 +24,12 @@ struct Matrix {
 };
 Matrix matrix(const hc::TDesc &a) {
   require(a.shape.size() == 2, "matmul expects matrices");
+  require(!a.has_negative_strides(), "unsupported matrix strides");
   auto size = hc::size_of(a.dtype);
-  if (a.strides[1] == size && a.strides[0] >= a.shape[1] * size)
+  if (size_t(a.strides[1]) == size && size_t(a.strides[0]) >= a.shape[1] * size)
     return {CUBLAS_OP_N, narrow(a.strides[0] / size)};
-  require(a.strides[0] == size && a.strides[1] >= a.shape[0] * size, "unsupported matrix strides");
+  require(size_t(a.strides[0]) == size && size_t(a.strides[1]) >= a.shape[0] * size,
+          "unsupported matrix strides");
   return {CUBLAS_OP_T, narrow(a.strides[1] / size)};
 }
 struct Matmul {

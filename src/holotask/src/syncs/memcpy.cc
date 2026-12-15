@@ -115,7 +115,10 @@ public:
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
     auto *src       = ctx.inputs[0].data();
     auto *dst       = ctx.outputs[0].data();
-    auto  n         = ctx.outputs[0].desc.num_bytes();
+    // A forward view may start mid-allocation. Do not copy padding past its last element.
+    const auto &desc      = ctx.outputs[0].desc;
+    const auto  end       = desc.storage_end();
+    const auto  n         = end ? end - desc.offset : 0;
     auto  copy_desc = std::make_pair(ctx.inputs[0].desc.mem_loc, settings_.target);
     using CopyDesc  = std::pair<holoflow::core::MemLoc, MemcpySettings::Target>;
     static const std::map<CopyDesc, cudaMemcpyKind> copy_map = {
@@ -155,6 +158,7 @@ holoflow::core::InferResult MemcpyFactory::infer(std::span<const holoflow::core:
                                                  const nlohmann::json &jsettings) const {
   const auto settings = jsettings.get<MemcpySettings>();
   check(input_descs.size() == 1, "Memcpy task must have exactly one input");
+  validate_strides("Memcpy", input_descs);
 
   holoflow::core::TDesc out_desc = input_descs[0];
   out_desc.mem_loc               = settings.target == MemcpySettings::Target::Device

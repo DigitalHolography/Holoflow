@@ -151,11 +151,11 @@ inline std::int64_t out_len(const NormalizedSlice &ns) {
 }
 
 // Helper to get consistent BYTES strides
-inline std::vector<size_t> ensure_strides(const holoflow::core::TDesc &desc) {
+inline holoflow::core::TDesc::Strides ensure_strides(const holoflow::core::TDesc &desc) {
   if (!desc.strides.empty()) {
     return desc.strides;
   }
-  std::vector<size_t> strides(desc.shape.size());
+  holoflow::core::TDesc::Strides strides(desc.shape.size());
   size_t              acc = holoflow::core::size_of(desc.dtype);
   for (int i = static_cast<int>(desc.shape.size()) - 1; i >= 0; --i) {
     strides[i] = acc;
@@ -202,7 +202,7 @@ holoflow::core::InferResult SliceFactory::infer(std::span<const holoflow::core::
         "number of slice items must match input ndim");
 
   std::vector<size_t> out_shape;
-  std::vector<size_t> out_strides;
+  holoflow::core::TDesc::Strides out_strides;
   out_shape.reserve(ndim);
   out_strides.reserve(ndim);
 

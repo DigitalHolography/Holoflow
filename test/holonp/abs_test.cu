@@ -159,7 +159,7 @@ TEST_F(AbsInferTest, RejectsHostMemLoc) {
 
 TEST_F(AbsInferTest, RejectsNonContiguousInput) {
   // stride 8 instead of 4 for F32 → non-contiguous
-  const std::vector<TDesc> in = {TDesc({4}, DType::F32, MemLoc::Device, std::vector<size_t>{8})};
+  const std::vector<TDesc> in = {TDesc({4}, DType::F32, MemLoc::Device, TDesc::Strides{8})};
   EXPECT_THROW(factory.infer(in, nlohmann::json::object()), std::invalid_argument);
 }
 

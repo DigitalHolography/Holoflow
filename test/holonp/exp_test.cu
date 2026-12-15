@@ -144,7 +144,7 @@ TEST(ExpInferTest, RejectsUnsupportedInputs) {
   EXPECT_THROW(factory.infer(host_input, nlohmann::json::object()), std::invalid_argument);
 
   const std::vector<TDesc> strided_input{
-      TDesc({4}, DType::F32, MemLoc::Device, std::vector<size_t>{8})};
+      TDesc({4}, DType::F32, MemLoc::Device, TDesc::Strides{8})};
   EXPECT_THROW(factory.infer(strided_input, nlohmann::json::object()), std::invalid_argument);
 
   const std::vector<TDesc> empty_input{device_desc({0}, DType::F32)};

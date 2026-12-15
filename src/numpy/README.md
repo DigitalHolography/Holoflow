@@ -4,7 +4,7 @@ Python traces use qualified NumPy factories by default for supported array opera
 
 | Operation used by HoloDoppler | Contract |
 |---|---|
-| abs, conj | Float32 and complex64 inputs, including positive-stride views. Magnitude uses float32 hypot and returns positive zero at zero. Infinity dominates NaN for hypot. Conjugation negates the imaginary component, including signed zero. |
+| abs, conj | Float32 and complex64 inputs, including signed-stride views. Magnitude uses float32 hypot and returns positive zero at zero. Infinity dominates NaN for hypot. Conjugation negates the imaginary component, including signed zero. |
 | arange | Generates a nonempty float32 device range with an exclusive stop. Bounds and step must be finite and the step nonzero. |
 | isfinite, where | Finiteness returns a uint8 mask. Selection broadcasts its condition and both value arrays. Zero is false for float32 conditions. |
 | subtract, clip, floor | Float32 arithmetic. Clip broadcasts the bounds and propagates NaNs. |
@@ -20,9 +20,25 @@ Python traces use qualified NumPy factories by default for supported array opera
 | fft.fftshift | Circularly shift selected axes by half their extent rounded down, preserving dtype and values. |
 | matmul, linalg.eigh | Matmul accepts two 2-D float32 or complex64 matrices of matching dtype, including transposed matrices and leading-dimension padding. Eigh consumes the selected triangle of a finite 2-D symmetric float32 or Hermitian complex64 matrix. It returns ascending float32 eigenvalues and eigenvector columns of the input dtype. CUDA and cuSOLVER API errors propagate. Per-matrix convergence status stays on the device, so nonconvergence does not raise an exception. Vector phases and bases in repeated eigenspaces are implementation dependent. |
 
-Device arrays are nonempty. Holoflow represents a scalar, including a full reduction result, with shape (1,). No NumPy floating-point warning or `seterr` API is implemented. Device literals accept rectangular float32, uint8 and uint32 arrays and float32 or complex64 scalars. Casts support camera uint8/uint16/uint32 and floating-point inputs with float32 or complex64 output. Complex-to-real casting takes the real component. Arrays support up to twelve axes. Slice accepts integer indices and nonempty slices with positive steps. Reshape and transpose preserve storage where strides permit. Copy and concatenate materialize contiguous device outputs.
+Device arrays are nonempty. Holoflow represents a scalar, including a full reduction result, with shape (1,). No NumPy floating-point warning or `seterr` API is implemented. Device literals accept rectangular float32, uint8 and uint32 arrays and float32 or complex64 scalars. Casts support camera uint8/uint16/uint32 and floating-point inputs with float32 or complex64 output. Complex-to-real casting takes the real component. Arrays support up to twelve axes. Slice accepts integer indices and nonempty slices with nonzero steps. Reshape and transpose preserve storage where strides permit. Copy and concatenate materialize contiguous device outputs.
 
 For contiguous 32 × 32 float32 inputs, `linalg.eigh` uses single-matrix cuSOLVER Jacobi for either stored triangle. Other sizes, strided views and complex64 inputs retain the padded cuSOLVER solver. The [RTX 3090 study](../../bench/fusion_v2/pca_eigh.md) reports throughput and image differences for the 16 weakest PCA modes.
+
+## Reversed device views
+
+A slice such as `x[::-1, ::-2]` shares the original allocation and launches no CUDA work. Integer indices remove axes. Omitted bounds follow Python slicing rules, so `x[::-1]` includes element zero while `x[:-1:-1]` is empty and rejected. Further slices, transposes and compatible reshapes keep the same storage. A reshape with `copy=False` fails if it would need to materialize the result.
+
+NumPy elementwise operations, including casts, broadcasting and conjugation, read signed strides directly. Copy and concatenate can also read a reversed source. Use an explicit copy before FFTs, reductions, linear algebra, queues, transfers, collectors or other operations without signed-stride support. Host arrays and legacy factories keep their previous slicing restrictions.
+
+```python
+import holoflow.numpy as hnp
+
+mirrored = spectrum[::-1]
+paired = hnp.concatenate((spectrum, hnp.conj(mirrored)))
+transformed = hnp.fft.fft2(hnp.copy(mirrored))
+```
+
+Native clients must rebuild with the signed `TDesc::Strides` type. Strides are byte displacements of type `std::ptrdiff_t`. The nonnegative byte offset identifies the first logical element in the allocation. `TView::data()` already applies that offset. Use `logical_bytes()` for the element payload and `storage_end()` for the exclusive upper address relative to the allocation base. New factories must opt into signed strides and preserve signed arithmetic through indexing. Call `checked_infer` when dispatching native graph operations.
 
 ## Cooperative planning
 

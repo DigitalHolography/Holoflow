@@ -171,7 +171,7 @@ std::vector<size_t> compute_compact_strides(std::span<const size_t> shape) {
   return strides;
 }
 
-std::vector<size_t> bytes_to_elements(std::span<const size_t> byte_strides, int itemsize) {
+std::vector<size_t> bytes_to_elements(std::span<const std::ptrdiff_t> byte_strides, int itemsize) {
   std::vector<size_t> elem_strides;
   elem_strides.reserve(byte_strides.size());
   for (auto s : byte_strides) {

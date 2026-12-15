@@ -22,6 +22,17 @@
 
 namespace holoflow::core {
 
+void ITaskFactory::validate_strides(std::string_view kind, std::span<const TDesc> inputs) const {
+  if (supports_negative_strides())
+    return;
+  for (size_t port = 0; port < inputs.size(); ++port)
+    if (inputs[port].has_negative_strides())
+      throw std::invalid_argument(std::string(kind) +
+                                  " does not support negative strides on input " +
+                                  std::to_string(port) +
+                                  ". Use hnp.copy(x) to materialize a contiguous tensor.");
+}
+
 void CudaGraphCtx::dependencies(std::vector<cudaGraphNode_t>   &nodes,
                                 std::vector<cudaGraphEdgeData> &edges) const {
   cudaStreamCaptureStatus  status;

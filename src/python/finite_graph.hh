@@ -244,9 +244,7 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
         std::ranges::any_of(upstream, [&](auto u) { return spec[u].kind == "study.SmDownload"; }))
       throw std::invalid_argument("Insert a host BatchQueue before reading study.SmDownload output");
 #endif
-    const auto inferred = registry.is_sync_registered(node.kind)
-                              ? registry.get_sync(node.kind).infer(inputs, node.settings)
-                              : registry.get_async(node.kind).infer(inputs, node.settings);
+    const auto inferred = registry.get(node.kind).checked_infer(node.kind, inputs, node.settings);
     m.outputs           = inferred.output_descs;
     if (node.kind == "PcaDecompositionQueue" && m.emissions)
       m.emissions = *m.emissions / m.outputs[0].shape[0];

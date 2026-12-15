@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -65,17 +66,18 @@ struct Storage {
 
 /// Describes a multi-dimensional array (tensor).
 struct TDesc {
+  using Strides = std::vector<std::ptrdiff_t>;
   std::vector<size_t> shape;      ///< The shape of the tensor (dimensions)
   DType               dtype;      ///< The data type of the tensor elements
   MemLoc              mem_loc;    ///< The memory location of the tensor
-  std::vector<size_t> strides;    ///< The strides of the tensor (in bytes)
-  size_t              offset = 0; ///< Byte offset from the start of the storage
+  Strides             strides;    ///< Signed byte displacement per axis
+  size_t              offset = 0; ///< First logical element relative to the storage base
 
   TDesc() = default;
   TDesc(std::vector<size_t> shape, DType dtype, MemLoc mem_loc);
-  TDesc(std::vector<size_t> shape, DType dtype, MemLoc mem_loc, std::vector<size_t> strides);
+  TDesc(std::vector<size_t> shape, DType dtype, MemLoc mem_loc, Strides strides);
   TDesc(std::vector<size_t> shape, DType dtype, MemLoc mem_loc, size_t offset);
-  TDesc(std::vector<size_t> shape, DType dtype, MemLoc mem_loc, std::vector<size_t> strides,
+  TDesc(std::vector<size_t> shape, DType dtype, MemLoc mem_loc, Strides strides,
         size_t offset);
 
   /// Returns the rank (number of dimensions) of the tensor.
@@ -84,7 +86,15 @@ struct TDesc {
   /// Returns the total number of elements in the tensor.
   size_t num_elements() const;
 
-  /// Returns the total size in bytes of the tensor data.
+  bool has_negative_strides() const noexcept;
+
+  /// Bytes occupied by the logical elements, excluding padding.
+  size_t logical_bytes() const;
+
+  /// Checked exclusive upper bound from storage base. Rejects underflow.
+  size_t storage_end() const;
+
+  /// Legacy padded byte count for forward layouts, logical count for reversed views.
   size_t num_bytes() const;
 };
 

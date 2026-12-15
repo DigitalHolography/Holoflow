@@ -17,6 +17,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import numpy as np
 import holoflow as hf
 from holoflow._graph import _legacy_operations
 from fixture import write_holo
@@ -56,6 +57,45 @@ class TracingTest(unittest.TestCase):
             self.assertEqual(x.device, "host")
             self.assertEqual(x.strides, (128, 16, 2))
             self.assertEqual(x.offset, 0)
+        hf.trace(pipeline)
+
+    def test_signed_device_views(self):
+        def pipeline():
+            x = hf.arange(0, 120).reshape((4, 5, 6))
+            reference = np.arange(120, dtype=np.float32).reshape(x.shape)
+            for view in (lambda a: a[::-1], lambda a: a[::-1][::-1],
+                         lambda a: a[3::-2, -2:0:-1, ::-3],
+                         lambda a: a[-1, ::-2, 1:][::-1, 99:-99:-2],
+                         lambda a: a[:, 1:0:-1, :],
+                         lambda a: a[::-1, ::-1, ::-1].reshape((10, 12), copy=False)):
+                expected = view(reference)
+                actual = view(x)
+                self.assertEqual(actual.shape, expected.shape)
+                self.assertEqual(actual.strides, expected.strides)
+                self.assertEqual(actual.offset, expected.ctypes.data - reference.ctypes.data)
+            with self.assertRaisesRegex(ValueError, "requires a copy"):
+                x[::-1].reshape((120,), copy=False)
+            with self.assertRaisesRegex(ValueError, "nonempty"):
+                x[:-1:-1]
+            with self.assertRaisesRegex(ValueError, "step"):
+                x[::0]
+            with self.assertRaisesRegex(ValueError, "overflow"):
+                x[::-(1 << 62)]
+        hf.trace(pipeline)
+
+    def test_reversed_inputs_require_explicit_copy(self):
+        from holoflow.scipy.ndimage import correlate1d
+
+        def pipeline():
+            x = hf.arange(0, 12).reshape((3, 4))[::-1]
+            for op in (hf.numpy.fft.fft, hf.numpy.fft.fft2, hf.numpy.sum,
+                       lambda a: hf.sinks.npy(a, self.output.with_suffix(".npy"), length=3),
+                       lambda a: correlate1d(a, [1.0]), lambda a: a.to("host")):
+                with self.assertRaisesRegex(ValueError, r"negative strides on input 0.*hnp\.copy"):
+                    op(x)
+                op(hf.numpy.copy(x))
+            with self.assertRaisesRegex(ValueError, "negative strides"):
+                hf.sinks.numpy(x)
         hf.trace(pipeline)
 
     def test_context_cleanup_and_nested_trace(self):

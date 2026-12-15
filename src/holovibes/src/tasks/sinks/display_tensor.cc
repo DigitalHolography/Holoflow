@@ -52,7 +52,7 @@ void check(bool condition, const std::string &msg) {
 bool is_c_contiguous(const holoflow::core::TDesc &desc) {
   size_t expected = size_of(desc.dtype);
   for (size_t i = desc.rank(); i-- > 0;) {
-    if (desc.strides[i] != expected)
+    if (!std::cmp_equal(desc.strides[i], expected))
       return false;
     expected *= desc.shape[i];
   }

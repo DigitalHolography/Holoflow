@@ -115,7 +115,7 @@ void discover_tiles(const Graph &g, const core::Registry &registry, std::span<co
     for (auto [v, p] : offer.inputs)
       inputs.push_back(g[v].infer.output_descs.at(p));
     try {
-      auto inferred = registry.get_sync(spec.kind).infer(inputs, recipe);
+      auto inferred = registry.get_sync(spec.kind).checked_infer(spec.kind, inputs, recipe);
       for (const auto &[value, index] : offer.outputs)
         if (nlohmann::json(inferred.output_descs.at(index)) !=
             nlohmann::json(g[value.first].infer.output_descs.at(value.second)))

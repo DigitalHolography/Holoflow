@@ -49,6 +49,7 @@ def correlate1d(input, weights, axis=-1, output=None, mode="reflect", cval=0.0, 
         raise ValueError("Filter origin out of range")
     mode = _PAD_MODES[mode]
     if isinstance(input, Tensor):
+        input._require_forward_strides("scipy.ndimage.correlate1d")
         stride = 4
         compact = True
         for dim, current in zip(reversed(input.shape), reversed(input.strides)):

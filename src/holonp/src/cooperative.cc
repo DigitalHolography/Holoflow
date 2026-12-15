@@ -15,7 +15,7 @@ bool compact_device(const core::TDesc &d) {
     return false;
   // Rank-zero reduction outputs carry their allocation size in the single stride slot.
   if (d.shape.empty())
-    return d.strides == std::vector<size_t>{core::size_of(d.dtype)};
+    return d.strides == core::TDesc::Strides{std::ptrdiff_t(core::size_of(d.dtype))};
   return d.strides == core::TDesc(d.shape, d.dtype, d.mem_loc).strides;
 }
 
@@ -215,7 +215,8 @@ public:
         (a.dtype != DType::CF32 && a.dtype != DType::F32) || b.dtype != a.dtype)
       return "Expected default precision real or complex matrices";
     const size_t size = core::size_of(a.dtype);
-    if (a.strides[0] != size || b.strides[1] != size || a.strides[1] % size ||
+    if (a.has_negative_strides() || b.has_negative_strides() ||
+        size_t(a.strides[0]) != size || size_t(b.strides[1]) != size || a.strides[1] % size ||
         b.strides[0] % size || a.offset % size || b.offset % size)
       return "Expected a column-major left and row-major right matrix";
     const size_t k = a.shape[1], n = b.shape[1];

@@ -32,6 +32,7 @@ def void(x: Tensor, *, node_id: str | None = None) -> None:
 
 
 def _array_stream(x: Tensor, batch_size: int, *, node_id: str) -> None:
+    x._require_forward_strides("ArrayStream")
     if x.offset:
         x = copy(x)
     if x.device == "device":
@@ -41,6 +42,7 @@ def _array_stream(x: Tensor, batch_size: int, *, node_id: str) -> None:
 
 def npy(x: Tensor, path, *, length, node_id=None):
     """Stream a finite tensor sequence to an NPY file along axis zero."""
+    x._require_forward_strides("NpyStream")
     length = operator.index(length)
     if length < 0:
         raise ValueError("NPY stream length must be nonnegative")

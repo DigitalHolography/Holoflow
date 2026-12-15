@@ -490,6 +490,15 @@ class ITaskFactory {
 public:
   virtual ~ITaskFactory() = default;
 
+  /// Factories must opt in before consuming a reversed device view.
+  virtual bool supports_negative_strides() const noexcept { return false; }
+  void validate_strides(std::string_view kind, std::span<const TDesc> inputs) const;
+  [[nodiscard]] InferResult checked_infer(std::string_view kind, std::span<const TDesc> inputs,
+                                          const nlohmann::json &settings) const {
+    validate_strides(kind, inputs);
+    return infer(inputs, settings);
+  }
+
   /// An opt-in pure scalar implementation. The caller supplies one input value per
   /// port at each output coordinate and may reuse or materialize the result.
   struct ScalarFunction {

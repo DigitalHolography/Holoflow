@@ -34,7 +34,7 @@ TEST(TensorDescriptorTest, CreatesContiguousStridesAndSizes) {
   const TDesc desc({2, 3, 4}, DType::F32, MemLoc::Host);
 
   EXPECT_EQ(desc.rank(), 3);
-  EXPECT_EQ(desc.strides, (std::vector<size_t>{48, 16, 4}));
+  EXPECT_EQ(desc.strides, (TDesc::Strides{48, 16, 4}));
   EXPECT_EQ(desc.num_elements(), 24);
   EXPECT_EQ(desc.num_bytes(), 96);
 }
@@ -50,7 +50,7 @@ TEST(TensorDescriptorTest, DetectsElementCountOverflow) {
 }
 
 TEST(TensorDescriptorTest, SerializesDtypeMemoryAndStrides) {
-  const TDesc original({2, 3}, DType::CF32, MemLoc::Device, std::vector<size_t>{32, 8});
+  const TDesc original({2, 3}, DType::CF32, MemLoc::Device, TDesc::Strides{32, 8});
   const auto  encoded = nlohmann::json(original);
   const auto  decoded = encoded.get<TDesc>();
 
@@ -62,8 +62,27 @@ TEST(TensorDescriptorTest, SerializesDtypeMemoryAndStrides) {
   EXPECT_THROW((void)nlohmann::json("bad").get<MemLoc>(), std::invalid_argument);
 }
 
+TEST(TensorDescriptorTest, ReversedViewPreservesSignedLayoutAndBounds) {
+  TDesc      view({3, 2}, DType::F32, MemLoc::Device, {-16, 8}, 36);
+  const auto decoded = nlohmann::json(view).get<TDesc>();
+  EXPECT_EQ(decoded.strides, view.strides);
+  EXPECT_EQ(decoded.offset, 36);
+  EXPECT_EQ(decoded.storage_end(), 48);
+  EXPECT_EQ(decoded.logical_bytes(), 24);
+  EXPECT_EQ(decoded.num_bytes(), 24);
+
+  view.offset = 31;
+  EXPECT_THROW((void)view.storage_end(), std::invalid_argument);
+  view.offset     = 36;
+  view.strides[0] = PTRDIFF_MIN;
+  EXPECT_THROW((void)view.storage_end(), std::overflow_error);
+  auto invalid          = nlohmann::json(view);
+  invalid["strides"][0] = std::numeric_limits<size_t>::max();
+  EXPECT_THROW((void)invalid.get<TDesc>(), std::invalid_argument);
+}
+
 TEST(TensorDescriptorTest, SerializesStorageOffset) {
-  const TDesc original({2, 3}, DType::U16, MemLoc::Host, std::vector<size_t>{16, 4}, 9);
+  const TDesc original({2, 3}, DType::U16, MemLoc::Host, TDesc::Strides{16, 4}, 9);
   const auto  encoded = nlohmann::json(original);
   const auto  decoded = encoded.get<TDesc>();
 
@@ -95,11 +114,11 @@ TEST(TensorDescriptorTest, CoversEveryEnumAndConstructor) {
   }
 
   const holoflow::core::TDesc offset_desc({2, 3}, DType::U16, MemLoc::Host, 7);
-  EXPECT_EQ(offset_desc.strides, (std::vector<size_t>{6, 2}));
+  EXPECT_EQ(offset_desc.strides, (TDesc::Strides{6, 2}));
   EXPECT_EQ(offset_desc.offset, 7);
-  const holoflow::core::TDesc custom_desc({2, 3}, DType::U16, MemLoc::Host,
-                                          std::vector<size_t>{16, 4}, 9);
-  EXPECT_EQ(custom_desc.strides, (std::vector<size_t>{16, 4}));
+  const holoflow::core::TDesc custom_desc({2, 3}, DType::U16, MemLoc::Host, TDesc::Strides{16, 4},
+                                          9);
+  EXPECT_EQ(custom_desc.strides, (TDesc::Strides{16, 4}));
   EXPECT_EQ(custom_desc.offset, 9);
   EXPECT_EQ(custom_desc.num_bytes(), 32);
 }

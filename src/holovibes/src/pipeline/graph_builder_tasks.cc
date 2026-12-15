@@ -353,7 +353,7 @@ void GraphBuilderTasks::holofile_write(const TDesc &X, holotask::sinks::Holofile
   auto      &factory     = reg_.get_sync(std::string{reg_key});
   const auto core_inputs = to_core_descs(std::span{&X, 1});
   (void)infer_node(v, std::span{&X, 1},
-                   [&] { return factory.infer(core_inputs, nlohmann::json(s)); });
+                   [&] { return factory.checked_infer(reg_key, core_inputs, nlohmann::json(s)); });
 }
 
 void GraphBuilderTasks::npyfile_write(const TDesc &X, holotask::sinks::NpyfileSettings s) {
@@ -373,7 +373,7 @@ void GraphBuilderTasks::npyfile_write(const TDesc &X, holotask::sinks::NpyfileSe
 
   const auto &factory = reg_.get_sync(node_kind);
   const auto  inputs  = to_core_descs(std::span{&X, 1});
-  (void)factory.infer(inputs, nlohmann::json(s));
+  (void)factory.checked_infer(node_kind, inputs, nlohmann::json(s));
 }
 
 void GraphBuilderTasks::ffmpeg_write(const TDesc &X, holotask::sinks::FfmpegSettings s) {
@@ -393,7 +393,7 @@ void GraphBuilderTasks::ffmpeg_write(const TDesc &X, holotask::sinks::FfmpegSett
 
   const auto &factory = reg_.get_sync(node_kind);
   const auto  inputs  = to_core_descs(std::span{&X, 1});
-  (void)factory.infer(inputs, nlohmann::json(s));
+  (void)factory.checked_infer(node_kind, inputs, nlohmann::json(s));
 }
 
 } // namespace holovibes::pipeline

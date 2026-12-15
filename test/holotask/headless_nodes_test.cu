@@ -109,6 +109,31 @@ TEST(HoloTaskHeadlessTest, MemcpyRoundTripsBetweenHostAndDevice) {
   expect_near_values<float>(to_host.output_bytes[0], expected, 0.0F);
 }
 
+TEST(HoloTaskHeadlessTest, MemcpyBoundsForwardViewAndRejectsReversedInput) {
+  holotask::syncs::MemcpyFactory        factory;
+  const holotask::syncs::MemcpySettings settings{.target =
+                                                     holotask::syncs::MemcpySettings::Target::Host};
+  TDesc                                 view({2}, DType::F32, MemLoc::Host, TDesc::Strides{-8}, 12);
+  EXPECT_THROW(factory.infer({&view, 1}, settings), std::invalid_argument);
+
+  // x[::-2][::-1] over four floats. The fifth float guards the end of storage.
+  view.strides[0]              = 8;
+  view.offset                  = 4;
+  auto                    task = factory.create({&view, 1}, settings, {});
+  float                   src[]{1, 2, 3, 4, 5}, dst[]{0, 0, 0, 0, 0};
+  holoflow::core::Storage a{MemLoc::Host, 16, reinterpret_cast<std::byte *>(src)};
+  holoflow::core::Storage b{MemLoc::Host, 16, reinterpret_cast<std::byte *>(dst)};
+  holoflow::core::TView   input{view, &a}, output{view, &b};
+  std::atomic<bool>       cancelled{false};
+  holoflow::core::SyncCtx ctx{
+      .inputs = {&input, 1}, .outputs = {&output, 1}, .cancelled = &cancelled};
+  EXPECT_EQ(task->execute(ctx), holoflow::core::OpResult::Ok);
+  EXPECT_FLOAT_EQ(dst[0], 0);
+  EXPECT_FLOAT_EQ(dst[1], 2);
+  EXPECT_FLOAT_EQ(dst[3], 4);
+  EXPECT_FLOAT_EQ(dst[4], 0);
+}
+
 TEST(HoloTaskHeadlessTest, CudaStreamSynchronizePreservesTensorValues) {
   holotask::syncs::CudaStreamSynchronizeFactory factory;
   const TDesc desc = device_desc({2, 3}, DType::F32);

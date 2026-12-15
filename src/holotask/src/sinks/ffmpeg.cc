@@ -415,7 +415,8 @@ holoflow::core::InferResult FfmpegFactory::infer(std::span<const holoflow::core:
             input.shape[2] <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
         "input dimensions are too large for FFmpeg");
   check(input.strides.size() == 3, "input tensor must provide rank-3 strides");
-  check(input.strides[1] >= input.shape[2] * holoflow::core::size_of(input.dtype),
+  check(input.strides[1] >= 0 &&
+            size_t(input.strides[1]) >= input.shape[2] * holoflow::core::size_of(input.dtype),
         "input row stride is too small");
   const auto batch = static_cast<int>(input.shape[0]);
   check(settings.count > 0 && settings.count % batch == 0,

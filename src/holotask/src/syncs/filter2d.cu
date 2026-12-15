@@ -80,7 +80,7 @@ bool is_c_contiguous(const holoflow::core::TDesc &desc) {
 
   size_t expected = holoflow::core::size_of(desc.dtype);
   for (size_t i = desc.shape.size(); i-- > 0;) {
-    if (desc.strides[i] != expected) {
+    if (!std::cmp_equal(desc.strides[i], expected)) {
       return false;
     }
     expected *= desc.shape[i];

@@ -2202,7 +2202,7 @@ void Scheduler::Impl::aggregate_metrics(double interval_seconds) {
         for (const auto &desc : descs) {
           auto &rate = desc.mem_loc == core::MemLoc::Device ? m.device_throughput_bytes_per_second
                                                             : m.host_throughput_bytes_per_second;
-          rate += double(desc.num_bytes()) * runs / interval_seconds;
+          rate += double(desc.logical_bytes()) * runs / interval_seconds;
         }
       };
       bytes(np.infer.input_descs);
@@ -2228,7 +2228,7 @@ std::pair<uint64_t, uint64_t> Scheduler::Impl::sum_bytes(std::span<const core::T
   uint64_t host_total   = 0;
   uint64_t device_total = 0;
   for (const auto &view : views) {
-    const auto bytes = static_cast<uint64_t>(view.desc.num_bytes());
+    const auto bytes = static_cast<uint64_t>(view.desc.logical_bytes());
     if (view.desc.mem_loc == core::MemLoc::Device) {
       device_total += bytes;
     } else {

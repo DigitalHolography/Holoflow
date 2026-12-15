@@ -1,5 +1,6 @@
 #pragma once
 
+#include <utility>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -81,7 +82,7 @@ inline int normalize_axis(int axis, int ndim) {
 
 inline std::vector<size_t> get_byte_strides(const holoflow::core::TDesc &desc) {
   if (!desc.strides.empty())
-    return desc.strides;
+    return {desc.strides.begin(), desc.strides.end()};
 
   std::vector<size_t> strides(desc.shape.size());
   size_t              stride = holoflow::core::size_of(desc.dtype);
@@ -136,7 +137,7 @@ inline bool is_c_contiguous(const holoflow::core::TDesc &desc) {
 
   size_t expected = holoflow::core::size_of(desc.dtype);
   for (size_t i = desc.shape.size(); i-- > 0;) {
-    if (desc.strides[i] != expected)
+    if (!std::cmp_equal(desc.strides[i], expected))
       return false;
     expected *= desc.shape[i];
   }
@@ -148,7 +149,7 @@ inline holoflow::core::TDesc make_contiguous_desc(std::vector<size_t>    shape,
                                                   holoflow::core::MemLoc mem_loc) {
   if (shape.empty())
     return holoflow::core::TDesc({}, dtype, mem_loc,
-                                 std::vector<size_t>{holoflow::core::size_of(dtype)});
+                                 holoflow::core::TDesc::Strides{std::ptrdiff_t(holoflow::core::size_of(dtype))});
   return holoflow::core::TDesc(std::move(shape), dtype, mem_loc);
 }
 

@@ -16,6 +16,7 @@
 #include "metadata.hh"
 #include <cmath>
 #include <limits>
+#include <utility>
 namespace numpy {
 struct RangeKernel {
   float          *output;
@@ -93,7 +94,7 @@ static bool contiguous(const hc::TDesc &a) {
   require(a.rank() <= 12 && a.strides.size() == a.rank(), "invalid transfer layout");
   size_t stride = hc::size_of(a.dtype);
   for (size_t d = a.rank(); d-- > 0;) {
-    if (a.shape[d] > 1 && a.strides[d] != stride)
+    if (a.shape[d] > 1 && !std::cmp_equal(a.strides[d], stride))
       return false;
     stride *= a.shape[d];
   }
@@ -105,16 +106,30 @@ struct Transfer {
   Layout          from, to;
   size_t          bytes;
   __device__ void operator()(size_t i) const {
-    auto a = from.offset(i) * bytes, b = to.offset(i) * bytes;
+    const auto a = from.offset(i) * std::ptrdiff_t(bytes);
+    const auto b = to.offset(i) * std::ptrdiff_t(bytes);
     for (size_t k = 0; k < bytes; ++k)
-      dst[b + k] = src[a + k];
+      dst[b + std::ptrdiff_t(k)] = src[a + std::ptrdiff_t(k)];
   }
 };
+static std::ptrdiff_t index_value(const Json &v) {
+  require(v.is_number_integer() && (!v.is_number_unsigned() || v.get<uint64_t>() <= PTRDIFF_MAX),
+          "invalid or out-of-range slice index");
+  return v.get<std::ptrdiff_t>();
+}
+
+static std::ptrdiff_t scale_stride(std::ptrdiff_t stride, std::ptrdiff_t step) {
+  const auto   magnitude = [](auto x) { return x < 0 ? 0 - size_t(x) : size_t(x); };
+  const size_t limit     = size_t(PTRDIFF_MAX) + ((stride < 0) != (step < 0));
+  require(!stride || magnitude(step) <= limit / magnitude(stride), "stride overflow");
+  return stride * step;
+}
+
 // A view can repartition each contiguous run, but cannot span a stride discontinuity.
-std::optional<Shape> reshape_strides(const hc::TDesc &a, const Shape &shape) {
-  Shape  strides(shape.size());
-  size_t end = shape.size();
-  size_t run = 1, step = hc::size_of(a.dtype);
+std::optional<hc::TDesc::Strides> reshape_strides(const hc::TDesc &a, const Shape &shape) {
+  hc::TDesc::Strides strides(shape.size());
+  size_t             end = shape.size(), run = 1;
+  std::ptrdiff_t     step = hc::size_of(a.dtype);
   for (size_t d = a.rank(); d-- > 0;) {
     if (a.shape[d] == 1)
       continue;
@@ -124,12 +139,12 @@ std::optional<Shape> reshape_strides(const hc::TDesc &a, const Shape &shape) {
     size_t before = d;
     while (before && a.shape[before - 1] == 1)
       --before;
-    if (before && a.strides[before - 1] == run * step)
+    if (before && a.strides[before - 1] == scale_stride(step, std::ptrdiff_t(run)))
       continue;
     size_t covered = 1;
     while (end && (covered < run || shape[end - 1] == 1)) {
       --end;
-      strides[end] = covered * step;
+      strides[end] = scale_stride(step, std::ptrdiff_t(covered));
       covered *= shape[end];
     }
     if (covered != run)
@@ -146,6 +161,7 @@ std::optional<Shape> reshape_strides(const hc::TDesc &a, const Shape &shape) {
 }
 enum class ArrayOp { reshape, transpose, slice, copy, concatenate };
 template <ArrayOp op> struct Array {
+  static constexpr bool signed_strides = true;
   static Result infer(Inputs in, const Json &j) {
     require(!in.empty() && (op == ArrayOp::concatenate || in.size() == 1), "array operand count");
     auto a = in[0], o = a;
@@ -178,7 +194,8 @@ template <ArrayOp op> struct Array {
           require(alias, "reshape requires a copy");
       }
       if (alias) {
-        o.strides = dims.empty() ? Shape{hc::size_of(a.dtype)} : std::move(*strides);
+        o.strides = dims.empty() ? hc::TDesc::Strides{std::ptrdiff_t(hc::size_of(a.dtype))}
+                                         : std::move(*strides);
         o.offset  = a.offset;
       }
     }
@@ -199,41 +216,51 @@ template <ArrayOp op> struct Array {
       require(items.size() <= a.shape.size(), "too many slice indices");
       o.shape.clear();
       o.strides.clear();
-      for (size_t d = 0; d < a.shape.size(); ++d) {
-        int  n     = narrow(a.shape[d]);
-        int  start = 0, end = n, step = 1;
+      // The input range bounds every normalized start, including chained reversals.
+      auto origin = std::ptrdiff_t(a.offset);
+      for (size_t d = 0; d < a.rank(); ++d) {
+        const std::ptrdiff_t n     = narrow(a.shape[d]);
+        std::ptrdiff_t       start = 0, step = 1, count = n;
         bool drop = false;
         if (d < items.size()) {
-          auto &v = items[d];
+          const auto &v = items[d];
           if (v.is_number_integer()) {
-            start = v.get<int>();
+            start = index_value(v);
             if (start < 0)
               start += n;
             require(start >= 0 && start < n, "index out of range");
             drop = true;
           } else {
-            auto bound = [&](const char *k, int fallback) {
-              if (!v.contains(k) || v[k].is_null())
+            if (v.contains("step") && !v["step"].is_null())
+              step = index_value(v["step"]);
+            require(step != 0, "slice step cannot be zero");
+            const bool reverse = step < 0;
+            auto       bound   = [&](const char *key, std::ptrdiff_t fallback) {
+              // An omitted negative stop precedes element zero. An explicit -1 is the last element.
+              if (!v.contains(key) || v[key].is_null())
                 return fallback;
-              int k0 = v[k].get<int>();
-              return std::clamp(k0 < 0 ? k0 + n : k0, 0, n);
+              auto value = index_value(v[key]);
+              if (value < 0)
+                value += n;
+              return std::clamp(value, std::ptrdiff_t(reverse ? -1 : 0), n - reverse);
             };
-            start = bound("start", 0);
-            end   = bound("stop", n);
-            step  = v.value("step", 1);
-            require(step > 0 && end > start, "expected nonempty positive-step slice");
+            start           = bound("start", reverse ? n - 1 : 0);
+            const auto stop = bound("stop", reverse ? -1 : n);
+            require(reverse ? start > stop : start < stop, "expected nonempty slice");
+            count = 1 + (stop - start + (reverse ? 1 : -1)) / step;
           }
         }
-        o.offset += size_t(start) * a.strides[d];
+        origin += start * a.strides[d];
         if (!drop) {
-          o.shape.push_back(1 + (end - start - 1) / step);
-          o.strides.push_back(a.strides[d] * step);
+          o.shape.push_back(size_t(count));
+          o.strides.push_back(scale_stride(a.strides[d], step));
         }
       }
+      o.offset = size_t(origin);
     }
     if (o.shape.empty()) {
       o.shape   = {1};
-      o.strides = {hc::size_of(o.dtype)};
+      o.strides = {std::ptrdiff_t(hc::size_of(o.dtype))};
     }
     if constexpr (op == ArrayOp::copy) {
       o     = dense(a.shape, a.dtype);

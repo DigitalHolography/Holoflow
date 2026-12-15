@@ -104,8 +104,29 @@ void check_transfer(hc::Registry &registry, const std::string &kind,
 void check_transfers(hc::Registry &registry) {
   using D               = hc::DType;
   constexpr auto device = hc::MemLoc::Device;
-  hc::TDesc      scalar({}, D::F32, device, std::vector<size_t>{4}, 4);
+  hc::TDesc      scalar({}, D::F32, device, hc::TDesc::Strides{4}, 4);
   check_transfer(registry, "numpy.copy", {scalar}, {}, {4}, 1, 0);
+  for (const auto &invalid : {
+           hc::TDesc({2}, D::F32, device, hc::TDesc::Strides{-6}, 8),
+           hc::TDesc({2}, D::F32, device, hc::TDesc::Strides{-4}, 6),
+           hc::TDesc({2}, D::F32, device, hc::TDesc::Strides{-4}, 0),
+           hc::TDesc({2, 2}, D::F32, device, hc::TDesc::Strides{-4}, 8)}) {
+    try {
+      (void)registry.get_sync("numpy.copy").infer({&invalid, 1}, {});
+      throw std::runtime_error("invalid reversed view accepted");
+    } catch (const std::invalid_argument &) {
+    }
+  }
+  const hc::TDesc      base({3, 4}, D::F32, device, 4);
+  const nlohmann::json reverse = {{"slices", {{{"step", -1}}, {{"step", -2}}}}};
+  check_transfer(registry, "numpy.slice", {base}, reverse, {}, 0, 0);
+  const hc::TDesc reversed({3, 2}, D::F32, device, {-16, -8}, 48);
+  check_transfer(registry, "numpy.copy", {reversed}, {}, {48, 40, 32, 24, 16, 8}, 0, 1);
+  check_transfer(registry, "numpy.reshape", {reversed}, {{"shape", {6}}, {"copy", false}}, {}, 0,
+                 0);
+  const hc::TDesc forward({1, 2}, D::F32, device, 64);
+  check_transfer(registry, "numpy.concatenate", {reversed, forward}, {{"axis", 0}},
+                 {48, 40, 32, 24, 16, 8, 64, 68}, 1, 1);
   // Singleton strides need not be multiples of the element size.
   hc::TDesc                 packed({1, 2, 1, 3}, D::CF32, device, {121, 24, 1, 8}, 8);
   const std::vector<size_t> complex{8, 16, 24, 32, 40, 48};

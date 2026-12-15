@@ -109,7 +109,7 @@ TEST(CooperativePlanner, StridedSourceCannotEnterContiguousHost) {
   holonp::fusion::Factory factory(registry);
   nlohmann::json          stage  = {{"kind", "Square"}, {"settings", nlohmann::json::object()}};
   nlohmann::json          recipe = {{"anchor", -1}, {"exports", {1}}, {"stages", {stage, stage}}};
-  core::TDesc input({12}, core::DType::F32, core::MemLoc::Device, std::vector<size_t>{8});
+  core::TDesc input({12}, core::DType::F32, core::MemLoc::Device, core::TDesc::Strides{8});
   EXPECT_THROW((void)factory.infer(std::span(&input, 1), recipe), std::invalid_argument);
 }
 } // namespace

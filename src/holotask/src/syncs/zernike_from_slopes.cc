@@ -279,9 +279,9 @@ GpuFitData make_gpu_fit_data(const holoflow::core::TDesc     &input,
       .observable_count  = observable_count,
       .output_count      = settings.indexes.size(),
       .sx_count          = input.shape[2],
-      .stride_y          = input.strides[1],
-      .stride_x          = input.strides[2],
-      .stride_component  = input.strides[3],
+      .stride_y          = size_t(input.strides[1]),
+      .stride_x          = size_t(input.strides[2]),
+      .stride_component  = size_t(input.strides[3]),
       .radians_per_meter = 2.0f * std::acos(-1.0f) / settings.lambda,
   };
   for (size_t mode = 0; mode < observable_count; ++mode) {

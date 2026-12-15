@@ -42,7 +42,7 @@ static TDesc device_desc(std::vector<size_t> shape, DType dtype) {
   return TDesc(std::move(shape), dtype, MemLoc::Device);
 }
 
-static TDesc device_desc(std::vector<size_t> shape, DType dtype, std::vector<size_t> strides) {
+static TDesc device_desc(std::vector<size_t> shape, DType dtype, TDesc::Strides strides) {
   return TDesc(std::move(shape), dtype, MemLoc::Device, std::move(strides));
 }
 
@@ -104,7 +104,7 @@ TEST_F(CopyInferTest, DeviceInputProducesContiguousOutput) {
   ASSERT_EQ(r.output_descs.size(), 1u);
   EXPECT_EQ(r.output_descs[0].shape, (std::vector<size_t>{2, 3}));
   EXPECT_EQ(r.output_descs[0].dtype, DType::U16);
-  EXPECT_EQ(r.output_descs[0].strides, (std::vector<size_t>{6, 2}));
+  EXPECT_EQ(r.output_descs[0].strides, (TDesc::Strides{6, 2}));
 }
 
 TEST_F(CopyInferTest, RejectsWrongInputCount) {

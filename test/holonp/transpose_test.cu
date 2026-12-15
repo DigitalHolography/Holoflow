@@ -49,7 +49,7 @@ TEST_F(TransposeInferTest, PermutesShapeAndStridesWithInPlace) {
   EXPECT_EQ(r.kind, TaskKind::Sync);
   ASSERT_EQ(r.output_descs.size(), 1u);
   EXPECT_EQ(r.output_descs[0].shape, (std::vector<size_t>{3, 2}));
-  EXPECT_EQ(r.output_descs[0].strides, (std::vector<size_t>{4, 12}));
+  EXPECT_EQ(r.output_descs[0].strides, (TDesc::Strides{4, 12}));
   ASSERT_EQ(r.in_place.size(), 1u);
   EXPECT_EQ(r.in_place[0].in_idx, 0);
   EXPECT_EQ(r.in_place[0].out_idx, 0);

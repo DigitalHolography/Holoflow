@@ -118,7 +118,7 @@ TransposeFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
 
   // 2. Permute shape AND strides
   std::vector<size_t> oshape(ndim);
-  std::vector<size_t> ostrides(ndim);
+  holoflow::core::TDesc::Strides ostrides(ndim);
   for (int i = 0; i < ndim; ++i) {
     oshape[i]   = idesc.shape[axes[i]];
     ostrides[i] = in_strides[axes[i]];

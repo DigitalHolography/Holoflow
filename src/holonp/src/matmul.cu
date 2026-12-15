@@ -98,7 +98,8 @@ Layout infer_layout(std::span<const holoflow::core::TDesc> input_descs) {
   const auto matrix_layout = [&](const auto &d) {
     const auto element = holoflow::core::size_of(d.dtype);
     const auto rows = d.shape[rank - 2], cols = d.shape[rank - 1];
-    const auto row = d.strides[rank - 2], col = d.strides[rank - 1];
+    check(!d.has_negative_strides(), "unsupported matrix strides");
+    const auto row = size_t(d.strides[rank - 2]), col = size_t(d.strides[rank - 1]);
     const bool row_major = col == element && row / element >= cols && row % element == 0;
     const auto leading   = row_major ? row : col;
     check(row_major || (row == element && col / element >= rows && col % element == 0),
@@ -111,7 +112,8 @@ Layout infer_layout(std::span<const holoflow::core::TDesc> input_descs) {
     check(rank == 2 || d.shape[rank - 3] == 1 || stride >= span, "overlapping batch matrices");
     size_t expected = stride;
     for (int axis = rank - 3; axis >= 0; --axis) {
-      check(d.shape[axis] <= 1 || d.strides[axis] == expected, "batch strides must be uniform");
+      check(d.shape[axis] <= 1 || std::cmp_equal(d.strides[axis], expected),
+            "batch strides must be uniform");
       expected *= d.shape[axis];
     }
     return std::tuple{static_cast<int>(leading / element), row_major ? CUBLAS_OP_N : CUBLAS_OP_T,

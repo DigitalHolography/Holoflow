@@ -114,14 +114,15 @@ Cost u8_product_cost(Inputs in) {
   using D       = hc::DType;
   const auto &x = in.front();
   if (x.dtype != D::U8 || x.mem_loc != hc::MemLoc::Device || x.shape != Shape{frames, pixels} ||
-      x.strides != Shape{pixels, 1} || x.offset % 16)
+      x.strides != hc::TDesc::Strides{std::ptrdiff_t(pixels), 1} || x.offset % 16)
     throw std::invalid_argument("Expected aligned contiguous U8 samples");
   // Count only additional traffic and launches beyond the product itself.
   if (in.size() == 1)
     return {2 * entries * parts * sizeof(int), 1};
   const auto &v = in[1];
   if (v.dtype != D::F32 || v.mem_loc != hc::MemLoc::Device || v.shape != Shape{modes, frames} ||
-      v.offset % sizeof(float) || v.strides != Shape{sizeof(float), frames * sizeof(float)})
+      v.offset % sizeof(float) ||
+      v.strides != hc::TDesc::Strides{sizeof(float), std::ptrdiff_t(frames * sizeof(float))})
     throw std::invalid_argument("Expected transposed FP32 coefficient slice");
   return {};
 }

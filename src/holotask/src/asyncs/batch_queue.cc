@@ -331,7 +331,8 @@ size_t slot_count(size_t input, size_t stride, size_t target) {
 }
 
 size_t allocation_bytes(size_t slots, const holoflow::core::TDesc &desc) {
-  if (desc.strides[0] > ((std::numeric_limits<size_t>::max)() - desc.offset) / slots)
+  if (desc.strides[0] < 0 ||
+      size_t(desc.strides[0]) > ((std::numeric_limits<size_t>::max)() - desc.offset) / slots)
     throw std::overflow_error("BatchQueue allocation size overflow");
   return slots * desc.strides[0] + desc.offset;
 }

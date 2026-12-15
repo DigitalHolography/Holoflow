@@ -24,6 +24,7 @@
 namespace holonp {
 
 namespace {
+using Strides = holoflow::core::TDesc::Strides;
 
 // -------------------------------------------------------------------------------------------------
 // Helpers
@@ -66,18 +67,18 @@ std::vector<size_t> resolve_shape(const std::vector<int64_t> &target_shape, size
 
 // Determines if a reshape can be done as a view by computing the new strides.
 // Returns std::nullopt if the required layout changes force a copy.
-std::optional<std::vector<size_t>> compute_view_strides(const std::vector<size_t> &old_shape,
-                                                        const std::vector<size_t> &old_strides,
-                                                        const std::vector<size_t> &new_shape,
-                                                        size_t                     element_size) {
+std::optional<Strides> compute_view_strides(const std::vector<size_t> &old_shape,
+                                            const Strides             &old_strides,
+                                            const std::vector<size_t> &new_shape,
+                                            size_t                     element_size) {
 
   // Edge case: Empty tensor. Just return standard C-contiguous strides.
   size_t numel = 1;
   for (auto s : old_shape)
     numel *= s;
   if (numel == 0) {
-    std::vector<size_t> new_strides(new_shape.size(), element_size);
-    size_t              current_stride = element_size;
+    Strides new_strides(new_shape.size(), element_size);
+    size_t  current_stride = element_size;
     for (size_t i = new_shape.size(); i > 0; --i) {
       new_strides[i - 1] = current_stride;
       // Use max(1, ...) so preceding dims don't get a 0 stride
@@ -86,9 +87,9 @@ std::optional<std::vector<size_t>> compute_view_strides(const std::vector<size_t
     return new_strides;
   }
 
-  std::vector<size_t> new_strides(new_shape.size(), 0);
-  size_t              o_idx = 0;
-  size_t              n_idx = 0;
+  Strides new_strides(new_shape.size(), 0);
+  size_t  o_idx = 0;
+  size_t  n_idx = 0;
 
   while (n_idx < new_shape.size() || o_idx < old_shape.size()) {
     size_t o_end  = o_idx;
@@ -127,7 +128,7 @@ std::optional<std::vector<size_t>> compute_view_strides(const std::vector<size_t
         }
 
         if (next_idx < o_end) {
-          if (old_strides[i] != old_shape[next_idx] * old_strides[next_idx]) {
+          if (size_t(old_strides[i]) != old_shape[next_idx] * old_strides[next_idx]) {
             return std::nullopt; // The chunk is not contiguous, requires copy
           }
         }

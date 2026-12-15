@@ -115,6 +115,8 @@ def _selected_projection(x, basis, retain, bins, norm):
     spectrum = result[:len(rows)] + result[len(rows):] * 1j
     if list(bins) == rows:
         return spectrum
+    if list(bins) == rows + [n - k for k in reversed(rows)]:
+        return hnp.concatenate((spectrum, hnp.conj(spectrum[::-1])))
     indices = {k: i for i, k in enumerate(rows)}
     direct = [indices[k] for k in bins if k in indices]
     mirrored = [indices[n - k] for k in bins if k not in indices]

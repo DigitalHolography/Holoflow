@@ -490,7 +490,7 @@ void Compiler::Impl::run_type_inference() {
     }
 
     const auto &factory = registry_.get(node.spec.kind);
-    node.infer          = factory.infer(input_descs, node.spec.settings);
+    node.infer          = factory.checked_infer(node.spec.kind, input_descs, node.spec.settings);
     if (!node.infer.output_groups.empty()) {
       std::vector<bool> seen(node.infer.output_descs.size());
       for (const auto &group : node.infer.output_groups) {
@@ -802,7 +802,26 @@ void Compiler::Impl::allocate_buffers() {
   res.memory_blocks.clear();
   res.storages.clear();
 
-  // 1. Identify user-managed SIDs
+  // 1. Map SID to representative TID
+  std::map<size_t, size_t> sid_to_rep_tid;
+  for (const auto &[tid, sid] : res.tid_to_sid) {
+    if (!sid_to_rep_tid.count(sid)) {
+      sid_to_rep_tid[sid] = tid;
+    }
+  }
+
+  // TIDs follow topological order, so the first descriptor owns the storage.
+  // A view's first logical element can be near either end of that allocation.
+  std::map<size_t, size_t> allocation_bytes;
+  for (const auto &[sid, tid] : sid_to_rep_tid) {
+    const auto &root = res.tensor_descs.at(tid);
+    allocation_bytes[sid] = std::max(root.num_bytes(), root.storage_end());
+  }
+  for (const auto &[tid, sid] : res.tid_to_sid)
+    if (res.tensor_descs.at(tid).storage_end() > allocation_bytes.at(sid))
+      throw CompilerException("Tensor view exceeds its backing allocation");
+
+  // 2. Identify user-managed SIDs
   std::unordered_set<size_t> user_managed_sids;
   for (auto v : boost::make_iterator_range(boost::vertices(g))) {
     const auto &node = g[v];
@@ -813,16 +832,21 @@ void Compiler::Impl::allocate_buffers() {
     }
     for (size_t i = 0; i < node.in_tids.size(); ++i) {
       if (node.infer.owned_inputs[i]) {
-        user_managed_sids.insert(res.tid_to_sid.at(node.in_tids[i]));
+        const auto tid = node.in_tids[i];
+        const auto sid = res.tid_to_sid.at(tid);
+        user_managed_sids.insert(sid);
+        // An input owner lends a slot to the upstream producer. A smaller subview
+        // cannot safely narrow that write, even if its own strides are contiguous.
+        const auto &slot = res.tensor_descs.at(tid);
+        const auto &root = res.tensor_descs.at(sid_to_rep_tid.at(sid));
+        // The origin is a lower bound only for a forward writer. Input owners
+        // supply forward slots, so require a copy for a custom reversed writer.
+        if (root.has_negative_strides() || root.offset < slot.offset ||
+            root.storage_end() > slot.storage_end())
+          throw CompilerException(node.spec.kind +
+                                  " input slot does not cover the producer. Use hnp.copy(x) "
+                                  "before passing a subview to this operation.");
       }
-    }
-  }
-
-  // 2. Map SID to representative TID
-  std::map<size_t, size_t> sid_to_rep_tid;
-  for (const auto &[tid, sid] : res.tid_to_sid) {
-    if (!sid_to_rep_tid.count(sid)) {
-      sid_to_rep_tid[sid] = tid;
     }
   }
 
@@ -843,7 +867,7 @@ void Compiler::Impl::allocate_buffers() {
 
     auto storage     = std::make_unique<core::Storage>();
     storage->mem_loc = desc.mem_loc;
-    storage->bytes   = desc.num_bytes();
+    storage->bytes   = allocation_bytes.at(sid);
     storage->ptr     = nullptr;
 
     if (!user_managed_sids.contains(sid)) {
@@ -854,19 +878,19 @@ void Compiler::Impl::allocate_buffers() {
       }};
       // A scavenged block may temporarily be local before insertion into the output map.
       core::ExecutionUpdateGuard allocation_guard(&allocation_failure);
-      auto                       pool_key = std::make_pair(desc.mem_loc, desc.num_bytes());
+      auto                       pool_key = std::make_pair(desc.mem_loc, storage->bytes);
       auto                       it       = free_blocks.find(pool_key);
 
       if (it != free_blocks.end()) {
         // We found an exact match! Scavenge it.
-        logger_->info("Reusing {} bytes for SID {} at {:?} memory", desc.num_bytes(), sid,
+        logger_->info("Reusing {} bytes for SID {} at {:?} memory", storage->bytes, sid,
                       to_string(desc.mem_loc));
         block = std::move(it->second);
         free_blocks.erase(it);
       } else {
         // No match found, allocate fresh memory.
         block.mem_loc    = desc.mem_loc;
-        block.size_bytes = desc.num_bytes();
+        block.size_bytes = storage->bytes;
 
         logger_->info("Allocating {} bytes for SID {} at {:?} memory", block.size_bytes, sid,
                       to_string(desc.mem_loc));

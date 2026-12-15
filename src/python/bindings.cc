@@ -739,10 +739,7 @@ public:
       descs.push_back(outputs_.at(vertex).at(port));
     hc::InferResult inferred;
     try {
-      if (registry_->is_sync_registered(kind))
-        inferred = registry_->get_sync(kind).infer(descs, settings);
-      else
-        inferred = registry_->get_async(kind).infer(descs, settings);
+      inferred = registry_->get(kind).checked_infer(kind, descs, settings);
     } catch (const std::exception &e) {
       throw std::invalid_argument(kind + " inference failed for inputs " + Json(descs).dump() +
                                   ": " + e.what());
@@ -844,6 +841,7 @@ PYBIND11_MODULE(_native, m) {
           auto        descs   = Json::parse(inputs).get<std::vector<hc::TDesc>>();
           const auto &factory = registry->get_sync(kind);
           const auto  params  = Json::parse(settings);
+          factory.validate_strides(kind, descs);
           const auto  scalar  = factory.pointwise(descs, params);
           py::dict    result;
           if (!scalar) {

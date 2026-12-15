@@ -46,7 +46,7 @@ static TDesc device_desc(std::vector<size_t> shape, DType dtype) {
   return TDesc(std::move(shape), dtype, MemLoc::Device);
 }
 
-static TDesc device_desc(std::vector<size_t> shape, DType dtype, std::vector<size_t> strides) {
+static TDesc device_desc(std::vector<size_t> shape, DType dtype, TDesc::Strides strides) {
   return TDesc(std::move(shape), dtype, MemLoc::Device, std::move(strides));
 }
 
@@ -167,7 +167,7 @@ TEST_F(AsContiguousArrayInferTest, NonContiguousInputProducesContiguousOutput) {
   EXPECT_EQ(r.output_descs[0].shape, in.shape);
   EXPECT_EQ(r.output_descs[0].dtype, in.dtype);
   EXPECT_EQ(r.output_descs[0].mem_loc, in.mem_loc);
-  EXPECT_EQ(r.output_descs[0].strides, (std::vector<size_t>{6, 2}));
+  EXPECT_EQ(r.output_descs[0].strides, (TDesc::Strides{6, 2}));
   EXPECT_EQ(r.output_descs[0].offset, 0u);
   EXPECT_TRUE(r.in_place.empty());
 }
@@ -228,7 +228,7 @@ TEST_F(AsContiguousArrayExecuteTest, OutputDescMatchesInferForNonContiguousInput
   EXPECT_EQ(run.output_descs[0].shape, (std::vector<size_t>{2, 3}));
   EXPECT_EQ(run.output_descs[0].dtype, DType::U8);
   EXPECT_EQ(run.output_descs[0].mem_loc, MemLoc::Device);
-  EXPECT_EQ(run.output_descs[0].strides, (std::vector<size_t>{3, 1}));
+  EXPECT_EQ(run.output_descs[0].strides, (TDesc::Strides{3, 1}));
   EXPECT_EQ(run.output_descs[0].offset, 0u);
 }
 

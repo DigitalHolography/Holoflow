@@ -158,7 +158,7 @@ TEST_F(ConjInferTest, RejectsHostMemLoc) {
 }
 
 TEST_F(ConjInferTest, RejectsNonContiguousInput) {
-  const TDesc in({2, 2}, DType::F32, MemLoc::Device, std::vector<size_t>{16, 4});
+  const TDesc in({2, 2}, DType::F32, MemLoc::Device, TDesc::Strides{16, 4});
   EXPECT_THROW(factory.infer({&in, 1}, nlohmann::json::object()), std::invalid_argument);
 }
 

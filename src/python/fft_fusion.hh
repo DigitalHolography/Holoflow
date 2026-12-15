@@ -356,7 +356,8 @@ inline std::optional<core::GraphSpec> lower_fft_tasks_impl(const runtime::GraphP
     auto       strides = desc(*mul).strides;
     const auto pixel   = strides.back();
     strides.resize(n);
-    strides.insert(strides.end(), {th * w * pixel, tw * pixel, w * pixel, pixel});
+    strides.insert(strides.end(), {std::ptrdiff_t(th * w) * pixel, std::ptrdiff_t(tw) * pixel,
+                                     std::ptrdiff_t(w) * pixel, pixel});
     for (size_t i = 0; i < tiles.rank(); ++i) {
       if ((i < n && tiles.shape[i] != full.shape[i]) ||
           (tiles.shape[i] > 1 && tiles.strides[i] != strides[i]))

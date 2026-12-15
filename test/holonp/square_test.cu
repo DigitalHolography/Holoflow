@@ -45,7 +45,7 @@ TDesc device_desc(std::vector<size_t> shape, DType dtype) {
   return TDesc(std::move(shape), dtype, MemLoc::Device);
 }
 
-TDesc device_desc(std::vector<size_t> shape, DType dtype, std::vector<size_t> strides) {
+TDesc device_desc(std::vector<size_t> shape, DType dtype, TDesc::Strides strides) {
   return TDesc(std::move(shape), dtype, MemLoc::Device, std::move(strides));
 }
 
@@ -146,7 +146,7 @@ TEST(SquareInferTest, AcceptsStridedInputAndProducesContiguousOutput) {
   const std::vector<TDesc> inputs{device_desc({2, 2}, DType::F32, {16, 4})};
   const auto               result = factory.infer(inputs, nlohmann::json::object());
 
-  EXPECT_EQ(result.output_descs[0].strides, (std::vector<size_t>{8, 4}));
+  EXPECT_EQ(result.output_descs[0].strides, (TDesc::Strides{8, 4}));
 }
 
 TEST(SquareInferTest, RejectsInvalidInputs) {

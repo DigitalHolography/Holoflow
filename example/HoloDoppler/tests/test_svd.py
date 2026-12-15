@@ -130,6 +130,14 @@ def test_svd_pipeline_dispatch(tmp_path, hf, low_hz, selected):
     transforms = [node for node in nodes.values() if node["type"] == "numpy.fft.fft"]
     if selected:
         assert not transforms
+        reversed_view, = (name for name, node in nodes.items() if node["type"] == "numpy.slice"
+                          and node["params"]["slices"] == [dict(start=None, stop=None, step=-1)])
+        inputs = {(edge["to"], edge["in"]): edge["from"] for edge in trace.to_json()["edges"]}
+        conjugate, = (name for name, node in nodes.items() if node["type"] == "numpy.conj"
+                      and inputs[name, 0] == reversed_view)
+        pair, = (name for name, node in nodes.items() if node["type"] == "numpy.concatenate"
+                 and inputs.get((name, 1)) == conjugate)
+        assert inputs[pair, 0] == inputs[reversed_view, 0]
         with trace.compile(tmp_path, capture=False, cooperative_fusion=True, fuse_specialized_tasks=False) as execution:
             hf._native.flush_diagnostics()
             dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
@@ -188,6 +196,16 @@ def test_svd_fourier_rows(tmp_path, hf, n, rows, norm, real):
     (8, dict(mode="number_of_values", threshold=-1, remove_dc=True, remove_nyquist_modes=True), False),
 ])
 def test_svd_replay(tmp_path, hf, monkeypatch, schedule, n, settings, phase):
+    ranges = [[1 if n != 8 else 0, 2], [4, n]]
+    _check_replay(tmp_path, monkeypatch, schedule, n, settings, phase, ranges)
+
+
+def test_paired_svd_replay(tmp_path, hf, monkeypatch):
+    _check_replay(tmp_path, monkeypatch, "selected", 32, dict(mode="signed_count", count=4),
+                  False, [[7, 14], [19, 26]])
+
+
+def _check_replay(tmp_path, monkeypatch, schedule, n, settings, phase, ranges):
     from holodoppler import pipeline
     from holodoppler.runtime.runner import run
 
@@ -215,7 +233,7 @@ def test_svd_replay(tmp_path, hf, monkeypatch, schedule, n, settings, phase):
     data["pipeline"]["temporal_analysis"].update(
         svd=settings, transform_order="spatial_first" if schedule == "spatial" else "temporal_first",
         normalization="backward" if n == 8 else "ortho",
-        frequency_selection=dict(method="native_bins", ranges=[[1 if n != 8 else 0, 2], [4, n]]),
+        frequency_selection=dict(method="native_bins", ranges=ranges),
     )
     data["outputs"] = dict(products=["moment0", "moment1", "moment2"])
     cfg = RunConfig.model_validate(data)

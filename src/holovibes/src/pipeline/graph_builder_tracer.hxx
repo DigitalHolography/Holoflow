@@ -83,7 +83,7 @@ GraphBuilderTracer::make_unary_sync_node(std::string_view node_name, std::string
   auto      &factory     = reg_.get_sync(std::string{reg_key});
   const auto core_inputs = to_core_descs(std::span{&X, 1});
   const auto infer       = infer_node(v, std::span{&X, 1}, [&] {
-    return factory.infer(core_inputs, nlohmann::json(s));
+    return factory.checked_infer(reg_key, core_inputs, nlohmann::json(s));
   });
   return wrap_infer_outputs(node_name, v, infer);
 }
@@ -115,7 +115,7 @@ GraphBuilderTracer::make_nary_sync_node(std::string_view node_name, std::string_
   auto      &factory     = reg_.get_sync(std::string{reg_key});
   const auto core_inputs = to_core_descs(inputs);
   const auto infer       = infer_node(v, inputs, [&] {
-    return factory.infer(core_inputs, nlohmann::json(s));
+    return factory.checked_infer(reg_key, core_inputs, nlohmann::json(s));
   });
   return wrap_infer_outputs(node_name, v, infer);
 }
@@ -141,7 +141,7 @@ GraphBuilderTracer::make_unary_async_node(std::string_view node_name, std::strin
   auto      &factory     = reg_.get_async(std::string{reg_key});
   const auto core_inputs = to_core_descs(std::span{&X, 1});
   const auto infer       = infer_node(v, std::span{&X, 1}, [&] {
-    return factory.infer(core_inputs, nlohmann::json(s));
+    return factory.checked_infer(reg_key, core_inputs, nlohmann::json(s));
   });
   return wrap_infer_outputs(node_name, v, infer);
 }
@@ -173,7 +173,7 @@ GraphBuilderTracer::make_nary_async_node(std::string_view node_name, std::string
   auto      &factory     = reg_.get_async(std::string{reg_key});
   const auto core_inputs = to_core_descs(inputs);
   const auto infer       = infer_node(v, inputs, [&] {
-    return factory.infer(core_inputs, nlohmann::json(s));
+    return factory.checked_infer(reg_key, core_inputs, nlohmann::json(s));
   });
   return wrap_infer_outputs(node_name, v, infer);
 }

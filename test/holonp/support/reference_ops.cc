@@ -48,8 +48,8 @@ size_t element_count(const std::vector<size_t> &shape) {
   return result;
 }
 
-std::vector<size_t> strides_for(const std::vector<size_t> &shape, size_t element_size) {
-  std::vector<size_t> strides(shape.size());
+TDesc::Strides strides_for(const std::vector<size_t> &shape, size_t element_size) {
+  TDesc::Strides strides(shape.size());
   size_t              stride = element_size;
   for (size_t i = shape.size(); i-- > 0;) {
     strides[i] = stride;
@@ -126,11 +126,11 @@ Array load_array(const TDesc &desc, const std::vector<std::byte> &raw) {
                            : desc.strides;
   for (size_t linear = 0; linear < count; ++linear) {
     const auto coords = unravel(linear, desc.shape);
-    size_t     offset = desc.offset;
+    auto offset = std::ptrdiff_t(desc.offset);
     for (size_t axis = 0; axis < coords.size(); ++axis)
-      offset += coords[axis] * strides.at(axis);
+      offset += std::ptrdiff_t(coords[axis]) * strides.at(axis);
     const size_t item_size = holoflow::core::size_of(desc.dtype);
-    if (offset + item_size > raw.size())
+    if (offset < 0 || size_t(offset) + item_size > raw.size())
       throw std::invalid_argument("reference strided input payload is too small");
     std::memcpy(result.bytes.data() + linear * item_size, raw.data() + offset, item_size);
   }

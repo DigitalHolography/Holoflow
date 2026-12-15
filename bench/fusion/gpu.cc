@@ -76,7 +76,7 @@ using Module = holoflow::runtime::detail::PtxKernel;
 static Buffer allocate(const std::vector<size_t> &shape, const std::string &type) {
   auto desc = core::TDesc(shape, Json(type).get<core::DType>(), core::MemLoc::Device);
   if (shape.empty())
-    desc.strides = {core::size_of(desc.dtype)};
+    desc.strides = {std::ptrdiff_t(core::size_of(desc.dtype))};
   return std::make_shared<core::Tensor>(desc);
 }
 
@@ -483,7 +483,7 @@ public:
     if (shape.empty() || shape.size() > 3 || strides.size() != shape.size() || offset % item ||
         offset >= capacity || capacity / item > INT_MAX / 2)
       throw std::invalid_argument("Invalid Min study view");
-    core::TDesc       desc(shape, dtype, core::MemLoc::Device, strides, offset);
+    core::TDesc desc(shape, dtype, core::MemLoc::Device, {strides.begin(), strides.end()}, offset);
     std::vector<bool> reduced(shape.size(), axes.empty());
     for (auto axis : axes) {
       if (axis < 0)

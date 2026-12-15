@@ -147,7 +147,7 @@ std::array<int, 2> resolve_axes(const std::vector<int> &axes, int ndim) {
 
 std::vector<size_t> get_strides_bytes(const holoflow::core::TDesc &desc) {
   if (!desc.strides.empty())
-    return desc.strides;
+    return {desc.strides.begin(), desc.strides.end()};
 
   std::vector<size_t> strides(desc.shape.size());
   size_t              acc = holoflow::core::size_of(desc.dtype);

@@ -96,7 +96,7 @@ TEST_F(MeanInferTest, KeepsComplexOutputDtype) {
 }
 
 TEST_F(MeanInferTest, RejectsNonContiguousInput) {
-  const TDesc d({2, 3}, DType::F32, MemLoc::Device, std::vector<size_t>{16, 4});
+  const TDesc d({2, 3}, DType::F32, MemLoc::Device, TDesc::Strides{16, 4});
   EXPECT_THROW(factory.infer(std::vector<TDesc>{d}, mean_settings_axis(1)), std::invalid_argument);
 }
 

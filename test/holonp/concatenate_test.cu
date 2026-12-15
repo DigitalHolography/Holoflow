@@ -163,7 +163,7 @@ TEST_F(ConcatenateInferTest, RejectsMismatchedDtypes) {
 }
 
 TEST_F(ConcatenateInferTest, AcceptsNonContiguousInput) {
-  const TDesc              a({2, 2}, DType::F32, MemLoc::Device, std::vector<size_t>{16, 4});
+  const TDesc              a({2, 2}, DType::F32, MemLoc::Device, TDesc::Strides{16, 4});
   const std::vector<TDesc> in = {a, device_desc({2, 2}, DType::F32)};
   const auto               r  = factory.infer(in, nlohmann::json::object());
 
@@ -231,7 +231,7 @@ TEST_F(ConcatenateReferenceTest, F32Axis1) {
 }
 
 TEST_F(ConcatenateReferenceTest, F32Axis1StridedInput) {
-  const TDesc              a({2, 2}, DType::F32, MemLoc::Device, std::vector<size_t>{16, 4});
+  const TDesc              a({2, 2}, DType::F32, MemLoc::Device, TDesc::Strides{16, 4});
   const TDesc              b                     = device_desc({2, 1}, DType::F32);
   const std::vector<TDesc> in                    = {a, b};
   const std::vector<std::vector<std::byte>> data = {
@@ -242,7 +242,7 @@ TEST_F(ConcatenateReferenceTest, F32Axis1StridedInput) {
 }
 
 TEST_F(ConcatenateReferenceTest, F32Axis1OffsetStridedInput) {
-  const TDesc              a({2, 2}, DType::F32, MemLoc::Device, std::vector<size_t>{16, 4}, 8);
+  const TDesc              a({2, 2}, DType::F32, MemLoc::Device, TDesc::Strides{16, 4}, 8);
   const TDesc              b                     = device_desc({2, 1}, DType::F32);
   const std::vector<TDesc> in                    = {a, b};
   const std::vector<std::vector<std::byte>> data = {

@@ -77,9 +77,12 @@ struct Generator {
       if (linear && desc.strides == hc::TDesc(desc.shape, desc.dtype, desc.mem_loc).strides)
         return {"in" + to_string(-1 - ref) + "[i]"};
       std::string offset = "0";
-      for (size_t d = 0; d < desc.rank(); ++d)
-        offset +=
-            "+" + coords[d] + "*" + to_string(desc.strides[d] / hc::size_of(desc.dtype)) + "ULL";
+      for (size_t d = 0; d < desc.rank(); ++d) {
+        if (desc.shape[d] == 1)
+          continue;
+        const auto stride = desc.strides[d] / std::ptrdiff_t(hc::size_of(desc.dtype));
+        offset += "+(long long)(" + coords[d] + ")*(" + to_string(stride) + "LL)";
+      }
       return {"in" + to_string(-1 - ref) + "[" + offset + "]"};
     }
     const auto &stage = region.stages[ref];

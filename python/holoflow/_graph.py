@@ -85,6 +85,12 @@ class Tensor:
     def offset(self) -> int:
         return self._desc.offset
 
+    def _require_forward_strides(self, consumer: str) -> None:
+        # Check before a wrapper casts or packs the input on behalf of a native consumer.
+        if any(stride < 0 for stride in self.strides):
+            raise ValueError(f"{consumer} does not support negative strides on input 0. "
+                             "Use hnp.copy(x) to materialize a contiguous tensor.")
+
     def to(self, device: str, *, node_id: str | None = None) -> Tensor:
         if device not in ("host", "device"):
             raise ValueError("device must be 'host' or 'device'")

@@ -119,6 +119,53 @@ class FiniteTest(unittest.TestCase):
         self.assertEqual(actual.dtype, np.complex64)
         np.testing.assert_array_equal(actual, self.expected.astype(np.complex64) + 1j)
 
+    def test_reversed_device_views_with_fusion_and_replay(self):
+        def pipeline():
+            x = hf.batch_queue(self.source().to("device"), 16, 8, 8).astype(hf.float32)
+            view = hf.numpy.transpose(x[::-2, ::-1, 1:], (0, 2, 1))
+            coeff = hf.arange(1, 4)[::-1]
+            mapped = hf.numpy.square(view + coeff)
+            complex_x = x + 1j
+            paired = hf.numpy.concatenate((complex_x, hf.numpy.conj(complex_x[::-1])))
+            def collect_device(v):
+                n = v.shape[0]
+                return hf.sinks.numpy(hf.batch_queue(v, 2 * n, n, n))
+            return tuple(collect_device(v) for v in (mapped, hf.numpy.copy(view), paired))
+
+        batches = self.expected.reshape(-1, 8, 3, 4).astype(np.float32)
+        view = batches[:, ::-2, ::-1, 1:].swapaxes(-1, -2).reshape(-1, 3, 3)
+        mapped = np.square(view + np.arange(1, 4, dtype=np.float32)[::-1])
+        paired = np.concatenate((batches + 1j, batches[:, ::-1] - 1j), axis=1).reshape(-1, 3, 4)
+        for enabled in (False, True):
+            with self.subTest(cooperative=enabled), hf.trace(pipeline).compile(
+                    log_dir=self.directory.name, capture=False, cooperative_fusion=enabled,
+                    fuse_specialized_tasks=False) as run:
+                self.assertEqual("cuda-map" in run.cooperative_paths.values(), enabled)
+                run.start()
+                actual = run.result()
+                for output, reference in zip(actual, (mapped, view, paired), strict=True):
+                    np.testing.assert_array_equal(output, reference)
+            if enabled:
+                self.assert_replayed(run, "cuda-map")
+
+    def test_queue_input_must_cover_the_producer(self):
+        def pipeline(selection, copy):
+            x = self.source().to("device").astype(hf.float32)
+            view = selection(x)
+            n = view.shape[0]
+            queued = hf.batch_queue(hf.numpy.copy(view) if copy else view, 2 * n, n, n)
+            return hf.sinks.numpy(queued)
+
+        for select in (lambda x: x[::-1][:4:-1], lambda x: x[::-1][2::-1]):
+            trace = hf.trace(pipeline, select, False)
+            with self.assertRaisesRegex(RuntimeError, r"input slot.*hnp\.copy"):
+                trace.compile()
+            batches = self.expected.reshape(-1, 8, 3, 4)
+            expected = np.concatenate([select(batch) for batch in batches])
+            np.testing.assert_array_equal(self.collect(lambda: pipeline(select, True)), expected)
+        reshaped = self.collect(lambda: pipeline(lambda x: x[::-1][::-1].reshape((8, 12)), False))
+        np.testing.assert_array_equal(reshaped, self.expected.reshape(96, 12))
+
     def test_device_concatenation_nonzero_axis(self):
         actual = self.collect(lambda: hf.sinks.numpy(self.source().to("device"), axis=1))
         expected = np.concatenate(np.split(self.expected, 12), axis=1)

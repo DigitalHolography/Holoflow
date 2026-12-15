@@ -275,6 +275,7 @@ void plan_product(Plan &plan, int product, const hc::Registry &registry, const J
       const auto &view = registry.get_sync(steps[*it].at("kind").get<std::string>());
       desc             = view.infer({&desc, 1}, plan.stages[*it].settings).output_descs.front();
     }
+    check(!desc.has_negative_strides());
     if (plan.backend->absorbs(desc))
       plan.absorbable |= 1u << i;
   }
@@ -294,7 +295,8 @@ Plan resolve(const hc::Registry &registry, Inputs inputs, const Json &recipe) {
   int               product = -1;
   std::vector<bool> used(steps.size());
   for (const auto &step : steps) {
-    const auto &factory = registry.get_sync(step.at("kind").get<std::string>());
+    const auto  kind    = step.at("kind").get<std::string>();
+    const auto &factory = registry.get_sync(kind);
     auto       *meta    = dynamic_cast<const Metadata *>(&factory);
     check(meta != nullptr);
     auto                   args = step.at("args").get<std::vector<int>>();
@@ -308,7 +310,7 @@ Plan resolve(const hc::Registry &registry, Inputs inputs, const Json &recipe) {
       in.push_back(plan.desc(ref));
     }
     const auto &settings = step.at("settings");
-    auto        output   = factory.infer(in, settings).output_descs.at(0);
+    auto        output   = factory.checked_infer(kind, in, settings).output_descs.at(0);
     auto        scalar   = factory.pointwise(in, settings);
     int         index    = static_cast<int>(plan.stages.size());
 
@@ -399,11 +401,13 @@ class Optimizer final : public hc::ISyncTaskFactory, public OfferProvider {
 public:
   Optimizer(const hc::Registry &reg, hc::Registry::SyncPtr base)
       : registry(reg), fallback(std::move(base)) {}
+  // Only algebra maps support signed inputs. Other recipes retain their own layout checks.
+  bool            supports_negative_strides() const noexcept override { return true; }
   hc::InferResult infer(Inputs in, const Json &settings) const override {
     if (settings.value("host", "") == "spectral")
       return spectral::infer(in, settings);
     if (settings.value("host", "") != "algebra")
-      return fallback->infer(in, settings);
+      return fallback->checked_infer("CooperativeFusion", in, settings);
     auto plan = resolve(registry, in, settings);
     hc::InferResult result{plan.inputs, {plan.stages.back().output},
                            {},          std::vector<bool>(in.size()),

@@ -96,7 +96,7 @@ TEST_F(SliceInferTest, ComputesShapeStridesAndOffsetForMixedSliceItems) {
   ASSERT_EQ(r.output_descs.size(), 1u);
   const auto &out = r.output_descs[0];
   EXPECT_EQ(out.shape, (std::vector<size_t>{2, 3}));
-  EXPECT_EQ(out.strides, (std::vector<size_t>{80, 8}));
+  EXPECT_EQ(out.strides, (TDesc::Strides{80, 8}));
   EXPECT_EQ(out.offset, 120u);
 }
 

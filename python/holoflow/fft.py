@@ -50,6 +50,7 @@ def fftfreq(n, d=1.0, *, device=None):
 
 
 def _fft(a, n, axis, norm, inverse, node_id):
+    a._require_forward_strides("numpy.fft.ifft" if inverse else "numpy.fft.fft")
     axis = index(axis)
     if not -len(a.shape) <= axis < len(a.shape):
         raise ValueError("FFT axis out of range")
@@ -99,6 +100,7 @@ def ifft2(a, *, axes=(-2, -1), norm=None, node_id=None):
 
 
 def _complex_fft(a, axes, norm, inverse, prefer_fp16, node_id, allow_atomic_sum=None):
+    a._require_forward_strides("numpy.fft.ifft2" if inverse else "numpy.fft.fft2")
     rank = len(a.shape)
     axes = range(rank) if axes is None else axes
     axes = tuple(i + rank if i < 0 else i for i in map(index, axes))
