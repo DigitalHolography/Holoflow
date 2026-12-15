@@ -301,8 +301,8 @@ var assemblies = [
   {
     "name": "holoflow",
     "classes": [
-      { "name": "include", "rp": "holoflow_include.html", "cl": 44, "ucl": 14, "cal": 58, "tl": 901, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "src", "rp": "holoflow_src.html", "cl": 3064, "ucl": 317, "cal": 3381, "tl": 6640, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "include", "rp": "holoflow_include.html", "cl": 45, "ucl": 15, "cal": 60, "tl": 907, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "src", "rp": "holoflow_src.html", "cl": 3114, "ucl": 322, "cal": 3436, "tl": 6732, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "holoflow_event",
@@ -320,7 +320,7 @@ var assemblies = [
     "name": "holotask",
     "classes": [
       { "name": "include", "rp": "holotask_include.html", "cl": 21, "ucl": 57, "cal": 78, "tl": 1398, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "src", "rp": "holotask_src.html", "cl": 2300, "ucl": 769, "cal": 3069, "tl": 6785, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "src", "rp": "holotask_src.html", "cl": 2300, "ucl": 771, "cal": 3071, "tl": 6789, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "holovibes",
