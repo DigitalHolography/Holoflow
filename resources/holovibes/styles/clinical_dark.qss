@@ -57,6 +57,20 @@ QMenu::item:selected {
   background-color: @ACCENT_DARK@;
 }
 
+QMenu QWidget#browseSettingsFileRow {
+  background-color: @SURFACE_ALT@;
+}
+
+QMenu QPushButton#browseSettingsFileButton {
+  background-color: @ACCENT_DARK@;
+  border: 1px solid @BORDER_STRONG@;
+}
+
+QMenu QPushButton#browseSettingsFileButton:hover {
+  background-color: @BUTTON_HOVER@;
+  border-color: @BORDER_HOVER@;
+}
+
 QFrame#sessionBar {
   background-color: @PANEL_DARK@;
   border: none;
@@ -200,6 +214,11 @@ QWidget#controlsColumn QComboBox {
   color: @TEXT_SETTING@;
 }
 
+QWidget#controlsColumn QComboBox:disabled,
+QWidget#controlsColumn QLabel:disabled {
+  color: @DISABLED@;
+}
+
 QWidget#displayWorkspace {
   background-color: @WINDOW@;
 }
@@ -272,7 +291,7 @@ QGroupBox#displayPanel[selected="true"] {
 }
 
 QGroupBox#displayPanel::title {
-  color: @TEXT_MUTED@;
+  color: @DISPLAY_TEXT@;
   background-color: @DISPLAY@;
   border-left: none;
   font-weight: 600;
