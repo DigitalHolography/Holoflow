@@ -215,7 +215,6 @@ public:
       return holoflow::core::OpResult::Ok;
     }
 
-    cancel(ctx);
     return holoflow::core::OpResult::Cancelled;
   }
 
