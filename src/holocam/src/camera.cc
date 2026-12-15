@@ -76,7 +76,9 @@ void CameraBase::set_record_options(std::optional<RecordOptions> o) {
 void CameraBase::update_record_path(const std::string &path) { impl_->update_record_path(path); }
 
 void CameraBase::start_acquisition() { impl_->start_acquisition(); }
-void CameraBase::stop_acquisition() { impl_->stop_acquisition(); }
+void CameraBase::stop_acquisition(bool cancel_flushing_records) {
+  impl_->stop_acquisition(cancel_flushing_records);
+}
 bool CameraBase::start_raw_record() { return impl_->start_raw_record(); }
 void CameraBase::stop_raw_record() { impl_->stop_raw_record(); }
 void CameraBase::cancel_all_records() { impl_->cancel_all_records(); }
@@ -117,7 +119,7 @@ void CameraBase::set_record_options(std::optional<RecordOptions> o) { (void)o; }
 void CameraBase::update_record_path(const std::string &path) { (void)path; }
 
 void CameraBase::start_acquisition() {}
-void CameraBase::stop_acquisition() {}
+void CameraBase::stop_acquisition(bool cancel_flushing_records) { (void)cancel_flushing_records; }
 bool CameraBase::start_raw_record() { return false; }
 void CameraBase::stop_raw_record() {}
 void CameraBase::cancel_all_records() {}

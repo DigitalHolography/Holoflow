@@ -39,7 +39,7 @@ struct RecordingGeometry {
 
 class RecordingSession final {
 public:
-  enum class State { Free, Recording, WritingToDisk };
+  enum class State { Free, Recording, Stopping, WritingToDisk };
 
   using SessionId = RecordingSessionId;
 
@@ -75,6 +75,7 @@ public:
 
   // send stop request to the workers and join
   void stop();
+  bool stop_if_recording();
 
 private:
   void worker(const RecordSettings &settings, size_t buffer_part_count,

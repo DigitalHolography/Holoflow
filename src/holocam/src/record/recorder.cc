@@ -83,6 +83,9 @@ const char *state_to_string(RecordingSession::State state) {
   case RecordingSession::State::WritingToDisk:
     return "WritingToDisk";
 
+  case RecordingSession::State::Stopping:
+    return "Stopping";
+
   case RecordingSession::State::Recording:
     return "Recording";
   default:
@@ -117,6 +120,18 @@ void RecordingSession::stop() {
     logger()->info("[RecordingSession::stop] stopped recording session {}", id_);
   } else
     logger()->info("[RecordingSession::stop] session {} was not active", id_);
+}
+
+bool RecordingSession::stop_if_recording() {
+  auto expected = State::Recording;
+  if (!state_.compare_exchange_strong(expected, State::Stopping, std::memory_order_acq_rel))
+    return false;
+
+  cancel_worker_thread();
+  state_.store(State::Free, std::memory_order_release);
+  logger()->info("[RecordingSession::stop_if_recording] stopped acquiring record on session {}",
+                 id_);
+  return true;
 }
 
 bool RecordingSession::cancel_worker_thread() {
@@ -157,8 +172,10 @@ void RecordingSession::worker(const RecordSettings &settings, size_t buffer_part
           rec.execute(cancelled, remaining_to_record_);
         }
 
-        if (!cancelled.stop_requested()) {
-          state_.store(State::WritingToDisk, std::memory_order_release);
+        auto expected = State::Recording;
+        if (!cancelled.stop_requested() &&
+            state_.compare_exchange_strong(expected, State::WritingToDisk,
+                                           std::memory_order_acq_rel)) {
           finished.fetch_add(1);
           acquisition_callback_(id_, settings.recording_count);
           success_callback_(id_, settings.recording_count);
