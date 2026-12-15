@@ -21,22 +21,31 @@ from holodoppler.runtime.bindings import load_holoflow
 hnp = load_holoflow().numpy
 
 
-def temporal_fft(field):
-    """Transform each pixel's complex time series along axis 0."""
-    return hnp.fft.fft(field, axis=0, norm="ortho")
+def temporal_fft(field, *, norm="ortho"):
+    """Transform each pixel's time series along axis 0, keeping both frequency signs."""
+    return hnp.fft.fft(field, axis=0, norm=norm)
 
 
-def spectral_moments(spectrum, *, sampling_frequency_hz, bins, orders):
-    """Compute one (y, x) map per moment of the Doppler power spectrum."""
-    n = spectrum.shape[0]
+def select_bins(planes, bins):
+    """Gather contiguous runs of planes or their frequencies in native FFT order."""
+    indices = list(bins)
+    runs = np.split(indices, np.flatnonzero(np.diff(indices) != 1) + 1)
+    parts = [planes[int(run[0]):int(run[-1]) + 1] for run in runs]
+    return hnp.concatenate(parts) if len(parts) > 1 else hnp.copy(parts[0])
+
+
+def spectral_moments(spectrum, *, fft_length, sampling_frequency_hz, bins, orders, bins_selected=False):
+    """Compute one (y, x) map per moment of the propagated Doppler power spectrum."""
+    bins = tuple(dict.fromkeys(bins))
+    orders = tuple(orders)
+    if any(order not in (0, 1, 2) for order in orders):
+        raise ValueError("Spectral moment orders must be 0, 1 or 2")
     power = hnp.square(hnp.abs(spectrum))
-
-    # ---- Frequency selection --------------------------------------------------------------------
-    # Group the validated bin indices into contiguous slices in native order.
-    runs = np.split(bins, np.flatnonzero(np.diff(bins) != 1) + 1)
-    parts = [power[int(run[0]):int(run[-1]) + 1, :, :] for run in runs]
-    selected = hnp.concatenate(parts) if len(parts) > 1 else hnp.copy(parts[0])
-    frequencies_hz = np.fft.fftfreq(n, 1 / sampling_frequency_hz)[bins]
+    selected = power if bins_selected else select_bins(power, bins)
+    # Even when propagation used fewer planes, the weights refer to the full packet.
+    if any(orders):
+        grid = hnp.fft.fftfreq(fft_length, d=1 / sampling_frequency_hz)
+        frequencies_hz = select_bins(grid, bins).reshape((len(bins), 1, 1))
 
     # ---- Spectral moments -----------------------------------------------------------------------
     # M0 sums power. M1 and M2 weight it by signed frequency and frequency squared.
@@ -44,8 +53,8 @@ def spectral_moments(spectrum, *, sampling_frequency_hz, bins, orders):
     for order in orders:
         values = selected
         if order:
-            weights = (frequencies_hz ** order).astype(np.float32).reshape(-1, 1, 1)
-            values = selected * hnp.asarray(weights)
+            weights = frequencies_hz if order == 1 else hnp.square(frequencies_hz)
+            values = selected * weights
         images[f"moment{order}"] = hnp.sum(values, axis=0)
     return images
 
@@ -53,5 +62,6 @@ def spectral_moments(spectrum, *, sampling_frequency_hz, bins, orders):
 def moments(field, *, sampling_frequency_hz, bins, orders):
     """Compute spectral moments directly from a time series of reconstructed fields."""
     return spectral_moments(
-        temporal_fft(field), sampling_frequency_hz=sampling_frequency_hz, bins=bins, orders=orders
+        temporal_fft(field), fft_length=field.shape[0], sampling_frequency_hz=sampling_frequency_hz,
+        bins=bins, orders=orders,
     )

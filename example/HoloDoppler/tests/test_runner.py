@@ -26,6 +26,23 @@ from holodoppler.config.models import RunConfig
 from holodoppler.config.profiles import profiles
 
 
+def recording_settings(profile):
+    """Use four-frame test packets without the example's diagnostics or averaging."""
+    data = profiles()[profile].model_dump(mode="json")
+    data["pipeline"]["partitioning"]["window_size"] = 4
+    if profile == "fast_fft":
+        data.update(prepare_cuda=False, cooperative_fusion=False)
+        data["input"]["load_kind"] = "live"
+        data["outputs"] = dict(products=["moment0", "moment1", "moment2"])
+        data["pipeline"]["postprocessing"] = {}
+        data["pipeline"]["propagation"].update(distance_m=0.386, normalization="ortho")
+        data["pipeline"]["temporal_analysis"].update(
+            transform_order="spatial_first", normalization="ortho",
+            frequency_selection=dict(method="native_bins", ranges=[[1, 3]])
+        )
+    return data
+
+
 def test_steady_state_skips_overwrite_prompt(tmp_path, hf, monkeypatch, capsys):
     from holodoppler.runtime import runner
 
@@ -118,13 +135,12 @@ def test_recording(tmp_path, profile, subset, fusion, order, output_phase, load_
     source = tmp_path / "input.holo"
     source.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 7, 5, 27,
                                    raw.nbytes, 0, bytes(35)) + raw.tobytes())
-    data = profiles()[profile].model_dump()
+    data = recording_settings(profile)
     data["cooperative_fusion"] = fusion
     data["input"].update(path=str(source), first_frame=1, end_frame=27, load_kind=load_kind)
     data["outputs"]["export_perfetto"] = load_kind == "live" and hf._native.perfetto_available()
     if (subset or profile == "fast_pca") and shutil.which("dot"):
         data["outputs"]["export_graphs"] = True
-    data["pipeline"]["partitioning"]["window_size"] = 4
     analysis = data["pipeline"]["temporal_analysis"]
     if profile == "fast_fft":
         analysis["frequency_selection"]["ranges"] = [(1, 3), (2, 4)]
@@ -255,6 +271,69 @@ def test_recording(tmp_path, profile, subset, fusion, order, output_phase, load_
     assert not (tmp_path / "short").exists()
 
 
+@pytest.mark.parametrize("order", ["spatial_first", "temporal_first"])
+@pytest.mark.parametrize("norm", ["ortho", "backward"])
+@pytest.mark.parametrize("size,method,ranges,indices,phase,fusion", [
+    (7, "absolute_hz", [[1000, 2000], [2000, 2000]], [1, 2, 5, 6], True, False),
+    (8, "native_bins", [[1, 3], [5, 6]], [1, 2, 5], False, True),
+    (8, "absolute_hz", [[4000, 4000]], [4], False, True),
+    (8, "absolute_hz", [[0, 1000]], [0, 1, 7], True, True),
+])
+def test_fft_transform_order(tmp_path, hf, monkeypatch, order, norm, size, method, ranges, indices, phase, fusion):
+    import h5py
+    import numpy as np
+    from holodoppler import pipeline
+    from holodoppler.runtime.runner import run
+
+    raw = np.random.default_rng(814).integers(0, 100, (3 * size, 5, 7), dtype=np.uint16)
+    if method == "native_bins":
+        # A large steady background can obscure the signed first moment.
+        raw += 60000
+    source = tmp_path / "frequency.holo"
+    source.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 7, 5, len(raw),
+                                   raw.nbytes, 0, bytes(35)) + raw.tobytes())
+    data = recording_settings("fast_fft")
+    data["input"]["path"] = str(source)
+    data["cooperative_fusion"] = fusion
+    data["acquisition"]["sampling_frequency_hz"] = size * 1000
+    data["pipeline"]["partitioning"]["window_size"] = size
+    data["pipeline"]["propagation"].update(normalization="backward", apply_output_phase_offset=phase)
+    data["pipeline"]["temporal_analysis"].update(
+        transform_order=order, normalization=norm, frequency_selection=dict(method=method, ranges=ranges)
+    )
+    config = RunConfig.model_validate(data)
+    assert config.derived()["selected_bins"] == indices
+
+    # The two orders give the same images, but only one propagates a reduced complex batch.
+    propagate = pipeline.propagate
+    batches = []
+
+    def observe(planes, config):
+        batches.append((planes.shape[0], planes.dtype))
+        return propagate(planes, config)
+
+    monkeypatch.setattr(pipeline, "propagate", observe)
+    path = run(config)
+    if order == "temporal_first":
+        assert batches == [(len(indices), hf.complex64)]
+    else:
+        assert batches == [(size, hf.uint16 if 0 in indices else hf.float32)]
+
+    # Independently propagate every frame. The optional output phase has unit magnitude.
+    y = (np.arange(5) - 2) * 2e-5
+    x = (np.arange(7) - 4) * 2e-5
+    chirp = np.exp(1j * np.pi * (x**2 + y[:, None]**2) / (0.386 * config.acquisition.wavelength_m))
+    fields = np.fft.fft2(raw.reshape(3, size, 5, 7) * chirp)
+    power = abs(np.fft.fft(fields, axis=1, norm=norm)[:, indices]) ** 2
+    frequencies = np.fft.fftfreq(size, 1 / (size * 1000))[indices, None, None]
+    with h5py.File(path) as output:
+        for moment in range(3):
+            image = (power * frequencies**moment).sum(axis=1)
+            expected = np.fft.fftshift(image, axes=(-2, -1))
+            np.testing.assert_allclose(output[f"moment{moment}"][:], expected,
+                                       rtol=2e-4, atol=1e-5 * abs(expected).max())
+
+
 @pytest.mark.parametrize("profile,mode,window,discard", [
     ("fast_fft", "live", 3, 1),
     ("fast_pca", "cpu_cached", 3, 2),
@@ -272,15 +351,12 @@ def test_sliding_average(tmp_path, hf, profile, mode, window, discard):
     raw[1:5] *= 3
     source.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 5, 3, 34,
                                    raw.nbytes, 0, bytes(35)) + raw.tobytes())
-    data = profiles()[profile].model_dump()
+    data = recording_settings(profile)
     data["input"].update(path=str(source), first_frame=1, load_kind=mode)
     data["outputs"]["batch_size"] = 3
     pipeline = data["pipeline"]
-    pipeline["partitioning"]["window_size"] = 4
     pipeline["postprocessing"] = {"sliding_average": {"window_size": window, "discard_first": discard}}
-    if profile == "fast_fft":
-        pipeline["temporal_analysis"]["frequency_selection"]["ranges"] = [(1, 3)]
-    else:
+    if profile == "fast_pca":
         pipeline["temporal_analysis"]["components"] = (1, 3)
     with h5py.File(run(RunConfig.model_validate(data))) as archive:
         for name in data["outputs"]["products"]:
@@ -304,10 +380,8 @@ def test_run_without_hdf5(tmp_path, hf, diagnostics, capsys, monkeypatch):
     pixels = bytes(12 * 3 * 5 * 2)
     source.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 5, 3, 12,
                                    len(pixels), 0, bytes(35)) + pixels)
-    data = profiles()["fast_fft"].model_dump(mode="json")
+    data = recording_settings("fast_fft")
     data["input"]["path"] = str(source)
-    data["pipeline"]["partitioning"]["window_size"] = 4
-    data["pipeline"]["temporal_analysis"]["frequency_selection"]["ranges"] = [[1, 3]]
     data["pipeline"]["postprocessing"] = {"sliding_average": {"window_size": 2}}
     directory = tmp_path / "outputs"
     graphs = diagnostics and shutil.which("dot") is not None

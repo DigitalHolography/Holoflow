@@ -14,6 +14,8 @@
 
 """Finite native stream, EOF draining, and NumPy ownership integration tests."""
 from pathlib import Path
+import json
+import struct
 import tempfile
 import subprocess
 import sys
@@ -22,7 +24,7 @@ import unittest
 
 import numpy as np
 import holoflow as hf
-from holoflow._graph import _legacy_operations
+from holoflow._graph import _legacy_operations, operation
 from fixture import write_holo
 
 
@@ -194,6 +196,153 @@ class FiniteTest(unittest.TestCase):
         self.assertTrue({"ArrayLiteral", "numpy.array"}.isdisjoint(node["type"] for node in nodes))
         for actual, (n, d) in zip(self.collect(pipeline), axes, strict=True):
             np.testing.assert_array_equal(actual, np.fft.fftfreq(n, d).astype(np.float32))
+
+    def assert_replayed(self, execution, path):
+        names = {node for node, backend in execution.cooperative_paths.items() if backend == path}
+        hf._native.flush_diagnostics()
+        report = execution.artifacts.directory / "section_cuda_graphs.json"
+        section, = [s for s in json.loads(report.read_text())
+                    if any(task["name"] in names for task in s["tasks"])]
+        self.assertGreater(section["launches"], 0, section["blockers"])
+
+    def test_fft_sensor_load(self):
+        for dtype, size, width, mode in (
+            (np.uint8, 7, 8, "callback"), (np.uint16, 32, 5, "callback"),
+            (np.uint8, 7, 5, "unaligned"), (np.uint16, 7, 5, "unaligned"),
+            (np.uint8, 8, 5, "offset"), (np.uint16, 8, 5, "view"),
+            (np.uint16, 8, 5, "fallback"), (np.uint8, 8, 5, "shared"),
+            (np.uint16, 8, 5, "unfused"), (np.uint16, 8, 5, "ortho"),
+        ):
+            with self.subTest(dtype=dtype, size=size, width=width, mode=mode):
+                packet = size + (mode in ("offset", "view"))
+                samples = np.random.default_rng(42).integers(
+                    0, np.iinfo(dtype).max, (6 * packet, 3, width), dtype=dtype)
+                self.path.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, samples.itemsize * 8,
+                                                  width, 3, len(samples), samples.nbytes, 0, bytes(35))
+                                      + samples.tobytes())
+                norm = "ortho" if mode == "ortho" else "backward"
+
+                def pipeline():
+                    x = hf.sources.holofile(self.path, batch_size=packet, loop=False).to("device")
+                    x = hf.batch_queue(x, 2 * packet, packet, packet)
+                    if mode == "offset":
+                        x = x[1:]
+                    if mode == "view":
+                        x = x[:size]
+                    x = x.astype(hf.float32)
+                    if mode == "fallback":
+                        y = operation("FFT", (x,), dict(axis=0, inverse=False, norm=norm,
+                                                       allow_load_callback=False))
+                    else:
+                        y = hf.fft.fft(x, axis=0, norm=norm)
+                    result = hf.sinks.numpy(hf.batch_queue(y, 2 * size, size, size))
+                    return (result, hf.sinks.numpy(x)) if mode == "shared" else result
+
+                with hf.trace(pipeline).compile(log_dir=self.directory.name, capture=False,
+                                                cooperative_fusion=mode != "unfused",
+                                                fuse_specialized_tasks=False) as execution:
+                    paths = execution.cooperative_paths.values()
+                    self.assertEqual("cufft-sensor-load" in paths, mode in ("callback", "view"))
+                    self.assertEqual("fft-sensor-convert" in paths, mode in ("fallback", "unaligned", "offset"))
+                    execution.start()
+                    result = execution.result()
+                if mode in ("callback", "view"):
+                    self.assert_replayed(execution, "cufft-sensor-load")
+                if mode == "shared":
+                    result, cast = result
+                    np.testing.assert_array_equal(cast, samples)
+                frames = samples.reshape(6, packet, 3, width)
+                frames = frames[:, 1:] if mode == "offset" else frames[:, :size]
+                expected = np.fft.fft(frames, axis=1, norm=norm)
+                np.testing.assert_allclose(result.reshape(expected.shape), expected,
+                                           rtol=2e-5, atol=2e-6 * abs(expected).max())
+
+    def test_weighted_sums_preserve_reduction_order(self):
+        samples = np.ones((9, 1, 2), dtype=np.uint16)
+        self.path.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 2, 1, 9,
+                                          samples.nbytes, 0, bytes(35)) + samples.tobytes())
+        weights = np.array([2**24, 1, 0, 0, 0, 0, 0, 0, -2**24], dtype=np.float32)
+
+        def pipeline():
+            samples = hf.sources.holofile(self.path, batch_size=9, loop=False).to("device")
+            x = samples.astype(hf.float32)
+            a = hf.asarray(weights.reshape(9, 1, 1))
+            b = hf.arange(1, 10).reshape((9, 1, 1))
+            images = [hf.sum(v, axis=0) for v in (x, x * a, x * b)]
+            return hf.sinks.numpy(hf.concatenate(images))
+
+        for enabled in (False, True):
+            with hf.trace(pipeline).compile(capture=False, cooperative_fusion=enabled,
+                                            fuse_specialized_tasks=False) as execution:
+                self.assertEqual("cuda-weighted-sums" in execution.cooperative_paths.values(), enabled)
+                execution.start()
+                # Plane 0 and plane 8 cancel before adding the small plane 1 contribution.
+                np.testing.assert_array_equal(execution.result(), [[9, 9], [1, 1], [45, 45]])
+
+    def test_signed_spectral_cancellation(self):
+        samples = np.zeros((3, 14, 3, 4), dtype=np.uint16)
+        samples[0, [0, 13], 0, 0] = 32768
+        samples[0, 6, 0, 0] = 1
+        samples[2, 7, 0, 0] = 1
+        self.path.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 4, 3, 42,
+                                          samples.nbytes, 0, bytes(35)) + samples.tobytes())
+        frequencies = np.fft.fftfreq(32, 1 / 37000)[np.r_[7:14, 19:26]]
+
+        def pipeline():
+            x = hf.sources.holofile(self.path, batch_size=14, loop=False).to("device")
+            x = hf.batch_queue(x, 28, 14, 14).astype(hf.complex64)
+            lens = hf.exp(hf.arange(0, 12).reshape((3, 4)) * 1j)
+            power = hf.square(hf.abs(hf.fft.fft2(x * lens)))
+            weights = hf.asarray(frequencies.reshape(14, 1, 1))
+            images = [hf.sum(v, axis=0).reshape((1, 3, 4))
+                      for v in (power, power * weights, power * hf.square(weights))]
+            return hf.sinks.numpy(hf.batch_queue(hf.concatenate(images), 6, 3, 3))
+
+        for enabled in (False, True):
+            with hf.trace(pipeline).compile(capture=False, cooperative_fusion=enabled,
+                                            fuse_specialized_tasks=False) as execution:
+                self.assertEqual("cuda-weighted-sums" in execution.cooperative_paths.values(), enabled)
+                execution.start()
+                images = execution.result().reshape(3, 3, 3, 4)
+                np.testing.assert_array_equal(images[0, 1], 15031.25)
+                np.testing.assert_array_equal(images[1], 0)
+                np.testing.assert_array_equal(images[2, 1], -15031.25)
+
+    def test_weighted_spectral_sums(self):
+        for mode in ("joint", "shared", "unfused"):
+            with self.subTest(mode=mode):
+                def pipeline():
+                    x = hf.batch_queue(self.source().to("device"), 16, 8, 8).astype(hf.complex64)
+                    lens = hf.exp(hf.arange(0, 12).reshape((3, 4)) * 0.125j)
+                    field = hf.fft.fft2(x * lens)
+                    power = hf.square(hf.abs(field))
+                    w = hf.arange(-4, 4).reshape((8, 1, 1))
+                    # Request the squared-weight output first to expose port-order errors.
+                    images = [hf.sum(values, axis=0).reshape((1, 3, 4))
+                              for values in (power * hf.square(w), power, power * w)]
+                    result = hf.sinks.numpy(hf.batch_queue(hf.concatenate(images), 6, 3, 3))
+                    return (result, hf.sinks.numpy(power)) if mode == "shared" else result
+
+                with hf.trace(pipeline).compile(log_dir=self.directory.name, capture=False,
+                                                cooperative_fusion=mode != "unfused",
+                                                fuse_specialized_tasks=False) as execution:
+                    paths = execution.cooperative_paths.values()
+                    self.assertEqual("cuda-weighted-sums" in paths, mode == "joint")
+                    execution.start()
+                    result = execution.result()
+                if mode == "joint":
+                    self.assert_replayed(execution, "cuda-weighted-sums")
+                lens = np.exp(np.arange(12).reshape(3, 4) * 0.125j)
+                power = abs(np.fft.fft2(self.expected.reshape(-1, 8, 3, 4) * lens))**2
+                if mode == "shared":
+                    result, actual = result
+                    np.testing.assert_allclose(actual.reshape(power.shape), power,
+                                               rtol=2e-4, atol=1e-5 * power.max())
+                w = np.arange(-4, 4)[:, None, None]
+                for i, exponent in enumerate((2, 0, 1)):
+                    expected = (power * w**exponent).sum(axis=1)
+                    np.testing.assert_allclose(result[i::3], expected,
+                                               rtol=2e-4, atol=1e-5 * abs(expected).max())
 
     @_legacy_operations()
     def test_fft_store_fusions_for_packed_bands_and_inverse_projections(self):

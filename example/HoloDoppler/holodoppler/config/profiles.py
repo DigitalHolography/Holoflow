@@ -13,23 +13,41 @@
 # limitations under the License.
 
 """Versioned reference examples; scientific settings are explicit, not inherited."""
-from copy import deepcopy
 from .models import RunConfig
+
 
 def profiles() -> dict[str,RunConfig]:
     # Example instrument parameters from the mathematical review, not recording metadata.
-    base = dict(acquisition=dict(sampling_frequency_hz=37000,pixel_pitch_m=[20e-6,20e-6],wavelength_m=852e-9),
-                input=dict(path=None),outputs=dict(products=['moment0','moment1','moment2']))
-    fast = dict(propagation=dict(method='fresnel',distance_m=.386),
-                temporal_analysis=dict(method='fft',frequency_selection=dict(method='native_bins',ranges=[[4,31],[33,60]])))
-    out = {}
-    def add(name,pipeline,description,status='reference_subset',products=None):
-        data=deepcopy(base); data['pipeline']=deepcopy(pipeline)
-        data['provenance']=dict(status=status,description=description)
-        if products is not None: data['outputs']['products']=products
-        out[name]=RunConfig.model_validate(data)
-    add('fast_fft',fast,'Dedicated 64-frame FFT packets with asymmetric native bins; review §7.')
-    pca=deepcopy(fast); pca['temporal_analysis']=dict(method='pca',transform_order='temporal_first',components=[0,16])
-    pca['propagation']['normalization']='backward'
-    add('fast_pca',pca,'Dedicated fast PCA, 16 weakest modes, magnitude sum; review §7.5.',products=['pca_sum'])
-    return out
+    acquisition = dict(sampling_frequency_hz=37000, pixel_pitch_m=[20e-6, 20e-6], wavelength_m=852e-9)
+    fft = RunConfig(
+        provenance=dict(status="illustrative", description="32-frame FFT packets with an 8–16 kHz Doppler band."),
+        acquisition=acquisition,
+        input=dict(load_kind="cpu_cached"),
+        pipeline=dict(
+            partitioning=dict(window_size=32),
+            propagation=dict(method="fresnel", distance_m=0.490, normalization="backward"),
+            temporal_analysis=dict(
+                method="fft", transform_order="temporal_first", normalization="backward",
+                frequency_selection=dict(method="absolute_hz", ranges=[[8000, 16000]]),
+            ),
+            postprocessing=dict(
+                sliding_average=dict(window_size=64),
+                flatfield=dict(method="fft_periodic", sigma_px=35),
+            ),
+        ),
+        prepare_cuda=True,
+        cooperative_fusion=True,
+        nsight=dict(warmup_seconds=5, capture_seconds=1.5),
+        outputs=dict(batch_size=8, export_graphs=True, export_perfetto=True,
+                     products=["moment0", "moment1", "moment2", "moment0_ff"]),
+    )
+    pca = RunConfig(
+        provenance=dict(status="reference_subset", description="Dedicated fast PCA, 16 weakest modes, magnitude sum; review §7.5."),
+        acquisition=acquisition,
+        pipeline=dict(
+            propagation=dict(method="fresnel", distance_m=0.386, normalization="backward"),
+            temporal_analysis=dict(method="pca", transform_order="temporal_first", components=[0, 16]),
+        ),
+        outputs=dict(products=["pca_sum"]),
+    )
+    return {"fast_fft": fft, "fast_pca": pca}

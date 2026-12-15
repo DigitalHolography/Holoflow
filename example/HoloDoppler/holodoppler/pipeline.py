@@ -20,7 +20,7 @@ Holoflow traces the NumPy-like operations in each stage into a graph for the GPU
 from .computations.postprocessing import output_planes, pack_products, sliding_average_outputs
 from .computations.spatial_propagation import fresnel
 from .computations.temporal_analysis import pca
-from .computations.temporal_analysis.fft import spectral_moments, temporal_fft
+from .computations.temporal_analysis.fft import select_bins, spectral_moments, temporal_fft
 from .outputs.products import ProductStreams
 from .runtime import recording
 from .runtime.bindings import load_holoflow
@@ -52,17 +52,17 @@ def build_pipeline(config, end):
     frames, direct_u8 = recording.upload_frames(frames, config, products)
 
     # ---- Temporal analysis at the sensor --------------------------------------------------------
-    analysis = config.pipeline.temporal_analysis
-    temporal_first = analysis.method == "pca" and analysis.transform_order == "temporal_first"
+    bins = config.fft_bins()
+    temporal_first = config.pipeline.temporal_analysis.transform_order == "temporal_first"
     planes = frames
     if temporal_first:
-        # Project at the sensor so only the selected modes need a spatial FFT.
-        planes = pca.project_frames(
-            frames,
-            analysis.components,
-            queue_packets=recording.queue_capacity(config),
-            direct_u8=direct_u8,
-        )
+        # Propagate only the selected complex frequencies or real PCA modes.
+        planes = temporal_transform(frames, config, bins, direct_u8=direct_u8)
+    elif bins and 0 not in bins:
+        # Subtract the same frame throughout the packet to reduce cancellation.
+        # This changes only the excluded DC bin.
+        planes = frames.astype(hnp.float32)
+        planes = planes - planes[:1, :, :]
 
     # ---- Spatial propagation --------------------------------------------------------------------
     field = propagate(planes, config)
@@ -70,11 +70,11 @@ def build_pipeline(config, end):
     # ---- Temporal analysis after propagation ----------------------------------------------------
     if not temporal_first:
         # Each pixel now has a complex time series for Fourier analysis or PCA.
-        field = temporal_transform(field, analysis)
+        field = temporal_transform(field, config, bins)
 
     # ---- Data extraction ------------------------------------------------------------------------
     # Compute spectral moments or sum the magnitudes of the selected PCA modes.
-    images = extract_data(field, config, products.sources, image_shape=frames.shape[-2:])
+    images = extract_data(field, config, products.sources, bins, image_shape=frames.shape[-2:])
 
     # ---- Postprocessing -------------------------------------------------------------------------
     original, averaged = postprocess(images, products, config)
@@ -159,19 +159,31 @@ def propagate(planes, config):
     )
 
 
-def temporal_transform(field, analysis):
+def temporal_transform(field, config, bins, *, direct_u8=False):
+    analysis = config.pipeline.temporal_analysis
+    temporal_first = analysis.transform_order == "temporal_first"
     if analysis.method == "fft":
-        return temporal_fft(field)
+        spectrum = temporal_fft(field, norm=analysis.normalization)
+        return select_bins(spectrum, bins) if temporal_first else spectrum
+    if temporal_first:
+        return pca.project_frames(
+            field,
+            analysis.components,
+            queue_packets=recording.queue_capacity(config),
+            direct_u8=direct_u8,
+        )
     return pca.project_field(field, analysis.components)
 
 
-def extract_data(field, config, names, *, image_shape):
+def extract_data(field, config, names, bins, *, image_shape):
     analysis = config.pipeline.temporal_analysis
     if analysis.method == "fft":
         return spectral_moments(
             field,
-            sampling_frequency_hz=config.acquisition.sampling_frequency_hz,
-            bins=analysis.frequency_selection.indices(field.shape[0]),
+            bins=bins,
+            fft_length=config.pipeline.partitioning.window_size,
+            sampling_frequency_hz=config.effective_sampling_frequency_hz,
+            bins_selected=analysis.transform_order == "temporal_first",
             orders=[int(name.removeprefix("moment")) for name in names],
         )
     if analysis.transform_order == "temporal_first":

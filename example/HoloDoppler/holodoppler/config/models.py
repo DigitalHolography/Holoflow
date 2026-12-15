@@ -19,7 +19,7 @@ from pydantic import Field, StrictBool, model_validator
 from typing_extensions import Self
 from .common import Config, Input, Acquisition, FastPartition, PositiveFloat, PositiveInt, NonnegativeInt, NonnegativeFloat
 from .propagation import Fresnel
-from .temporal import FastAnalysis, FastFFT, PCA
+from .temporal import FastAnalysis, FastFFT, PCA, bin_spacing
 from .output import Outputs, ScalarFigure
 
 class SlidingAverage(Config):
@@ -47,9 +47,7 @@ class FastPipeline(Config):
     def check_packet(self) -> Self:
         n = self.partitioning.window_size
         a = self.temporal_analysis
-        if isinstance(a, FastFFT):
-            a.frequency_selection.indices(n)
-        elif a.components[1] > n:
+        if isinstance(a, PCA) and a.components[1] > n:
             raise ValueError('PCA interval exceeds packet size')
         return self
     def products(self) -> set[str]:
@@ -84,6 +82,7 @@ class RunConfig(Config):
     @model_validator(mode='after')
     def check_graph(self) -> Self:
         p = self.pipeline
+        self.fft_bins()
         if len(set(self.outputs.products)) != len(self.outputs.products):
             raise ValueError('duplicate output product')
         requested = set(self.outputs.products) | {f.source for f in self.figures.values()}
@@ -112,17 +111,28 @@ class RunConfig(Config):
             if not os.environ.get("_HOLODOPPLER_NSYS_CHILD"):
                 print("Warning: steady_state is enabled. HDF5 output has been disabled.", file=sys.stderr)
 
+    @property
+    def effective_sampling_frequency_hz(self) -> float:
+        return self.acquisition.sampling_frequency_hz / self.pipeline.partitioning.sample_stride
+
+    def fft_bins(self) -> dict[int, float]:
+        """Map selected native indices to signed Hz on the original packet grid."""
+        analysis = self.pipeline.temporal_analysis
+        if not isinstance(analysis, FastFFT):
+            return {}
+        return analysis.frequency_selection.resolve(
+            self.pipeline.partitioning.window_size, self.effective_sampling_frequency_hz
+        )
+
     def derived(self) -> dict:
         p = self.pipeline
         n = p.partitioning.window_size
-        fs = self.acquisition.sampling_frequency_hz / p.partitioning.sample_stride
+        fs = self.effective_sampling_frequency_hz
         out = {'effective_sampling_frequency_hz':fs,'packet_size':n}
-        stride = n
-        out.update(output_stride_raw_frames=stride, output_frequency_hz=self.acquisition.sampling_frequency_hz/stride)
-        selected = None
-        if isinstance(p.temporal_analysis,FastFFT):
-            selected = p.temporal_analysis.frequency_selection.indices(n)
-        if selected is not None:
-            out.update(fft_length=n, bin_spacing_hz=fs/n, selected_bins=selected,
-                       selected_frequencies_hz=[(k if k<(n+1)//2 else k-n)*fs/n for k in selected])
+        spacing = float(bin_spacing(n, fs))
+        out.update(output_stride_raw_frames=n, output_frequency_hz=spacing)
+        selected = self.fft_bins()
+        if selected:
+            out.update(fft_length=n, bin_spacing_hz=spacing, selected_bins=list(selected),
+                       selected_frequencies_hz=list(selected.values()))
         return out

@@ -15,7 +15,7 @@ Python traces use qualified NumPy factories by default for supported array opera
 | add, multiply | Right-aligned singleton broadcasting on float32 and complex64 device tensors. Float32 and complex64 operands produce complex64 when either input is complex. CUDA floating-point arithmetic applies, including NaN for a real zero multiplied by infinity. |
 | sum | Reduce float32 input along the specified axes, accumulating in float32. Parallel summation can differ in rounding from NumPy. NaNs propagate, as does NaN from combining opposite infinities. |
 | pad | Pad float32 or complex64 arrays along each axis. Supported modes are `constant`, `edge`, `reflect`, `symmetric` and `wrap`. Reflection excludes the edge sample in `reflect` and includes it in `symmetric`. |
-| fft.fft, fft.fft2 | The recording graph uses complex64 input and output with the configured normalization. The 1-D transform accepts a selected axis; the spatial transform uses the last two axes. Nonfinite inputs can contaminate an entire transform. |
+| fft.fft, fft.fft2 | The forward 1-D FFT accepts float32 or complex64 on a selected axis. Integer inputs are promoted to float32. The spatial FFT uses the last two axes. Both return the full complex64 spectrum with the configured normalization. Nonfinite inputs can contaminate an entire transform. |
 | fft.rfft2, fft.irfft2 | Transform the final two axes between float32 images and complex64 spectra. A width of W gives W // 2 + 1 frequency columns. The inverse assumes an even width by default. Pass `s=(height, width)` to recover an odd width. Both operations support `backward`, `forward` and `ortho` normalization. |
 | fft.fftshift | Circularly shift selected axes by half their extent rounded down, preserving dtype and values. |
 | matmul, linalg.eigh | Matmul accepts two 2-D float32 or complex64 matrices of matching dtype, including transposed matrices and leading-dimension padding. Eigh consumes the selected triangle of a finite 2-D symmetric float32 or Hermitian complex64 matrix. It returns ascending float32 eigenvalues and eigenvector columns of the input dtype. CUDA and cuSOLVER API errors propagate. Per-matrix convergence status stays on the device, so nonconvergence does not raise an exception. Vector phases and bases in repeated eigenspaces are implementation dependent. |
@@ -52,6 +52,12 @@ The separate `scipy` target registers `scipy.ndimage.correlate1d`. Python applic
 With cooperative fusion enabled, the compiler can combine a forward `numpy.fft.fft2` with a leading-axis sum. For example, `hnp.sum(hnp.abs(hnp.fft.fft2(planes)), axis=0)` qualifies for a contiguous stack of complex64 planes. The operations between the FFT and the sum must be supported unary operations ending in float32. Only the final sum can leave the fused region.
 
 The cuFFT store callback applies normalization before the unary operations, then adds each result atomically to its pixel. It uses float32 addition with atomic compare-and-swap to preserve subnormal contributions. The destination is cleared on each execution. Addition order can vary, so pass `allow_atomic_sum=False` to `fft2` to disable this optimization. If callback setup fails, a separate kernel transforms and sums the planes. The legacy `FFT2` factory still requires explicit opt-in.
+
+### Temporal FFT and weighted sums
+
+For a compact three-dimensional stack of uint8 or uint16 frames, the cooperative optimizer can absorb a real float32 cast into a forward, unscaled FFT along axis 0. The `cufft-sensor-load` callback converts each sample to a complex value with zero imaginary part. An unaligned packet stride or unavailable callback selects `fft-sensor-convert`, which converts into an aligned complex buffer before cuFFT. A shared cast stays visible to its other consumers.
+
+For a compact float32 stack `P`, the expressions `sum(P, axis=0)`, `sum(P * A, axis=0)` and `sum(P * B, axis=0)` can share a single pass. Both coefficient tensors must be constant, with shape `(planes, 1, 1)`. The `cuda-weighted-sums` kernel returns three separate images, preserving the float32 product rounding and the eight partial sums of the ordinary plane reduction. The FFT2 store can still compute `P` as squared magnitude. If another consumer needs a weighted cube, the separate operations remain available.
 
 ## Reduction implementation
 

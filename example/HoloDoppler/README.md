@@ -6,7 +6,8 @@ Each packet passes through Fresnel propagation once. The temporal transform runs
 
 | Method | Before propagation | Propagated planes | After propagation | Data extraction |
 |---|---|---|---|---|
-| FFT | — | All frames | Temporal FFT | Moments of Doppler power |
+| Temporal-first FFT | Temporal FFT and bin selection | Selected complex frequency planes | — | Moments of Doppler power |
+| Spatial-first FFT | Remove background if DC is excluded | All frames | Temporal FFT | Moments over selected bins |
 | Temporal-first PCA | Project sensor frames | Selected modes | — | Sum mode magnitudes |
 | Spatial-first PCA | — | All frames | Project complex fields | Sum mode magnitudes |
 
@@ -18,6 +19,8 @@ Each packet passes through Fresnel propagation once. The temporal transform runs
 4. **Inspect the compiled graph.** The [runner](holodoppler/runtime/runner.py) calls `hf.trace(build_pipeline, config, end)` to build the graph, compiles it, then streams packets through it and optionally writes [HDF5](holodoppler/outputs/hdf5.py). [Export both graphs](#export-the-processing-graphs) to compare the array operations with the CUDA execution plan. Look for `Qin` to find the start of the diffraction calculation.
 
 ## Run from this directory
+
+The `fast_fft` profile exports graphs and a runtime trace. It needs Graphviz (`dot` on PATH) and a Holoflow build with `ENABLE_PERFETTO=ON`. To run without these tools, set `outputs.export_graphs` and `outputs.export_perfetto` to `false`.
 
 Copy a reference profile to `recording.yaml` and set `input.path` and your acquisition parameters. From `example/HoloDoppler`, run:
 
@@ -41,17 +44,47 @@ The Pydantic models in `holodoppler.config` define the interface and generate th
 
 By default, `input.load_kind: live` reads the file on demand. Queues before and after the host-to-device upload allow disk reads, uploads, and GPU processing to overlap. With `input.load_kind: cpu_cached`, the source preloads the selected frames into host memory and feeds the upload directly.
 
-Each complete packet produces one output. A 64-frame packet gives 578.125 outputs/s at the example sampling frequency of 37 kHz. Enable `pipeline.propagation.apply_output_phase_offset` to request the unit-magnitude output phase factor. It defaults to false.
+Each complete packet produces one output. At 37 kHz, the 32-frame FFT profile produces 1,156.25 images/s per moment. A 64-frame packet gives 578.125 images/s. Enable `pipeline.propagation.apply_output_phase_offset` to request the unit-magnitude output phase factor. It defaults to false.
 
-The fast PCA profile sets `pipeline.propagation.normalization: backward` to skip scaling the forward Fresnel FFT. Compared with `ortho`, the ideal field, `pca_sum` and `pca_sum_avg` gain a factor of √(height × width). The gain cancels in `pca_sum_ff` in exact arithmetic, but rounding can change the PCA basis and corrected images. Use `ortho` to reproduce the earlier convention. The fast FFT profile and configurations that omit the setting retain `ortho`.
+Both fast profiles set `pipeline.propagation.normalization: backward` to leave the forward Fresnel FFT unscaled. Compared with the default `ortho`, the field and PCA magnitude sum gain a factor of √(height × width). The FFT moments gain a factor of height × width because they use power.
+
+The temporal FFT has its own normalization. `fast_fft` sets `pipeline.temporal_analysis.normalization: backward` to skip scaling the forward transform. With 32 frames, this multiplies M0, M1, M2 and their sliding means by 32 compared with `ortho`. Set `ortho` to reproduce the previous scale or omit the field to use that default. Adjust fixed display ranges accordingly. Flat-field correction cancels a constant gain in exact arithmetic.
 
 | Profile | Temporal analysis | Available products |
 |---|---|---|
-| `fast_fft` | Unitary FFT with native-bin selection and signed-frequency moment sums | `moment0`, `moment1`, `moment2`, `moment0_ff` |
+| `fast_fft` | FFT with both signs of the 8–16 kHz band | `moment0`, `moment1`, `moment2`, `moment0_ff` |
 | `fast_pca` | Magnitude sum over the selected ascending eigenvalue indices, initially [0, 16) | `pca_sum`, `pca_sum_ff` |
 
 Select the analysis through `pipeline.temporal_analysis.method`. Export products and scalar figure sources must be available from that analysis. The CLI checks cross-field constraints including packet bounds and product availability. The generated JSON Schema provides structural validation for editors.
 
+### Select a Doppler band
+
+```yaml
+pipeline:
+  temporal_analysis:
+    method: fft
+    transform_order: temporal_first
+    normalization: backward
+    frequency_selection:
+      method: absolute_hz
+      ranges: [[8000, 16000]]
+```
+
+`absolute_hz` selects bins with **8,000 ≤ |f| ≤ 16,000 Hz** in this example. Each range must lie between zero and Nyquist. Overlapping ranges count each bin once. Run `uv run holodoppler inspect recording.yaml` to see the selected indices and signed frequencies.
+
+At 37 kHz with 32 frames, bins are 1,156.25 Hz apart. The band selects 14 bins with magnitudes from 8,093.75 to 15,031.25 Hz. The equivalent index selection is `{method: native_bins, ranges: [[7, 14], [19, 26]]}`. Native intervals exclude the upper endpoint and remain the default when the selection method is omitted.
+
+Temporal-first FFT propagates those 14 complex planes. Spatial-first FFT (the default when `transform_order` is omitted) propagates all 32 frames. When the band excludes DC, spatial-first subtracts the first frame from every frame before propagation to reduce floating-point cancellation. This constant subtraction changes only the zero-frequency bin.
+
+Both orders compute power **P = |field|²** after both transforms. The three moments are **M0 = ΣP**, **M1 = ΣfP** and **M2 = Σf²P** over the selected bins. In `fast_fft`, the 64-packet sliding mean feeds the periodic Gaussian flat-field correction for `moment0_ff`.
+
+In [the moment calculation](holodoppler/computations/temporal_analysis/fft.py), `hnp.fft.fftfreq` builds the frequency grid for the original packet length. The same bin selection applies to the grid and the spectrum. The frequency weights retain their sign, including negative Nyquist for even lengths. Holoflow constructs the requested weights once and reuses them across packets. M0 alone needs no frequency weights.
+
+### Follow the fused FFT graph
+
+In the compiled graph for `fast_fft`, look for the conversion to float32 beside the temporal FFT. The cuFFT load callback reads the integer samples directly. The spatial FFT multiplies by the Fresnel chirp on load and computes power on store. A single kernel then reads each power value once and accumulates the three moment images. The two weighted power cubes never need their own buffers.
+
+Run with `cooperative_fusion: false` to see the individual operations. The runner prints the selected [cooperative implementations](../../src/numpy/README.md#temporal-fft-and-weighted-sums) when fusion is enabled.
 
 ## Output
 

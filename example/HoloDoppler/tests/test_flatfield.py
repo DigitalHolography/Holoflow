@@ -30,11 +30,18 @@ def config_for(tmp_path, method, images, products, *, window=None, sigma=1.5):
                                  images.nbytes, 0, bytes(35)) + images.tobytes())
     cfg = profiles()["fast_" + method].model_dump()
     cfg["input"]["path"] = str(path)
-    cfg["outputs"].update(products=products, batch_size=3)
+    cfg["outputs"] = dict(products=products, batch_size=3)
     pipe = cfg["pipeline"]
     pipe["partitioning"]["window_size"] = 4
     if method == "fft":
-        pipe["temporal_analysis"]["frequency_selection"]["ranges"] = [[1, 3]]
+        cfg.update(prepare_cuda=False, cooperative_fusion=False)
+        cfg["input"]["load_kind"] = "live"
+        pipe["propagation"].update(distance_m=0.386, normalization="ortho")
+        pipe["temporal_analysis"].update(
+            transform_order="spatial_first", normalization="ortho",
+            frequency_selection=dict(method="native_bins", ranges=[[1, 3]])
+        )
+        pipe["postprocessing"] = dict(flatfield={})
     else:
         pipe["temporal_analysis"]["components"] = [1, 4]
     pipe["postprocessing"]["flatfield"]["sigma_px"] = sigma
@@ -262,7 +269,8 @@ def test_constant_flatfield(tmp_path, hf, method):
 
 
 @pytest.mark.parametrize("method,order,primary", [
-    ("fft", None, "moment0"),
+    ("fft", "spatial_first", "moment0"),
+    ("fft", "temporal_first", "moment0"),
     ("pca", "temporal_first", "pca_sum"),
     ("pca", "spatial_first", "pca_sum"),
 ])
@@ -272,8 +280,7 @@ def test_recording_array_factories(tmp_path, hf, method, order, primary, filter_
 
     raw = np.zeros((12, 5, 7), np.uint16)
     cfg = config_for(tmp_path, method, raw, [primary, primary + "_ff"], window=2)
-    if order:
-        cfg.pipeline.temporal_analysis.transform_order = order
+    cfg.pipeline.temporal_analysis.transform_order = order
     cfg.pipeline.postprocessing.flatfield.method = filter_method
     cfg.steady_state = True
     cfg.outputs.export_hdf5 = False
@@ -285,7 +292,7 @@ def test_recording_array_factories(tmp_path, hf, method, order, primary, filter_
     assert all(kind.startswith("numpy.") or kind == "scipy.ndimage.correlate1d"
                for kind in kinds - streaming)
     assert {"numpy.fft.fft2", "numpy.fft.fftshift", "numpy.where", "numpy.clip"} <= kinds
-    assert ("numpy.linalg.eigh" if order else "numpy.fft.fft") in kinds
+    assert ("numpy.linalg.eigh" if method == "pca" else "numpy.fft.fft") in kinds
     if filter_method == "fft_periodic":
         assert {"numpy.pad", "numpy.fft.rfft2", "numpy.fft.irfft2"} <= kinds
     else:

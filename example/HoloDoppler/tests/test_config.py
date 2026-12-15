@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from pathlib import Path
 import pytest
 import yaml
@@ -41,11 +42,78 @@ def data(name='fast_fft'):
     return profiles()[name].model_dump(mode='json')
 
 def test_fast_derived():
-    d=profiles()['fast_fft'].derived()
+    cfg = profiles()['fast_fft']
+    d = cfg.derived()
+    assert d['selected_bins'] == list(range(7, 14)) + list(range(19, 26))
+    assert d['selected_frequencies_hz'] == [k * 1156.25 for k in (*range(7, 14), *range(-13, -6))]
+    assert d['bin_spacing_hz'] == d['output_frequency_hz'] == 1156.25
+    assert d['output_stride_raw_frames'] == 32
+    assert cfg.input.path is None and cfg.input.load_kind == 'cpu_cached'
+    assert cfg.pipeline.temporal_analysis.transform_order == 'temporal_first'
+    assert cfg.pipeline.temporal_analysis.normalization == 'backward'
+    assert cfg.pipeline.postprocessing.sliding_average.window_size == 64
+    assert cfg.pipeline.postprocessing.flatfield.method == 'fft_periodic'
+    assert cfg.outputs.products == ['moment0', 'moment1', 'moment2', 'moment0_ff']
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_legacy_native_bins(explicit):
+    cfg = data()
+    cfg['pipeline']['partitioning']['window_size'] = 64
+    analysis = cfg['pipeline']['temporal_analysis']
+    del analysis['transform_order']
+    del analysis['normalization']
+    selection = {'ranges': [[4, 31], [33, 60]]}
+    if explicit:
+        selection['method'] = 'native_bins'
+    analysis['frequency_selection'] = selection
+    Draft202012Validator(schema()).validate(cfg)
+    model = RunConfig.model_validate(cfg)
+    assert model.pipeline.temporal_analysis.transform_order == 'spatial_first'
+    assert model.pipeline.temporal_analysis.normalization == 'ortho'
+    assert model.pipeline.temporal_analysis.frequency_selection.method == 'native_bins'
+    d = model.derived()
     assert d['selected_bins']==list(range(4,31))+list(range(33,60))
     assert d['bin_spacing_hz']==578.125
     assert d['output_stride_raw_frames']==64
     assert d['output_frequency_hz']==578.125
+    cfg['pipeline']['partitioning']['window_size'] = 32
+    with pytest.raises(ValidationError, match="exceeds transform length"):
+        RunConfig.model_validate(cfg)
+
+
+@pytest.mark.parametrize("size,rate,bands,bins,hz", [
+    (8, 8000, [[1000, 2000], [2000, 3000]], [1, 2, 3, 5, 6, 7], [1000, 2000, 3000, -3000, -2000, -1000]),
+    (8, 8000, [[0, 0], [4000, 4000]], [0, 4], [0, -4000]),
+    (7, 7000, [[3000, 3500]], [3, 4], [3000, -3000]),
+    (7, 7000, [[999.5, 1000]], [1, 6], [1000, -1000]),
+    (6, 1000.2, [[0, 500.1]], [0, 1, 2, 3, 4, 5], [0, 166.7, 333.4, -500.1, -333.4, -166.7]),
+    (6, 1000.2, [[500.1, 500.1]], [3], [-500.1]),
+    (6, 1000.2, [[166.7, 166.7], [333.4, 333.4]], [1, 2, 4, 5], [166.7, 333.4, -333.4, -166.7]),
+])
+def test_inspect_absolute_hz(tmp_path, capsys, size, rate, bands, bins, hz):
+    cfg = data()
+    cfg['acquisition']['sampling_frequency_hz'] = rate
+    cfg['pipeline']['partitioning']['window_size'] = size
+    cfg['pipeline']['temporal_analysis']['frequency_selection']['ranges'] = bands
+    path = tmp_path / 'bands.yaml'
+    path.write_text(yaml.safe_dump(cfg))
+    assert main(['inspect', str(path)]) == 0
+    derived = json.loads(capsys.readouterr().out)
+    assert derived['bin_spacing_hz'] == (166.7 if rate == 1000.2 else 1000)
+    assert derived['selected_bins'] == bins
+    assert derived['selected_frequencies_hz'] == hz
+
+
+@pytest.mark.parametrize("bands", [
+    [], [[-1, 0]], [[0, 18501]], [[1, 2]], [[2000, 1000]], [[0, float('inf')]],
+    [[float('nan'), 0]], [[False, 1]], [['0', 2000]],
+])
+def test_reject_invalid_absolute_hz(bands):
+    cfg = data()
+    cfg['pipeline']['temporal_analysis']['frequency_selection']['ranges'] = bands
+    with pytest.raises(ValidationError):
+        RunConfig.model_validate(cfg)
 
 def test_cooperative_fusion():
     cfg=data()
@@ -152,7 +220,7 @@ def test_pca_has_no_spectral_grid():
     (('pipeline','postprocessing','flatfield','sigma_px'),0),
     (('pipeline','postprocessing','flatfield','sigma_px'),float('inf')),
     (('pipeline','postprocessing','flatfield','method'),'invalid'),
-    (('pipeline','partitioning','window_size'),32),
+    (('pipeline','partitioning','window_size'),1),
     (('pipeline','partitioning','sample_stride'),2),
     (('pipeline','propagation','distance_m'),0),
     (('pipeline','propagation','normalization'),'invalid'),
@@ -160,6 +228,11 @@ def test_pca_has_no_spectral_grid():
     (('pipeline','propagation','padding_yx'),[0,1]),
     (('pipeline','temporal_analysis','frequency_selection','ranges'),[[4,65]]),
     (('pipeline','temporal_analysis','frequency_selection','ranges'),[[8,4]]),
+    (('pipeline','temporal_analysis','frequency_selection'),dict(method='native_bins', ranges=[[4,65]])),
+    (('pipeline','temporal_analysis','frequency_selection'),dict(method='native_bins', ranges=[[8,4]])),
+    (('pipeline','temporal_analysis','frequency_selection'),dict(method='signed_hz', ranges=[[0,1]])),
+    (('pipeline','temporal_analysis','transform_order'),'unknown'),
+    (('pipeline','temporal_analysis','normalization'),'forward'),
     (('pipeline','temporal_analysis','svd'),{'method':'fixed_count','count':64}),
     (('pipeline','temporal_analysis','svd'),{'method':'fixed_count','count':True}),
     (('pipeline','temporal_analysis','svd'),{'method':'fixed_count','count':'3'}),
@@ -212,9 +285,8 @@ def test_public_interface(name):
     assert set(pipeline) == {'partitioning', 'propagation', 'temporal_analysis', 'postprocessing'}
     assert 'execution' not in config
     assert 'shape_yx' not in config['acquisition']
-    assert profiles()[name].derived()['output_stride_raw_frames'] == 64
-    expected = 'backward' if name == 'fast_pca' else 'ortho'
-    assert pipeline['propagation'].pop('normalization') == expected
+    assert profiles()[name].derived()['output_stride_raw_frames'] == (64 if name == 'fast_pca' else 32)
+    assert pipeline['propagation'].pop('normalization') == 'backward'
     assert RunConfig.model_validate(config).pipeline.propagation.normalization == 'ortho'
     assert pipeline['propagation'].pop('apply_output_phase_offset') is False
     assert RunConfig.model_validate(config).pipeline.propagation.apply_output_phase_offset is False

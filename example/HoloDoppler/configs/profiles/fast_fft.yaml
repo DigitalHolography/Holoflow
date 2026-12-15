@@ -9,8 +9,8 @@ provenance:
   reference_commit: 9e63864c7f479426645af30f30ad92511ee40c36
   # Reference subset reproduces reviewed mathematical conventions; illustrative is not a literal legacy preset.
   # Allowed: reference_subset, illustrative
-  status: reference_subset
-  description: Dedicated 64-frame FFT packets with asymmetric native bins; review §7.
+  status: illustrative
+  description: 32-frame FFT packets with an 8–16 kHz Doppler band.
 input:
   # Recording path; null in reusable profiles. Required for run.
   # Default: null
@@ -22,7 +22,7 @@ input:
   # Read packets on demand or preload the selected frames into CPU memory.
   # Allowed: live, cpu_cached
   # Default: "live"
-  load_kind: live
+  load_kind: cpu_cached
   # First raw frame, inclusive.
   # Default: 0
   # Constraints: minimum=0
@@ -45,7 +45,7 @@ pipeline:
     # Contiguous samples per independent packet.
     # Default: 64
     # Constraints: exclusiveMinimum=0
-    window_size: 64
+    window_size: 32
     # Dedicated fast path does not decimate.
     # Fixed: 1
     # Default: 1
@@ -59,11 +59,11 @@ pipeline:
     # Default: "fresnel"
     method: fresnel
     # Signed propagation distance in metres; must be nonzero.
-    distance_m: 0.386
+    distance_m: 0.49
     # Spatial FFT. backward leaves the forward transform unscaled. ortho preserves energy.
     # Allowed: ortho, backward
     # Default: "ortho"
-    normalization: ortho
+    normalization: backward
     # Apply the unit-magnitude Fresnel output phase factor.
     # Default: false
     apply_output_phase_offset: false
@@ -75,25 +75,35 @@ pipeline:
     # Fixed: fft
     # Default: "fft"
     method: fft
-    # Unitary temporal DFT; spectrum is raw squared magnitude.
-    # Fixed: ortho
+    # Temporal FFT. ortho preserves energy. backward leaves the forward transform unscaled.
+    # Allowed: ortho, backward
     # Default: "ortho"
-    normalization: ortho
+    normalization: backward
+    # Temporal-first FFT propagates only the selected complex frequency planes.
+    # Allowed: spatial_first, temporal_first
+    # Default: "spatial_first"
+    transform_order: temporal_first
+    # Use absolute_hz for inclusive frequency bands in Hz on both signs, or native_bins (default) for half-open intervals in native FFT order.
     frequency_selection:
-      # Fixed: native_bins
-      # Default: "native_bins"
-      method: native_bins
-      # Union of half-open [start, stop) intervals in unshifted FFT order; overlapping ranges do not double count.
+      # Fixed: absolute_hz
+      method: absolute_hz
+      # Inclusive [low, high] ranges in Hz from zero to Nyquist. Select both signs of each frequency and count overlapping bins once.
       # Constraints: minItems=1
       ranges:
-      - [4, 31]
-      - [33, 60]
+      - [8000.0, 16000.0]
     # Default: [0, 1, 2]
     # Constraints: minItems=3, maxItems=3
     moments: [0, 1, 2]
   postprocessing:
     # Default: null
-    sliding_average: null
+    sliding_average:
+      # Number of reconstructed images per full sliding mean.
+      # Constraints: exclusiveMinimum=0
+      window_size: 64
+      # Initial reconstructed images excluded from the average.
+      # Default: 0
+      # Constraints: minimum=0
+      discard_first: 0
     flatfield:
       # Spatial Gaussian standard deviation in pixels for corrected intensity products.
       # Default: 35.0
@@ -102,13 +112,13 @@ pipeline:
       # Spatial filtering reflects edges. Periodic FFT wraps across opposite edges.
       # Allowed: spatial_reflect, fft_periodic
       # Default: "spatial_reflect"
-      method: spatial_reflect
+      method: fft_periodic
 # Run CUDA benchmark preparation after compilation and before processing the recording.
 # Default: false
-prepare_cuda: false
+prepare_cuda: true
 # Enable cooperative compiler fusion. Specialized fusion passes are always disabled in HoloDoppler.
 # Default: false
-cooperative_fusion: false
+cooperative_fusion: true
 # Loop complete packets until Ctrl+C or the end of Nsight capture. Automatically disables HDF5 output.
 # Default: false
 steady_state: false
@@ -122,27 +132,27 @@ nsight:
   # Seconds to run before starting capture.
   # Default: 2.0
   # Constraints: minimum=0
-  warmup_seconds: 2.0
+  warmup_seconds: 5.0
   # Seconds to capture before stopping execution automatically.
   # Default: 5.0
   # Constraints: exclusiveMinimum=0
-  capture_seconds: 5.0
+  capture_seconds: 1.5
 outputs:
   # Default: null
   directory: null
   # Reconstructed time points per batch delivered by each output stream.
   # Default: 1
   # Constraints: exclusiveMinimum=0
-  batch_size: 1
+  batch_size: 8
   # Write the selected product streams to an HDF5 archive. Disabled automatically in steady-state mode.
   # Default: true
   export_hdf5: true
   # Export descriptor and compiled graphs as DOT and SVG beside the recording output.
   # Default: false
-  export_graphs: false
+  export_graphs: true
   # Save the Holoflow runtime trace beside the recording output.
   # Default: false
-  export_perfetto: false
+  export_perfetto: true
   # Fixed: hdf5
   # Default: "hdf5"
   format: hdf5
@@ -153,5 +163,5 @@ outputs:
   uint8_ranges: {}
   # Products to compute and stream. Select a primary intensity with the _ff suffix for flat-field correction.
   # Constraints: minItems=1
-  products: [moment0, moment1, moment2]
+  products: [moment0, moment1, moment2, moment0_ff]
 figures: {}

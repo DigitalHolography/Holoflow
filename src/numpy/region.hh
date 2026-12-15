@@ -34,4 +34,9 @@ inline bool is_extremum(Law law) { return law == Law::minimum || law == Law::max
 TaskPtr make_map(const Region &, const hc::SyncCreateCtx &);
 Cost    u8_product_cost(Inputs);
 TaskPtr make_u8_product(Inputs, const hc::SyncCreateCtx &);
+
+namespace spectral {
+hc::InferResult infer(Inputs, const Json &);
+TaskPtr         create(Inputs, const Json &, const hc::SyncCreateCtx &);
+} // namespace spectral
 } // namespace numpy::opt

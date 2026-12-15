@@ -1,5 +1,42 @@
 {
   "$defs": {
+    "AbsoluteHz": {
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "absolute_hz",
+          "title": "Method",
+          "type": "string"
+        },
+        "ranges": {
+          "description": "Inclusive [low, high] ranges in Hz from zero to Nyquist. Select both signs of each frequency and count overlapping bins once.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "minimum": 0,
+                "type": "number"
+              },
+              {
+                "minimum": 0,
+                "type": "number"
+              }
+            ],
+            "type": "array"
+          },
+          "minItems": 1,
+          "title": "Ranges",
+          "type": "array"
+        }
+      },
+      "required": [
+        "method",
+        "ranges"
+      ],
+      "title": "AbsoluteHz",
+      "type": "object"
+    },
     "Acquisition": {
       "additionalProperties": false,
       "properties": {
@@ -51,14 +88,36 @@
           "type": "string"
         },
         "normalization": {
-          "const": "ortho",
           "default": "ortho",
-          "description": "Unitary temporal DFT; spectrum is raw squared magnitude.",
+          "description": "Temporal FFT. ortho preserves energy. backward leaves the forward transform unscaled.",
+          "enum": [
+            "ortho",
+            "backward"
+          ],
           "title": "Normalization",
           "type": "string"
         },
+        "transform_order": {
+          "default": "spatial_first",
+          "description": "Temporal-first FFT propagates only the selected complex frequency planes.",
+          "enum": [
+            "spatial_first",
+            "temporal_first"
+          ],
+          "title": "Transform Order",
+          "type": "string"
+        },
         "frequency_selection": {
-          "$ref": "#/$defs/NativeBins"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeBins"
+            },
+            {
+              "$ref": "#/$defs/AbsoluteHz"
+            }
+          ],
+          "description": "Use absolute_hz for inclusive frequency bands in Hz on both signs, or native_bins (default) for half-open intervals in native FFT order.",
+          "title": "Frequency Selection"
         },
         "moments": {
           "default": [

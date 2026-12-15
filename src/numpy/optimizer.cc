@@ -6,6 +6,162 @@
 #include "region.hh"
 
 namespace numpy::opt {
+
+// -------------------------------------------------------------------------------------------------
+// Spectral reductions and sensor FFT
+// -------------------------------------------------------------------------------------------------
+
+namespace spectral {
+namespace {
+using namespace holoflow::runtime::cooperative;
+using D = hc::DType;
+
+Port input(const Graph &g, Vertex v, int port) {
+  for (auto e : boost::make_iterator_range(in_edges(v, g))) {
+    auto from = source(e, g);
+    int  out  = g[e].spec.out_idx;
+    if (g[e].spec.in_idx == port && out >= 0 && size_t(out) < g[from].infer.output_descs.size())
+      return {from, out};
+  }
+  throw std::invalid_argument("Missing spectral input");
+}
+
+bool constant(const Graph &g, Vertex v) {
+  return g[v].infer.constness == hc::ConstInferenceState::Constant;
+}
+
+void bind_input(const Graph &g, Offer &offer, Vertex v, int port) {
+  offer.bindings[{v, port}] = static_cast<int>(offer.inputs.size());
+  offer.inputs.push_back(input(g, v, port));
+}
+
+void submit(const Graph &g, Offer offer, std::vector<Offer> &offers, const char *schedule,
+            bool callbacks = true) {
+  auto &spec = offer.replacement = g[offer.nodes.back()].spec;
+  spec.kind                      = "CooperativeFusion";
+  spec.settings = {{"host", "spectral"}, {"schedule", schedule}, {"callbacks", callbacks}};
+  std::map<Vertex, int> indices;
+  std::vector<int>      exports(offer.outputs.size());
+  for (auto v : offer.nodes) {
+    const auto &node = g[v];
+    if (node.infer.output_descs.size() != 1 || in_degree(v, g) != node.infer.input_descs.size())
+      return;
+    std::vector<int> args;
+    for (int p = 0; p < static_cast<int>(node.infer.input_descs.size()); ++p) {
+      if (auto it = offer.bindings.find({v, p}); it != offer.bindings.end())
+        args.push_back(-1 - it->second);
+      else if (auto producer = indices.find(input(g, v, p).first); producer != indices.end())
+        args.push_back(producer->second);
+      else
+        return;
+    }
+    int index = static_cast<int>(indices.size());
+    indices.emplace(v, index);
+    if (auto out = offer.outputs.find({v, 0}); out != offer.outputs.end())
+      exports[out->second] = index;
+    spec.settings["absorbed"].push_back(g[v].spec.name);
+    spec.settings["stages"].push_back(
+        {{"kind", node.spec.kind}, {"settings", node.spec.settings}, {"args", args}});
+  }
+  spec.settings["exports"] = exports;
+
+  std::vector<hc::TDesc> inputs;
+  for (auto [v, p] : offer.inputs)
+    inputs.push_back(g[v].infer.output_descs.at(p));
+  auto result = infer(inputs, spec.settings);
+  for (const auto &[port, index] : offer.outputs)
+    if (Json(result.output_descs.at(index)) !=
+        Json(g[port.first].infer.output_descs.at(port.second)))
+      return;
+  offers.push_back(std::move(offer));
+}
+
+void sensor_fft(const Graph &g, Vertex fft, std::vector<Offer> &offers) {
+  const auto &j    = g[fft].spec.settings;
+  auto        cast = input(g, fft, 0).first;
+  const int   axis = j.value("axis", 1);
+  if (j.value("inverse", false) || j.value("norm", "backward") != "backward" ||
+      (axis != 0 && axis != -3) || g[cast].spec.kind != "numpy.astype" ||
+      out_degree(cast, g) != 1 || g[cast].infer.output_descs.front().dtype != D::F32 ||
+      g[cast].spec.settings.value("strategy", "Real") != "Real")
+    return;
+  Offer offer;
+  offer.nodes = {cast, fft};
+  bind_input(g, offer, cast, 0);
+  offer.outputs[{fft, 0}] = 0;
+  submit(g, std::move(offer), offers, "sensor", j.value("allow_load_callback", true));
+}
+
+bool leading_sum(const Graph &g, Vertex v) {
+  const auto &s = g[v].spec;
+  if (s.kind != "numpy.sum" || s.settings.value("keepdims", false))
+    return false;
+  auto axes = s.settings.value("axis", std::vector<int>{});
+  return axes.size() == 1 && (axes.front() == 0 || axes.front() == -3);
+}
+
+// Match sum(P), sum(P * A), sum(P * B). Keep each coefficient paired with its
+// own output port regardless of the order in which the user requested images.
+void sums(const Graph &g, Vertex power, std::vector<Offer> &offers) {
+  std::optional<Vertex>                  plain;
+  std::vector<std::pair<Vertex, Vertex>> weighted;
+  for (auto e : boost::make_iterator_range(out_edges(power, g))) {
+    auto v = target(e, g);
+    if (g[e].spec.in_idx != 0)
+      return;
+    if (leading_sum(g, v)) {
+      plain = v;
+      continue;
+    }
+    if (g[v].spec.kind != "numpy.multiply" || out_degree(v, g) != 1 ||
+        !constant(g, input(g, v, 1).first))
+      return;
+    auto sum = target(*out_edges(v, g).first, g);
+    if (!leading_sum(g, sum))
+      return;
+    weighted.emplace_back(v, sum);
+  }
+  if (!plain || weighted.size() != 2)
+    return;
+  Offer offer;
+  offer.nodes.push_back(*plain);
+  offer.outputs[{*plain, 0}] = 0;
+  bind_input(g, offer, *plain, 0);
+  int port = 1;
+  for (auto [mul, sum] : weighted) {
+    offer.nodes.push_back(mul);
+    offer.nodes.push_back(sum);
+    offer.bindings[{mul, 0}] = 0;
+    bind_input(g, offer, mul, 1);
+    offer.outputs[{sum, 0}] = port++;
+  }
+  submit(g, std::move(offer), offers, "weighted");
+}
+
+void propose(const Graph &g, std::span<const Vertex> order, std::vector<Offer> &offers) {
+  for (auto v : order) {
+    const auto &outputs = g[v].infer.output_descs;
+    if (constant(g, v) || outputs.size() != 1 || outputs.front().rank() != 3)
+      continue;
+    try {
+      if (g[v].spec.kind == "numpy.fft.fft")
+        sensor_fft(g, v, offers);
+      if (outputs.front().dtype == hc::DType::F32 && out_degree(v, g) == 3)
+        sums(g, v, offers);
+    } catch (const std::invalid_argument &) {
+      // Unsupported layouts retain the original graph.
+    } catch (const Json::exception &) {
+      // Unknown settings are not eligible for these schedules.
+    }
+  }
+}
+} // namespace
+} // namespace spectral
+
+// -------------------------------------------------------------------------------------------------
+// Algebra and product regions
+// -------------------------------------------------------------------------------------------------
+
 namespace {
 using namespace holoflow::runtime::cooperative;
 constexpr size_t limit = 64;
@@ -244,6 +400,8 @@ public:
   Optimizer(const hc::Registry &reg, hc::Registry::SyncPtr base)
       : registry(reg), fallback(std::move(base)) {}
   hc::InferResult infer(Inputs in, const Json &settings) const override {
+    if (settings.value("host", "") == "spectral")
+      return spectral::infer(in, settings);
     if (settings.value("host", "") != "algebra")
       return fallback->infer(in, settings);
     auto plan = resolve(registry, in, settings);
@@ -254,6 +412,8 @@ public:
     return result;
   }
   TaskPtr create(Inputs in, const Json &settings, const hc::SyncCreateCtx &ctx) const override {
+    if (settings.value("host", "") == "spectral")
+      return spectral::create(in, settings, ctx);
     if (settings.value("host", "") != "algebra")
       return fallback->create(in, settings, ctx);
     auto plan = resolve(registry, in, settings);
@@ -268,6 +428,7 @@ public:
 
 void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
                                 std::vector<Offer> &offers) const {
+  spectral::propose(g, order, offers);
   std::map<Vertex, Law>    laws;
   std::map<Vertex, size_t> rank;
   for (auto v : order) {

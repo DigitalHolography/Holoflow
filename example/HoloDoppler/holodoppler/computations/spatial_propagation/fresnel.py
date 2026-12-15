@@ -41,7 +41,7 @@ def propagate(frames, *, pixel_pitch_m, wavelength_m, distance_m, apply_output_p
 
     # ---- Fresnel diffraction --------------------------------------------------------------------
     # Transform the two spatial axes independently for each frame or mode.
-    samples = frames if frames.dtype == hnp.float32 else frames.astype(hnp.float32)
+    samples = frames if frames.dtype in (hnp.float32, hnp.complex64) else frames.astype(hnp.float32)
     field = hnp.fft.fft2(samples * Qin, norm=normalization)
 
     # ---- Optional output phase ------------------------------------------------------------------

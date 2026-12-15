@@ -65,6 +65,50 @@ def write_packets(tmp_path, raw):
     return str(source)
 
 
+@pytest.mark.parametrize("orders", [[0], [1], [2], [2, 0, 1]])
+def test_symbolic_moment_weights(tmp_path, hf, orders):
+    from holodoppler.computations.temporal_analysis.fft import moments
+
+    raw = np.random.default_rng(42).integers(0, 256, (7, 3, 5), dtype=np.uint8)
+    source = write_packets(tmp_path, raw)
+    bins = [1, 2, 4]
+
+    def graph():
+        frames = hf.sources.holofile(source, batch_size=7, loop=False).to("device")
+        images = moments(frames, sampling_frequency_hz=7000, bins=iter([*bins, bins[0]]),
+                         orders=iter(orders))
+        return {name: hf.sinks.numpy(image) for name, image in images.items()}
+
+    traced = hf.trace(graph)
+    kinds = [node["type"] for node in traced.to_json()["nodes"].values()]
+    assert "numpy.array" not in kinds
+    assert ("numpy.arange" in kinds) == any(orders)
+    assert kinds.count("numpy.square") == 1 + (2 in orders)
+    with traced.compile(capture=False, cooperative_fusion=True, fuse_specialized_tasks=False) as execution:
+        execution.start()
+        actual = execution.result()
+    assert list(actual) == [f"moment{order}" for order in orders]
+    power = abs(np.fft.fft(raw, axis=0, norm="ortho")[bins]) ** 2
+    frequencies = np.fft.fftfreq(7, 1 / 7000)[bins, None, None]
+    for order in orders:
+        expected = (power * frequencies**order).sum(axis=0)
+        np.testing.assert_allclose(actual[f"moment{order}"], expected,
+                                   rtol=2e-4, atol=1e-5 * abs(expected).max())
+
+
+def test_invalid_moment_order(tmp_path, hf):
+    from holodoppler.computations.temporal_analysis.fft import moments
+
+    source = write_packets(tmp_path, np.ones((3, 5, 7), np.uint8))
+
+    def graph():
+        frames = hf.sources.holofile(source, batch_size=3, loop=False).to("device")
+        moments(frames, sampling_frequency_hz=3000, bins=[1], orders=[3])
+
+    with pytest.raises(ValueError, match="moment"):
+        hf.trace(graph)
+
+
 def test_u8_projection_replay(tmp_path, hf):
     from holodoppler.computations.temporal_analysis.pca import project_frames
 
