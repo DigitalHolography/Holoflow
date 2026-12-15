@@ -28,7 +28,7 @@ def queue_capacity(config, *, sliding_average=False):
         # SlidingAverage counts the ring's empty slot in its target.
         if sliding_average:
             return 5
-        if analysis.method == "pca":
+        if analysis.method == "pca" or (analysis.svd is not None and analysis.svd.enabled):
             return 4
     return 2
 

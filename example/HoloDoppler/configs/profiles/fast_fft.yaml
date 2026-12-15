@@ -79,6 +79,9 @@ pipeline:
     # Allowed: ortho, backward
     # Default: "ortho"
     normalization: backward
+    # Optional packet-wide SVD clutter rejection before frequency selection.
+    # Default: null
+    svd: null
     # Temporal-first FFT propagates only the selected complex frequency planes.
     # Allowed: spatial_first, temporal_first
     # Default: "spatial_first"

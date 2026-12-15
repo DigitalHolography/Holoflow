@@ -19,7 +19,7 @@ Holoflow traces the NumPy-like operations in each stage into a graph for the GPU
 
 from .computations.postprocessing import output_planes, pack_products, sliding_average_outputs
 from .computations.spatial_propagation import fresnel
-from .computations.temporal_analysis import pca
+from .computations.temporal_analysis import pca, svd
 from .computations.temporal_analysis.fft import select_bins, spectral_moments, temporal_fft
 from .outputs.products import ProductStreams
 from .runtime import recording
@@ -53,12 +53,17 @@ def build_pipeline(config, end):
 
     # ---- Temporal analysis at the sensor --------------------------------------------------------
     bins = config.fft_bins()
-    temporal_first = config.pipeline.temporal_analysis.transform_order == "temporal_first"
-    planes = frames
-    if temporal_first:
+    analysis = config.pipeline.temporal_analysis
+    temporal_first = analysis.transform_order == "temporal_first"
+    filtering = analysis.method == "fft" and analysis.svd is not None and analysis.svd.enabled
+    # Temporal centering commutes with Fresnel for both transform orders.
+    planes = svd.center_frames(frames, analysis.svd) if filtering else frames
+    if temporal_first and filtering:
+        planes = svd.spectrum(planes, config, bins, queue_packets=recording.queue_capacity(config))
+    elif temporal_first:
         # Propagate only the selected complex frequencies or real PCA modes.
         planes = temporal_transform(frames, config, bins, direct_u8=direct_u8)
-    elif bins and 0 not in bins:
+    elif bins and 0 not in bins and not filtering:
         # Subtract the same frame throughout the packet to reduce cancellation.
         # This changes only the excluded DC bin.
         planes = frames.astype(hnp.float32)
@@ -68,7 +73,9 @@ def build_pipeline(config, end):
     field = propagate(planes, config)
 
     # ---- Temporal analysis after propagation ----------------------------------------------------
-    if not temporal_first:
+    if not temporal_first and filtering:
+        field = svd.spectrum(field, config, bins, queue_packets=recording.queue_capacity(config))
+    elif not temporal_first:
         # Each pixel now has a complex time series for Fourier analysis or PCA.
         field = temporal_transform(field, config, bins)
 

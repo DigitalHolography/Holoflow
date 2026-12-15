@@ -16,46 +16,9 @@
 
 from holodoppler.runtime.bindings import load_holoflow
 
-hf = load_holoflow()
-hnp = hf.numpy
+from .basis import projection_inputs
 
-
-# -------------------------------------------------------------------------------------------------
-# Temporal modes
-# -------------------------------------------------------------------------------------------------
-
-
-def _projection_inputs(field, components, *, queue_packets=2):
-    """Find a temporal basis shared by all pixels in the packet."""
-    n, height, width = field.shape
-
-    def matrix(packet):
-        # Each row holds one frame, each column the time series of one pixel.
-        samples = packet.reshape((n, height * width), copy=False)
-        # Keep each cast next to its product so the compiler can convert on load.
-        return samples.astype(hnp.float32) if samples.dtype == hnp.uint8 else samples
-
-    # Keep a second view of the same packet for projection once the basis is known.
-    gram_field, projection_field = hf.multi_reader_batch_queue(
-        field, 4 * n, n, n, 2, node_id="pca_input",
-    )
-
-    # ---- Temporal Gram matrix -------------------------------------------------------------------
-    # Each entry is the inner product of two frames over all pixels.
-    samples = matrix(gram_field)
-    left = hnp.conj(samples) if field.dtype == hnp.complex64 else samples
-    gram = left @ samples.T
-
-    # ---- Eigendecomposition ---------------------------------------------------------------------
-    # Queues let the solver overlap with matrix products on adjacent packets.
-    gram = hf.batch_queue(gram, queue_packets * n, n, n, node_id="pca_covariance_queue")
-    _, vectors = hnp.linalg.eigh(gram, node_id="pca_eigensolver")
-    vectors = hf.batch_queue(vectors, queue_packets * n, n, n, node_id="pca_vectors_queue")
-
-    # Eigenvectors are columns, ordered from weakest to strongest. The end index is exclusive.
-    samples = matrix(projection_field)
-    start, end = components
-    return samples, vectors, start, end
+hnp = load_holoflow().numpy
 
 
 # -------------------------------------------------------------------------------------------------
@@ -66,7 +29,8 @@ def _projection_inputs(field, components, *, queue_packets=2):
 def project_frames(frames, components, *, queue_packets=2, direct_u8=False):
     """Project real sensor frames onto the selected modes, producing (mode, y, x)."""
     field = frames if direct_u8 else frames.astype(hnp.float32)
-    samples, vectors, start, end = _projection_inputs(field, components, queue_packets=queue_packets)
+    samples, vectors = projection_inputs(field, queue_packets=queue_packets)
+    start, end = components
     projected = vectors[:, start:end].T @ samples
     return projected.reshape((end - start, *frames.shape[-2:]), copy=False)
 
@@ -83,7 +47,8 @@ def sum_mode_magnitudes(mode_fields):
 
 def project_field(field, components):
     """Project the reconstructed complex field into (pixel, mode) order."""
-    samples, vectors, start, end = _projection_inputs(field, components)
+    samples, vectors = projection_inputs(field)
+    start, end = components
     return samples.T @ vectors[:, start:end]
 
 

@@ -19,7 +19,7 @@ from pydantic import Field, StrictBool, model_validator
 from typing_extensions import Self
 from .common import Config, Input, Acquisition, FastPartition, PositiveFloat, PositiveInt, NonnegativeInt, NonnegativeFloat
 from .propagation import Fresnel
-from .temporal import FastAnalysis, FastFFT, PCA, bin_spacing
+from .temporal import FastAnalysis, FastFFT, PCA, SignedCount, bin_spacing
 from .output import Outputs, ScalarFigure
 
 class SlidingAverage(Config):
@@ -49,6 +49,8 @@ class FastPipeline(Config):
         a = self.temporal_analysis
         if isinstance(a, PCA) and a.components[1] > n:
             raise ValueError('PCA interval exceeds packet size')
+        if isinstance(a, FastFFT) and isinstance(a.svd, SignedCount) and abs(a.svd.count) >= n:
+            raise ValueError('absolute SVD count must be smaller than the packet size')
         return self
     def products(self) -> set[str]:
         if isinstance(self.temporal_analysis, PCA):
@@ -135,4 +137,6 @@ class RunConfig(Config):
         if selected:
             out.update(fft_length=n, bin_spacing_hz=spacing, selected_bins=list(selected),
                        selected_frequencies_hz=list(selected.values()))
+            if p.temporal_analysis.svd is not None:
+                out["svd"] = p.temporal_analysis.svd.model_dump(mode="json")
         return out

@@ -6,8 +6,8 @@ Each packet passes through Fresnel propagation once. The temporal transform runs
 
 | Method | Before propagation | Propagated planes | After propagation | Data extraction |
 |---|---|---|---|---|
-| Temporal-first FFT | Temporal FFT and bin selection | Selected complex frequency planes | — | Moments of Doppler power |
-| Spatial-first FFT | Remove background if DC is excluded | All frames | Temporal FFT | Moments over selected bins |
+| Temporal-first FFT | Optional SVD, temporal FFT and bin selection | Selected complex frequency planes | — | Moments of Doppler power |
+| Spatial-first FFT | Background subtraction for unfiltered, DC-free bands | All frames | Optional SVD and temporal FFT | Moments over selected bins |
 | Temporal-first PCA | Project sensor frames | Selected modes | — | Sum mode magnitudes |
 | Spatial-first PCA | — | All frames | Project complex fields | Sum mode magnitudes |
 
@@ -74,15 +74,72 @@ pipeline:
 
 At 37 kHz with 32 frames, bins are 1,156.25 Hz apart. The band selects 14 bins with magnitudes from 8,093.75 to 15,031.25 Hz. The equivalent index selection is `{method: native_bins, ranges: [[7, 14], [19, 26]]}`. Native intervals exclude the upper endpoint and remain the default when the selection method is omitted.
 
-Temporal-first FFT propagates those 14 complex planes. Spatial-first FFT (the default when `transform_order` is omitted) propagates all 32 frames. When the band excludes DC, spatial-first subtracts the first frame from every frame before propagation to reduce floating-point cancellation. This constant subtraction changes only the zero-frequency bin.
+Temporal-first FFT propagates those 14 complex planes. Spatial-first FFT (the default when `transform_order` is omitted) propagates all 32 frames. When the band excludes DC and SVD is disabled, spatial-first subtracts the first frame from every frame before propagation to reduce floating-point cancellation. This changes only the zero-frequency bin of the unfiltered FFT. It would also change the covariance used for SVD.
 
 Both orders compute power **P = |field|²** after both transforms. The three moments are **M0 = ΣP**, **M1 = ΣfP** and **M2 = Σf²P** over the selected bins. In `fast_fft`, the 64-packet sliding mean feeds the periodic Gaussian flat-field correction for `moment0_ff`.
 
 In [the moment calculation](holodoppler/computations/temporal_analysis/fft.py), `hnp.fft.fftfreq` builds the frequency grid for the original packet length. The same bin selection applies to the grid and the spectrum. The frequency weights retain their sign, including negative Nyquist for even lengths. Holoflow constructs the requested weights once and reuses them across packets. M0 alone needs no frequency weights.
 
+### Reject clutter with SVD
+
+In a copy of `fast_fft`, set `pipeline.temporal_analysis.svd` to reject temporal modes shared across the image. Omit it or use `null` to disable filtering. PCA has its own component selection and does not accept this option.
+
+```yaml
+pipeline:
+  temporal_analysis:
+    method: fft
+    transform_order: temporal_first
+    normalization: backward
+    frequency_selection:
+      method: absolute_hz
+      ranges: [[8000, 16000]]
+    svd:
+      mode: number_of_values
+      threshold: 4
+      remove_dc: true
+      remove_spatial_dc: true
+      remove_nyquist_modes: true
+      nyquist_width_bins: 5.0
+      nyquist_energy_fraction: 0.5
+```
+
+This example removes the temporal mean at each pixel, then the spatial mean of each reconstructed frame. It rejects the four strongest modes and any additional modes with at least half their spectral power under a Gaussian centered at Nyquist. The Gaussian wraps across the frequency boundary. Its width is a standard deviation in bins. Rejection removes a whole mode, including its contributions inside the Doppler band.
+
+The five [global modes](https://github.com/DigitalHolography/HoloDoppler/blob/a9a225d61b6da27369de0e82ecbddaa34dd25af5/holodoppler/core/filtering.py#L288-L460) default to `threshold: 0` with both mean removals and Nyquist rejection off. A negative threshold bypasses all three options and the mode rejection. The adaptive modes ignore a nonnegative threshold. For these modes, each probability p is a nonnegative covariance eigenvalue divided by the total nonnegative energy. Zero total energy gives an adaptive count of zero.
+
+| Mode | Rejection rule |
+|---|---|
+| `number_of_values` | Remove the leading `int(threshold)` modes, up to the packet length. |
+| `amplitude_threshold` | Remove eigenvalues strictly above `threshold` in the propagated field's covariance units. |
+| `effective_rank` | Round up `effective_rank_multiplier × exp(−Σ p log p)` over positive p. The multiplier defaults to 1. |
+| `participation_ratio` | Round up `participation_ratio_multiplier / Σ p²`. The multiplier defaults to 1. |
+| `energy_fraction` | Remove the shortest leading prefix reaching `energy_fraction` (default 0.9), allowing for float32 rounding. |
+
+For the [pinned fast filter](https://github.com/DigitalHolography/HoloDoppler/blob/9e63864c7f479426645af30f30ad92511ee40c36/holodoppler/pipelines/main_fast.py#L63-L105), replace the entire SVD block with `svd: {mode: signed_count, count: -4}`. This removes the four weakest modes. A positive count removes the strongest modes and zero disables filtering. The absolute count must be smaller than the packet length. This mode uses uncentered data and accepts no global options.
+
+#### Why order matters
+
+Both orders estimate the temporal basis from **all frames and all pixels** in each packet. Selecting a frequency band before estimating the basis can change the rejected modes. The temporal-first path can combine the projection with the selected Fourier rows once the basis is known.
+
+Write the preprocessed packet as a time-by-pixel matrix `X`. The shared PCA convention forms `G = conj(X) @ X.T`. If `V` contains the rejected eigenvectors of `G`, the filtered packet is `X − conj(V) @ (V.T @ X)`. With `D` denoting the requested rows of the normalized or unscaled temporal DFT, the same frequency planes are
+
+```text
+(D − (D @ conj(V)) @ V.T) @ X
+```
+
+The expression inside parentheses has only 14 × 32 entries for this band. For real sensor data the seven negative-frequency planes are conjugates of the seven positive ones **before** the Fresnel chirp. Both signs still need spatial propagation to preserve the signed first moment.
+
+Look for `svd_dft` in the compiled graph. Holoflow builds the Fourier rows from sample and frequency indices once per scheduler. Each packet supplies its own SVD basis for the projection.
+
+With `cooperative_fusion: true`, temporal-first SVD uses [selected projection](../../bench/fusion_v2/svd_projection.md) for temporally centered, real packets of 32 or 64 frames when at most a quarter of the packet's frequencies are needed after pairing conjugates. Wider selections use a full temporal FFT after filtering. Both orders subtract the requested temporal mean at the sensor to reduce cancellation from large stationary backgrounds.
+
+The chirps have unit magnitude, so the spatial FFT changes the temporal Gram matrix only by a scale factor. With `backward` spatial normalization this factor is the number of pixels. This matters for `amplitude_threshold`. Spatial mean removal requires special handling at the sensor. With no output phase the constant field maps back to sensor sample `[0, 0]`. With output phase enabled the sensor projection removes the inverse-propagated constant field.
+
+Float32 eigensolvers can select different subspaces when the rejection boundary splits nearly equal eigenvalues. The effect is especially visible with a strong stationary background or a threshold close to a mode's score. Compare signed moments as well as total power when evaluating a new cutoff.
+
 ### Follow the fused FFT graph
 
-In the compiled graph for `fast_fft`, look for the conversion to float32 beside the temporal FFT. The cuFFT load callback reads the integer samples directly. The spatial FFT multiplies by the Fresnel chirp on load and computes power on store. A single kernel then reads each power value once and accumulates the three moment images. The two weighted power cubes never need their own buffers.
+In the compiled graph for unfiltered `fast_fft`, look for the conversion to float32 beside the temporal FFT. The cuFFT load callback reads the integer samples directly. The spatial FFT multiplies by the Fresnel chirp on load and computes power on store. A single kernel then reads each power value once and accumulates the three moment images. The two weighted power cubes never need their own buffers.
 
 Run with `cooperative_fusion: false` to see the individual operations. The runner prints the selected [cooperative implementations](../../src/numpy/README.md#temporal-fft-and-weighted-sums) when fusion is enabled.
 

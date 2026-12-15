@@ -15,9 +15,9 @@
 """Temporal filtering, spectral selection and independent analysis branches."""
 from fractions import Fraction
 from typing import Annotated, Literal
-from pydantic import Field, model_validator
+from pydantic import Field, StrictBool, StrictFloat, StrictInt, model_validator
 from typing_extensions import Self
-from .common import Config, PositiveInt, NonnegativeInt, NonnegativeFloat
+from .common import Config, PositiveFloat, PositiveInt, NonnegativeInt, NonnegativeFloat
 
 
 def bin_spacing(n: int, sampling_frequency_hz: float) -> Fraction:
@@ -68,12 +68,42 @@ class AbsoluteHz(Config):
         return selected
 
 
+class SignedCount(Config):
+    mode: Literal["signed_count"]
+    count: StrictInt = Field(description="Positive removes the strongest modes, negative the weakest. Zero bypasses.")
+
+    @property
+    def enabled(self):
+        return self.count != 0
+
+
+class GlobalSVD(Config):
+    mode: Literal["number_of_values", "amplitude_threshold", "effective_rank", "participation_ratio", "energy_fraction"]
+    threshold: StrictFloat = Field(0, description="Leading count or covariance eigenvalue cutoff. Negative bypasses all filtering.")
+    remove_dc: StrictBool = False
+    remove_spatial_dc: StrictBool = False
+    remove_nyquist_modes: StrictBool = False
+    nyquist_width_bins: PositiveFloat = 2.0
+    nyquist_energy_fraction: PositiveFloat = Field(0.5, le=1)
+    effective_rank_multiplier: NonnegativeFloat = 1.0
+    participation_ratio_multiplier: NonnegativeFloat = 1.0
+    energy_fraction: PositiveFloat = Field(0.9, le=1)
+
+    @property
+    def enabled(self):
+        return self.threshold >= 0
+
+
+SVD = Annotated[GlobalSVD | SignedCount, Field(discriminator="mode")]
+
+
 class FFT(Config):
     method: Literal['fft'] = 'fft'
     normalization: Literal['ortho', 'backward'] = Field(
         'ortho', description='Temporal FFT. ortho preserves energy. backward leaves the forward transform unscaled.')
 
 class FastFFT(FFT):
+    svd: SVD | None = Field(None, description="Optional packet-wide SVD clutter rejection before frequency selection.")
     transform_order: Literal['spatial_first', 'temporal_first'] = Field(
         'spatial_first', description='Temporal-first FFT propagates only the selected complex frequency planes.')
     frequency_selection: NativeBins | AbsoluteHz = Field(

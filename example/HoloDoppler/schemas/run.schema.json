@@ -97,6 +97,37 @@
           "title": "Normalization",
           "type": "string"
         },
+        "svd": {
+          "anyOf": [
+            {
+              "discriminator": {
+                "mapping": {
+                  "amplitude_threshold": "#/$defs/GlobalSVD",
+                  "effective_rank": "#/$defs/GlobalSVD",
+                  "energy_fraction": "#/$defs/GlobalSVD",
+                  "number_of_values": "#/$defs/GlobalSVD",
+                  "participation_ratio": "#/$defs/GlobalSVD",
+                  "signed_count": "#/$defs/SignedCount"
+                },
+                "propertyName": "mode"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/GlobalSVD"
+                },
+                {
+                  "$ref": "#/$defs/SignedCount"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional packet-wide SVD clutter rejection before frequency selection.",
+          "title": "Svd"
+        },
         "transform_order": {
           "default": "spatial_first",
           "description": "Temporal-first FFT propagates only the selected complex frequency planes.",
@@ -297,6 +328,80 @@
         "distance_m"
       ],
       "title": "Fresnel",
+      "type": "object"
+    },
+    "GlobalSVD": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "enum": [
+            "number_of_values",
+            "amplitude_threshold",
+            "effective_rank",
+            "participation_ratio",
+            "energy_fraction"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "threshold": {
+          "default": 0,
+          "description": "Leading count or covariance eigenvalue cutoff. Negative bypasses all filtering.",
+          "title": "Threshold",
+          "type": "number"
+        },
+        "remove_dc": {
+          "default": false,
+          "title": "Remove Dc",
+          "type": "boolean"
+        },
+        "remove_spatial_dc": {
+          "default": false,
+          "title": "Remove Spatial Dc",
+          "type": "boolean"
+        },
+        "remove_nyquist_modes": {
+          "default": false,
+          "title": "Remove Nyquist Modes",
+          "type": "boolean"
+        },
+        "nyquist_width_bins": {
+          "default": 2.0,
+          "exclusiveMinimum": 0,
+          "title": "Nyquist Width Bins",
+          "type": "number"
+        },
+        "nyquist_energy_fraction": {
+          "default": 0.5,
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "title": "Nyquist Energy Fraction",
+          "type": "number"
+        },
+        "effective_rank_multiplier": {
+          "default": 1.0,
+          "minimum": 0,
+          "title": "Effective Rank Multiplier",
+          "type": "number"
+        },
+        "participation_ratio_multiplier": {
+          "default": 1.0,
+          "minimum": 0,
+          "title": "Participation Ratio Multiplier",
+          "type": "number"
+        },
+        "energy_fraction": {
+          "default": 0.9,
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "title": "Energy Fraction",
+          "type": "number"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "title": "GlobalSVD",
       "type": "object"
     },
     "Input": {
@@ -770,6 +875,27 @@
         "source"
       ],
       "title": "ScalarFigure",
+      "type": "object"
+    },
+    "SignedCount": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "const": "signed_count",
+          "title": "Mode",
+          "type": "string"
+        },
+        "count": {
+          "description": "Positive removes the strongest modes, negative the weakest. Zero bypasses.",
+          "title": "Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "mode",
+        "count"
+      ],
+      "title": "SignedCount",
       "type": "object"
     },
     "SlidingAverage": {
