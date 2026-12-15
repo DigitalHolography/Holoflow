@@ -17,6 +17,7 @@
 import math
 
 import holoflow as hf
+from holoflow._graph import _legacy_operations
 
 
 INPUT_PATH = None
@@ -48,6 +49,7 @@ def fresnel_diffraction(field):
     return hf.abs(hf.fft.fft2(field * lens))
 
 
+@_legacy_operations()
 def pipeline():
     x = hf.sources.holofile(INPUT_PATH, SOURCE_BATCH_SIZE, "cpu_cached")
     x = x.to("device")

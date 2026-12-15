@@ -151,7 +151,8 @@ public:
 std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) {
   auto r = std::make_unique<hc::Registry>();
   scipy::register_nodes(*r);
-  numpy::register_nodes(*r, std::make_unique<holonp::FFT2Factory>(),
+  using FFT2 = holonp::FFT2Factory;
+  numpy::register_nodes(*r, std::make_unique<FFT2>(FFT2::AtomicSum::Automatic),
                         std::make_unique<holonp::SumFactory>(),
                         holonp::fusion::make_matmul_reduction_host());
   if (include_lowered_tasks) {

@@ -162,27 +162,71 @@ class CompilerTest(unittest.TestCase):
         lens = np.exp(1j * rng.standard_normal(shape[-2:])).astype(np.complex64)
         inputs = dict(input=gpu.upload(shape, "F32", x.tobytes()),
                       lens=gpu.upload(lens.shape, "CF32", lens.tobytes()))
-        for mode, norm, axis in (("atomic", "backward", 0), ("atomic", "ortho", -3),
-                                 ("fallback", "ortho", 0), ("compact", "backward", 0),
-                                 ("wrong-axis", "backward", 1)):
+        for mode, norm, axis in (("automatic", "backward", 0), ("atomic", "backward", 0),
+                                 ("atomic", "ortho", -3), ("fallback", "ortho", 0),
+                                 ("automatic-fallback", "ortho", 0),
+                                 ("compact", "backward", 0), ("wrong-axis", "backward", 1),
+                                 ("inverse", "ortho", 0), ("shared", "backward", 0),
+                                 ("legacy", "backward", 0), ("legacy-opt-in", "backward", 0)):
             with self.subTest(mode=mode, norm=norm):
                 inputs["input"].overwrite(x.tobytes())
+                fft = op("fft", "fft.fft2", "lens_load", axes=[-2, -1],
+                         inverse=mode == "inverse", norm=norm)
+                if mode in ("legacy", "legacy-opt-in"):
+                    fft["kind"] = "FFT2"
+                if mode in ("atomic", "legacy-opt-in", "compact", "fallback", "wrong-axis"):
+                    fft["settings"]["allow_atomic_sum"] = mode != "compact"
+                if mode in ("fallback", "automatic-fallback"):
+                    fft["settings"]["allow_store_callback"] = False
                 stages = [op("lens_load", "multiply", "input", "lens"),
-                          op("fft", "fft.fft2", "lens_load", axes=[-2,-1], inverse=False, norm=norm,
-                             allow_atomic_sum=mode != "compact", allow_store_callback=mode != "fallback"),
-                          op("mag", "abs", "fft"), op("energy", "square", "mag"),
+                          fft, op("mag", "abs", "fft"), op("energy", "square", "mag"),
                           op("image", "sum", "energy", axis=[axis], keepdims=True)]
+                if mode == "shared":
+                    stages.append(op("mix", "add", "energy", "image"))
                 program = gpu.Program()
                 out, raw = program.compiled_graph(inputs, json.dumps(stages), True, {"lens"})
                 paths = [s.get("backend") for s in json.loads(raw)["stages"]]
-                self.assertEqual("cufft2-atomic-sum" in paths, mode == "atomic")
-                self.assertEqual("fft2-separate-sum" in paths, mode == "fallback")
-                expected = np.square(np.abs(np.fft.fft2(x*lens, norm=norm))).sum(axis, keepdims=True)
+                self.assertEqual("cufft2-atomic-sum" in paths, mode in ("automatic", "atomic", "legacy-opt-in"))
+                self.assertEqual("fft2-separate-sum" in paths, mode in ("fallback", "automatic-fallback"))
+                transform = np.fft.ifft2 if mode == "inverse" else np.fft.fft2
+                energy = np.square(np.abs(transform(x*lens, norm=norm)))
+                expected = energy.sum(axis, keepdims=True)
+                if mode == "shared":
+                    expected = energy + expected
                 self.assertEqual((tuple(out.shape), out.dtype), (expected.shape, "F32"))
                 program.prepare()
                 program.sample(3)
                 np.testing.assert_allclose(np.frombuffer(out.download(), np.float32), expected.ravel(),
                                            rtol=2e-5, atol=2e-5*expected.max())
+                inputs["input"].overwrite(bytes(x.nbytes))
+                program.sample(1)
+                np.testing.assert_array_equal(np.frombuffer(out.download(), np.float32), 0)
+
+    def test_fft_store_sum_subnormal_contributions(self):
+        op = numpy_pca.op
+        x = np.zeros((4, 16, 32), np.complex64)
+        x[:, 0, 0] = 2.0**-64
+        # Each impulse contributes 2^-128 in every bin. The four terms sum
+        # exactly to the smallest positive normal float32.
+        expected = np.full(x.shape[-2:], np.finfo(np.float32).tiny, np.float32)
+        for settings, backend in (({}, "cufft2-atomic-sum"),
+                                  (dict(allow_store_callback=False), "fft2-separate-sum"),
+                                  (dict(allow_atomic_sum=False), None)):
+            with self.subTest(settings=settings):
+                stages = [op("fft", "fft.fft2", "input", axes=[-2, -1], inverse=False,
+                             norm="backward", **settings),
+                          op("mag", "abs", "fft"), op("energy", "square", "mag"),
+                          op("image", "sum", "energy", axis=[0], keepdims=False)]
+                inputs = dict(input=gpu.upload(x.shape, "CF32", x.tobytes()))
+                program = gpu.Program()
+                out, raw = program.compiled_graph(inputs, json.dumps(stages), True, set())
+                paths = [s.get("backend") for s in json.loads(raw)["stages"]]
+                for path in ("cufft2-atomic-sum", "fft2-separate-sum"):
+                    self.assertEqual(path in paths, path == backend)
+                self.assertEqual((tuple(out.shape), out.dtype), (expected.shape, "F32"))
+                program.prepare()
+                program.sample(3)
+                np.testing.assert_array_equal(np.frombuffer(out.download(), np.float32), expected.ravel())
                 inputs["input"].overwrite(bytes(x.nbytes))
                 program.sample(1)
                 np.testing.assert_array_equal(np.frombuffer(out.download(), np.float32), 0)

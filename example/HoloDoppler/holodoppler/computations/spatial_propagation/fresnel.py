@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fresnel propagation of a time-first packet of holograms."""
+"""Single-FFT Fresnel propagation of holograms or temporal modes."""
+
 from math import copysign, pi, remainder, tau
 
 from holodoppler.runtime.bindings import load_holoflow
@@ -21,22 +22,31 @@ hnp = load_holoflow().numpy
 
 
 def propagate(frames, *, pixel_pitch_m, wavelength_m, distance_m, apply_output_phase_offset,
-              normalization="ortho", allow_atomic_sum=False):
+              normalization="ortho"):
+    """Reconstruct the complex field a signed distance from the sensor."""
     height, width = frames.shape[-2:]
     dy, dx = pixel_pitch_m
     wavelength_z = wavelength_m * distance_m
 
-    # Sensor coordinates in metres, using the reference rounded origin.
+    # ---- Sensor coordinates ---------------------------------------------------------------------
+    # Broadcast a column of y coordinates and a row of x coordinates, both in metres.
     cy, cx = round(height / 2), round(width / 2)
     y = hnp.arange(-cy, height - cy).reshape((height, 1)) * dy
     x = hnp.arange(-cx, width - cx) * dx
     radius_squared = hnp.square(y) + hnp.square(x)
-    Qin = hnp.exp(radius_squared * (1j * pi / wavelength_z), node_id="Qin")
-    samples = frames if frames.dtype == hnp.float32 else frames.astype(hnp.float32)
-    options = {"allow_atomic_sum": True} if allow_atomic_sum else {}
-    field = hnp.fft.fft2(samples * Qin, norm=normalization, **options)
 
+    # ---- Input quadratic phase ------------------------------------------------------------------
+    # All planes share the same Fresnel chirp for this wavelength and distance.
+    Qin = hnp.exp(radius_squared * (1j * pi / wavelength_z), node_id="Qin")
+
+    # ---- Fresnel diffraction --------------------------------------------------------------------
+    # Transform the two spatial axes independently for each frame or mode.
+    samples = frames if frames.dtype == hnp.float32 else frames.astype(hnp.float32)
+    field = hnp.fft.fft2(samples * Qin, norm=normalization)
+
+    # ---- Optional output phase ------------------------------------------------------------------
     if apply_output_phase_offset:
+        # Qout changes the phase but leaves the field magnitude unchanged.
         # In native FFT order f = k / (N * pitch). Since k is integral, each
         # axis coefficient can be reduced modulo a turn before float32 evaluation.
         ky = hnp.fft.fftfreq(height, d=1 / height).reshape((height, 1))
@@ -46,4 +56,5 @@ def propagate(frames, *, pixel_pitch_m, wavelength_m, distance_m, apply_output_p
         offset = remainder(tau * distance_m / wavelength_m - copysign(pi / 2, distance_m), tau)
         Qout = hnp.exp((phase_y + phase_x + offset) * 1j, node_id="Qout")
         field = field * Qout
+
     return field

@@ -22,9 +22,9 @@ from time import perf_counter, sleep
 
 from ..outputs.graphs import graphviz_executable, render_graphs
 from ..outputs.hdf5 import output_path, product_archive
+from ..pipeline import build_pipeline
 from .bindings import load_holoflow
 from .metrics import RunMetrics
-from .recording import recording_graph
 
 
 class _DiscardPartialRecording(Exception):
@@ -174,7 +174,7 @@ def run(config, *, overwrite=False):
         if destination is not None and not writer.count and not writer.average_count:
             writer.create_datasets(hf._native.file_frame_shape(str(source)))
         with (perfetto_trace(hf, directory) if config.outputs.export_perfetto else nullcontext()):
-            graph = hf.trace(recording_graph, config, config.input.first_frame + count * size)
+            graph = hf.trace(build_pipeline, config, config.input.first_frame + count * size)
             preparation = hf._native._BenchmarkPreparation() if config.prepare_cuda else None
             started = perf_counter()
             with graph.compile(log_dir=graph_dir, capture=False,

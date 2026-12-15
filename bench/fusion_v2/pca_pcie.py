@@ -14,6 +14,8 @@ import numpy as np
 from archive import DEFAULT, seal
 from nsys_pca import EXAMPLE, load
 from nsys_pca_compare import measure, hnp, recording
+from holodoppler import pipeline
+from holodoppler.outputs.products import ProductStreams
 from run import bench_lock, ci_active
 
 RANGES = {"pca_sum": (0., 20000.), "pca_sum_avg": (4000., 14000.), "pca_sum_ff": (0.7, 1.4)}
@@ -25,8 +27,8 @@ def collect(cfg, ranges, packets=72):
     finite = cfg.model_copy(deep=True)
     finite.steady_state = finite.nsight.enabled = False
     finite.input.end_frame = cfg.input.first_frame + packets * 32
-    streams = recording.ProductStreams(finite)
-    planes = recording.output_planes
+    streams = ProductStreams(finite, end=finite.input.end_frame)
+    planes = pipeline.output_planes
     branches = recording.output_branches
 
     outputs = {}
@@ -40,12 +42,12 @@ def collect(cfg, ranges, packets=72):
     def render(group, sources, names, settings, _ranges):
         return planes(group, sources, names, settings, ranges)
 
-    def split(group, streams, settings, _ranges, **kwargs):
-        return branches(group, streams, settings, ranges, **kwargs)
+    def split(group, streams, config, _ranges):
+        return branches(group, streams, config, ranges)
 
     def graph():
         with (patch.object(hf.sinks, "_array_stream", capture),
-              patch.object(recording, "output_planes", render),
+              patch.object(pipeline, "output_planes", render),
               patch.object(recording, "output_branches", split)):
             recording.recording_graph(finite, finite.input.end_frame)
         return outputs["products"], outputs["averaged_products"]

@@ -12,36 +12,168 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Scientific graph for one complete hologram packet."""
-from .computations.spatial_propagation.fresnel import propagate
-from .computations.temporal_analysis.fft import moments
-from .computations.temporal_analysis.pca import magnitude_sum, project_frames
-from .runtime.bindings import load_holoflow
+"""Reconstruct Doppler images from a hologram recording.
+
+Holoflow traces the NumPy-like operations in each stage into a graph for the GPU.
+"""
+
+from .computations.postprocessing import output_planes, pack_products, sliding_average_outputs
+from .computations.spatial_propagation import fresnel
+from .computations.temporal_analysis import pca
+from .computations.temporal_analysis.fft import spectral_moments, temporal_fft
 from .outputs.products import ProductStreams
+from .runtime import recording
+from .runtime.bindings import load_holoflow
+
+hf = load_holoflow()
+hnp = hf.numpy
 
 
-def build_products(frames, config, names=None, *, queue_packets=2, direct_u8=False):
+# -------------------------------------------------------------------------------------------------
+# Top-level pipeline
+# -------------------------------------------------------------------------------------------------
+
+
+def build_pipeline(config, end):
+    """Trace complete (time, y, x) packets up to the exclusive end frame."""
+    # ---- Hologram input -------------------------------------------------------------------------
+    source = config.input
+    frames = hf.sources.holofile(
+        source.path,
+        batch_size=config.pipeline.partitioning.window_size,
+        load_kind=source.load_kind,
+        loop=config.steady_state,
+        start_frame=source.first_frame,
+        end_frame=end,
+        node_id="recording",
+    )
+    # Resolve output names to source images. For example, moment0_ff needs moment0.
+    products = ProductStreams(config, end=end)
+    frames, direct_u8 = recording.upload_frames(frames, config, products)
+
+    # ---- Temporal analysis at the sensor --------------------------------------------------------
+    analysis = config.pipeline.temporal_analysis
+    temporal_first = analysis.method == "pca" and analysis.transform_order == "temporal_first"
+    planes = frames
+    if temporal_first:
+        # Project at the sensor so only the selected modes need a spatial FFT.
+        planes = pca.project_frames(
+            frames,
+            analysis.components,
+            queue_packets=recording.queue_capacity(config),
+            direct_u8=direct_u8,
+        )
+
+    # ---- Spatial propagation --------------------------------------------------------------------
+    field = propagate(planes, config)
+
+    # ---- Temporal analysis after propagation ----------------------------------------------------
+    if not temporal_first:
+        # Each pixel now has a complex time series for Fourier analysis or PCA.
+        field = temporal_transform(field, analysis)
+
+    # ---- Data extraction ------------------------------------------------------------------------
+    # Compute spectral moments or sum the magnitudes of the selected PCA modes.
+    images = extract_data(field, config, products.sources, image_shape=frames.shape[-2:])
+
+    # ---- Postprocessing -------------------------------------------------------------------------
+    original, averaged = postprocess(images, products, config)
+
+    # ---- Output ---------------------------------------------------------------------------------
+    output(original, averaged, config)
+
+
+def postprocess(images, products, config):
+    """Prepare original and averaged products in the requested order."""
+    post = config.pipeline.postprocessing
+    ranges = config.outputs.uint8_ranges if config.steady_state else None
+
+    # ---- Center and stack images ----------------------------------------------------------------
+    centered = {name: hnp.fft.fftshift(images[name]) for name in products.sources}
+    group = pack_products(centered, products.sources)
+
+    # ---- Original images ------------------------------------------------------------------------
+    if not products.averaged:
+        if not products.original:
+            # Only averages were requested and the recording is shorter than one window.
+            hf.sinks.void(group)
+            return None, None
+        # Apply any requested flat-field correction and uint8 scaling to the original images.
+        original = output_planes(group, products.sources, products.original, post.flatfield, ranges)
+        return recording.queue_products(original), None
+
+    # ---- Sliding average ------------------------------------------------------------------------
+    # Average the float images before flat-field correction or uint8 conversion.
+    original, source = recording.output_branches(group, products, config, ranges)
+    averaged = sliding_average_outputs(
+        source,
+        post.sliding_average,
+        target_capacity=recording.queue_capacity(config, sliding_average=True),
+    )
+
+    # ---- Averaged images ------------------------------------------------------------------------
+    averaged = output_planes(averaged, products.sources, products.averaged, post.flatfield, ranges)
+    if any(name.endswith("_ff") for name in products.averaged):
+        # Keep the host transfer outside the filter's CUDA graph.
+        averaged = recording.queue_products(averaged, node_id="device_flatfield_products")
+    return original, averaged
+
+
+def output(original, averaged, config):
+    """Stream finite results to the runner or discard steady-state downloads."""
+    def deliver(group, name):
+        if config.steady_state:
+            hf.sinks.void(group, node_id=name)
+        else:
+            hf.sinks._array_stream(group, batch_size=config.outputs.batch_size, node_id=name)
+
+    # Measure one stream per recording, preferring the original packet cadence.
+    if averaged is not None:
+        if original is None:
+            averaged = recording.measured_output(averaged, config, averaged=True)
+        elif config.steady_state:
+            averaged = averaged.to("host", node_id="download_averages")
+        deliver(averaged, "averaged_products")
+    if original is not None:
+        deliver(recording.measured_output(original, config), "products")
+
+
+# -------------------------------------------------------------------------------------------------
+# Reconstruction stages
+# -------------------------------------------------------------------------------------------------
+
+
+def propagate(planes, config):
     acquisition = config.acquisition
     propagation = config.pipeline.propagation
+    if propagation.method != "fresnel":
+        raise ValueError(f"Unsupported spatial propagation method {propagation.method!r}")
+
+    return fresnel.propagate(
+        planes,
+        pixel_pitch_m=acquisition.pixel_pitch_m,
+        wavelength_m=acquisition.wavelength_m,
+        distance_m=propagation.distance_m,
+        normalization=propagation.normalization,
+        apply_output_phase_offset=propagation.apply_output_phase_offset,
+    )
+
+
+def temporal_transform(field, analysis):
+    if analysis.method == "fft":
+        return temporal_fft(field)
+    return pca.project_field(field, analysis.components)
+
+
+def extract_data(field, config, names, *, image_shape):
     analysis = config.pipeline.temporal_analysis
-    hnp = load_holoflow().numpy
-    temporal_first = analysis.method == "pca" and analysis.transform_order == "temporal_first"
-    if temporal_first:
-        frames = project_frames(frames, analysis.components, queue_packets=queue_packets,
-                                direct_u8=direct_u8)
-    field = propagate(frames, pixel_pitch_m=acquisition.pixel_pitch_m,
-                      allow_atomic_sum=temporal_first and not propagation.apply_output_phase_offset,
-                      wavelength_m=acquisition.wavelength_m, distance_m=propagation.distance_m,
-                      normalization=propagation.normalization,
-                      apply_output_phase_offset=propagation.apply_output_phase_offset)
-    if names is None:
-        names = ProductStreams(config).sources
-    if temporal_first:
-        maps = {"pca_sum": hnp.sum(hnp.abs(field), axis=0)}
-    elif analysis.method == "pca":
-        maps = {"pca_sum": magnitude_sum(field, analysis.components)}
-    else:
-        maps = moments(field, sampling_frequency_hz=acquisition.sampling_frequency_hz,
-                       bins=analysis.frequency_selection.indices(field.shape[0]),
-                       orders=[int(name.removeprefix("moment")) for name in names])
-    return {name: hnp.fft.fftshift(maps[name]) for name in names}
+    if analysis.method == "fft":
+        return spectral_moments(
+            field,
+            sampling_frequency_hz=config.acquisition.sampling_frequency_hz,
+            bins=analysis.frequency_selection.indices(field.shape[0]),
+            orders=[int(name.removeprefix("moment")) for name in names],
+        )
+    if analysis.transform_order == "temporal_first":
+        return {"pca_sum": pca.sum_mode_magnitudes(field)}
+    return {"pca_sum": pca.sum_projected_magnitudes(field, image_shape)}

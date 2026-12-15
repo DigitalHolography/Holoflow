@@ -1,6 +1,6 @@
 # CUDA NumPy target
 
-Use `with holoflow.numpy.target():` during tracing to select qualified native factories. The library links to Holoflow core and curaii. Its registry contains standalone CUDA factories for packet math, constants and views. The recording source, transfer, queue and sink belong to the enclosing graph. The runtime records eligible compute sections into CUDA graphs and replays them for subsequent packets.
+Python traces use qualified NumPy factories by default for supported array operations. The library links to Holoflow core and curaii. Its registry contains standalone CUDA factories for packet math, constants and views. The recording source, transfer, queue and sink belong to the enclosing graph. The runtime records eligible compute sections into CUDA graphs and replays them for subsequent packets.
 
 | Operation used by HoloDoppler | Contract |
 |---|---|
@@ -14,7 +14,9 @@ Use `with holoflow.numpy.target():` during tracing to select qualified native fa
 | square | Float32 or complex64 multiplication. Real inputs use multiplication with float32 output, including positive zero for either zero sign, positive infinity on overflow, and propagation of NaN. Strided inputs are supported. |
 | add, multiply | Right-aligned singleton broadcasting on float32 and complex64 device tensors. Float32 and complex64 operands produce complex64 when either input is complex. CUDA floating-point arithmetic applies, including NaN for a real zero multiplied by infinity. |
 | sum | Reduce float32 input along the specified axes, accumulating in float32. Parallel summation can differ in rounding from NumPy. NaNs propagate, as does NaN from combining opposite infinities. |
+| pad | Pad float32 or complex64 arrays along each axis. Supported modes are `constant`, `edge`, `reflect`, `symmetric` and `wrap`. Reflection excludes the edge sample in `reflect` and includes it in `symmetric`. |
 | fft.fft, fft.fft2 | The recording graph uses complex64 input and output with the configured normalization. The 1-D transform accepts a selected axis; the spatial transform uses the last two axes. Nonfinite inputs can contaminate an entire transform. |
+| fft.rfft2, fft.irfft2 | Transform the final two axes between float32 images and complex64 spectra. A width of W gives W // 2 + 1 frequency columns. The inverse assumes an even width by default. Pass `s=(height, width)` to recover an odd width. Both operations support `backward`, `forward` and `ortho` normalization. |
 | fft.fftshift | Circularly shift selected axes by half their extent rounded down, preserving dtype and values. |
 | matmul, linalg.eigh | Matmul accepts two 2-D float32 or complex64 matrices of matching dtype, including transposed matrices and leading-dimension padding. Eigh consumes the selected triangle of a finite 2-D symmetric float32 or Hermitian complex64 matrix. It returns ascending float32 eigenvalues and eigenvector columns of the input dtype. CUDA and cuSOLVER API errors propagate. Per-matrix convergence status stays on the device, so nonconvergence does not raise an exception. Vector phases and bases in repeated eigenspaces are implementation dependent. |
 
@@ -47,7 +49,9 @@ For generated kernels, build `_fusion_gpu` and run `ctest --preset test-Release 
 
 The separate `scipy` target registers `scipy.ndimage.correlate1d`. Python applications can compose these operators with NumPy nodes. HoloDoppler defines recording levels and zero-safe division in its [postprocessing helpers](../../example/HoloDoppler/holodoppler/computations/postprocessing.py).
 
-With cooperative fusion enabled, forward `fft2(..., allow_atomic_sum=True)` can opt into a fused leading-axis float32 sum over a contiguous stack of spatial transforms. A unary chain converts the complex output to float32. The store callback applies normalization before this chain, then adds the result atomically to the corresponding pixel. The destination is cleared on each execution and floating-point addition order can vary. If callback setup fails, a separate kernel transforms and sums the planes.
+With cooperative fusion enabled, the compiler can combine a forward `numpy.fft.fft2` with a leading-axis sum. For example, `hnp.sum(hnp.abs(hnp.fft.fft2(planes)), axis=0)` qualifies for a contiguous stack of complex64 planes. The operations between the FFT and the sum must be supported unary operations ending in float32. Only the final sum can leave the fused region.
+
+The cuFFT store callback applies normalization before the unary operations, then adds each result atomically to its pixel. It uses float32 addition with atomic compare-and-swap to preserve subnormal contributions. The destination is cleared on each execution. Addition order can vary, so pass `allow_atomic_sum=False` to `fft2` to disable this optimization. If callback setup fails, a separate kernel transforms and sums the planes. The legacy `FFT2` factory still requires explicit opt-in.
 
 ## Reduction implementation
 

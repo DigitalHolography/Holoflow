@@ -7,6 +7,27 @@ during tracing. Task execution, storage, queues, and CUDA work remain native.
 
 ## NumPy-style math
 
+`hf.trace` selects the NumPy CUDA factories by default for supported array
+operations. This applies to `hf.numpy` functions, their shared `hf` aliases and
+operators on symbolic tensors, even when the first operation is a cast or a
+slice. For example, this expression traces a cast, a multiplication and a spatial FFT.
+
+```python
+field = hf.numpy.fft.fft2(frames.astype(hf.float32) * chirp)
+```
+
+In the descriptor graph these nodes are `numpy.astype`, `numpy.multiply` and
+`numpy.fft.fft2`. The compiler can fuse eligible nodes. Sources, transfers,
+queues and sinks keep their Holoflow names. See the [HoloDoppler pipeline](../example/HoloDoppler/holodoppler/pipeline.py)
+for a complete example.
+
+Existing `with hf.numpy.target():` blocks remain valid. Code that inspects
+graph types should use the [NumPy operation names and contracts](../src/numpy/README.md).
+Variants outside these contracts keep their existing native factories. Examples
+include host slices, arithmetic on raw unsigned frames, scaled casts, half
+precision and batched linear algebra. Cast sensor samples to float32 before
+arithmetic to use the NumPy factories.
+
 Symbolic device tensors support `+` and `*` with another tensor or a Python
 scalar on either side. Scalars become graph constants through `hf.asarray`.
 Scalar addition uses float32 or complex64, and multiplication uses the native
@@ -18,6 +39,12 @@ device tensor and returns complex64. It supports `backward`, `forward`, and
 (`out`) are unsupported. `hf.fft.fftshift(x)` shifts all axes. Pass
 `axes=(-2, -1)` to shift only the spatial axes of a batch. The top-level
 `hf.fft2` and `hf.fftshift` retain their original calling conventions.
+
+When you compile with `cooperative_fusion=True`, the compiler can sum
+FFT magnitudes across a batch directly as cuFFT writes its output.
+For example, `hf.numpy.sum(hf.numpy.abs(field), axis=0)` can fuse with
+the spatial FFT above. Atomic additions can change the last few bits.
+Pass `allow_atomic_sum=False` to `hf.numpy.fft.fft2` to keep the sum separate.
 
 ## Development build
 

@@ -302,6 +302,125 @@ template <ArrayOp op> struct Array {
     };
   }
 };
+
+// -------------------------------------------------------------------------------------------------
+// Padding
+// -------------------------------------------------------------------------------------------------
+
+enum class Boundary { constant, edge, reflect, symmetric, wrap };
+
+struct Padding {
+  Layout   source;
+  size_t   extent[12]{};
+  int64_t  before[12]{};
+  Boundary mode;
+
+  __device__ int64_t index(int64_t x, int64_t n) const {
+    if (0 <= x && x < n)
+      return x;
+    if (mode == Boundary::constant)
+      return -1;
+    if (n == 1 || mode == Boundary::edge)
+      return x < 0 ? 0 : n - 1;
+
+    // Reflect excludes each endpoint, symmetric includes it on both sides of the fold.
+    const int64_t period = mode == Boundary::wrap ? n : 2 * (n - (mode == Boundary::reflect));
+    x %= period;
+    if (x < 0)
+      x += period;
+    return x < n ? x : period - x - (mode == Boundary::symmetric);
+  }
+};
+
+template <class T> struct PadKernel {
+  Padding  pad;
+  const T *input;
+  T       *output;
+  T        fill;
+
+  __device__ void operator()(size_t i) const {
+    size_t remaining = i, offset = 0;
+    for (int d = pad.source.rank - 1; d >= 0; --d) {
+      auto x = pad.index(int64_t(remaining % pad.extent[d]) - pad.before[d], pad.source.shape[d]);
+      if (x < 0) {
+        output[i] = fill;
+        return;
+      }
+      remaining /= pad.extent[d];
+      offset += size_t(x) * pad.source.stride[d];
+    }
+    output[i] = input[offset];
+  }
+};
+
+struct Pad {
+  static Boundary boundary(const Json &j) {
+    const auto &mode = j.at("mode");
+    if (mode == "constant")
+      return Boundary::constant;
+    if (mode == "edge")
+      return Boundary::edge;
+    if (mode == "reflect")
+      return Boundary::reflect;
+    if (mode == "symmetric")
+      return Boundary::symmetric;
+    if (mode == "wrap")
+      return Boundary::wrap;
+    throw std::invalid_argument("unsupported numpy.pad mode");
+  }
+
+  static Result infer(Inputs in, const Json &j) {
+    require(in.size() == 1 && (in[0].dtype == D::F32 || in[0].dtype == D::CF32),
+            "numpy.pad expects float32 or complex64");
+    const auto &a      = in[0];
+    const auto &widths = j.at("pad_width");
+    (void)boundary(j);
+    require(a.strides.size() == a.rank() && a.offset % hc::size_of(a.dtype) == 0,
+            "invalid numpy.pad layout");
+    require(a.rank() && widths.is_array() && widths.size() == a.rank(),
+            "numpy.pad expects a pair of widths per axis");
+    auto shape = a.shape;
+    for (size_t d = 0; d < a.rank(); ++d) {
+      require(widths[d].is_array() && widths[d].size() == 2, "invalid numpy.pad width pair");
+      require(a.strides[d] % hc::size_of(a.dtype) == 0, "unaligned numpy.pad stride");
+      for (const auto &width : widths[d]) {
+        constexpr size_t limit = INT64_MAX / 2;
+        require(width.is_number_integer() && shape[d] <= limit &&
+                    width.get<size_t>() <= limit - shape[d],
+                "invalid numpy.pad width");
+        shape[d] += width.get<size_t>();
+      }
+    }
+    auto out = dense(std::move(shape), a.dtype);
+    require(out.num_elements() <= SIZE_MAX / hc::size_of(a.dtype), "numpy.pad size overflow");
+    return pure_result(in, {out});
+  }
+
+  static Launch prepare(const Result &r, const Json &j, cudaStream_t s) {
+    const auto &out = r.output_descs[0];
+    Padding     pad{};
+    pad.source = layout(r.input_descs[0]);
+    pad.mode   = boundary(j);
+    for (size_t d = 0; d < out.rank(); ++d) {
+      pad.extent[d] = out.shape[d];
+      pad.before[d] = j.at("pad_width")[d][0].get<int64_t>();
+    }
+    const auto count   = out.num_elements();
+    const auto fill    = j.value("constant_values", 0.f);
+    const bool complex = out.dtype == D::CF32;
+    return [=](Context &c) {
+      if (complex)
+        map(count, s,
+            PadKernel<cuFloatComplex>{pad, ptr<cuFloatComplex>(c.inputs[0]),
+                                      ptr<cuFloatComplex>(c.outputs[0]),
+                                      make_cuFloatComplex(fill, 0.f)});
+      else
+        map(count, s,
+            PadKernel<float>{pad, ptr<float>(c.inputs[0]), ptr<float>(c.outputs[0]), fill});
+    };
+  }
+};
+
 void register_arrays(hc::Registry &r) {
   bind<Arange>(r, "numpy.arange");
   bind<Constant<true>>(r, "numpy.scalar");
@@ -313,5 +432,6 @@ void register_arrays(hc::Registry &r) {
   bind<Array<ArrayOp::slice>>(r, "numpy.slice");
   bind<Array<ArrayOp::copy>>(r, "numpy.copy");
   bind<Array<ArrayOp::concatenate>>(r, "numpy.concatenate");
+  bind<Pad>(r, "numpy.pad");
 }
 } // namespace numpy

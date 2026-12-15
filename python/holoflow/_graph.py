@@ -16,17 +16,44 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import json
 from threading import Lock
+from types import MappingProxyType
 from typing import Any, Callable
 
 from . import _native
 from ._diagnostics import Artifacts
 
-_operation_names = ContextVar("holoflow_operation_names", default={})
+# Tensor operators, hf.* and hf.numpy.* share the same tracing entry point. Leave
+# sources, queues, sinks and operations without a NumPy implementation untouched.
+_NUMPY_OPERATIONS = MappingProxyType({
+    "Arange": "numpy.arange", "Exp": "numpy.exp",
+    "AsArray": "numpy.scalar", "ArrayLiteral": "numpy.array", "Conversion": "numpy.astype",
+    "Copy": "numpy.copy", "Reshape": "numpy.reshape", "Slice": "numpy.slice",
+    "Transpose": "numpy.transpose", "Concatenate": "numpy.concatenate", "Pad": "numpy.pad",
+    "Add": "numpy.add", "Abs": "numpy.abs", "Square": "numpy.square", "Conj": "numpy.conj",
+    "Multiply": "numpy.multiply", "Divide": "numpy.divide", "Sum": "numpy.sum",
+    "Subtract": "numpy.subtract", "Isfinite": "numpy.isfinite", "Where": "numpy.where",
+    "Min": "numpy.min", "Max": "numpy.max", "Matmul": "numpy.matmul",
+    "FFT": "numpy.fft.fft", "FFT2": "numpy.fft.fft2", "FFTShiftNp": "numpy.fft.fftshift",
+    "RFFT2": "numpy.fft.rfft2", "IRFFT2": "numpy.fft.irfft2", "Eigh": "numpy.linalg.eigh",
+    "Correlate1d": "scipy.ndimage.correlate1d",
+})
+_operation_names = ContextVar("holoflow_operation_names", default=_NUMPY_OPERATIONS)
 _active: ContextVar[_native.Builder | None] = ContextVar("holoflow_builder", default=None)
+
+
+@contextmanager
+def _legacy_operations():
+    """Trace the original factory names for legacy graph and fusion regression tests."""
+    token = _operation_names.set({})
+    try:
+        yield
+    finally:
+        _operation_names.reset(token)
 
 
 @dataclass(frozen=True)
@@ -196,6 +223,38 @@ class Tensor:
         raise TypeError("Symbolic tensor values are unavailable during tracing")
 
 
+def _factory_name(kind, inputs, settings):
+    """Keep native variants outside the NumPy CUDA factories' supported domains."""
+    name = _operation_names.get().get(kind, kind)
+    if name != _NUMPY_OPERATIONS.get(kind):
+        return name  # Native streaming task or an explicit tracing override.
+    if kind == "Arange" and settings.get("device") == "Host":
+        return kind
+    dtype = _native.DType
+    if any(x.device == "host" or x.dtype in (dtype.float16, dtype.complex32) for x in inputs):
+        return kind
+    if kind in ("Square", "Abs", "Conj", "Add", "Multiply", "Where"):
+        # A uint8 condition is supported even when both value branches are floating point.
+        values = inputs[1:] if kind == "Where" else inputs
+        if any(x.dtype in (dtype.uint8, dtype.uint16) for x in values):
+            return kind
+    if kind in ("Min", "Max") and inputs[0].dtype != dtype.float32:
+        return kind
+    if kind == "Conversion":
+        target = settings["target"]
+        if settings.get("strategy", "Real") != "Real":
+            return kind
+        if target not in ("F32", "CF32") and not (target == "U8" and inputs[0].dtype == dtype.float32):
+            return kind
+    if kind == "FFT2" and settings.get("prefer_fp16"):
+        return kind
+    if kind == "Matmul" and settings.get("math_mode") == "fast_f16":
+        return kind
+    if kind in ("Matmul", "Eigh") and any(len(x.shape) > 2 for x in inputs):
+        return kind
+    return name
+
+
 def operation(kind: str, inputs: tuple[Tensor, ...], settings: dict,
               node_id: str | None = None):
     builder = _active.get()
@@ -207,7 +266,7 @@ def operation(kind: str, inputs: tuple[Tensor, ...], settings: dict,
         if not isinstance(tensor, Tensor) or tensor._builder is not builder:
             raise ValueError("Inputs must be symbolic tensors from the active trace")
     vertex, outputs = builder.add(
-        _operation_names.get().get(kind, kind), [(t._vertex, t._port) for t in inputs],
+        _factory_name(kind, inputs, settings), [(t._vertex, t._port) for t in inputs],
         json.dumps(settings, allow_nan=False), node_id,
     )
     tensors = tuple(Tensor(builder, vertex, i, desc) for i, desc in enumerate(outputs))

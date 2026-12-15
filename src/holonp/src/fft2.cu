@@ -208,7 +208,21 @@ __device__ void store_projection(void *, unsigned long long offset, cuFloatCompl
                fusion::scalar_expression(*chain, "value") + ";";
     if (chain->reduction) {
       auto pixels = chain->input.num_elements() / chain->input.shape.front();
-      src += "atomicAdd(info->output + offset % " + std::to_string(pixels) + "ULL, sample);}";
+      // Global float atomicAdd flushes subnormal contributions and partial sums to zero.
+      // Compare integer bits so a NaN accumulator can also finish the retry loop.
+      src += R"(
+  auto *bits = reinterpret_cast<unsigned int *>(info->output + offset % )" +
+             std::to_string(pixels) + R"(ULL);
+  unsigned int expected = 0;
+  for (;;) {
+    const float sum = __fadd_rn(__uint_as_float(expected), sample);
+    const auto previous = atomicCAS(bits, expected, __float_as_uint(sum));
+    if (previous == expected)
+      break;
+    expected = previous;
+  }
+}
+)";
     } else {
       src += "info->output[offset] = sample;}";
     }
@@ -665,10 +679,11 @@ std::string FFT2Factory::decline(const fusion::ScalarChain &chain, const fusion:
     return "FFT2 host exports only the terminal value";
   if (chain.reduction) {
     const auto &r = *chain.reduction;
-    if (!json.value("allow_atomic_sum", false) || settings.inverse || input.rank() != 3 ||
+    const bool enabled = json.value("allow_atomic_sum", atomic_sum_ == AtomicSum::Automatic);
+    if (!enabled || settings.inverse || input.rank() != 3 ||
         chain.stages.empty() || r.mean || r.axes.size() != 1 ||
         (r.axes[0] != 0 && r.axes[0] != -3))
-      return "FFT2 atomic stores require an opted-in forward batch and leading float32 sum";
+      return "FFT2 atomic stores require an enabled forward batch and leading float32 sum";
   }
   return {};
 }

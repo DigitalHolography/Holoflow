@@ -25,12 +25,14 @@ import unittest
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "example/python"))
 import holoflow as hf
+from holoflow._graph import _legacy_operations
 from fixture import write_holo
 from fresnel_aberration_numpy import input_range, pipeline, collect_frames, XY_OFFSET
 from holography_demo.viewer import create_viewer
 
 
 class AberrationTest(unittest.TestCase):
+    @_legacy_operations()
     def test_filter2d_array_graph_matches_native_and_preserves_input(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -87,6 +89,7 @@ class AberrationTest(unittest.TestCase):
                                 2e-6 * max(1.0, np.max(np.abs(reference))))
                         np.testing.assert_allclose(result, reference, rtol=2e-4, atol=atol)
 
+    @_legacy_operations()
     def test_filter2d_all_pass_and_recompile_with_changed_mask(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -117,6 +120,7 @@ class AberrationTest(unittest.TestCase):
                 dot = run.artifacts.compiled_dot
             self.assertIn("(FusedFilter2D)", dot.read_text(encoding="utf-8"))
 
+    @_legacy_operations()
     def test_slope_recipes_match_legacy_and_preserve_shared_peaks(self):
         from holoflow._graph import operation
         from holography_demo.slope_ops import fit_zernike, phase_correlated_slopes
@@ -372,6 +376,7 @@ class AberrationTest(unittest.TestCase):
                 np.testing.assert_allclose(symmetric @ vectors, vectors * values[:, None, :],
                                            rtol=1e-4, atol=2e-5)
 
+    @_legacy_operations()
     def test_complete_aberration_graph(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "input.holo"
@@ -427,6 +432,8 @@ class HolographyDemoTest(unittest.TestCase):
         return ((images - minimum) * (255.0 / (maximum - minimum)) + 0.5).astype(np.uint8)
 
     def setUp(self):
+        # This demo verifies the original FP16 and specialized fusion recipes.
+        self.enterContext(_legacy_operations())
         try:
             import yaml
         except ImportError:

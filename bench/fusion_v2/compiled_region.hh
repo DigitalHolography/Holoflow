@@ -74,7 +74,8 @@ public:
   CompiledRegion(const std::map<std::string, core::TDesc> &descs, const Json &stages,
                  bool cooperative, const std::set<std::string> &constants) {
     scipy::register_nodes(registry_);
-    numpy::register_nodes(registry_, std::make_unique<holonp::FFT2Factory>(),
+    using FFT2 = holonp::FFT2Factory;
+    numpy::register_nodes(registry_, std::make_unique<FFT2>(FFT2::AtomicSum::Automatic),
                           std::make_unique<holonp::SumFactory>(),
                           holonp::fusion::make_matmul_reduction_host());
     registry_.register_sync("FrameBoundary", std::make_unique<BoundaryFactory>());

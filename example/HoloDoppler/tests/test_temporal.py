@@ -33,15 +33,14 @@ def test_temporal_maps(tmp_path, hf):
 
     def graph():
         frames = hf.sources.holofile(str(source), batch_size=5, loop=False).to("device")
-        with hf.numpy.target():
-            field = frames.astype(hf.numpy.complex64)
-            maps = moments(field, sampling_frequency_hz=rate, bins=bins, orders=[1, 0])
-            assert list(maps) == ["moment1", "moment0"]
-            image = magnitude_sum(field, (1, 3))
-            # The multi-input projection section needs an asynchronous output boundary
-            # before the collector acquires its host buffer, as in the recording graph.
-            maps["pca_sum"] = hf.batch_queue(image, 2 * image.shape[0], image.shape[0], image.shape[0])
-            return {name: hf.sinks.numpy(image) for name, image in maps.items()}
+        field = frames.astype(hf.numpy.complex64)
+        maps = moments(field, sampling_frequency_hz=rate, bins=bins, orders=[1, 0])
+        assert list(maps) == ["moment1", "moment0"]
+        image = magnitude_sum(field, (1, 3))
+        # The multi-input projection section needs an asynchronous output boundary
+        # before the collector acquires its host buffer, as in the recording graph.
+        maps["pca_sum"] = hf.batch_queue(image, 2 * image.shape[0], image.shape[0], image.shape[0])
+        return {name: hf.sinks.numpy(image) for name, image in maps.items()}
 
     with hf.trace(graph).compile(capture=False) as execution:
         execution.start()
@@ -81,9 +80,8 @@ def test_u8_projection_replay(tmp_path, hf):
 
     def graph():
         frames = hf.sources.holofile(source, batch_size=32, loop=False).to("device")
-        with hf.numpy.target():
-            y = project_frames(frames, (7, 23), queue_packets=4, direct_u8=True)
-            return hf.sinks.numpy(hf.batch_queue(y, 64, 16, 16))
+        y = project_frames(frames, (7, 23), queue_packets=4, direct_u8=True)
+        return hf.sinks.numpy(hf.batch_queue(y, 64, 16, 16))
 
     trace = hf.trace(graph)
     casts = {k for k, node in trace.to_json()["nodes"].items() if node["type"] == "numpy.astype"}
@@ -117,10 +115,9 @@ def test_u8_gram_saturated_and_exported(tmp_path, hf, export):
 
     def graph():
         frames = hf.sources.holofile(source, batch_size=32, loop=False).to("device")
-        with hf.numpy.target():
-            x = frames.reshape((32, 320 * 512), copy=False).astype(hf.numpy.float32)
-            gram = hf.sinks.numpy(x @ x.T)
-            return (gram, hf.sinks.numpy(x)) if export else gram
+        x = frames.reshape((32, 320 * 512), copy=False).astype(hf.numpy.float32)
+        gram = hf.sinks.numpy(x @ x.T)
+        return (gram, hf.sinks.numpy(x)) if export else gram
 
     with hf.trace(graph).compile(capture=False, cooperative_fusion=True,
                                  fuse_specialized_tasks=False) as execution:
@@ -174,10 +171,9 @@ def test_u8_gram_declines_unknown_math_mode_or_stride(tmp_path, hf, mode, step):
 
     def graph():
         frames = hf.sources.holofile(source, batch_size=32, loop=False).to("device")
-        with hf.numpy.target():
-            samples = frames.reshape((32, 320 * 512 * step), copy=False)
-            x = samples[:, ::step].astype(hf.numpy.float32)
-            return hf.sinks.numpy(hf.numpy.matmul(x, x.T, math_mode=mode))
+        samples = frames.reshape((32, 320 * 512 * step), copy=False)
+        x = samples[:, ::step].astype(hf.numpy.float32)
+        return hf.sinks.numpy(hf.numpy.matmul(x, x.T, math_mode=mode))
 
     with hf.trace(graph).compile(capture=False, cooperative_fusion=True,
                                  fuse_specialized_tasks=False) as execution:

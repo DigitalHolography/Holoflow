@@ -23,6 +23,7 @@ import unittest
 from unittest.mock import patch
 
 import holoflow as hf
+from holoflow._graph import _legacy_operations
 try:
     import numpy as np
     import yaml
@@ -37,6 +38,7 @@ from holography_demo.scientific import scientific_pipeline
 
 class ScientificProfiles(unittest.TestCase):
     def setUp(self):
+        self.enterContext(_legacy_operations())
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
@@ -74,7 +76,8 @@ class ScientificProfiles(unittest.TestCase):
         self.assertEqual(config.output_count, 2)
         self.assertEqual(config.input.end_frame, 32)
         graph = hf.trace(scientific_pipeline, config).to_json()
-        self.assertNotIn("ArrayLiteral", {node["type"] for node in graph["nodes"].values()})
+        self.assertTrue({"ArrayLiteral", "numpy.array"}.isdisjoint(
+            node["type"] for node in graph["nodes"].values()))
         filters = {name for name, node in graph["nodes"].items() if node["type"] == "Correlate1d"}
         self.assertEqual(len(filters), 2)
         self.assertTrue(all("weights" not in graph["nodes"][name]["params"] for name in filters))
@@ -143,7 +146,7 @@ class ScientificProfiles(unittest.TestCase):
     def test_fast_registration_reuses_first_completed_group(self):
         config = self.config("fast", input={"end_frame": 16}, registration={"enabled": True})
         nodes = hf.trace(scientific_pipeline, config).to_json()["nodes"].values()
-        self.assertNotIn("ArrayLiteral", {node["type"] for node in nodes})
+        self.assertTrue({"ArrayLiteral", "numpy.array"}.isdisjoint(node["type"] for node in nodes))
         expected, _ = _run_host(config)
         actual, _ = self.trace(config, fuse_tasks=True)
         self.assert_products_close(actual, expected, tolerance=0.001)

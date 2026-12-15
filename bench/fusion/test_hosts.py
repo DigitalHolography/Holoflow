@@ -371,7 +371,7 @@ class CooperativeExecutionTest(unittest.TestCase):
         import struct
         from tempfile import TemporaryDirectory
         import holoflow as hf
-        from holoflow._graph import operation
+        from holoflow._graph import _legacy_operations, operation
         from tile_study import clipped, reference
         from workload import operands, topological
 
@@ -392,7 +392,8 @@ class CooperativeExecutionTest(unittest.TestCase):
                                                  node["params"], node_id=name)
                     return tuple(hf.sinks.numpy(values[n], length=11) for n in x["outputs"])
 
-                trace = hf.trace(pipeline)
+                with _legacy_operations():
+                    trace = hf.trace(pipeline)
                 for fused in (False, True):
                     with trace.compile(capture=False, fuse_tasks=fused, cooperative_fusion=True) as run:
                         paths = run.cooperative_paths.values()

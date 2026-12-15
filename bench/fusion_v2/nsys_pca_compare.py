@@ -14,6 +14,7 @@ import h5py
 import numpy as np
 
 from nsys_pca import load
+from holodoppler import pipeline
 from holodoppler.runtime import recording, runner
 
 hnp = recording.hnp
@@ -46,13 +47,13 @@ def variant(name):
 
             edits.enter_context(patch.object(hnp.fft, "fftshift", shift))
         if "no-copy" in name:
-            average = recording.sliding_average_outputs
+            average = pipeline.sliding_average_outputs
 
             def direct(group, settings, **kwargs):
                 with patch.object(hnp, "copy", lambda planes: planes):
                     return average(group, settings, **kwargs)
 
-            edits.enter_context(patch.object(recording, "sliding_average_outputs", direct))
+            edits.enter_context(patch.object(pipeline, "sliding_average_outputs", direct))
         yield
 
 

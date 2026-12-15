@@ -64,6 +64,7 @@ def residual(image, width=5, observe=False):
 def shipping(frames):
     """Trace the shipping function. Bind its source and scalar literals outside replay."""
     import holoflow as hf
+    from holoflow._graph import _legacy_operations
     examples = str(Path(__file__).resolve().parents[2] / "example/python")
     if examples not in sys.path:
         sys.path.insert(0, examples)
@@ -74,7 +75,8 @@ def shipping(frames):
         products = _lsci(field, SimpleNamespace(lsci=SimpleNamespace(pixel_window=5, boundary="reflect", cval=0)))
         return {k: hf.sinks.numpy(v, length=frames.shape[1], node_id=k) for k, v in products.items()}
 
-    graph = hf.trace(trace).to_json()
+    with _legacy_operations():
+        graph = hf.trace(trace).to_json()
     x = {"graph": graph}
     g, inputs, outputs = Graph(), {}, {}
     clip = None

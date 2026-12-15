@@ -82,6 +82,11 @@ TEMPORAL_TASKS = {
 
 def task_layout(nodes):
     """Return checked descriptor types, task labels and a single-launch packet counter."""
+    # Archived recordings used the original names. Both captures must agree on the pair.
+    if any(node["type"] == "numpy.fft.rfft2" for node in nodes.values()):
+        forward, inverse = "numpy.fft.rfft2", "numpy.fft.irfft2"
+    else:
+        forward, inverse = "RFFT2", "IRFFT2"
     first = nodes["node_0"]["type"]
     if first == "numpy.reshape":
         # Both reader-local casts disappear. The two-launch Gram cannot count packets.
@@ -102,9 +107,9 @@ def task_layout(nodes):
         else:
             copy, fft, pack = 30, 56, 61
         for index, kind, label in ((copy, "numpy.copy", "Copy before averaging"),
-                                   (fft, "RFFT2", "Flat-field forward FFT"),
+                                   (fft, forward, "Flat-field forward FFT"),
                                    (fft+1, "numpy.multiply", "Flat-field mask"),
-                                   (fft+2, "IRFFT2", "Flat-field inverse FFT"),
+                                   (fft+2, inverse, "Flat-field inverse FFT"),
                                    (pack, "numpy.concatenate", "Pack averaged outputs")):
             expected[f"node_{index}"] = kind
             labels[f"node_{index}"] = label
@@ -112,12 +117,12 @@ def task_layout(nodes):
     if first == "numpy.astype":
         expected = {"node_0": "numpy.astype", "node_3": "numpy.matmul", "node_7": "numpy.matmul",
                     "node_22": "numpy.fft.fft2", "node_23": "numpy.abs", "node_24": "numpy.sum",
-                    "node_25": "numpy.fft.fftshift", "node_29": "numpy.copy", "node_55": "RFFT2",
-                    "node_56": "numpy.multiply", "node_57": "IRFFT2", "node_58": "numpy.concatenate"}
+                    "node_25": "numpy.fft.fftshift", "node_29": "numpy.copy", "node_55": forward,
+                    "node_56": "numpy.multiply", "node_57": inverse, "node_58": "numpy.concatenate"}
         return expected, TEMPORAL_TASKS, "node_0"
     expected = {"node_14": "numpy.fft.fft2", "node_18": "numpy.matmul", "node_24": "numpy.sum",
-                "node_26": "numpy.fft.fftshift", "node_30": "numpy.copy", "node_56": "RFFT2",
-                "node_57": "numpy.multiply", "node_58": "IRFFT2", "node_59": "numpy.concatenate"}
+                "node_26": "numpy.fft.fftshift", "node_30": "numpy.copy", "node_56": forward,
+                "node_57": "numpy.multiply", "node_58": inverse, "node_59": "numpy.concatenate"}
     return expected, TASKS, "node_24"
 
 

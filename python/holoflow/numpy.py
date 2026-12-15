@@ -8,7 +8,7 @@ from operator import index
 from math import prod
 
 from . import fft, linalg
-from ._graph import Tensor, operation, _operation_names
+from ._graph import Tensor, operation, _NUMPY_OPERATIONS, _operation_names
 from ._native import DType
 from ._ops import (abs, add, arange, argmax, asarray, concatenate, conj, copy, divide, exp,
                    matmul, max, mean, meshgrid, min, multiply, real, remainder, roll, square,
@@ -93,19 +93,8 @@ def pad(array, pad_width, mode="constant", *, constant_values=0, node_id=None):
 
 @contextmanager
 def target():
-    'Trace supported operations with qualified NumPy CUDA factories.'
-    names = {"Arange": "numpy.arange", "Exp": "numpy.exp",
-             "AsArray": "numpy.scalar", "ArrayLiteral": "numpy.array", "Conversion": "numpy.astype",
-             "Copy": "numpy.copy", "Reshape": "numpy.reshape", "Slice": "numpy.slice",
-             "Transpose": "numpy.transpose", "Concatenate": "numpy.concatenate", "Add": "numpy.add",
-             "Abs": "numpy.abs", "Square": "numpy.square", "Conj": "numpy.conj",
-             "Multiply": "numpy.multiply", "Divide": "numpy.divide", "Sum": "numpy.sum",
-             "Subtract": "numpy.subtract", "Isfinite": "numpy.isfinite", "Where": "numpy.where",
-             "Min": "numpy.min", "Max": "numpy.max",
-             "Matmul": "numpy.matmul", "Correlate1d": "scipy.ndimage.correlate1d",
-             "FFT": "numpy.fft.fft", "FFT2": "numpy.fft.fft2", "FFTShiftNp": "numpy.fft.fftshift",
-             "Eigh": "numpy.linalg.eigh"}
-    token = _operation_names.set(names)
+    """Explicitly select the default NumPy factories inside a tracing override."""
+    token = _operation_names.set(_NUMPY_OPERATIONS)
     try:
         yield
     finally:

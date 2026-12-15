@@ -14,6 +14,8 @@
 
 #include "curaii/cufft.hh"
 #include "detail.cuh"
+#include <cmath>
+#include <type_traits>
 namespace numpy::fft {
 struct Pack {
   const void     *input;
@@ -113,6 +115,120 @@ template <bool spatial> struct Transform {
     };
   }
 };
+
+// -------------------------------------------------------------------------------------------------
+// Real 2-D transforms
+// -------------------------------------------------------------------------------------------------
+
+template <class T> struct Gather {
+  const T        *input;
+  T              *output;
+  Layout          source;
+  __device__ void operator()(size_t i) const { output[i] = input[source.offset(i)]; }
+};
+
+struct ScaleReal {
+  const float    *input;
+  float          *output;
+  float           factor;
+  __device__ void operator()(size_t i) const { output[i] = input[i] * factor; }
+};
+
+template <bool inverse> struct RealTransform {
+  static Result infer(Inputs in, const Json &j) {
+    require(in.size() == 1 && in[0].dtype == (inverse ? D::CF32 : D::F32),
+            inverse ? "irfft2 expects complex64" : "rfft2 expects float32");
+    const auto &a     = in[0];
+    auto        shape = a.shape;
+    const int   rank  = narrow(a.rank());
+    const auto  axes  = j.value("axes", std::vector<int>{-2, -1});
+    require(rank >= 2 && axes.size() == 2 && axis(axes[0], rank) == rank - 2 &&
+                axis(axes[1], rank) == rank - 1,
+            "real 2-D FFT requires trailing axes");
+    const auto norm = j.value("norm", std::string("backward"));
+    require(norm == "backward" || norm == "forward" || norm == "ortho", "invalid fft norm");
+    require(a.strides.size() == a.rank() && a.offset % hc::size_of(a.dtype) == 0,
+            "invalid real FFT layout");
+    for (auto stride : a.strides)
+      require(stride % hc::size_of(a.dtype) == 0, "unaligned real FFT stride");
+    require(a.num_elements() <= SIZE_MAX / hc::size_of(a.dtype), "real FFT input size overflow");
+    if constexpr (inverse) {
+      // The even and odd spatial widths 2k and 2k+1 both have k+1 frequency bins.
+      const auto s = j.value("s", Shape{});
+      require(s.empty() ||
+                  (s.size() == 2 && s[0] == shape[rank - 2] && s[1] / 2 + 1 == shape.back()),
+              "irfft2 shape must match the packed spectrum");
+      shape.back() = s.empty() ? 2 * (shape.back() - 1) : s[1];
+      require(shape.back() > 0, "irfft2 output width must be positive");
+    } else {
+      shape.back() = shape.back() / 2 + 1;
+    }
+    auto out = dense(std::move(shape), inverse ? D::F32 : D::CF32);
+    require(out.num_elements() <= SIZE_MAX / hc::size_of(out.dtype),
+            "real FFT output size overflow");
+    return result(in, {out});
+  }
+
+  static Launch prepare(const Result &r, const Json &j, cudaStream_t stream) {
+    const auto  &a = r.input_descs[0], &out = r.output_descs[0];
+    const auto  &spatial = inverse ? out : a;
+    const size_t h = spatial.shape[spatial.rank() - 2], w = spatial.shape.back();
+    const auto   batches   = spatial.num_elements() / (h * w);
+    const auto   norm      = j.value("norm", std::string("backward"));
+    const double n         = static_cast<double>(h * w);
+    const float  scale     = static_cast<float>(norm == "ortho" ? 1.0 / std::sqrt(n)
+                                                : norm == (inverse ? "backward" : "forward") ? 1.0 / n
+                                                                                             : 1.0);
+    auto         plan      = std::make_shared<curaii::CufftHandle>();
+    long long    dims[]    = {static_cast<long long>(h), static_cast<long long>(w)};
+    size_t       workspace = 0;
+    // Default embeddings use the packed last axis on the complex side.
+    CUFFT_CHECK(cufftMakePlanMany64(plan->get(), 2, dims, nullptr, 1, 0, nullptr, 1, 0,
+                                    inverse ? CUFFT_C2R : CUFFT_R2C, batches, &workspace));
+    CUFFT_CHECK(cufftSetStream(plan->get(), stream));
+
+    using Input            = std::conditional_t<inverse, cuFloatComplex, float>;
+    const auto input_count = a.num_elements(), output_count = out.num_elements();
+    const auto source  = layout(a);
+    const bool linear  = compact(a);
+    auto       scratch = std::make_shared<curaii::unique_device_ptr<Input>>(
+        curaii::make_unique_device_ptr<Input>(input_count, stream));
+    auto real_output = std::make_shared<curaii::unique_device_ptr<float>>();
+    if constexpr (inverse) {
+      if (output_count % 2)
+        *real_output = curaii::make_unique_device_ptr<float>(output_count, stream);
+    }
+    return [=](Context &c) {
+      auto *input = ptr<Input>(c.inputs[0]);
+      // C2R may destroy its spectrum. R2C can read dense frames directly when this
+      // queue slot is complex-aligned. Each captured variant binds its own addresses.
+      if (inverse || !linear || reinterpret_cast<uintptr_t>(input) % alignof(cuFloatComplex)) {
+        if (linear)
+          CUDA_CHECK(cudaMemcpyAsync(scratch->get(), input, input_count * sizeof(Input),
+                                     cudaMemcpyDeviceToDevice, stream));
+        else
+          map(input_count, stream, Gather<Input>{input, scratch->get(), source});
+        input = scratch->get();
+      }
+      if constexpr (inverse) {
+        auto *output = ptr<float>(c.outputs[0]);
+        auto *dst =
+            real_output->get() && reinterpret_cast<uintptr_t>(output) % alignof(cuFloatComplex)
+                ? real_output->get()
+                : output;
+        CUFFT_CHECK(cufftExecC2R(plan->get(), input, dst));
+        if (scale != 1.f || dst != output)
+          map(output_count, stream, ScaleReal{dst, output, scale});
+      } else {
+        auto *output = ptr<cuFloatComplex>(c.outputs[0]);
+        CUFFT_CHECK(cufftExecR2C(plan->get(), input, output));
+        if (scale != 1.f)
+          map(output_count, stream, Scale{output, scale});
+      }
+    };
+  }
+};
+
 struct ShiftKernel {
   const uint8_t  *x;
   uint8_t        *y;
@@ -165,6 +281,8 @@ void register_nodes(hc::Registry &r, HostPtr fft2) {
     r.register_sync("numpy.fft.fft2", std::make_unique<Hosted<Transform<true>>>(std::move(fft2)));
   else
     bind<Transform<true>>(r, "numpy.fft.fft2");
+  bind<RealTransform<false>>(r, "numpy.fft.rfft2");
+  bind<RealTransform<true>>(r, "numpy.fft.irfft2");
   bind<Shift>(r, "numpy.fft.fftshift");
 }
 } // namespace numpy::fft

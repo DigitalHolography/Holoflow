@@ -18,6 +18,7 @@ import tempfile
 import unittest
 
 import holoflow as hf
+from holoflow._graph import _legacy_operations
 from fixture import write_holo
 
 
@@ -67,6 +68,105 @@ class TracingTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Nested"):
             hf.trace(lambda: hf.trace(failing))
         hf.trace(lambda: hf.sinks.void(hf.sources.holofile(self.input)))
+
+    def test_default_and_scoped_array_factories(self):
+        def pipeline():
+            frames = hf.sources.holofile(self.input, batch_size=2).to("device")
+            x = hf.batch_queue(frames, 4, 2, 2).astype(hf.float32)
+            y = hf.square(x + 1) * hf.numpy.abs(x)
+            hf.sinks.void(hf.fft.irfft2(hf.numpy.fft.rfft2(hf.numpy.pad(y, 1))))
+
+        def kinds():
+            return {node["type"] for node in hf.trace(pipeline).to_json()["nodes"].values()}
+
+        streaming = {"Holofile", "Memcpy", "BatchQueue", "Void"}
+        default = streaming | {"numpy.astype", "numpy.scalar", "numpy.add", "numpy.square",
+                               "numpy.multiply", "numpy.abs", "numpy.pad",
+                               "numpy.fft.rfft2", "numpy.fft.irfft2"}
+        legacy = streaming | {"Conversion", "AsArray", "Add", "Square", "Multiply", "Abs",
+                              "Pad", "RFFT2", "IRFFT2"}
+        self.assertEqual(kinds(), default)
+        with self.assertRaisesRegex(RuntimeError, "leave override"):
+            with _legacy_operations():
+                self.assertEqual(kinds(), legacy)
+                with hf.numpy.target():
+                    self.assertEqual(kinds(), default)
+                self.assertEqual(kinds(), legacy)
+                raise RuntimeError("leave override")
+        self.assertEqual(kinds(), default)
+
+    def test_fft_sum_settings(self):
+        def pipeline():
+            x = hf.arange(0, 24).reshape((2, 3, 4)).astype(hf.complex64)
+            hf.numpy.fft.fft2(x, node_id="automatic")
+            hf.numpy.fft.fft2(x, allow_atomic_sum=True, node_id="enabled")
+            hf.numpy.fft.fft2(x, allow_atomic_sum=False, node_id="disabled")
+            hf.numpy.fft.ifft2(x, node_id="inverse")
+
+        nodes = hf.trace(pipeline).to_json()["nodes"]
+        self.assertNotIn("allow_atomic_sum", nodes["automatic"]["params"])
+        self.assertIs(nodes["enabled"]["params"]["allow_atomic_sum"], True)
+        self.assertIs(nodes["disabled"]["params"]["allow_atomic_sum"], False)
+        self.assertNotIn("allow_atomic_sum", nodes["inverse"]["params"])
+
+    def test_single_operation_override(self):
+        mapping = hf.numpy._operation_names
+
+        def graph():
+            x = hf.arange(0, 4).reshape((2, 2))
+            hf.linalg.eigh(x, node_id="solver")
+
+        token = mapping.set({**mapping.get(), "Eigh": "Eigh"})
+        try:
+            nodes = hf.trace(graph).to_json()["nodes"]
+            self.assertEqual(nodes["solver"]["type"], "Eigh")
+            self.assertIn("numpy.reshape", {node["type"] for node in nodes.values()})
+        finally:
+            mapping.reset(token)
+        self.assertEqual(hf.trace(graph).to_json()["nodes"]["solver"]["type"], "numpy.linalg.eigh")
+
+    def test_native_variants_and_device_views(self):
+        def pipeline():
+            frames = hf.sources.holofile(self.input, batch_size=2)
+            host = frames[:, 1:, 1:]
+            self.assertEqual(host.device, "host")
+            raw = frames.to("device")
+            x = raw.astype(hf.float32)
+            self.assertEqual(x[:, 1:, 1:].device, "device")
+            mask = x.astype(hf.uint8, "scaled", node_id="scaled")
+            hf.square(raw)
+            hf.abs(mask)
+            hf.conj(raw)
+            hf.add(raw, raw)
+            hf.multiply(raw, mask)
+            hf.where(mask, raw, raw, node_id="integer_values")
+            hf.where(mask, x, x, node_id="float_values")
+            hf.min(raw)
+            hf.max(x.astype(hf.complex64))
+            half = x.astype(hf.float16, node_id="half")
+            half.astype(hf.float32, node_id="restore")
+            hf.fft.fft2(x, prefer_fp16=True, node_id="half_fft")
+            hf.matmul(x, x, node_id="batch")
+            hf.matmul(x[0], x[0], math_mode="fast_f16", node_id="fast")
+            hf.matmul(x[0], x[0], node_id="regular")
+            hf.linalg.eigh(x, node_id="solver")
+
+        nodes = hf.trace(pipeline).to_json()["nodes"]
+        kinds = {n["type"] for n in nodes.values()}
+        self.assertTrue({"Slice", "numpy.slice", "numpy.astype"} <= kinds)
+        self.assertTrue({"Square", "Abs", "Conj", "Add", "Multiply", "Min", "Max"} <= kinds)
+        self.assertEqual(nodes["integer_values"]["type"], "Where")
+        self.assertEqual(nodes["float_values"]["type"], "numpy.where")
+        for name in ("scaled", "half", "restore"):
+            self.assertEqual(nodes[name]["type"], "Conversion")
+        self.assertEqual(nodes["half_fft"]["type"], "FFT2")
+        self.assertEqual(nodes["batch"]["type"], "Matmul")
+        self.assertEqual(nodes["fast"]["type"], "Matmul")
+        self.assertEqual(nodes["regular"]["type"], "numpy.matmul")
+        self.assertEqual(nodes["solver"]["type"], "Eigh")
+        # Preserve the original Arange factory's diagnostic for host requests.
+        with self.assertRaisesRegex(ValueError, "only Device output"):
+            hf.trace(lambda: hf.arange(0, 4, device="host"))
 
     def test_mixed_trace_and_value_conversion(self):
         saved = []

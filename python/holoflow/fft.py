@@ -84,8 +84,12 @@ def _fft(a, n, axis, norm, inverse, node_id):
     return operation("FFT", (a,), {"axis": axis, "norm": norm, "inverse": inverse}, node_id)
 
 
-def fft2(a, *, axes=(-2, -1), norm=None, prefer_fp16=False, allow_atomic_sum=False, node_id=None):
-    """Transform the last two axes. Fused FP16 compute and unordered atomic sums are opt-in."""
+def fft2(a, *, axes=(-2, -1), norm=None, prefer_fp16=False, allow_atomic_sum=None, node_id=None):
+    """Transform the last two axes, with optional FP16 compute.
+
+    NumPy cooperative fusion can combine a leading sum with the FFT store.
+    Pass allow_atomic_sum=False to disable unordered atomic accumulation.
+    """
     return _complex_fft(a, axes, norm, False, prefer_fp16, node_id, allow_atomic_sum)
 
 
@@ -94,7 +98,7 @@ def ifft2(a, *, axes=(-2, -1), norm=None, node_id=None):
     return _complex_fft(a, axes, norm, True, False, node_id)
 
 
-def _complex_fft(a, axes, norm, inverse, prefer_fp16, node_id, allow_atomic_sum=False):
+def _complex_fft(a, axes, norm, inverse, prefer_fp16, node_id, allow_atomic_sum=None):
     rank = len(a.shape)
     axes = range(rank) if axes is None else axes
     axes = tuple(i + rank if i < 0 else i for i in map(index, axes))
@@ -108,7 +112,7 @@ def _complex_fft(a, axes, norm, inverse, prefer_fp16, node_id, allow_atomic_sum=
         a = a.astype(_native.DType.complex64)
     return operation(
         "FFT2", (a,), {"axes": [-2, -1], "inverse": inverse, "norm": norm,
-                        **({"allow_atomic_sum": True} if allow_atomic_sum else {}),
+                        **({"allow_atomic_sum": bool(allow_atomic_sum)} if allow_atomic_sum is not None else {}),
                         **({"prefer_fp16": True} if prefer_fp16 else {})}, node_id
     )
 

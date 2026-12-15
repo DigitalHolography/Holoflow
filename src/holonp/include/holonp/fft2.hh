@@ -60,6 +60,11 @@ void from_json(const nlohmann::json &j, FFT2Settings &s);
 
 class FFT2Factory : public holoflow::core::ISyncTaskFactory, public fusion::Host {
 public:
+  // The registration supplies the default when the graph omits allow_atomic_sum.
+  enum class AtomicSum { OptIn, Automatic };
+  FFT2Factory() = default;
+  explicit FFT2Factory(AtomicSum policy) : atomic_sum_(policy) {}
+
   Position    position() const override { return Position::Both; }
   bool supports_reduction_epilogue() const override { return true; }
   std::string decline(const fusion::ScalarChain &, const holoflow::core::TDesc &,
@@ -80,6 +85,9 @@ public:
   update(std::unique_ptr<holoflow::core::ISyncTask> old_task,
          std::span<const holoflow::core::TDesc> input_descs, const nlohmann::json &jsettings,
          const holoflow::core::SyncCreateCtx &ctx) const override;
+
+private:
+  AtomicSum atomic_sum_ = AtomicSum::OptIn;
 };
 
 class IFFT2Factory : public holoflow::core::ISyncTaskFactory {

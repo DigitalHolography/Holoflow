@@ -16,6 +16,7 @@
 
 
 import holoflow as hf
+from holoflow._graph import _legacy_operations
 
 
 INPUT_PATH = None
@@ -32,6 +33,7 @@ PROCESSING_CAPACITY = 8
 OUTPUT_CAPACITY = 32
 
 
+@_legacy_operations()
 def pipeline():
     x = hf.sources.holofile(INPUT_PATH, SOURCE_BATCH_SIZE, "cpu_cached")
     x = x.to("device")

@@ -1,6 +1,21 @@
 # HoloDoppler
 
-Run a recording once or continuously through the Holoflow CUDA implementation of fast FFT or PCA.
+HoloDoppler reconstructs Doppler images from a recording of holograms. Start with [`build_pipeline` in pipeline.py](holodoppler/pipeline.py) to follow a packet of sensor frames `(time, y, x)` from a `.holo` file through GPU reconstruction to centered images `(y, x)` in the output streams.
+
+Each packet passes through Fresnel propagation once. The temporal transform runs either before or after it.
+
+| Method | Before propagation | Propagated planes | After propagation | Data extraction |
+|---|---|---|---|---|
+| FFT | — | All frames | Temporal FFT | Moments of Doppler power |
+| Temporal-first PCA | Project sensor frames | Selected modes | — | Sum mode magnitudes |
+| Spatial-first PCA | — | All frames | Project complex fields | Sum mode magnitudes |
+
+## From holograms to GPU execution
+
+1. **Follow the physics.** [Fresnel propagation](holodoppler/computations/spatial_propagation/fresnel.py) multiplies each plane by the input chirp `Qin`, applies a spatial FFT and optionally applies the output phase `Qout`. [Fourier analysis](holodoppler/computations/temporal_analysis/fft.py) measures moments of the Doppler power spectrum at each pixel. [PCA](holodoppler/computations/temporal_analysis/pca.py) sums the magnitudes of selected modes. Projecting before propagation means only those modes need a spatial FFT.
+2. **Follow one image.** In [pipeline.py](holodoppler/pipeline.py), `extract_data` produces one image per requested quantity. For example, `pca_sum` sums mode magnitudes within a packet. Then `postprocess` centers the images and can [average successive packets and correct the flat field](holodoppler/computations/postprocessing.py). With averaging enabled, `pca_sum_ff` corrects the averaged image. The `output` stage connects the original and averaged streams to their sinks.
+3. **Read the array expressions.** `hnp` is short for `holoflow.numpy`. Holoflow traces `hnp.fft.fft2(samples * Qin, ...)` as two GPU operations, `numpy.multiply` followed by `numpy.fft.fft2`. Tensor operators and methods such as `@`, slicing and `.reshape()` use the same NumPy backend automatically. The [recording helpers](holodoppler/runtime/recording.py) manage transfers, queues and timing.
+4. **Inspect the compiled graph.** The [runner](holodoppler/runtime/runner.py) calls `hf.trace(build_pipeline, config, end)` to build the graph, compiles it, then streams packets through it and optionally writes [HDF5](holodoppler/outputs/hdf5.py). [Export both graphs](#export-the-processing-graphs) to compare the array operations with the CUDA execution plan. Look for `Qin` to find the start of the diffraction calculation.
 
 ## Run from this directory
 
@@ -20,19 +35,11 @@ cmake --build --preset build-Release
 
 Use `uv run holodoppler validate recording.yaml` to validate configuration, `resolve` to print default-populated YAML, and `inspect` to print derived frequencies and cadence. Run `uv run pytest -q` for the tests and `uv run holodoppler generate --check` to verify the generated schema and profiles.
 
-## Where the pipeline lives
-
-Start with [the packet pipeline](holodoppler/pipeline.py). It applies spatial and temporal processing to each packet and returns centered maps by product name.
-
-- [Fresnel propagation](holodoppler/computations/spatial_propagation/fresnel.py) builds the input chirp `Qin`, applies the spatial FFT, and multiplies by `Qout` when output phase is enabled. Both chirps appear by name in the exported descriptor graph when enabled.
-- [FFT moments](holodoppler/computations/temporal_analysis/fft.py) operate on the reconstructed field. [PCA](holodoppler/computations/temporal_analysis/pca.py) can project the sensor data before propagation or the complex field after propagation.
-- [Recording graph](holodoppler/runtime/recording.py) connects the packet pipeline to Holoflow's source, queue, and sink. [Recording execution](holodoppler/runtime/runner.py) drains the stream into [HDF5](holodoppler/outputs/hdf5.py) and optionally [exports graphs](holodoppler/outputs/graphs.py).
-
 ## Configuration
 
 The Pydantic models in `holodoppler.config` define the interface and generate the editor schema and both reference profiles. Copy a profile and supply the recording path, sampling frequency, pixel pitch, wavelength and propagation distance for your acquisition. Input format defaults to `auto` and also accepts `holo`. Unknown fields and duplicate YAML keys are rejected.
 
-By default, `input.load_kind: live` reads the file on demand. Two-packet queues before and after the host-to-device upload allow disk reads, uploads, and GPU processing to overlap. With `input.load_kind: cpu_cached`, the source preloads the selected frames into host memory and feeds the upload directly.
+By default, `input.load_kind: live` reads the file on demand. Queues before and after the host-to-device upload allow disk reads, uploads, and GPU processing to overlap. With `input.load_kind: cpu_cached`, the source preloads the selected frames into host memory and feeds the upload directly.
 
 Each complete packet produces one output. A 64-frame packet gives 578.125 outputs/s at the example sampling frequency of 37 kHz. Enable `pipeline.propagation.apply_output_phase_offset` to request the unit-magnitude output phase factor. It defaults to false.
 
@@ -79,7 +86,7 @@ pipeline:
     components: [0, 16]
 ```
 
-- `temporal_first` forms the real Gram matrix and projects onto the selected eigenvectors. Only those component planes go through Fresnel propagation. With cooperative fusion and no output phase, look for `cufft2-atomic-sum`. It applies the lens on load and sums magnitudes into a cleared output plane on store. Atomic accumulation can change the last bits. The `fft2-separate-sum` fallback runs when callbacks are unavailable.
+- `temporal_first` forms the real Gram matrix and projects onto the selected eigenvectors. Only those component planes go through Fresnel propagation. With cooperative fusion enabled, the compiler recognizes the spatial FFT followed by a sum of magnitudes over modes. Multiplication by the optional output phase `Qout` interrupts this sequence. Without `Qout`, look for `cufft2-atomic-sum`. It applies the lens on load and sums magnitudes into a cleared output plane on store. Atomic accumulation can change the last bits. The `fft2-separate-sum` fallback runs when callbacks are unavailable.
 - `spatial_first` propagates every frame. Look for `cufft2-load-callback`, `cublas-conjugate-output` and `cuda-matmul-transform-reduce` on the 32-frame profile. This path computes the complex Gram matrix and fuses projection through magnitude sum where supported.
 
 For contiguous 32 × 320 × 512 uint8 packets with 16 selected components and cooperative fusion enabled, temporal-first PCA uploads directly into the shared `pca_input` queue. Look for `cuda-u8-gram` and `cuda-u8-projection` in the runner output. The descriptor still shows two casts. The compiler absorbs one into each matrix product. Other packet formats, component counts and runs with fusion disabled keep the shared float32 conversion.

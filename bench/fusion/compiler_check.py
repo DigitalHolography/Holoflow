@@ -28,6 +28,7 @@ def check_fresnel(case, inputs, expected):
     if examples not in sys.path:
         sys.path.insert(0, examples)
     from fresnel_fusion import MODES, trace_recording
+    from holoflow._graph import _legacy_operations
 
     field = inputs["x"]
     batch, height, width = field.shape
@@ -47,8 +48,9 @@ def check_fresnel(case, inputs, expected):
             stream.write(header)
             frames.tofile(stream)
         optics = case["x"]["inputs"]["lens"]["optics"]
-        graph = trace_recording(path, batch, kind, optics)
-        manual = trace_recording(path, batch, kind, optics, manual=True)
+        with _legacy_operations():
+            graph = trace_recording(path, batch, kind, optics)
+            manual = trace_recording(path, batch, kind, optics, manual=True)
         required = {
             "compiled": "FusedFFT2",
             "manual": "FresnelDiffraction",
@@ -87,7 +89,7 @@ def check_fresnel(case, inputs, expected):
 def check_compiler(case, inputs, expected):
     if case.get("lineage") == "fresnel-diffraction":
         return check_fresnel(case, inputs, expected)
-    from holoflow._graph import operation
+    from holoflow._graph import _legacy_operations, operation
 
     import holoflow as hf
 
@@ -140,7 +142,8 @@ def check_compiler(case, inputs, expected):
                 for k in x["outputs"]
             )
 
-        graph = hf.trace(pipeline)
+        with _legacy_operations():
+            graph = hf.trace(pipeline)
         evidence = {}
         modes = [("false", False, False), ("true", True, False)]
         if case.get("pipeline_sites") or case["family"] == "reduction" or any(c.get("host_offer") for c in case["candidates"]):

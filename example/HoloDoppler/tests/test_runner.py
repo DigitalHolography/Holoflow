@@ -78,15 +78,17 @@ def test_nsight_failure_closes_range(hf, capsys):
 
 
 @pytest.mark.parametrize("load_kind", ["live", "cpu_cached"])
-@pytest.mark.parametrize("profile,subset,fusion,order", [
-    ("fast_fft", False, False, None), ("fast_fft", True, False, None), ("fast_fft", False, True, None),
-    ("fast_pca", False, False, "spatial_first"), ("fast_pca", False, True, "spatial_first"),
-    ("fast_pca", False, False, "temporal_first"), ("fast_pca", False, True, "temporal_first"),
+@pytest.mark.parametrize("profile,subset,fusion,order,output_phase", [
+    ("fast_fft", False, False, None, True), ("fast_fft", True, False, None, True),
+    ("fast_fft", False, True, None, True),
+    ("fast_pca", False, False, "spatial_first", True), ("fast_pca", False, True, "spatial_first", True),
+    ("fast_pca", False, False, "temporal_first", True), ("fast_pca", False, True, "temporal_first", True),
+    ("fast_pca", False, True, "temporal_first", False),
 ])
-def test_recording(tmp_path, profile, subset, fusion, order, load_kind, hf, monkeypatch, capsys):
+def test_recording(tmp_path, profile, subset, fusion, order, output_phase, load_kind, hf, monkeypatch, capsys):
     np = pytest.importorskip("numpy")
     h5py = pytest.importorskip("h5py")
-    from holodoppler.runtime.recording import recording_graph
+    from holodoppler.pipeline import build_pipeline
     from holodoppler.runtime.runner import run
 
     raw = np.random.default_rng(814).integers(0, 100, (27, 5, 7), dtype=np.uint16)
@@ -109,13 +111,15 @@ def test_recording(tmp_path, profile, subset, fusion, order, load_kind, hf, monk
     else:
         analysis.update(components=(1, 3), transform_order=order)
     data["acquisition"]["pixel_pitch_m"] = (2e-5, 3e-5)
-    data["pipeline"]["propagation"].update(distance_m=-0.386, apply_output_phase_offset=True)
+    data["pipeline"]["propagation"].update(distance_m=-0.386, apply_output_phase_offset=output_phase)
     config = RunConfig.model_validate(data)
-    graph = hf.trace(recording_graph, config, 25)
+    graph = hf.trace(build_pipeline, config, 25)
     descriptor = graph.to_json()
     nodes = descriptor["nodes"]
     spatial_fft, = (node for node in nodes.values() if node["type"] == "numpy.fft.fft2")
     assert spatial_fft["params"]["norm"] == ("backward" if profile == "fast_pca" else "ortho")
+    assert "allow_atomic_sum" not in spatial_fft["params"]
+    assert ("Qout" in nodes) == output_phase
     path = ["recording", "ingress", "input_fps", "upload_frames", "device_frames"]
     if load_kind == "live":
         path.insert(3, "host_frames")
@@ -139,6 +143,9 @@ def test_recording(tmp_path, profile, subset, fusion, order, load_kind, hf, monk
     if fusion and order == "spatial_first":
         assert "(cublas-conjugate-output)" in report
         assert "(cuda-matmul-transform-reduce)" in report
+    # Qout adds a second input between the FFT and the magnitude sum.
+    fft_sum = fusion and order == "temporal_first" and not output_phase
+    assert ("(cufft2-atomic-sum)" in report or "(fft2-separate-sum)" in report) == fft_sum
     assert "Input frames" in report and "Output packets" in report
     assert "6 matched, 0 unmatched" in report
     assert any(line.split()[:3] == ["Input", "frames", "24"] for line in report.splitlines())
@@ -152,7 +159,8 @@ def test_recording(tmp_path, profile, subset, fusion, order, load_kind, hf, monk
         report, = graphs.glob("run-*/section_cuda_graphs.json")
         sections = json.loads(report.read_text())
         # A cooperative replacement retains its terminal node's name.
-        fft_name, = (name for name, node in nodes.items() if node["type"] == "numpy.fft.fft2")
+        terminal = "numpy.sum" if fft_sum else "numpy.fft.fft2"
+        fft_name, = (name for name, node in nodes.items() if node["type"] == terminal)
         compute, = (section for section in sections
                     if any(task["name"] == fft_name for task in section["tasks"]))
         assert compute["launches"] > 0, compute["blockers"]
@@ -338,10 +346,9 @@ def test_complex_propagation(tmp_path, offset, z, shape, hf):
 
     def graph():
         frames = hf.sources.holofile(str(source), batch_size=2, loop=False).to("device")
-        with hnp.target():
-            return hf.sinks.numpy(propagate(
-                frames, pixel_pitch_m=acq.pixel_pitch_m, wavelength_m=acq.wavelength_m,
-                distance_m=prop.distance_m, apply_output_phase_offset=prop.apply_output_phase_offset))
+        return hf.sinks.numpy(propagate(
+            frames, pixel_pitch_m=acq.pixel_pitch_m, wavelength_m=acq.wavelength_m,
+            distance_m=prop.distance_m, apply_output_phase_offset=prop.apply_output_phase_offset))
 
     traced = hf.trace(graph)
     nodes = traced.to_json()["nodes"]
@@ -379,16 +386,15 @@ def test_numpy_eigenpairs_and_reduction(tmp_path, hf, uplo, real):
 
     def graph():
         values = hf.sources.holofile(str(source), batch_size=1, loop=False).to("device")
-        with hnp.target():
-            matrix = values.astype(hnp.float32).reshape((3, 3), copy=False)
-            if real:
-                gram = matrix.T @ matrix
-            else:
-                complex_matrix = matrix.astype(hnp.complex64) + hnp.copy(matrix.T) * 1j
-                gram = hnp.conj(complex_matrix).T @ complex_matrix
-            eigenvalues, vectors = hnp.linalg.eigh((gram + matrix).T, UPLO=uplo)
-            column_sums = hnp.sum(hnp.square(matrix.T), axis=1)
-            return tuple(hf.sinks.numpy(x) for x in (eigenvalues, vectors, column_sums))
+        matrix = values.astype(hnp.float32).reshape((3, 3), copy=False)
+        if real:
+            gram = matrix.T @ matrix
+        else:
+            complex_matrix = matrix.astype(hnp.complex64) + hnp.copy(matrix.T) * 1j
+            gram = hnp.conj(complex_matrix).T @ complex_matrix
+        eigenvalues, vectors = hnp.linalg.eigh((gram + matrix).T, UPLO=uplo)
+        column_sums = hnp.sum(hnp.square(matrix.T), axis=1)
+        return tuple(hf.sinks.numpy(x) for x in (eigenvalues, vectors, column_sums))
 
     with hf.trace(graph).compile(capture=False) as execution:
         execution.start()
@@ -417,10 +423,9 @@ def test_numpy_eigh_32(tmp_path, hf, uplo, transposed):
 
     def graph():
         frames = hf.sources.holofile(str(source), batch_size=1, loop=False).to("device")
-        with hnp.target():
-            a = frames.astype(hnp.float32).reshape((32, 32), copy=False)
-            w, v = hnp.linalg.eigh(a.T if transposed else a, UPLO=uplo)
-            return hf.sinks.numpy(w), hf.sinks.numpy(v)
+        a = frames.astype(hnp.float32).reshape((32, 32), copy=False)
+        w, v = hnp.linalg.eigh(a.T if transposed else a, UPLO=uplo)
+        return hf.sinks.numpy(w), hf.sinks.numpy(v)
 
     with hf.trace(graph).compile(capture=False) as execution:
         execution.start()
@@ -440,7 +445,7 @@ def test_numpy_eigh_32(tmp_path, hf, uplo, transposed):
 @pytest.mark.parametrize("fusion", [True, False])
 def test_uint8_output_planes(tmp_path, hf, auto, fusion):
     np = pytest.importorskip("numpy")
-    from holodoppler.runtime.recording import output_planes
+    from holodoppler.computations.postprocessing import output_planes
 
     raw = np.array([[[0, 10, 11], [265, 300, 127]], [[10, 100, 11], [20, 200, 1]],
                     [[0, 1, 2], [3, 4, 5]], [[7, 7, 7], [7, 7, 7]]], dtype=np.uint16)
@@ -450,8 +455,7 @@ def test_uint8_output_planes(tmp_path, hf, auto, fusion):
 
     def graph():
         frames = hf.sources.holofile(str(source), batch_size=2, loop=False).to("device")
-        with hf.numpy.target():
-            images = frames.astype(hf.float32).reshape((1, 2, 2, 3), copy=False)
+        images = frames.astype(hf.float32).reshape((1, 2, 2, 3), copy=False)
         ranges = {"moment0": [10, 265], "moment1": [0, 255], "moment1_avg": [0, 510]}
         packed = output_planes(images, ["moment0", "moment1"], ["moment1_avg", "moment0_avg"],
                                None, "auto" if auto else ranges)
@@ -495,11 +499,10 @@ def test_uint8_divide_before_scaling(tmp_path, hf, shape, fusion):
 
     def graph():
         frames = hf.sources.holofile(str(source), batch_size=2, loop=False).to("device")
-        with hnp.target():
-            images = frames.astype(hnp.float32)
-            ratio = divide_or_zero(images[0], hnp.copy(images[1]), node_id="ratio")
-            levels = scale(ratio, node_id="scale")
-            packed = levels.astype(hnp.uint8, node_id="bytes")
+        images = frames.astype(hnp.float32)
+        ratio = divide_or_zero(images[0], hnp.copy(images[1]), node_id="ratio")
+        levels = scale(ratio, node_id="scale")
+        packed = levels.astype(hnp.uint8, node_id="bytes")
         return hf.sinks.numpy(packed.to("host"))
 
     traced = hf.trace(graph)
@@ -566,12 +569,11 @@ def test_fixed_levels_recompile(tmp_path, hf):
 
     def graph(high):
         frames = hf.sources.holofile(str(source), batch_size=1, loop=False).to("device")
-        with hf.numpy.target():
-            x = hf.batch_queue(frames, 2, 1, 1).astype(hf.float32)
-            packed = scale(x, (0, high)).astype(hf.numpy.uint8, node_id="packed")
-            # Start with a binary operation so a cast/abs offer cannot split this map.
-            positive = hf.numpy.square(hf.numpy.add(x, x))
-            signed = hf.numpy.multiply(positive, hf.numpy.asarray(-0.0), node_id="signed")
+        x = hf.batch_queue(frames, 2, 1, 1).astype(hf.float32)
+        packed = scale(x, (0, high)).astype(hf.numpy.uint8, node_id="packed")
+        # Start with a binary operation so a cast/abs offer cannot split this map.
+        positive = hf.numpy.square(hf.numpy.add(x, x))
+        signed = hf.numpy.multiply(positive, hf.numpy.asarray(-0.0), node_id="signed")
         return tuple(hf.sinks.numpy(hf.batch_queue(y, 2, 1, 1)) for y in (packed, signed))
 
     def check(execution, gain):
@@ -615,19 +617,18 @@ def test_numpy_constant_boundary(tmp_path, hf, case):
 
     def graph():
         frames = hf.sources.holofile(str(source), batch_size=1, loop=False).to("device")
-        with hnp.target():
-            x = hf.batch_queue(frames, 2, 1, 1).astype(hnp.float32, node_id="cast")
-            base = offset = hnp.asarray(value)
-            if case == "view":
-                offset = base[1:2]
-            elif case == "keepdims":
-                offset = hnp.sum(base, axis=(0, 1), keepdims=True)
-            else:
-                for _ in range(65 if case == "limit" else 2):
-                    offset = hnp.square(offset)
-            gain = hnp.copy(base) if case == "shared" else offset
-            shifted = hnp.add(x, offset, node_id="shift")
-            result = hnp.multiply(shifted, gain, node_id="result")
+        x = hf.batch_queue(frames, 2, 1, 1).astype(hnp.float32, node_id="cast")
+        base = offset = hnp.asarray(value)
+        if case == "view":
+            offset = base[1:2]
+        elif case == "keepdims":
+            offset = hnp.sum(base, axis=(0, 1), keepdims=True)
+        else:
+            for _ in range(65 if case == "limit" else 2):
+                offset = hnp.square(offset)
+        gain = hnp.copy(base) if case == "shared" else offset
+        shifted = hnp.add(x, offset, node_id="shift")
+        result = hnp.multiply(shifted, gain, node_id="result")
         return hf.sinks.numpy(hf.batch_queue(result, 2, 1, 1))
 
     trace = hf.trace(graph)
@@ -668,12 +669,11 @@ def test_numpy_writable_constant_alias(tmp_path, hf):
 
     def graph():
         frames = hf.sources.holofile(str(source), batch_size=1, loop=False).to("device")
-        with hnp.target():
-            x = frames.astype(hnp.float32)
-            c = hnp.asarray([-1.0])
-            # The scheduler writes through this view before either input is consumed.
-            wrapped = hf.wrap2pi(c[0:1])
-            result = hnp.add(hnp.add(x, c), wrapped, node_id="result")
+        x = frames.astype(hnp.float32)
+        c = hnp.asarray([-1.0])
+        # The scheduler writes through this view before either input is consumed.
+        wrapped = hf.wrap2pi(c[0:1])
+        result = hnp.add(hnp.add(x, c), wrapped, node_id="result")
         return hf.sinks.numpy(result.to("host"))
 
     trace = hf.trace(graph)
@@ -703,9 +703,8 @@ def test_numpy_uint8_cast_without_scaling(tmp_path, hf):
 
     def graph():
         frames = hf.sources.holofile(str(source), batch_size=1, loop=False).to("device")
-        with hnp.target():
-            values = frames.astype(hnp.float32) * 0.5 + (-1.0)
-            return hf.sinks.numpy(values.astype(hnp.uint8))
+        values = frames.astype(hnp.float32) * 0.5 + (-1.0)
+        return hf.sinks.numpy(values.astype(hnp.uint8))
 
     with hf.trace(graph).compile(capture=False, fuse_tasks=False) as execution:
         execution.start()
@@ -725,10 +724,9 @@ def test_uint8_ignores_nonfinite_pixels(tmp_path, hf):
 
     def graph():
         frames = hf.sources.holofile(str(source), batch_size=1, loop=False).to("device")
-        with hnp.target():
-            image = hnp.square(frames.astype(hnp.float32)[0] * 1e18)
-            levels = scale(image + image * 0.0, node_id="levels")
-            packed = levels.astype(hnp.uint8, node_id="packed")
+        image = hnp.square(frames.astype(hnp.float32)[0] * 1e18)
+        levels = scale(image + image * 0.0, node_id="levels")
+        packed = levels.astype(hnp.uint8, node_id="packed")
         return hf.sinks.numpy(levels), hf.sinks.numpy(packed)
 
     with hf.trace(graph).compile(capture=False, cooperative_fusion=True) as execution:
@@ -752,9 +750,8 @@ def test_recording_levels_edge_cases(tmp_path, hf, fusion):
 
     def graph():
         frames = hf.sources.holofile(str(source), batch_size=1, loop=False).to("device")
-        with hf.numpy.target():
-            x = frames.astype(hf.float32)
-            outputs = (scale(x, (0, 510)), scale(x * 0.0), scale(x / 0.0))
+        x = frames.astype(hf.float32)
+        outputs = (scale(x, (0, 510)), scale(x * 0.0), scale(x / 0.0))
         return tuple(hf.sinks.numpy(y) for y in outputs)
 
     with hf.trace(graph).compile(capture=True, cooperative_fusion=fusion, fuse_tasks=fusion) as execution:
@@ -776,11 +773,10 @@ def test_numpy_exceptional_values(tmp_path, hf):
 
     def graph():
         frames = hf.sources.holofile(str(source), batch_size=1, loop=False).to("device")
-        with hnp.target():
-            scaled = frames.astype(hnp.float32) * 1e30
-            squared = hnp.square(scaled)
-            invalid = squared * 0.0
-            return hf.sinks.numpy(squared), hf.sinks.numpy(invalid)
+        scaled = frames.astype(hnp.float32) * 1e30
+        squared = hnp.square(scaled)
+        invalid = squared * 0.0
+        return hf.sinks.numpy(squared), hf.sinks.numpy(invalid)
 
     with hf.trace(graph).compile(capture=False) as execution:
         execution.start()
@@ -799,14 +795,13 @@ def test_numpy_strided_reductions_and_views(tmp_path, hf):
 
     def graph():
         values = hf.sources.holofile(str(source), batch_size=3, loop=False).to("device")
-        with hnp.target():
-            field = values.astype(hnp.float32)
-            view = field[:, 1:5:2, 1:7:2]
-            outputs = (hnp.copy(view), hnp.sum(view, axis=(-1, 0), keepdims=True),
-                       hnp.sum(field), hnp.sum(view, axis=1))
-            with pytest.raises(ValueError, match="broadcast"):
-                hnp.multiply(field, hnp.asarray([1., 2.]))
-            return tuple(hf.sinks.numpy(array) for array in outputs)
+        field = values.astype(hnp.float32)
+        view = field[:, 1:5:2, 1:7:2]
+        outputs = (hnp.copy(view), hnp.sum(view, axis=(-1, 0), keepdims=True),
+                   hnp.sum(field), hnp.sum(view, axis=1))
+        with pytest.raises(ValueError, match="broadcast"):
+            hnp.multiply(field, hnp.asarray([1., 2.]))
+        return tuple(hf.sinks.numpy(array) for array in outputs)
 
     with hf.trace(graph).compile(capture=False) as execution:
         execution.start()
@@ -827,12 +822,11 @@ def test_numpy_fft_axes_and_inverse(tmp_path, hf):
 
     def graph():
         frames = hf.sources.holofile(str(source), batch_size=3, loop=False).to("device")
-        with hnp.target():
-            data = frames.astype(hnp.complex64)
-            middle = hnp.fft.fft(data, axis=1, norm="forward")
-            inverse = hnp.fft.ifft(middle, axis=1, norm="forward")
-            spatial = hnp.fft.fft2(data.transpose(0, 2, 1), norm="backward")
-            return tuple(hf.sinks.numpy(array) for array in (middle, inverse, spatial))
+        data = frames.astype(hnp.complex64)
+        middle = hnp.fft.fft(data, axis=1, norm="forward")
+        inverse = hnp.fft.ifft(middle, axis=1, norm="forward")
+        spatial = hnp.fft.fft2(data.transpose(0, 2, 1), norm="backward")
+        return tuple(hf.sinks.numpy(array) for array in (middle, inverse, spatial))
 
     with hf.trace(graph).compile(capture=False) as execution:
         execution.start()

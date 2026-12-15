@@ -28,14 +28,18 @@ class StudyTest(unittest.TestCase):
         types = {0: "numpy.reshape", 1: "numpy.astype", 3: "numpy.matmul", 5: "numpy.astype",
                  8: "numpy.matmul", 23: "numpy.fft.fft2", 24: "numpy.abs", 25: "numpy.sum",
                  26: "numpy.fft.fftshift"}
-        for auto, partial in ((False, False), (True, False), (True, True)):
-            with self.subTest(auto=auto, partial=partial), tempfile.TemporaryDirectory() as temp:
+        for auto, partial, qualified in ((False, False, False), (True, False, False), (True, True, False),
+                                         (False, False, True), (True, False, True)):
+            with self.subTest(auto=auto, partial=partial, qualified=qualified), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 tail = ({48: "numpy.astype", 51: "numpy.copy", 72: "numpy.astype", 97: "RFFT2",
                          98: "numpy.multiply", 99: "IRFFT2", 120: "numpy.astype", 122: "numpy.concatenate"}
                         if auto else {30: "numpy.copy", 56: "RFFT2", 57: "numpy.multiply",
                                       58: "IRFFT2", 61: "numpy.concatenate"})
                 nodes = {f"node_{k}": dict(type=v) for k, v in (types | tail).items()}
+                if qualified:
+                    nodes["node_97" if auto else "node_56"]["type"] = "numpy.fft.rfft2"
+                    nodes["node_99" if auto else "node_58"]["type"] = "numpy.fft.irfft2"
                 if auto:
                     nodes["raw_bytes"] = dict(type="BatchQueue")
                 for mode, name in (("attribution", "slots"), ("standard", "details")):

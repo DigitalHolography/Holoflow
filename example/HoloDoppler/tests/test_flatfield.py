@@ -84,7 +84,7 @@ def test_continuous_average(tmp_path, hf, kind, products, profile, auto, monkeyp
     cfg.nsight.enabled = profile
     cfg.nsight.warmup_seconds = 0
     cfg.nsight.capture_seconds = 0.01
-    nodes = hf.trace(runner.recording_graph, cfg, 9).to_json()["nodes"]
+    nodes = hf.trace(runner.build_pipeline, cfg, 9).to_json()["nodes"]
     assert nodes["device_products"]["params"]["target_capacity"] == 4
     assert nodes["output_sliding_average"]["params"]["target_capacity"] == 5
     for name in ("pca_covariance_queue", "pca_vectors_queue"):
@@ -241,9 +241,8 @@ def test_constant_flatfield(tmp_path, hf, method):
     cfg.pipeline.postprocessing.flatfield.method = method
     def graph():
         data = hf.sources.holofile(cfg.input.path, batch_size=1, loop=False).to("device")
-        with hf.numpy.target():
-            return hf.sinks.numpy(flatfield(data.astype(hf.numpy.float32),
-                                            cfg.pipeline.postprocessing.flatfield))
+        return hf.sinks.numpy(flatfield(data.astype(hf.numpy.float32),
+                                        cfg.pipeline.postprocessing.flatfield))
     traced = hf.trace(graph)
     if method == "fft_periodic":
         kinds = [node["type"] for node in traced.to_json()["nodes"].values()]
@@ -260,3 +259,128 @@ def test_constant_flatfield(tmp_path, hf, method):
         assert live.count("numpy.multiply") == 1
     np.testing.assert_array_equal(zero, 0)
     np.testing.assert_allclose(constant, 1, rtol=2e-5)
+
+
+@pytest.mark.parametrize("method,order,primary", [
+    ("fft", None, "moment0"),
+    ("pca", "temporal_first", "pca_sum"),
+    ("pca", "spatial_first", "pca_sum"),
+])
+@pytest.mark.parametrize("filter_method", ["spatial_reflect", "fft_periodic"])
+def test_recording_array_factories(tmp_path, hf, method, order, primary, filter_method):
+    from holodoppler.pipeline import build_pipeline
+
+    raw = np.zeros((12, 5, 7), np.uint16)
+    cfg = config_for(tmp_path, method, raw, [primary, primary + "_ff"], window=2)
+    if order:
+        cfg.pipeline.temporal_analysis.transform_order = order
+    cfg.pipeline.postprocessing.flatfield.method = filter_method
+    cfg.steady_state = True
+    cfg.outputs.export_hdf5 = False
+    cfg.outputs.uint8_ranges = "auto"
+    nodes = hf.trace(build_pipeline, cfg, len(raw)).to_json()["nodes"]
+    kinds = {node["type"] for node in nodes.values()}
+    streaming = {"Holofile", "Memcpy", "BatchQueue", "MultiReaderBatchQueue", "SlidingAverage",
+                 "Throughput", "LatencyStart", "LatencyEnd", "Void"}
+    assert all(kind.startswith("numpy.") or kind == "scipy.ndimage.correlate1d"
+               for kind in kinds - streaming)
+    assert {"numpy.fft.fft2", "numpy.fft.fftshift", "numpy.where", "numpy.clip"} <= kinds
+    assert ("numpy.linalg.eigh" if order else "numpy.fft.fft") in kinds
+    if filter_method == "fft_periodic":
+        assert {"numpy.pad", "numpy.fft.rfft2", "numpy.fft.irfft2"} <= kinds
+    else:
+        assert "scipy.ndimage.correlate1d" in kinds
+
+
+@pytest.mark.parametrize("kind,dtype,settings", [
+    ("numpy.pad", "F32", {"mode": "edge", "pad_width": [[2, 1], [1, 0]]}),
+    ("numpy.fft.rfft2", "F32", {"axes": [-2, -1]}),
+    ("numpy.fft.irfft2", "CF32", {"axes": [-2, -1], "s": [3, 5]}),
+])
+def test_numpy_input_layout(hf, kind, dtype, settings):
+    size = 4 if dtype == "F32" else 8
+    desc = dict(shape=[3, 3], dtype=dtype, mem_loc="Device", strides=[3 * size, size], offset=size)
+
+    def infer(**overrides):
+        return hf._native._pointwise_contract(kind, json.dumps([desc | overrides]), json.dumps(settings))
+
+    assert "descriptor" in infer()
+    for invalid in (dict(strides=[]), dict(strides=[size]), dict(offset=1)):
+        with pytest.raises(ValueError, match="layout"):
+            infer(**invalid)
+
+
+@pytest.mark.parametrize("complex_input", [False, True])
+def test_pad_strided_sensor_planes(tmp_path, hf, complex_input):
+    raw = np.arange(8 * 4 * 8, dtype=np.uint16).reshape(8, 4, 8)
+    cfg = config_for(tmp_path, "fft", raw, ["moment0"])
+    modes = ("constant", "edge", "reflect", "symmetric", "wrap")
+    # Exercise singletons and padding that extends beyond the source width.
+    widths = ((0, 0), (2, 1), (6, 5))
+
+    def graph():
+        frames = hf.sources.holofile(cfg.input.path, batch_size=2, loop=False).to("device")
+        x = frames.astype(hf.float32)
+        if complex_input:
+            x = x * (1 + 0.5j)
+        view = x[:, 1:2, 1::2]
+        return tuple(hf.sinks.numpy(hf.numpy.pad(view, widths, mode, constant_values=-3))
+                     for mode in modes)
+
+    traced = hf.trace(graph)
+    assert sum(node["type"] == "numpy.pad" for node in traced.to_json()["nodes"].values()) == len(modes)
+    with traced.compile(capture=False) as execution:
+        execution.start()
+        outputs = execution.result()
+    view = raw[:, 1:2, 1::2].astype(np.float32)
+    if complex_input:
+        view = view * np.complex64(1 + 0.5j)
+    for mode, output in zip(modes, outputs, strict=True):
+        kwargs = {"constant_values": -3} if mode == "constant" else {}
+        assert output.dtype == view.dtype
+        np.testing.assert_array_equal(output, np.pad(view, widths, mode=mode, **kwargs))
+
+
+@pytest.mark.parametrize("width,batch,strided,norm", [
+    (7, 1, False, "backward"), (8, 2, False, "ortho"),
+    (7, 2, True, "forward"), (8, 2, True, "backward"),
+])
+def test_real_fft_replay(tmp_path, hf, width, batch, strided, norm):
+    raw = np.random.default_rng(42).integers(
+        0, 64, (8 * batch, 5, 2 * width if strided else width), dtype=np.uint16
+    )
+    cfg = config_for(tmp_path, "fft", raw, ["moment0"])
+
+    def graph():
+        frames = hf.sources.holofile(cfg.input.path, batch_size=batch, loop=False).to("device")
+        # Consecutive slots alternate complex alignment for a single 5 x 7 plane.
+        x = hf.batch_queue(frames.astype(hf.float32), 2 * batch, batch, batch)
+        if strided:
+            x = x[:, :, 1::2]
+        spectrum = hf.fft.rfft2(x, norm=norm, node_id="forward")
+        packed = spectrum
+        if strided:
+            padded = hf.numpy.pad(spectrum, ((0, 0), (0, 0), (1, 1)))
+            packed = padded[:, :, 1:-1]
+        result = hf.fft.irfft2(packed, s=(5, width) if width % 2 else None,
+                                norm=norm, node_id="inverse")
+        # Export the shared spectrum too. cuFFT can otherwise overwrite its C2R input.
+        return tuple(hf.sinks.numpy(hf.batch_queue(y, 2 * batch, batch, batch))
+                     for y in (result, spectrum))
+
+    traced = hf.trace(graph)
+    nodes = traced.to_json()["nodes"]
+    assert nodes["forward"]["type"] == "numpy.fft.rfft2"
+    assert nodes["inverse"]["type"] == "numpy.fft.irfft2"
+    with traced.compile(log_dir=tmp_path, capture=False) as execution:
+        execution.start()
+        restored, spectrum = execution.result()
+    hf._native.flush_diagnostics()
+    sections = json.loads((execution.artifacts.directory / "section_cuda_graphs.json").read_text())
+    for name in ("forward", "inverse"):
+        section, = (s for s in sections if any(t["name"] == name for t in s["tasks"]))
+        assert section["launches"] > 1, section["blockers"]
+    expected = raw[:, :, 1::2] if strided else raw
+    assert restored.dtype == np.float32 and spectrum.dtype == np.complex64
+    np.testing.assert_allclose(spectrum, np.fft.rfft2(expected, norm=norm), rtol=2e-5, atol=1e-4)
+    np.testing.assert_allclose(restored, expected, rtol=2e-5, atol=2e-5)
