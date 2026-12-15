@@ -104,6 +104,7 @@ inline void register_processing_tasks(holoflow::core::Registry &registry) {
   registry.register_sync("AngularSpectrum",
                          std::make_unique<holotask::syncs::AngularSpectrumFactory>());
   registry.register_sync("PctClip", std::make_unique<holotask::syncs::PctClipFactory>());
+  registry.register_sync("SpectralCuts", std::make_unique<holotask::syncs::SpectralCutsFactory>());
   registry.register_sync("FfmpegWriter", std::make_unique<holotask::sinks::FfmpegFactory>());
   registry.register_async("BatchQueue", std::make_unique<holotask::asyncs::BatchQueueFactory>());
   registry.register_async("DualReaderBatchQueue",

@@ -52,7 +52,6 @@ public:
   bool    is_spatial_contrast_enabled() const;
   bool    is_local_pca_enabled() const;
   bool    is_3d_cuts_supported() const;
-  bool    is_oct_mode() const;
   int     get_local_pca_kernel() const;
   int     get_local_pca_stride() const;
   double  get_local_pca_rank_factor() const;
@@ -150,8 +149,6 @@ private:
   void        update_spatial_contrast_display_range();
   void        update_time_window_limits();
   void        update_pca_type_options();
-  /// OCT has a fixed reconstruction: only Lambda among these controls applies to it.
-  void update_oct_controls();
 
   QComboBox       *image_combo_;
   QSpinBox        *time_stride_spin_;

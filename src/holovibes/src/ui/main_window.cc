@@ -85,7 +85,6 @@
 #include "ui/update_checker.hh"
 #include "ui/visualization_workspace.hh"
 #include "ui/widgets/collapsible_section.hh"
-#include "ui/widgets/oct_widget.hh"
 #include "ui/widgets/selected_widget_settings_panel.hh"
 #include "ui/widgets/tensor_display_widget.hh"
 #include "ui/widgets/zernike_history_widget.hh"
@@ -448,7 +447,6 @@ MainWindow::MainWindow(QWidget *parent)
   update_processed_recording_frame_count();
 
   validate_inputs();
-  apply_image_mode();
   refresh_command_bar();
   configure_window();
   check_for_updates();
@@ -620,12 +618,6 @@ void MainWindow::setup_main_layout() {
   render_group->setObjectName(QStringLiteral("image_rendering"));
   render_group->setContentWidget(render_widget_);
   processing_layout->addWidget(render_group);
-  oct_widget_     = new OctWidget(processing_column);
-  auto *oct_group = new CollapsibleSection(tr("OCT"), processing_column);
-  oct_group->setObjectName(QStringLiteral("oct"));
-  oct_group->setContentWidget(oct_widget_);
-  processing_layout->addWidget(oct_group);
-  oct_group_                  = oct_group;
   auto *pipeline_queues_group = new CollapsibleSection(tr("Pipeline Queues"), processing_column);
   pipeline_queues_group->setObjectName(QStringLiteral("pipeline_queues"));
   pipeline_queues_group->setContentWidget(pipeline_queues_widget_);
@@ -735,8 +727,7 @@ void MainWindow::refresh_visualization_availability() {
       autofocus->is_z8_enabled() || autofocus->is_z9_enabled() || autofocus->is_z10_enabled();
   const bool single_reference_slopes = !autofocus->use_graph_laplacian();
   const bool registration_enabled    = view_widget_->is_registration_enabled();
-  const bool cuts_supported =
-      render_widget_->is_oct_mode() || render_widget_->is_3d_cuts_supported();
+  const bool cuts_supported           = render_widget_->is_3d_cuts_supported();
 
   const auto autofocus_message = tr("Enable Auto Focus to generate this visualization.");
   const auto zernike_order_message =
@@ -772,62 +763,28 @@ void MainWindow::refresh_visualization_availability() {
 }
 
 // -------------------------------------------------------------------------------------------------
-// OCT viewer
+// 3D cut navigation
 // -------------------------------------------------------------------------------------------------
 
-void MainWindow::apply_image_mode() {
-  const bool oct = render_widget_->is_oct_mode();
-  oct_group_->setVisible(oct);
-  if (oct) {
-    // The OCT volume is explored through its three orthogonal slices. The image-mode change
-    // already updates the pipeline, so opening the views needs no update of its own.
-    const QSignalBlocker blocker(display_workspace_);
-    for (const auto *id : {"xy_processed", "xz_processed", "yz_processed"}) {
-      display_workspace_->set_visualization_enabled(QString::fromLatin1(id), true);
-    }
+void MainWindow::refresh_cut_geometry(const pipeline::Settings &settings, QSize processed_dims) {
+  if (settings.view_3d_cuts) {
+    cut_geometry_.emplace(pipeline::time_transform_depth(settings), processed_dims.height(),
+                          processed_dims.width());
+  } else {
+    cut_geometry_.reset();
   }
-  // OCT shows a reconstructed volume: there is nothing to record or post-process.
-  export_widget_->setEnabled(!oct);
-  view_widget_->post_processing_group()->setEnabled(!oct);
   for (auto *widget : {xy_processed_widget_, xz_processed_widget_, yz_processed_widget_}) {
-    widget->set_slice_navigation_enabled(oct);
-    if (!oct) {
-      // OCT contrast is set per slice; the live views display normalized integer frames.
-      widget->set_value_range(0.0f, 1.0f);
-    }
+    widget->set_slice_navigation_enabled(cut_geometry_.has_value());
   }
-  if (!oct) {
-    oct_geometry_.reset();
-  }
-  refresh_oct_guides();
+  refresh_cut_guides();
 }
 
-void MainWindow::on_oct_volume_ready(int depth, int height, int width) {
-  // A new viewer session starts centred: the live pipeline's Z band usually sits on the DC plane.
-  const bool first_volume = !oct_geometry_.has_value();
-  oct_viewer_open_        = true;
-  oct_geometry_.emplace(depth, height, width);
-  xz_processed_widget_->set_fixed_aspect(QSize(width, depth));
-  yz_processed_widget_->set_fixed_aspect(QSize(depth, height));
-
-  // Later volumes keep the bands unless they fall outside, e.g. after a smaller window.
-  constexpr double kCentre           = 0.5;
-  const auto       centre_if_outside = [&](int origin, int band_width, int extent) {
-    return first_volume || origin + band_width > extent ? std::optional(kCentre) : std::nullopt;
-  };
-  move_oct_slices(
-      centre_if_outside(view_widget_->get_x_origin(), view_widget_->get_x_width(), width),
-      centre_if_outside(view_widget_->get_y_origin(), view_widget_->get_y_width(), height),
-      centre_if_outside(view_widget_->get_z_origin(), view_widget_->get_z_width(), depth));
-  refresh_oct_guides();
-}
-
-void MainWindow::move_oct_slices(std::optional<double> x, std::optional<double> y,
+void MainWindow::move_cut_slices(std::optional<double> x, std::optional<double> y,
                                  std::optional<double> z) {
-  if (!oct_geometry_ || !(x || y || z)) {
+  if (!cut_geometry_ || !(x || y || z)) {
     return;
   }
-  const auto &geometry = *oct_geometry_;
+  const auto &geometry = *cut_geometry_;
   {
     // One pipeline update for the whole move, sent below.
     const QSignalBlocker blocker(view_widget_);
@@ -847,28 +804,27 @@ void MainWindow::move_oct_slices(std::optional<double> x, std::optional<double> 
       view_widget_->set_z_origin(band.begin);
     }
   }
+  // The running pipeline takes the new cut ranges live, without a rebuild.
   emit view_widget_->settings_changed();
-  // The first volume arrives before start_pipeline_success: replay the move once it is running.
-  if (!pipeline_running_ && !pipeline_paused_) {
-    oct_update_pending_ = true;
+}
+
+void MainWindow::clear_cut_geometry() {
+  cut_update_pending_ = false;
+  cut_geometry_.reset();
+  for (auto *widget : {xy_processed_widget_, xz_processed_widget_, yz_processed_widget_}) {
+    widget->set_slice_navigation_enabled(false);
   }
+  refresh_cut_guides();
 }
 
-void MainWindow::close_oct_viewer() {
-  oct_viewer_open_    = false;
-  oct_update_pending_ = false;
-  oct_geometry_.reset();
-  refresh_oct_guides();
-}
-
-void MainWindow::refresh_oct_guides() {
-  if (!oct_geometry_) {
+void MainWindow::refresh_cut_guides() {
+  if (!cut_geometry_) {
     for (auto *widget : {xy_processed_widget_, xz_processed_widget_, yz_processed_widget_}) {
       widget->set_slice_guides({});
     }
     return;
   }
-  const auto &geometry = *oct_geometry_;
+  const auto &geometry = *cut_geometry_;
   // [begin, end) of a View band as a fraction of its axis.
   const auto fraction = [&](int origin, int band_width, int extent) {
     const pipeline::Band band =
@@ -1567,16 +1523,14 @@ void MainWindow::initialize_display_widgets() {
 
   connect(render_widget_, &ImageRenderingWidget::settings_changed, this,
           &MainWindow::refresh_visualization_availability);
-  connect(render_widget_->image_combo(), qOverload<int>(&QComboBox::currentIndexChanged), this,
-          &MainWindow::apply_image_mode);
   connect(xy_processed_widget_, &TensorDisplayWidget::slice_position_requested, this,
-          [this](double x, double y) { move_oct_slices(x, y, std::nullopt); });
+          [this](double x, double y) { move_cut_slices(x, y, std::nullopt); });
   // XZ rows and YZ columns are depth.
   connect(xz_processed_widget_, &TensorDisplayWidget::slice_position_requested, this,
-          [this](double, double depth) { move_oct_slices(std::nullopt, std::nullopt, depth); });
+          [this](double, double depth) { move_cut_slices(std::nullopt, std::nullopt, depth); });
   connect(yz_processed_widget_, &TensorDisplayWidget::slice_position_requested, this,
-          [this](double depth, double) { move_oct_slices(std::nullopt, std::nullopt, depth); });
-  connect(view_widget_, &ViewWidget::settings_changed, this, &MainWindow::refresh_oct_guides);
+          [this](double depth, double) { move_cut_slices(std::nullopt, std::nullopt, depth); });
+  connect(view_widget_, &ViewWidget::settings_changed, this, &MainWindow::refresh_cut_guides);
   connect(view_widget_, &ViewWidget::reticle_toggled, this, [this](bool checked) {
     xy_processed_widget_->set_reticle_enabled(checked);
     if (checked) {
@@ -1652,9 +1606,6 @@ void MainWindow::connect_manager_signals() {
 
   connect(pipeline_manager_, &pipeline::Manager::update_pipeline_failure, this,
           &MainWindow::on_update_pipeline_failure);
-
-  connect(pipeline_manager_, &pipeline::Manager::oct_volume_ready, this,
-          &MainWindow::on_oct_volume_ready);
 
   connect(pipeline_manager_, &pipeline::Manager::update_record, this,
           &MainWindow::on_update_record);
@@ -1982,11 +1933,9 @@ void MainWindow::on_start_pipeline_success() {
   view_widget_->set_xy_extent(dims.width(), dims.height());
   xy_processed_widget_->set_fixed_aspect(dims);
   // The cuts' depth axis has no lateral pitch: stretch it so the cuts share the XY frame.
-  // OCT cuts keep their own shape, set when the volume is ready.
-  if (!render_widget_->is_oct_mode()) {
-    xz_processed_widget_->set_fixed_aspect(dims);
-    yz_processed_widget_->set_fixed_aspect(dims);
-  }
+  xz_processed_widget_->set_fixed_aspect(dims);
+  yz_processed_widget_->set_fixed_aspect(dims);
+  refresh_cut_geometry(get_pipeline_settings(), dims);
   xy_raw_widget_->set_fixed_aspect(guess_source_dims());
   shack_hartmann_widget_->set_fixed_aspect(dims);
   shack_hartmann_xcorr_widget_->set_fixed_aspect(dims);
@@ -2009,17 +1958,13 @@ void MainWindow::on_start_pipeline_success() {
   refresh_visualization_availability();
   display_workspace_->set_pipeline_running(true);
   refresh_command_bar();
-  if (oct_update_pending_) {
-    oct_update_pending_ = false;
-    update_if_running();
-  }
 
   monitor_widget_->pipeline_progress_bar_finished();
 }
 
 void MainWindow::on_start_pipeline_failure(const QString &error) {
   logger()->error("[MainWindow::on_start_pipeline_failure]");
-  close_oct_viewer();
+  clear_cut_geometry();
   pipeline_running_      = false;
   pipeline_paused_       = false;
   pause_requested_       = false;
@@ -2118,7 +2063,7 @@ void MainWindow::on_resume_pipeline_failure(const QString &error) {
 }
 
 void MainWindow::reset_pipeline_ui_after_stop() {
-  close_oct_viewer();
+  clear_cut_geometry();
   pipeline_running_      = false;
   pipeline_paused_       = false;
   pause_requested_       = false;
@@ -2261,7 +2206,7 @@ void MainWindow::on_metrics_updated(double input_fps) {
 void MainWindow::on_update_pipeline_success() {
   logger()->info("[MainWindow::on_update_pipeline_success]");
   update_in_progress_ = false;
-  import_widget_->set_start_enabled(pipeline_running_ || pipeline_paused_);
+  import_widget_->set_start_enabled(pipeline_running_);
   export_widget_->set_record_enabled(!export_in_progress_ && export_widget_->isChecked());
   export_widget_->set_stop_enabled(export_in_progress_);
 
@@ -2271,11 +2216,9 @@ void MainWindow::on_update_pipeline_success() {
   view_widget_->set_xy_extent(dims.width(), dims.height());
   xy_processed_widget_->set_fixed_aspect(dims);
   // The cuts' depth axis has no lateral pitch: stretch it so the cuts share the XY frame.
-  // OCT cuts keep their own shape, set when the volume is ready.
-  if (!render_widget_->is_oct_mode()) {
-    xz_processed_widget_->set_fixed_aspect(dims);
-    yz_processed_widget_->set_fixed_aspect(dims);
-  }
+  xz_processed_widget_->set_fixed_aspect(dims);
+  yz_processed_widget_->set_fixed_aspect(dims);
+  refresh_cut_geometry(get_pipeline_settings(), dims);
 
   shack_hartmann_widget_->set_fixed_aspect(dims);
   shack_hartmann_xcorr_widget_->set_fixed_aspect(dims);
@@ -2298,8 +2241,8 @@ void MainWindow::on_update_pipeline_success() {
   refresh_visualization_availability();
   display_workspace_->set_pipeline_running(true);
   refresh_command_bar();
-  if (oct_update_pending_) {
-    oct_update_pending_ = false;
+  if (cut_update_pending_) {
+    cut_update_pending_ = false;
     update_if_running();
   }
   if (pending_import_update_) {
@@ -2310,7 +2253,7 @@ void MainWindow::on_update_pipeline_success() {
 
 void MainWindow::on_update_pipeline_failure(const QString &error) {
   logger()->error("[MainWindow::on_update_pipeline_failure]");
-  close_oct_viewer();
+  clear_cut_geometry();
   pipeline_running_      = false;
   pipeline_paused_       = false;
   pause_requested_       = false;
@@ -2401,6 +2344,7 @@ void MainWindow::on_import_start_clicked() {
   display_workspace_->reset_visualization_content();
   refresh_command_bar();
   pipeline::Settings settings = get_pipeline_settings();
+  applied_settings_           = settings;
   auto               update   = [=]() { pipeline_manager_->update_pipeline(settings); };
 
   HOLOVIBES_CHECK(QMetaObject::invokeMethod(pipeline_manager_, update, Qt::QueuedConnection));
@@ -2423,13 +2367,12 @@ void MainWindow::on_import_start_clicked() {
 }
 
 void MainWindow::on_import_stop_clicked() {
-  // A paused OCT viewer still holds its volume in the Manager: stop it there too.
-  if (pipeline_paused_ && !oct_viewer_open_) {
+  if (pipeline_paused_) {
     reset_pipeline_ui_after_stop();
     return;
   }
 
-  HOLOVIBES_CHECK(pipeline_running_ || pipeline_paused_);
+  HOLOVIBES_CHECK(pipeline_running_);
   pause_requested_ = false;
   import_widget_->set_start_enabled(false);
   import_widget_->set_stop_enabled(false);
@@ -2552,7 +2495,6 @@ bool MainWindow::validate_inputs() {
   pipeline_queues_widget_->clear_input_batch_validation();
   pipeline_queues_widget_->clear_manual_queue_validation();
   view_widget_->clear_validation_styles();
-  oct_widget_->clear_validation_styles();
   render_widget_->autofocus_widget()->clear_validation_styles();
   configure_unsupported_features();
 
@@ -2659,9 +2601,6 @@ void MainWindow::apply_validation_result(const pipeline::ValidationResult &resul
         break;
       case SettingsField::View3DCuts:
         break;
-      case SettingsField::Oct:
-        oct_widget_->mark_invalid();
-        break;
       case SettingsField::PpAccumulation:
         view_widget_->mark_accumulation_invalid();
         break;
@@ -2735,7 +2674,6 @@ void MainWindow::refresh_validation_tooltips(const pipeline::ValidationResult &r
       FieldBinding{SettingsField::PpSpatialContrastMethod,
                    render_widget_->spatial_contrast_method()},
       FieldBinding{SettingsField::PpConvolution, render_widget_->convolution_combo()},
-      FieldBinding{SettingsField::Oct, oct_widget_},
       FieldBinding{SettingsField::PpRegistration, view_widget_->registration_check()},
       FieldBinding{SettingsField::RecordingPath, export_widget_->file_line_edit()},
       FieldBinding{SettingsField::RecordingCount, export_widget_->frames_spin()},
@@ -2822,7 +2760,6 @@ void MainWindow::setup_validation_connections() {
   connect(import_widget_, &ImportWidget::settings_changed, this, cb);
   connect(export_widget_, &ExportWidget::settings_changed, this, cb);
   connect(render_widget_, &ImageRenderingWidget::settings_changed, this, cb);
-  connect(oct_widget_, &OctWidget::settings_changed, this, cb);
   connect(pipeline_queues_widget_, &PipelineQueuesWidget::settings_changed, this, cb);
   connect(import_widget_, &ImportWidget::settings_changed, this,
           &MainWindow::update_queue_memory_estimate);
@@ -2859,7 +2796,6 @@ void MainWindow::setup_update_connections() {
   update_queue_memory_estimate();
 
   connect(render_widget_, &ImageRenderingWidget::settings_changed, this, cb);
-  connect(oct_widget_, &OctWidget::settings_changed, this, cb);
   connect(pipeline_queues_widget_, &PipelineQueuesWidget::settings_changed, this, cb);
   connect(import_widget_, &ImportWidget::settings_changed, this,
           &MainWindow::update_queue_memory_estimate);
@@ -2911,21 +2847,18 @@ void MainWindow::update_if_running() {
   if (loading_holofile_) {
     return;
   }
-  // A paused OCT viewer only stops playback: its volume can still be sliced. Any other change
-  // while paused, including a switch of image mode, is applied on the next Start.
-  const bool oct = render_widget_->is_oct_mode();
-  if (pipeline_paused_ && !(oct && oct_viewer_open_)) {
+  if (pipeline_paused_) {
     paused_settings_dirty_ = true;
     return;
   }
 
-  if (!pipeline_manager_ || (!pipeline_running_ && !pipeline_paused_)) {
+  if (!pipeline_manager_ || !pipeline_running_) {
     return;
   }
 
   if (update_in_progress_) {
-    // Slice moves arrive faster than updates: apply the latest one when the current one ends.
-    oct_update_pending_ = oct;
+    // Cut moves arrive faster than rebuilds: apply the latest one when the current one ends.
+    cut_update_pending_ = cut_geometry_.has_value();
     return;
   }
 
@@ -2933,14 +2866,27 @@ void MainWindow::update_if_running() {
     return;
   }
 
-  display_workspace_->reset_visualization_content();
+  pipeline::Settings settings = get_pipeline_settings();
+  const bool         only_cuts_moved =
+      applied_settings_ && pipeline::only_cut_ranges_changed(*applied_settings_, settings);
+
+  // With the 3D cuts open, the running graph moves its bands live: no rebuild, no pause.
+  if (only_cuts_moved && settings.view_3d_cuts) {
+    applied_settings_ = settings;
+    auto move         = [=]() { pipeline_manager_->update_cut_ranges(settings); };
+    HOLOVIBES_CHECK(QMetaObject::invokeMethod(pipeline_manager_, move, Qt::QueuedConnection));
+    return;
+  }
+
+  // Moving the cuts keeps the views: the rebuilt pipeline replaces the last images when ready.
+  if (!only_cuts_moved) {
+    display_workspace_->reset_visualization_content();
+  }
+  applied_settings_   = settings;
   update_in_progress_ = true;
-  // The paused viewer is now in sync with every setting, including earlier non-OCT edits.
-  paused_settings_dirty_ = false;
   import_widget_->set_start_enabled(false);
   refresh_command_bar();
-  pipeline::Settings settings = get_pipeline_settings();
-  auto               update   = [=]() { pipeline_manager_->update_pipeline(settings); };
+  auto update = [=]() { pipeline_manager_->update_pipeline(settings); };
   HOLOVIBES_CHECK(QMetaObject::invokeMethod(pipeline_manager_, update, Qt::QueuedConnection));
 }
 
@@ -2973,7 +2919,7 @@ QSize MainWindow::guess_source_dims() {
 }
 
 QSize MainWindow::processed_display_dims(QSize source_dims) const {
-  if (render_widget_->get_image_mode() == "Raw" || render_widget_->is_oct_mode()) {
+  if (render_widget_->get_image_mode() == "Raw") {
     return source_dims;
   }
   if (render_widget_->get_space_transform() == "Fresnel Diffraction") {
@@ -3044,10 +2990,7 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
 
   // Image Rendering Settings
   {
-    s.view_type = render_widget_->is_oct_mode()               ? ViewType::OCT
-                  : render_widget_->get_image_mode() == "Raw" ? ViewType::RAW
-                                                              : ViewType::PROCESSED;
-    s.oct       = oct_widget_->settings();
+    s.view_type = render_widget_->get_image_mode() == "Raw" ? ViewType::RAW : ViewType::PROCESSED;
 
     std::map<std::string, SpacialMethod> method_from_str{
         {"None", SpacialMethod::NONE},
@@ -3235,7 +3178,6 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
   using namespace holovibes::pipeline;
 
   signal_plot_time_window_seconds_ = s.signal_plot_time_window_seconds;
-  oct_widget_->set_settings(s.oct);
 
   // --- Advanced Settings ---
   {

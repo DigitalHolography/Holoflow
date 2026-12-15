@@ -17,9 +17,9 @@
 #include <array>
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <variant>
-
-#include "pipeline/oct_pipeline.hh"
+#include <vector>
 
 namespace holovibes::pipeline {
 
@@ -60,7 +60,6 @@ enum class RecordingMethod {
 enum class ViewType {
   PROCESSED,
   RAW,
-  OCT, ///< Offline OCT volume viewer; the live pipeline is not built.
 };
 
 enum class MomentType {
@@ -146,9 +145,6 @@ struct Settings {
   bool       view_shack_hartmann;
   bool       view_shack_hartmann_xcorr;
 
-  // OCT
-  OctSettings oct;
-
   // Post-processing
   int         pp_fps;
   bool        pp_fft_shift = false;
@@ -205,10 +201,15 @@ struct Settings {
     return recording_format == "holo" && recording_method == RecordingMethod::RAW &&
            (import_source != ImportSource::HOLOFILE);
   }
+
+  bool operator==(const Settings &) const = default;
 };
 
-/// True when going from `before` to `after` needs a new OCT volume. Slice positions, band widths
-/// and playback only change what is shown.
-bool oct_reconstruction_changed(const Settings &before, const Settings &after);
+/// True when `before` and `after` differ only in the X, Y and Z ranges of the cuts.
+bool only_cut_ranges_changed(const Settings &before, const Settings &after);
+
+/// Number of planes along the time transform output axis, which is the depth axis of the 3D cuts:
+/// the frequency bins of an FFT or RFFT, or the components of a Global PCA.
+int time_transform_depth(const Settings &settings);
 
 } // namespace holovibes::pipeline

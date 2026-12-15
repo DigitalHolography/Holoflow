@@ -100,6 +100,7 @@
 #include "holotask/syncs/shack_hartmann_slopes.hh"
 #include "holotask/syncs/short_time_fresnel_diffraction.hh"
 #include "holotask/syncs/spatial_contrast.hh"
+#include "holotask/syncs/spectral_cuts.hh"
 #include "holotask/syncs/unfold2d.hh"
 #include "holotask/syncs/wrap2pi.hh"
 #include "holotask/syncs/zernike_defocus_z_prop.hh"
@@ -174,6 +175,8 @@ protected:
   TDesc wrap2pi(const TDesc &X, holotask::syncs::Wrap2PiSettings s);
   TDesc resize(const TDesc &X, holotask::syncs::ResizeSettings s);
   std::vector<TDesc> registration_outputs(const TDesc &X, holotask::syncs::RegistrationSettings s);
+  std::vector<TDesc> spectral_cuts(const TDesc &X, std::string_view node_name,
+                                   holotask::syncs::SpectralCutsSettings s);
   TDesc zernike_from_slopes(const TDesc &X, holotask::syncs::ZernikeFromSlopesSettings s);
   TDesc zernike_phase(const TDesc &X, holotask::syncs::ZernikePhaseSettings s);
   TDesc concatenate(std::span<const TDesc> Xs, holonp::ConcatenateSettings s);

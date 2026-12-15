@@ -123,7 +123,7 @@ Settings cuts_settings() {
   return settings;
 }
 
-TEST(GraphBuilder3DCutsTest, ShowsTheSpectrumFromZStartAsDepthInBothCuts) {
+TEST(GraphBuilder3DCutsTest, ShowsTheWholeSpectrumAsDepthInBothCuts) {
   std::vector<size_t>      xy_shape;
   std::vector<size_t>      xz_shape;
   std::vector<size_t>      yz_shape;
@@ -137,10 +137,40 @@ TEST(GraphBuilder3DCutsTest, ShowsTheSpectrumFromZStartAsDepthInBothCuts) {
   const auto settings = cuts_settings();
   GraphBuilder(settings, registry).build();
 
-  const auto depth = static_cast<size_t>(kCutsTimeWindow - settings.time_z_begin);
+  const auto depth = static_cast<size_t>(time_transform_depth(settings));
+  EXPECT_EQ(depth, static_cast<size_t>(kCutsTimeWindow));
   EXPECT_EQ(xy_shape, (std::vector<size_t>{1, kFrameSize, kFrameSize}));
   EXPECT_EQ(xz_shape, (std::vector<size_t>{1, depth, kFrameSize}));
   EXPECT_EQ(yz_shape, (std::vector<size_t>{1, kFrameSize, depth}));
+}
+
+TEST(GraphBuilder3DCutsTest, ComputesEveryBandInOneLiveCutsNode) {
+  holoflow::core::Registry registry;
+  registry.register_sync("Holofile", std::make_unique<SourceFactory>());
+  registry.register_sync("DisplayTensorXY", std::make_unique<DisplayFactory>());
+  registry.register_sync("DisplayTensorXZ", std::make_unique<DisplayFactory>());
+  registry.register_sync("DisplayTensorYZ", std::make_unique<DisplayFactory>());
+  register_processing_tasks(registry);
+
+  const auto settings   = cuts_settings();
+  const auto graph      = GraphBuilder(settings, registry).build();
+  int        cuts_nodes = 0;
+  for (auto [vertex, end] = boost::vertices(graph); vertex != end; ++vertex) {
+    const auto &node = graph[*vertex];
+    if (node.kind != "SpectralCuts") {
+      continue;
+    }
+    ++cuts_nodes;
+    // The Manager sends the live bands to this exact name.
+    EXPECT_EQ(node.name, kCutsNodeName);
+    const auto &ranges = node.settings.at("ranges");
+    EXPECT_EQ(ranges.at("z_begin"), settings.time_z_begin);
+    EXPECT_EQ(ranges.at("z_end"), settings.time_z_end);
+    EXPECT_EQ(ranges.at("y_begin"), settings.time_y_begin);
+    EXPECT_EQ(ranges.at("x_end"), settings.time_x_end);
+    EXPECT_TRUE(node.settings.at("mirror_z_band").get<bool>());
+  }
+  EXPECT_EQ(cuts_nodes, 1);
 }
 
 TEST(GraphBuilder3DCutsTest, RejectsCutRangesOutsideTheImage) {

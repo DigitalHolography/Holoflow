@@ -118,6 +118,7 @@ private:
   TDesc build_spatial_contrast_input(TDesc H);
   void build_spatial_contrast_view(const TDesc &frames);
   void build_xy_view(const TDesc &FH_z);
+  void build_xy_post_processing(TDesc moment, const TDesc &FH_z);
   void build_xy_output(TDesc result, size_t discard_first, bool fixed_contrast_range = false);
   void build_3d_cuts(const TDesc &FH_z);
   TDesc build_freq_weights();
@@ -150,10 +151,6 @@ constexpr int kFrequencyAxis = 1;
 constexpr int kRowAxis       = 2;
 constexpr int kColumnAxis    = 3;
 
-// Axes of a [1, Nz, lateral] 3D cut once its batch and lateral range are averaged.
-constexpr int kCutDepthAxis   = 1;
-constexpr int kCutLateralAxis = 2;
-
 // Normalized circle through the frame corners: percentile clipping then uses every cut pixel.
 constexpr float kFrameCenter       = 0.5f;
 constexpr float kFrameCircumradius = std::numbers::sqrt2_v<float> / 2.0f;
@@ -162,6 +159,10 @@ constexpr holotask::syncs::PctClipSettings::Ellipse kFullFrameRoi{.cx    = kFram
                                                                   .rx    = kFrameCircumradius,
                                                                   .ry    = kFrameCircumradius,
                                                                   .angle = 0.0f};
+
+// 3D cut contrast when PCT is off: clips the DC rows without hiding the structure.
+constexpr float kCutContrastLowerPercentile = 0.5f;
+constexpr float kCutContrastUpperPercentile = 99.5f;
 
 // Display queues hand over one frame per read and keep a single spare frame.
 constexpr size_t kProcessedDisplayQueueDepth = 2;
@@ -314,12 +315,11 @@ holoflow::core::GraphSpec GraphBuilder::Impl::build() {
   TDesc FH_z = build_spatial_propagation(FH_current);
 
   if (s_.view_3d_cuts) {
+    // The cuts node also integrates the Z band of the XY view, so every band can move live.
     build_3d_cuts(FH_z);
-    // The XY view still integrates only the selected frequency band.
-    FH_z = select_frequency_band(FH_z);
+  } else {
+    build_xy_view(FH_z);
   }
-
-  build_xy_view(FH_z);
 
   return g_;
 }
@@ -998,6 +998,11 @@ void GraphBuilder::Impl::build_xy_view(const TDesc &FH_z) {
     result = fftshift(result, {{-2, -1}});
   }
 
+  build_xy_post_processing(result, FH_z);
+}
+
+void GraphBuilder::Impl::build_xy_post_processing(TDesc result, const TDesc &FH_z) {
+  // result is the [N, 1, H, W] moment, already shifted when pp_fft_shift is set.
   if (s_.pp_flatfield) {
     auto cutoff         = s_.pp_flatfield_cutoff_period_m;
     const auto [dy, dx] = post_propagation_pitch(s_, FH_z);
@@ -1090,51 +1095,57 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::processed_display_queue(const TDes
 }
 
 void GraphBuilder::Impl::build_3d_cuts(const TDesc &FH_z) {
-  // FH_z is [N, Nz, Hy, Hx]. Each cut averages its selected rows or columns and the batch,
-  // leaving one frame whose frequency axis plays the role of depth.
+  // FH_z is [N, Nz, Hy, Hx] and holds the whole time transform output. One node computes the XY
+  // moment of the Z band and the XZ and YZ cuts of the Y and X bands; it takes "set_cut_ranges"
+  // events, so moving a band does not rebuild the graph.
   using Target = holotask::syncs::ConversionSettings::Target;
   using Strat  = holotask::syncs::ConversionSettings::Strategy;
 
-  const auto cut_range = [](int begin, int end, size_t extent, const char *axis) {
+  const auto check_range = [](int begin, int end, size_t extent, const char *axis) {
     if (begin < 0 || begin >= end || static_cast<size_t>(end) > extent) {
       throw std::invalid_argument{
           std::format("3D cut {} range [{}, {}) must be non-empty and within [0, {})", axis, begin,
                       end, extent)};
     }
-    return holonp::SliceRange{begin, end};
   };
-  const auto rows = cut_range(s_.time_y_begin, s_.time_y_end, FH_z.shape.at(kRowAxis), "Y");
-  const auto cols = cut_range(s_.time_x_begin, s_.time_x_end, FH_z.shape.at(kColumnAxis), "X");
+  check_range(s_.time_y_begin, s_.time_y_end, FH_z.shape.at(kRowAxis), "Y");
+  check_range(s_.time_x_begin, s_.time_x_end, FH_z.shape.at(kColumnAxis), "X");
 
   TDesc magnitude = FH_z.dtype == holoflow::core::DType::F32 ? FH_z : abs(FH_z, {});
-  // Shift before slicing so the cut ranges match the coordinates of the displayed XY image.
+  // Shift before cutting so the cut ranges match the coordinates of the displayed XY image.
   if (s_.pp_fft_shift) {
     magnitude = fftshift(magnitude, {{kRowAxis, kColumnAxis}});
   }
 
-  // Bins below Z start, the DC term first, would dominate the contrast as they do for XY.
-  const auto depth = holonp::SliceRange{.start = s_.time_z_begin};
+  // Same weights as build_freq_weights: bin k is at k * df, and the mirrored FFT band is shifted
+  // down by the sampling frequency.
+  const double fs   = s_.input_sampling_frequency_hz;
+  const auto   cuts = spectral_cuts(
+      magnitude, kCutsNodeName,
+      {.ranges         = {s_.time_x_begin, s_.time_x_end, s_.time_y_begin, s_.time_y_end,
+                          s_.time_z_begin, s_.time_z_end},
+         .mirror_z_band  = s_.time_method == TimeMethod::FFT,
+         .weight_power   = s_.moment_type == MomentType::M0   ? 0
+                           : s_.moment_type == MomentType::M1 ? 1
+                                                                : 2,
+         .frequency_step = static_cast<float>(fs / static_cast<double>(s_.time_window)),
+         .mirror_shift   = static_cast<float>(fs)});
 
-  // The batch axis is kept as the single frame handed over by the display queue.
-  const auto average_cut = [this](const TDesc &cut, int lateral_axis) {
-    const auto lateral_mean = mean(ascontiguousarray(cut, {}), {{lateral_axis}, false});
-    return mean(lateral_mean, {{kBatchAxis}, true});
-  };
+  // Depth spans the whole transform output so the views map clicks to Z bins. The few DC rows
+  // would saturate a min/max scaling, so the cuts are always clipped to percentiles.
   const auto to_display = [this](TDesc cut) {
-    if (s_.pp_pctclip) {
-      cut = pct_clip(cut, {s_.pp_pctclip_lower, s_.pp_pctclip_upper, kFullFrameRoi});
-    }
+    const float lower = s_.pp_pctclip ? s_.pp_pctclip_lower : kCutContrastLowerPercentile;
+    const float upper = s_.pp_pctclip ? s_.pp_pctclip_upper : kCutContrastUpperPercentile;
+    cut               = pct_clip(cut, {lower, upper, kFullFrameRoi});
     return processed_display_queue(convert(cut, {Target::U8, Strat::Scaled}));
   };
 
-  // XZ: [1, Nz, Hx], depth along the rows.
-  const auto xz = average_cut(slice(magnitude, {{{}, depth, rows, {}}}), kRowAxis);
-  xz_processed_display(to_display(xz), {});
+  // XZ: [1, Nz, Hx], depth along the rows. YZ: [1, Hy, Nz], depth along the columns so the view
+  // shares its Y axis with XY.
+  xz_processed_display(to_display(cuts.at(1)), {});
+  yz_processed_display(to_display(cuts.at(2)), {});
 
-  // YZ: [1, Hy, Nz], depth along the columns so the view shares its Y axis with XY.
-  auto yz = average_cut(slice(magnitude, {{{}, depth, {}, cols}}), kColumnAxis);
-  yz      = ascontiguousarray(transpose(yz, {{kBatchAxis, kCutLateralAxis, kCutDepthAxis}}), {});
-  yz_processed_display(to_display(yz), {});
+  build_xy_post_processing(cuts.at(0), FH_z);
 }
 
 // -----------------------------------------------------------------------------

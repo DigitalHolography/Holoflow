@@ -25,28 +25,11 @@ struct Band {
   bool              operator==(const Band &) const = default;
 };
 
-/// One displayed slice of the [depth, height, width] OCT volume, in VolumeSlice terms.
-struct OctCut {
-  int  axis             = 0;     ///< Volume axis averaged over the band.
-  int  index            = 0;     ///< First averaged plane.
-  int  count            = 1;     ///< Number of averaged planes.
-  bool transpose        = false; ///< Swap the two remaining axes.
-  int  width            = 0;     ///< Displayed columns.
-  int  height           = 0;     ///< Displayed rows.
-  bool depth_in_rows    = false; ///< Rows are temporal-frequency bins (XZ).
-  bool depth_in_columns = false; ///< Columns are temporal-frequency bins (YZ).
-};
-
-/// Single source of the OCT view layout: which axis each view slices, how it is oriented, and how
-/// bands and clicks map to volume indices. XZ keeps depth along rows and YZ along columns, so both
-/// share their lateral axis with the XY view.
-class OctGeometry {
+/// Extents of the [depth, height, width] processed volume behind the 3D cuts, where depth is the
+/// time transform output. Maps clicks in the XY, XZ and YZ views to View bands.
+class CutGeometry {
 public:
-  OctGeometry(int depth, int height, int width);
-
-  [[nodiscard]] OctCut xy(Band z) const;
-  [[nodiscard]] OctCut xz(Band y) const;
-  [[nodiscard]] OctCut yz(Band x) const;
+  CutGeometry(int depth, int height, int width);
 
   /// Restrict `band` to [0, extent), keeping at least one plane.
   [[nodiscard]] Band clamp(Band band, int extent) const;
@@ -56,6 +39,8 @@ public:
   [[nodiscard]] int depth() const { return depth_; }
   [[nodiscard]] int height() const { return height_; }
   [[nodiscard]] int width() const { return width_; }
+
+  bool operator==(const CutGeometry &) const = default;
 
 private:
   int depth_;

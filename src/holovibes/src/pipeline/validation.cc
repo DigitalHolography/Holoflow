@@ -38,23 +38,14 @@ void add_issue(ValidationResult &result, ValidationSeverity severity, std::strin
 }
 
 bool requires_processed_pipeline(const Settings &settings) {
-  return settings.view_type == ViewType::PROCESSED;
+  return settings.view_type != ViewType::RAW;
 }
 
 int recording_batch_size(const Settings &settings) {
   return settings.recording_method == RecordingMethod::RAW ? settings.load_batch : 1;
 }
 
-int max_time_z_end(const Settings &settings) {
-  if (settings.view_type == ViewType::OCT) {
-    return settings.oct.window;
-  }
-  if (settings.time_method == TimeMethod::RFFT) {
-    return settings.time_window / 2 + 1;
-  }
-
-  return settings.time_window;
-}
+int max_time_z_end(const Settings &settings) { return time_transform_depth(settings); }
 
 } // namespace
 
@@ -359,28 +350,8 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
     }
   }
 
-  const bool oct = settings.view_type == ViewType::OCT;
-  if (oct) {
-    if (settings.import_source != ImportSource::HOLOFILE) {
-      add_issue(result, ValidationSeverity::Error, "oct_source_unsupported",
-                "OCT mode reads a .holo file; select a file input.",
-                {SettingsField::Oct, SettingsField::LoadPath});
-    }
-    const auto &o         = settings.oct;
-    const bool bad_filter = o.filter && (o.filter->inner < 0 || o.filter->outer <= o.filter->inner);
-    if (o.window < kOctMinWindow || !std::isfinite(o.temporal_focus_m) ||
-        !std::isfinite(o.temporal_pitch_m) || o.temporal_pitch_m <= 0.0 || bad_filter ||
-        o.playback_fps < 1 || o.playback_fps > kMaxOctPlaybackFps) {
-      add_issue(result, ValidationSeverity::Error, "oct_settings_invalid",
-                std::format("OCT needs a window of at least {} frames, a positive pitch, a ring "
-                            "filter with inner < outer and a playback rate of 1 to {} windows/s.",
-                            kOctMinWindow, kMaxOctPlaybackFps),
-                {SettingsField::Oct});
-    }
-  }
-
-  if (oct || (requires_processed_pipeline(settings) && !settings.pp_spatial_contrast &&
-              settings.time_method != TimeMethod::NONE)) {
+  if (requires_processed_pipeline(settings) && !settings.pp_spatial_contrast &&
+      settings.time_method != TimeMethod::NONE) {
     if (settings.time_z_end <= settings.time_z_begin) {
       add_issue(result, ValidationSeverity::Error, "time_z_range_invalid",
                 "Z range width must be strictly positive.",
@@ -396,7 +367,7 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
     const bool invalid_cut_range =
         settings.time_x_begin < 0 || settings.time_x_end <= settings.time_x_begin ||
         settings.time_y_begin < 0 || settings.time_y_end <= settings.time_y_begin;
-    if ((settings.view_3d_cuts || oct) && invalid_cut_range) {
+    if (settings.view_3d_cuts && invalid_cut_range) {
       add_issue(result, ValidationSeverity::Error, "view_3d_cuts_range_invalid",
                 "3D cut X and Y ranges must start at zero or above and have a strictly positive "
                 "width.",

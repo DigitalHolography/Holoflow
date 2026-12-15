@@ -43,7 +43,6 @@ constexpr auto kPrincipalPca = "Global PCA";
 constexpr auto kRfft         = "RFFT";
 constexpr auto kFft          = "FFT";
 constexpr auto kRawImage     = "Raw";
-constexpr auto kOctImage     = "OCT";
 
 QSpinBox *create_spin_box(QWidget *parent, int minimum, int maximum, int value) {
   auto *spin_box = new QSpinBox(parent);
@@ -96,7 +95,6 @@ bool ImageRenderingWidget::is_spatial_contrast_enabled() const {
 bool ImageRenderingWidget::is_local_pca_enabled() const {
   return get_time_transform() == kLocalPca;
 }
-bool ImageRenderingWidget::is_oct_mode() const { return get_image_mode() == kOctImage; }
 
 bool ImageRenderingWidget::is_3d_cuts_supported() const {
   // Cuts slice the frequency volume produced by the processed time transforms.
@@ -395,7 +393,7 @@ void ImageRenderingWidget::setup_ui() {
     ++row;
   };
 
-  add_combo_row("Image:", image_combo_, QStringList{kRawImage, "Processed", kOctImage});
+  add_combo_row("Image:", image_combo_, QStringList{kRawImage, "Processed"});
   add_spin_row("Time Stride:", time_stride_spin_, 1, kLargeSpinMax, 32);
   image_combo_->setCurrentText("Processed");
 
@@ -587,10 +585,8 @@ void ImageRenderingWidget::connect_signals() {
   });
 
   // Emit settings_changed for all control changes
-  connect(image_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
-    update_oct_controls();
-    emit settings_changed();
-  });
+  connect(image_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
+          [this]() { emit settings_changed(); });
   connect(time_stride_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
           &ImageRenderingWidget::settings_changed);
   connect(filter_2d_check_, &QCheckBox::toggled, this, &ImageRenderingWidget::settings_changed);
@@ -610,7 +606,7 @@ void ImageRenderingWidget::connect_signals() {
     emit settings_changed();
   });
   connect(asp_padding_check_, &QCheckBox::toggled, this, [this](bool enabled) {
-    asp_padding_controls_->setEnabled(enabled && !is_oct_mode());
+    asp_padding_controls_->setEnabled(enabled);
     emit settings_changed();
   });
   connect(asp_padded_width_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
@@ -684,7 +680,7 @@ void ImageRenderingWidget::update_asp_padding_visibility() {
   const bool visible = space_transform_combo_->currentText() == "Angular Spectrum";
   asp_padding_check_->setVisible(visible);
   asp_padding_controls_->setVisible(visible);
-  asp_padding_controls_->setEnabled(asp_padding_check_->isChecked() && !is_oct_mode());
+  asp_padding_controls_->setEnabled(asp_padding_check_->isChecked());
 }
 
 void ImageRenderingWidget::set_angular_spectrum_enabled(bool enabled) {
@@ -737,18 +733,6 @@ void ImageRenderingWidget::clear_validation_styles() {
   clear_validation_error(convolution_combo_);
   clear_validation_error(spatial_contrast_window_size_);
   clear_validation_error(spatial_contrast_method_);
-}
-
-void ImageRenderingWidget::update_oct_controls() {
-  const bool live = !is_oct_mode();
-  for (QWidget *control : std::initializer_list<QWidget *>{
-           time_stride_spin_, filter_2d_check_, filter_2d_inner_spin_, filter_2d_outer_spin_,
-           space_transform_combo_, asp_padding_check_, time_transform_combo_, pca_type_combo_,
-           time_window_spin_, focus_spin_, focus_slider_, convolution_combo_,
-           convolution_divide_check_}) {
-    control->setEnabled(live);
-  }
-  asp_padding_controls_->setEnabled(live && asp_padding_check_->isChecked());
 }
 
 } // namespace holovibes::ui

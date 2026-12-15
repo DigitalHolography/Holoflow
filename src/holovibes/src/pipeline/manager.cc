@@ -124,6 +124,7 @@
 #include "holotask/syncs/normalize.hh"
 #include "holotask/syncs/pca.hh"
 #include "holotask/syncs/pct_clip.hh"
+#include "holotask/syncs/spectral_cuts.hh"
 #include "holotask/syncs/registration.hh"
 #include "holotask/syncs/resize.hh"
 #include "holotask/syncs/shack_hartmann_slopes.hh"
@@ -135,8 +136,6 @@
 #include "holotask/syncs/zernike_from_slopes.hh"
 #include "holotask/syncs/zernike_phase.hh"
 #include "logger.hh"
-#include "pipeline/oct_contrast.hh"
-#include "pipeline/oct_session.hh"
 #include "pipeline/validation.hh"
 #include "settings_loader.hh"
 #include "tasks/sinks/display_signal_history.hh"
@@ -289,6 +288,7 @@ void Manager::register_components() {
   reg_sync<syncs::MemcpyFactory>(registry_, "Memcpy");
   reg_sync<syncs::PcaFactory>(registry_, "Pca");
   reg_sync<syncs::PctClipFactory>(registry_, "PctClip");
+  reg_sync<syncs::SpectralCutsFactory>(registry_, "SpectralCuts");
   reg_sync<syncs::CorrectPhaseFactory>(registry_, "CorrectPhase");
   reg_sync<syncs::ConvolutionFactory>(registry_, "Convolution");
   reg_sync<syncs::FlatfieldFactory>(registry_, "Flatfield");
@@ -457,7 +457,7 @@ void Manager::start_pipeline() {
     lock.lock();
   }
 
-  if (oct_session_ || (scheduler_ && scheduler_->is_running())) {
+  if (scheduler_ && scheduler_->is_running()) {
     const QString msg = "Pipeline is already running";
     logger()->error("[Manager::start_pipeline] {}", msg.toStdString());
     operation.set_outcome(holoflow::runtime::tracing::Outcome::Failure);
@@ -466,17 +466,12 @@ void Manager::start_pipeline() {
   }
 
   try {
-    if (s_.view_type == ViewType::OCT) {
-      start_oct();
-    } else {
-      configure_zernike_history(true);
-      build_and_run();
-    }
+    configure_zernike_history(true);
+    build_and_run();
     logger()->info("[Manager::start_pipeline] Pipeline started successfully");
     operation.set_outcome(holoflow::runtime::tracing::Outcome::Success);
     emit start_pipeline_success();
   } catch (const std::exception &e) {
-    stop_oct();
     stop_zernike_history(true);
     const QString msg = QString("Failed to start pipeline: %1").arg(e.what());
     logger()->error("[Manager::start_pipeline] {}", msg.toStdString());
@@ -492,14 +487,6 @@ void Manager::stop_pipeline() {
   {
     ScopedTrace scope("Acquire Manager Lock");
     lock.lock();
-  }
-
-  if (oct_session_) {
-    stop_oct();
-    logger()->info("[Manager::stop_pipeline] OCT viewer stopped");
-    operation.set_outcome(holoflow::runtime::tracing::Outcome::Success);
-    emit stop_pipeline_success();
-    return;
   }
 
   if (!scheduler_ || !scheduler_->is_running()) {
@@ -557,15 +544,6 @@ void Manager::pause_pipeline() {
   {
     ScopedTrace scope("Acquire Manager Lock");
     lock.lock();
-  }
-
-  if (oct_session_) {
-    // The volume stays on the GPU so slices can still be explored while playback is paused.
-    oct_paused_ = true;
-    oct_session_->pause();
-    operation.set_outcome(holoflow::runtime::tracing::Outcome::Success);
-    emit stop_pipeline_success();
-    return;
   }
 
   if (!scheduler_ || !scheduler_->is_running()) {
@@ -628,13 +606,6 @@ void Manager::resume_pipeline() {
     emit resume_pipeline_failure(msg);
     return;
   }
-  if (oct_session_) {
-    oct_paused_ = false;
-    apply_oct_playback();
-    operation.set_outcome(holoflow::runtime::tracing::Outcome::Success);
-    emit resume_pipeline_success();
-    return;
-  }
   if (!compiler_output_ || settings_dirty_) {
     const QString msg = "No unchanged compiled pipeline is available to resume";
     logger()->error("[Manager::resume_pipeline] {}", msg.toStdString());
@@ -665,7 +636,6 @@ void Manager::update_recording_path(const std::string &new_path) {
       {"record_path", new_path},
   };
 
-  // The OCT viewer has no live graph and records nothing.
   if (!scheduler_ || !scheduler_->is_running()) {
     return;
   }
@@ -677,6 +647,28 @@ void Manager::update_recording_path(const std::string &new_path) {
   }
 }
 
+void Manager::update_cut_ranges(const Settings &settings) {
+  if (!scheduler_ || !scheduler_->is_running() || !s_.view_3d_cuts ||
+      !only_cut_ranges_changed(s_, settings)) {
+    update_pipeline(settings);
+    return;
+  }
+
+  auto payload = nlohmann::json(holotask::syncs::SpectralCutsRanges{
+      settings.time_x_begin, settings.time_x_end, settings.time_y_begin, settings.time_y_end,
+      settings.time_z_begin, settings.time_z_end});
+  payload["type"] = "set_cut_ranges";
+  if (!scheduler_->ui_try_send(kCutsNodeName, std::move(payload))) {
+    logger()->warn("[Manager::update_cut_ranges] cuts node unreachable, rebuilding the graph");
+    update_pipeline(settings);
+    return;
+  }
+
+  // The running graph now holds these bands: later rebuilds and resumes must keep them.
+  std::lock_guard lock(mtx_);
+  s_ = settings;
+}
+
 void Manager::update_pipeline(const Settings &settings) {
   OperationTrace operation("update");
   logger()->info("[Manager::update_pipeline] Updating pipeline settings...");
@@ -685,30 +677,13 @@ void Manager::update_pipeline(const Settings &settings) {
     ScopedTrace scope("Acquire Manager Lock");
     lock.lock();
   }
-  const Settings previous = s_;
   {
     ScopedTrace scope("Copy Pipeline Settings");
     s_              = settings;
     settings_dirty_ = true;
   }
 
-  const bool live_running = scheduler_ && scheduler_->is_running();
-  if (oct_session_ || (live_running && s_.view_type == ViewType::OCT)) {
-    try {
-      update_oct(previous);
-      operation.set_outcome(holoflow::runtime::tracing::Outcome::Success);
-      emit update_pipeline_success();
-    } catch (const std::exception &e) {
-      stop_oct();
-      const QString msg = QString("Failed to update pipeline: %1").arg(e.what());
-      logger()->error("[Manager::update_pipeline] {}", msg.toStdString());
-      operation.set_outcome(holoflow::runtime::tracing::Outcome::Failure);
-      emit update_pipeline_failure(msg);
-    }
-    return;
-  }
-
-  if (!live_running) {
+  if (!scheduler_ || !scheduler_->is_running()) {
     try {
       configure_zernike_history(false);
       logger()->debug(
@@ -1318,106 +1293,6 @@ void Manager::guess_source_dims() {
   }
 
   HOLOVIBES_UNIMPLEMENTED();
-}
-
-// -------------------------------------------------------------------------------------------------
-// OCT viewer
-// -------------------------------------------------------------------------------------------------
-
-void Manager::start_oct() {
-  // Release the live graph's working set: OCT needs the VRAM for its window and volume.
-  scheduler_.reset();
-  compiler_output_.reset();
-  settings_dirty_ = true;
-  oct_paused_     = false;
-  oct_session_    = std::make_unique<OctSession>();
-  reconstruct_oct();
-}
-
-void Manager::stop_oct() { oct_session_.reset(); }
-
-void Manager::update_oct(const Settings &previous) {
-  if (s_.view_type != ViewType::OCT) {
-    // A paused viewer only closes: the live graph starts on the next Start, not here.
-    const bool start_live = !oct_paused_;
-    stop_oct();
-    if (start_live) {
-      configure_zernike_history(true);
-      build_and_run();
-    }
-    return;
-  }
-  if (!oct_session_) {
-    stop_live_pipeline();
-    start_oct();
-    return;
-  }
-  // The playback rate paces the graph's reader, so changing it restarts the graph too.
-  if (oct_reconstruction_changed(previous, s_) ||
-      previous.oct.playback_fps != s_.oct.playback_fps) {
-    reconstruct_oct();
-  } else {
-    present_oct();
-    apply_oct_playback();
-  }
-}
-
-void Manager::reconstruct_oct() {
-  oct_session_->start(s_.load_path, s_.oct, s_.spacial_lambda, [this]() { queue_oct_present(); });
-  const auto &geometry = oct_session_->geometry();
-  emit        oct_volume_ready(geometry.depth(), geometry.height(), geometry.width());
-  present_oct();
-  apply_oct_playback();
-}
-
-void Manager::apply_oct_playback() {
-  if (s_.oct.playback && !oct_paused_) {
-    oct_session_->resume();
-  } else {
-    oct_session_->pause();
-  }
-}
-
-void Manager::queue_oct_present() {
-  // Runs on the OCT graph thread. Volumes can arrive faster than they are shown: keep one pending.
-  if (oct_present_queued_.exchange(true)) {
-    return;
-  }
-  const auto present = [this]() {
-    oct_present_queued_ = false;
-    const std::lock_guard lock(mtx_);
-    if (oct_session_) {
-      present_oct();
-    }
-  };
-  HOLOVIBES_CHECK(QMetaObject::invokeMethod(this, present, Qt::QueuedConnection));
-}
-
-void Manager::present_oct() {
-  const auto &geometry = oct_session_->geometry();
-  present_oct_slice(xy_processed_widget_,
-                    geometry.xy({.begin = s_.time_z_begin, .end = s_.time_z_end}));
-  present_oct_slice(xz_processed_widget_,
-                    geometry.xz({.begin = s_.time_y_begin, .end = s_.time_y_end}));
-  present_oct_slice(yz_processed_widget_,
-                    geometry.yz({.begin = s_.time_x_begin, .end = s_.time_x_end}));
-}
-
-void Manager::present_oct_slice(ui::TensorDisplayWidget *widget, const OctCut &cut) {
-  QByteArray          frame = oct_session_->slice(cut);
-  const ContrastRange range =
-      percentile_contrast({reinterpret_cast<const float *>(frame.constData()),
-                           static_cast<size_t>(frame.size()) / sizeof(float)},
-                          cut);
-  QPointer<ui::TensorDisplayWidget> safe_widget(widget);
-  auto present = [safe_widget, frame = std::move(frame), cut, range]() {
-    if (!safe_widget) {
-      return;
-    }
-    safe_widget->set_value_range(range.minimum, range.maximum);
-    safe_widget->presentTensor(frame, cut.width, cut.height, holoflow::core::DType::F32);
-  };
-  HOLOVIBES_CHECK(QMetaObject::invokeMethod(widget, std::move(present), Qt::QueuedConnection));
 }
 
 } // namespace holovibes::pipeline
