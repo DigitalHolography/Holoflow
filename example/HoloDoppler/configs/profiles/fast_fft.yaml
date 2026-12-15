@@ -131,7 +131,7 @@ steady_state: true
 nsight:
   # Launch Nsight Systems from the CLI and save one timed capture in the output directory.
   # Default: false
-  enabled: false
+  enabled: true
   # Project NVTX task names onto CUDA graph kernels. Disable for CUDA-only tracing.
   # Default: true
   task_attribution: true
@@ -142,7 +142,7 @@ nsight:
   # Seconds to capture before stopping execution automatically.
   # Default: 5.0
   # Constraints: exclusiveMinimum=0
-  capture_seconds: 1.5
+  capture_seconds: 0.5
 outputs:
   # Default: null
   directory: "C:\\Users\\guill\\Documents\\holofiles_data\\holoflow_holodoppler_out"
