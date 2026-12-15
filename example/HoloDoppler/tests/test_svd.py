@@ -139,6 +139,7 @@ def test_svd_pipeline_dispatch(tmp_path, hf, low_hz, selected):
                  and inputs.get((name, 1)) == conjugate)
         assert inputs[pair, 0] == inputs[reversed_view, 0]
         with trace.compile(tmp_path, capture=False, cooperative_fusion=True, fuse_specialized_tasks=False) as execution:
+            assert "cuda-reduce-broadcast" in execution.cooperative_paths.values()
             hf._native.flush_diagnostics()
             dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
             coefficient, = (line for line in dot.splitlines() if 'label="svd_dft' in line)
@@ -200,9 +201,12 @@ def test_svd_replay(tmp_path, hf, monkeypatch, schedule, n, settings, phase):
     _check_replay(tmp_path, monkeypatch, schedule, n, settings, phase, ranges)
 
 
-def test_paired_svd_replay(tmp_path, hf, monkeypatch):
-    _check_replay(tmp_path, monkeypatch, "selected", 32, dict(mode="signed_count", count=4),
-                  False, [[7, 14], [19, 26]])
+@pytest.mark.parametrize("settings", [
+    dict(mode="signed_count", count=4),
+    dict(mode="number_of_values", threshold=4, remove_dc=True),
+])
+def test_paired_svd_replay(tmp_path, hf, monkeypatch, settings):
+    _check_replay(tmp_path, monkeypatch, "selected", 32, settings, False, [[7, 14], [19, 26]])
 
 
 def _check_replay(tmp_path, monkeypatch, schedule, n, settings, phase, ranges):

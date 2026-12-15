@@ -252,6 +252,66 @@ class FiniteTest(unittest.TestCase):
                     if any(task["name"] in names for task in s["tasks"])]
         self.assertGreater(section["launches"], 0, section["blockers"])
 
+    def test_cast_reduce_broadcast(self):
+        rng = np.random.default_rng(814)
+        path = "cuda-reduce-broadcast"
+        for depth, axis, mode in (
+            (32, 0, "mean"), (64, -3, "reverse"), (32, 0, "sum"), (32, 0, "multiply"),
+            (32, 0, "shared-cast"), (32, 0, "shared-mean"), (32, 0, "unfused"),
+            (32, 1, "other-axis"), (32, 0, "squeezed"), (15, 0, "short"),
+            (32, 0, "strided"), (32, 0, "float32"),
+        ):
+            with self.subTest(depth=depth, axis=axis, mode=mode):
+                samples = rng.integers(0, 256, (6 * depth, 7, 13), dtype=np.uint8)
+                self.path.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 8, 13, 7,
+                                                  len(samples), samples.nbytes, 0, bytes(35))
+                                      + samples.tobytes())
+                keep = mode != "squeezed"
+                total = mode in ("sum", "other-axis", "short")
+
+                def combine(x, stat):
+                    if mode == "multiply":
+                        return x * stat
+                    return stat - x if mode == "reverse" else x - stat
+
+                def pipeline():
+                    raw = hf.sources.holofile(self.path, batch_size=depth, loop=False).to("device")
+                    if mode == "float32":
+                        raw = raw.astype(hf.float32)
+                    raw = hf.batch_queue(raw, 2 * depth, depth, depth)
+                    if mode == "strided":
+                        raw = raw[:, :, ::-1]
+                    x = raw if mode == "float32" else raw.astype(hf.float32)
+                    reduce = hf.numpy.sum if total else hf.mean
+                    stat = reduce(x, axis=axis, keepdims=keep)
+                    y = combine(x, stat)
+                    result = hf.sinks.numpy(hf.batch_queue(y, 2 * depth, depth, depth))
+                    if mode.startswith("shared"):
+                        return result, hf.sinks.numpy(x if mode == "shared-cast" else stat)
+                    return result
+
+                with hf.trace(pipeline).compile(log_dir=self.directory.name, capture=False,
+                                                cooperative_fusion=mode != "unfused",
+                                                fuse_specialized_tasks=False) as execution:
+                    selected = execution.cooperative_paths.values()
+                    self.assertEqual(path in selected, mode in ("mean", "reverse", "sum", "multiply"))
+                    if mode in ("short", "float32"):
+                        self.assertIn("cuda-map", selected)
+                    execution.start()
+                    result = execution.result()
+                if path in selected:
+                    self.assert_replayed(execution, path)
+                x = samples.astype(np.float32).reshape(-1, depth, 7, 13)
+                if mode == "strided":
+                    x = x[..., ::-1]
+                stat = (np.sum if total else np.mean)(x, axis=1 + axis % 3, keepdims=True)
+                if mode.startswith("shared"):
+                    result, other = result
+                    extra = x if mode == "shared-cast" else stat
+                    np.testing.assert_array_equal(other, extra.reshape(-1, 7, 13))
+                expected = combine(x, stat)
+                np.testing.assert_array_equal(result, expected.reshape(samples.shape))
+
     def test_fft_sensor_load(self):
         for dtype, size, width, mode in (
             (np.uint8, 7, 8, "callback"), (np.uint16, 32, 5, "callback"),

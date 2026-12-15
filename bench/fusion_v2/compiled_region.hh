@@ -162,6 +162,8 @@ public:
       throw std::runtime_error("Expected one resident section");
     for (auto v : plan_->sections.front().const_sync_topo) {
       const auto &n = plan_->graph[v];
+      if (n.evaluated && n.spec.kind == "numpy.scalar")
+        continue;
       if (!constants.contains(n.spec.name))
         throw std::runtime_error("Unexpected hoisted computation: " + n.spec.name);
       inputs_.emplace(n.out_tids.at(0), n.spec.name);

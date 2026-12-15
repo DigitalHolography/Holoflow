@@ -210,8 +210,48 @@ struct Map final : hc::ISyncTask, hc::fusion::ExecutionPath {
   curaii::unique_device_ptr<float2> partial;
   size_t                            count;
   unsigned                          blocks;
-  bool                              grid = false;
+  bool                              grid      = false;
+  bool                              broadcast = false;
   std::vector<size_t>               ports;
+
+  // A thread owns one column of a compact stack. Keep the original bytes until
+  // the reduction is complete, then replay the cast when consuming the result.
+  // Up to 64 bytes sum exactly in float32. Both supported divisors are powers
+  // of two, so serial accumulation gives the same statistic as the tree reduction.
+  Map(const Region &r, bool mean, const hc::SyncCreateCtx &ctx)
+      : stream(ctx.stream), count(r.stages[1].output.num_elements()),
+        blocks(static_cast<unsigned>(std::min<size_t>(65535, (count + 255) / 256))),
+        broadcast(true), ports{0} {
+    const auto &cast = *r.stages[0].scalar;
+    const auto &op   = *r.stages[2].scalar;
+    auto        source =
+        std::format(R"(
+namespace cast {{ {} }}
+namespace combine {{ {} }}
+extern "C" __global__ void map_kernel(const unsigned char* input, float* output, size_t columns) {{
+  constexpr int extent = {};
+  for (size_t i = size_t(blockIdx.x)*blockDim.x + threadIdx.x; i < columns;
+       i += size_t(gridDim.x)*blockDim.x) {{
+    unsigned char samples[extent];
+    float sum = 0;
+    #pragma unroll
+    for (int j = 0; j < extent; ++j) {{
+      samples[j] = input[i + j*columns];
+      sum += cast::{}(samples[j]);
+    }}
+    const float reduced = {};
+    #pragma unroll
+    for (int j = 0; j < extent; ++j) {{
+      const float value = cast::{}(samples[j]);
+      output[i + j*columns] = combine::{}({});
+    }}
+  }}
+}})",
+                    cast.device_source, op.device_source, r.inputs.front().shape.front(),
+                    cast.entry, mean ? "sum / float(extent)" : "sum", cast.entry, op.entry,
+                    r.stages[2].args.front() == 0 ? "value, reduced" : "reduced, value");
+    kernel = jit::compile_map(source);
+  }
 
   Map(const Region &r, const hc::SyncCreateCtx &ctx)
       : stream(ctx.stream), count(r.stages.back().output.num_elements()) {
@@ -252,6 +292,8 @@ struct Map final : hc::ISyncTask, hc::fusion::ExecutionPath {
     }
   }
   std::string_view execution_path() const override {
+    if (broadcast)
+      return "cuda-reduce-broadcast";
     if (!partial)
       return "cuda-map";
     return grid ? "extrema-grid" : "extrema-two-pass";
@@ -294,5 +336,8 @@ struct Map final : hc::ISyncTask, hc::fusion::ExecutionPath {
 } // namespace
 TaskPtr make_map(const Region &r, const hc::SyncCreateCtx &ctx) {
   return std::make_unique<Map>(r, ctx);
+}
+TaskPtr make_broadcast(const Region &r, bool mean, const hc::SyncCreateCtx &ctx) {
+  return std::make_unique<Map>(r, mean, ctx);
 }
 } // namespace numpy::opt

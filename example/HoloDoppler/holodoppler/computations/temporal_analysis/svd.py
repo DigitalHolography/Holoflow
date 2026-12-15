@@ -129,8 +129,7 @@ def center_frames(field, settings):
     if settings.mode == "signed_count" or not settings.remove_dc:
         return field
     samples = field.astype(hnp.float32) if field.dtype != hnp.float32 else field
-    # Multiplication and broadcast addition share one cooperative map.
-    return samples + hnp.mean(samples, axis=0, keepdims=True) * -1.0
+    return samples - hnp.mean(samples, axis=0, keepdims=True)
 
 
 def _use_selected(n, bins, centered, real, cooperative):

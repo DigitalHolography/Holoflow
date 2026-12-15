@@ -172,16 +172,54 @@ void check(bool valid) {
 }
 
 struct Plan : Region {
-  const ProductBackend    *backend{};
-  bool                     u8_product{};
-  std::array<int, 2>       ports{};
-  std::array<hc::TDesc, 2> operands;
-  unsigned                 absorbable{};
-  Cost                     baseline;
-  Placement                placement{};
+  const ProductBackend                        *backend{};
+  std::optional<hc::fusion::AdditiveReduction> broadcast;
+  bool                                         u8_product{};
+  std::array<int, 2>                           ports{};
+  std::array<hc::TDesc, 2>                     operands;
+  unsigned                                     absorbable{};
+  Cost                                         baseline;
+  Placement                                    placement{};
 };
 
 uint64_t bytes(const hc::TDesc &desc) { return desc.num_elements() * hc::size_of(desc.dtype); }
+
+bool compact(const hc::TDesc &x) {
+  return x.mem_loc == hc::MemLoc::Device && !x.offset &&
+         x.strides == hc::TDesc(x.shape, x.dtype, x.mem_loc).strides;
+}
+
+bool byte_stack(const hc::TDesc &x) {
+  return x.dtype == hc::DType::U8 && x.rank() > 1 && (x.shape[0] == 32 || x.shape[0] == 64) &&
+         compact(x);
+}
+
+bool leading_broadcast(Inputs in) {
+  if (in.size() != 2 || in[0].rank() < 2 || in[0].rank() != in[1].rank())
+    return false;
+  const auto &a = in[0].shape, &b = in[1].shape;
+  return in[0].dtype == hc::DType::F32 && in[1].dtype == hc::DType::F32 &&
+         (a[0] == 1) != (b[0] == 1) && std::equal(a.begin() + 1, a.end(), b.begin() + 1) &&
+         compact(in[0]) && compact(in[1]);
+}
+
+// Match x op reduce(x) in either operand order, with no external consumers of
+// x or the statistic. Only a private cast can be absorbed into the reduction.
+std::optional<std::pair<Vertex, Vertex>> broadcast_operands(const Graph &g, Vertex v) {
+  if (in_degree(v, g) != 2 || !leading_broadcast(g[v].infer.input_descs))
+    return {};
+  auto edge   = in_edges(v, g).first;
+  auto x      = source(*edge++, g);
+  auto reduce = source(*edge, g);
+  if (out_degree(reduce, g) == 2)
+    std::swap(x, reduce);
+  if (out_degree(x, g) != 2 || g[x].infer.output_descs.size() != 1 ||
+      (g[reduce].spec.kind != "Mean" && g[reduce].spec.kind != "numpy.sum") ||
+      out_degree(reduce, g) != 1 || in_degree(reduce, g) != 1 ||
+      source(*in_edges(reduce, g).first, g) != x)
+    return {};
+  return std::pair{x, reduce};
+}
 
 // Charge a buffer once per pass that consumes it. A two-pass reduction
 // rereads the inputs used to recompute shared pointwise expressions.
@@ -290,15 +328,32 @@ Plan resolve(const hc::Registry &registry, Inputs inputs, const Json &recipe) {
   Plan plan;
   plan.inputs.assign(inputs.begin(), inputs.end());
   const auto &steps = recipe.at("stages");
-  check(steps.is_array() && steps.size() >= 2 && steps.size() <= limit);
+  check(steps.is_array() && !steps.empty() && steps.size() <= limit);
   check(recipe.at("exports") == Json::array({steps.size() - 1}));
+  if (steps.size() == 1)
+    check(steps[0].at("kind") == "numpy.subtract" && leading_broadcast(inputs));
+  if (steps.size() == 3 && (steps[1].at("kind") == "Mean" || steps[1].at("kind") == "numpy.sum")) {
+    check(inputs.size() == 1 && byte_stack(inputs.front()));
+    check(
+        steps[0].at("kind") == "numpy.astype" && steps[0].at("args") == Json::array({-1}) &&
+        steps[1].at("args") == Json::array({0}) &&
+        (steps[2].at("args") == Json::array({0, 1}) || steps[2].at("args") == Json::array({1, 0})));
+    const auto &reducer = registry.get_sync(steps[1].at("kind").get<std::string>());
+    const auto *meta    = dynamic_cast<const hc::fusion::Reduction *>(&reducer);
+    check(meta != nullptr);
+    const auto spec = meta->reduction(steps[1].at("settings"));
+    check(spec.keepdims && spec.axes.size() == 1 &&
+          (spec.axes[0] == 0 || spec.axes[0] == -int(inputs.front().rank())));
+    plan.broadcast = spec;
+  }
   int               product = -1;
   std::vector<bool> used(steps.size());
   for (const auto &step : steps) {
     const auto  kind    = step.at("kind").get<std::string>();
     const auto &factory = registry.get_sync(kind);
     auto       *meta    = dynamic_cast<const Metadata *>(&factory);
-    check(meta != nullptr);
+    const bool  reduce  = plan.broadcast && plan.stages.size() == 1;
+    check(meta != nullptr || reduce);
     auto                   args = step.at("args").get<std::vector<int>>();
     std::vector<hc::TDesc> in;
     for (int ref : args) {
@@ -314,6 +369,11 @@ Plan resolve(const hc::Registry &registry, Inputs inputs, const Json &recipe) {
     auto        scalar   = factory.pointwise(in, settings);
     int         index    = static_cast<int>(plan.stages.size());
 
+    if (plan.broadcast) {
+      check(output.dtype == hc::DType::F32 && (reduce || scalar.has_value()));
+      plan.stages.push_back({Law::unknown, std::move(args), output, scalar, settings});
+      continue;
+    }
     if (meta->law() == Law::product) {
       check(product < 0);
       product      = index;
@@ -412,7 +472,7 @@ public:
     hc::InferResult result{plan.inputs, {plan.stages.back().output},
                            {},          std::vector<bool>(in.size()),
                            {false},     hc::TaskKind::Sync};
-    result.specialize_scalar_inputs = !plan.u8_product && !plan.backend;
+    result.specialize_scalar_inputs = !plan.u8_product && !plan.backend && !plan.broadcast;
     return result;
   }
   TaskPtr create(Inputs in, const Json &settings, const hc::SyncCreateCtx &ctx) const override {
@@ -425,6 +485,8 @@ public:
       return make_u8_product(in, ctx);
     if (plan.backend)
       return std::make_unique<ProductTask>(plan, ctx);
+    if (plan.broadcast)
+      return make_broadcast(plan, plan.broadcast->mean, ctx);
     return make_map(plan, ctx);
   }
   void propose_regions(const Graph &, std::span<const Vertex>, std::vector<Offer> &) const override;
@@ -478,7 +540,17 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
     // Visit users before producers. An intermediate may be read repeatedly,
     // provided every use is inside this offer.
     std::set<Vertex, decltype(earlier)> frontier(earlier);
-    frontier.insert(root);
+    auto shared    = !product ? broadcast_operands(g, root) : std::nullopt;
+    bool broadcast = shared && g[shared->first].spec.kind == "numpy.astype" &&
+                     g[shared->first].infer.input_descs.size() == 1 &&
+                     byte_stack(g[shared->first].infer.input_descs.front());
+    // Outside the single-pass domain, specialize only the indexing in the
+    // final subtraction. Larger regions still have priority over this map.
+    bool specialize = shared && !broadcast && g[root].spec.kind == "numpy.subtract";
+    if (broadcast)
+      members.insert({shared->first, shared->second, root});
+    else
+      frontier.insert(root);
     while (!frontier.empty() && members.size() < limit) {
       auto v = *frontier.rbegin();
       frontier.erase(v);
@@ -509,7 +581,7 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
       v = target(*out_edges(v, g).first, g);
       members.insert(v);
     }
-    if (members.size() < 2 || !members.contains(last))
+    if ((members.size() < 2 && !specialize) || !members.contains(last))
       continue;
     Offer offer;
     offer.replacement      = g[last].spec;
@@ -576,7 +648,7 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
           original.pass(reads, bytes(stage.output));
         }
         auto fused = map_cost(plan, g, offer);
-        if (original.launches < 2 || !(fused < original))
+        if (!specialize && (original.launches < 2 || !(fused < original)))
           continue;
         recipe["original_bytes"]     = original.bytes;
         recipe["original_launches"]  = original.launches;

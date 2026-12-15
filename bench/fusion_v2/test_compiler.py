@@ -27,6 +27,24 @@ from study import load_gpu
 
 
 class CompilerTest(unittest.TestCase):
+    def test_evaluated_scalar_in_broadcast(self):
+        x = np.arange(60, dtype=np.float32).reshape(4, 3, 5)
+        op = numpy_pca.op
+        stages = [
+            dict(name="mean", kind="Mean", inputs=["input"], settings=dict(axis=[0], keepdims=True)),
+            op("minus_one", "scalar", value=-1., dtype="F32", device="Device"),
+            op("neg", "multiply", "mean", "minus_one"),
+            op("center", "add", "input", "neg"),
+        ]
+        p = gpu.Program()
+        inputs = {"input": gpu.upload(x.shape, "F32", x.tobytes())}
+        out, raw = p.compiled_graph(inputs, json.dumps(stages), True, set())
+        self.assertIn("cuda-map", [s.get("backend") for s in json.loads(raw)["stages"]])
+        p.prepare()
+        p.sample(2)
+        actual = np.frombuffer(out.download(), np.float32).reshape(out.shape)
+        np.testing.assert_array_equal(actual, x - x.mean(axis=0, keepdims=True))
+
     def test_flatfield_boundaries_and_zero_background(self):
         ff = numpy_flatfield
         shape = ff.IMAGES[0]
