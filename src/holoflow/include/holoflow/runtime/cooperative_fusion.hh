@@ -43,7 +43,8 @@ inline std::vector<Offer> discover(const Graph &graph, const core::Registry &reg
   std::set<Vertex>                             scalars;
   for (auto v : order) {
     const auto &node = graph[v];
-    if (node.infer.input_descs.empty() || node.infer.input_descs.size() > 2 ||
+    if (node.infer.constness == core::ConstInferenceState::Constant ||
+        node.infer.input_descs.empty() || node.infer.input_descs.size() > 2 ||
         in_degree(v, graph) != node.infer.input_descs.size() ||
         node.infer.output_descs.size() != 1 || !registry.is_sync_registered(node.spec.kind))
       continue;

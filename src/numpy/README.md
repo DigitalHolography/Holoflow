@@ -24,7 +24,13 @@ For contiguous 32 × 32 float32 inputs, `linalg.eigh` uses single-matrix cuSOLVE
 
 ## Cooperative planning
 
-The NumPy registry opts into additional offers with `numpy::optimizer`. A map can combine up to 64 stages, including shared expressions, transposes, and broadcast operands. It reuses intermediate values at the same coordinates and leaves externally observed values available to other consumers. Float32 literals can be passed as kernel arguments. A float32 to uint8 cast truncates finite values toward zero and wraps modulo 256. Nonfinite values become zero.
+The NumPy registry opts into additional offers with `numpy::optimizer`. A map can combine up to 64 stages, including shared expressions, transposes, and broadcast operands. It reuses intermediate values at the same coordinates and leaves externally observed values available to other consumers. A float32 to uint8 cast truncates finite values toward zero and wraps modulo 256. Nonfinite values become zero.
+
+Cooperative fusion targets recurring work. Constant producers retain their original graph IDs, edges and other consumers. NumPy algebra maps can embed a constant float32 input with exactly one element, including a view or a reduction with retained axes. During compilation, Holoflow runs just the deterministic dependencies needed for those values on the section stream. Eligible operations include NumPy literals, array operations, elementwise math and reductions. An external source anywhere in the chain keeps the input as a buffer.
+
+The generated CUDA source contains the exact float32 bits of each embedded input and any extrema initial values. The launch omits those input pointers. Compiled graph reports mark the producers evaluated during compilation. The scheduler reuses their device outputs and initializes remaining constants once. Changing an embedded value on recompilation selects a kernel for the new value.
+
+Writable aliases and task-owned storage prevent early evaluation, even through views. A constant needs persistent storage. Connecting it directly to an input that acquires a new buffer each iteration, such as a batch queue, is unsupported.
 
 Global minima and maxima with the same input and mask can share one reduction. The compiler generates the expressions before the reduction and after broadcasting the reduced values using ordinary scalar operations. The grid kernel retains samples across a grid synchronization for up to 262,144 pixels when cooperative launch and occupancy permit. Otherwise two kernels compute the extrema and then recompute the input expression while writing the result. Both paths support CUDA Graph capture.
 
@@ -37,7 +43,7 @@ cmake --build --preset build-Release --target numpy_optimizer_test
 ctest --preset test-Release -R '^numpy::optimizer$'
 ```
 
-For generated kernels, build `_fusion_gpu` and run `ctest --preset test-Release -R '^FusionV2Compiler$'`. The first execution compiles each new scalar expression with NVRTC. Dense maps reuse the compiled program across element counts and fixed bounds.
+For generated kernels, build `_fusion_gpu` and run `ctest --preset test-Release -R '^FusionV2Compiler$'`. During graph compilation, NVRTC compiles each new scalar expression. Dense maps can reuse the compiled program across element counts. Changing an embedded literal changes the generated source and its cache key.
 
 The separate `scipy` target registers `scipy.ndimage.correlate1d`. Python applications can compose these operators with NumPy nodes. HoloDoppler defines recording levels and zero-safe division in its [postprocessing helpers](../../example/HoloDoppler/holodoppler/computations/postprocessing.py).
 

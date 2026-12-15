@@ -19,11 +19,13 @@
 #include "section_cuda_graph.hh"
 
 #include <algorithm>
+#include <atomic>
 #include <boost/graph/adjacency_list.hpp>
 #include <boost/graph/breadth_first_search.hpp>
 #include <boost/graph/topological_sort.hpp>
 #include <format>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <queue>
@@ -168,7 +170,7 @@ private:
   void        dump_json(const std::string &filename, const core::GraphSpec &gspec);
   template <class TaskInterface, class Factory, class Ctx>
   std::unique_ptr<core::ITask> create_or_update_task(Factory &factory, const NodePlan &np,
-                                                     const Ctx &ctx);
+                                                     const Ctx &ctx, bool defer_sync = false);
 
   // --- Pass Declarations ---
   void validate_spec();
@@ -182,7 +184,8 @@ private:
   void create_storage_adapters();
   void partition_sections();
   void assign_streams();
-  void instantiate_tasks();
+  void evaluate_constants(std::map<int, float> &scalars);
+  void instantiate_tasks(const std::map<int, float> &scalars);
   void bind_tasks();
   void invalidate_task_graphs(std::string_view name) noexcept;
   void carry_section_cuda_graphs();
@@ -277,7 +280,9 @@ std::unique_ptr<CompilerOutput> Compiler::Impl::run(const core::GraphSpec       
 
     run_pass("Section Partitioning", [&] { partition_sections(); });
     run_pass("Stream Assignment", [&] { assign_streams(); });
-    run_pass("Task Instantiation", [&] { instantiate_tasks(); });
+    std::map<int, float> scalars;
+    run_pass("Evaluate Constant Scalars", [&] { evaluate_constants(scalars); });
+    run_pass("Task Instantiation", [&] { instantiate_tasks(scalars); });
     run_pass("Task Binding", [&] { bind_tasks(); });
     run_pass("Carry Compatible Section CUDA Graphs", [&] { carry_section_cuda_graphs(); });
     run_pass("Inspect Section CUDA Graphs", [&] {
@@ -520,6 +525,26 @@ void Compiler::Impl::deduce_const_tasks() {
   std::vector<GraphPlan::vertex_descriptor> topo;
   boost::topological_sort(g, std::back_inserter(topo));
 
+  // Follow unsafe storage back through views before estimating any fusion costs. An input
+  // acquired by another task may have no backing memory yet. A writable alias can change
+  // the value observed by sibling consumers after the compiler has read it.
+  std::set<GraphPlan::vertex_descriptor> blocked;
+  auto                                   owned = [](const std::vector<bool> &ports, size_t index) {
+    return index < ports.size() && ports[index];
+  };
+  for (auto v : topo) {
+    const auto &infer = g[v].infer;
+    for (auto edge : boost::make_iterator_range(boost::in_edges(v, g))) {
+      const auto input = g[edge].spec.in_idx;
+      if (owned(infer.owned_inputs, input) ||
+          std::ranges::any_of(infer.in_place, [&](const auto &alias) {
+            return alias.in_idx == input && (!alias.read_only_alias || blocked.contains(v) ||
+                                             owned(infer.owned_outputs, alias.out_idx));
+          }))
+        blocked.insert(boost::source(edge, g));
+    }
+  }
+
   for (auto v : std::views::reverse(topo)) {
     auto      &node              = g[v];
     const auto in_degree         = boost::in_degree(v, g);
@@ -560,6 +585,13 @@ void Compiler::Impl::deduce_const_tasks() {
          std::ranges::any_of(node.infer.owned_outputs, [](bool owned) { return owned; }))) {
       node.infer.constness = core::ConstInferenceState::Mutable;
     }
+
+    // Scheduler constness alone does not guarantee that an external source has data yet.
+    node.can_evaluate =
+        node.infer.constness == core::ConstInferenceState::Constant &&
+        node.infer.supports_constant_evaluation && !blocked.contains(v) &&
+        std::ranges::all_of(boost::make_iterator_range(boost::in_edges(v, g)),
+                            [&](auto edge) { return g[boost::source(edge, g)].can_evaluate; });
   }
 }
 
@@ -1143,13 +1175,16 @@ std::unique_ptr<To> dynamic_unique_ptr_cast(std::unique_ptr<From> &&ptr) noexcep
 
 template <class TaskInterface, class Factory, class Ctx>
 std::unique_ptr<core::ITask>
-Compiler::Impl::create_or_update_task(Factory &factory, const NodePlan &np, const Ctx &ctx) {
+Compiler::Impl::create_or_update_task(Factory &factory, const NodePlan &np, const Ctx &ctx,
+                                      bool defer_sync) {
   // Construct the callback before moving any captured task out of the previous resource map.
   core::ExecutionInvalidation invalidation{
       [this, &np]() noexcept { invalidate_task_graphs(np.spec.name); }};
 
   // 1. Helper to synchronize the correct streams based on Ctx type
   auto sync_streams = [&]() {
+    if (defer_sync)
+      return;
     if constexpr (std::is_same_v<Ctx, core::SyncCreateCtx>) {
       if (ctx.stream) {
         CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
@@ -1399,20 +1434,113 @@ void Compiler::Impl::carry_section_cuda_graphs() {
   retired_blocks_.clear();
 }
 
-void Compiler::Impl::instantiate_tasks() {
+// -------------------------------------------------------------------------------------------------
+// Evaluate constant scalar inputs
+// -------------------------------------------------------------------------------------------------
+void Compiler::Impl::evaluate_constants(std::map<int, float> &scalars) {
+  auto &g    = out_->graph;
+  auto &res  = out_->resources;
+  auto  view = [&](int tid) {
+    return core::TView{res.tensor_descs.at(tid), res.storages.at(res.tid_to_sid.at(tid)).get()};
+  };
+  auto views = [&](const std::vector<int> &tids) {
+    std::vector<core::TView> result;
+    for (int tid : tids)
+      result.push_back(view(tid));
+    return result;
+  };
+  for (const auto &section : out_->sections) {
+    // A view can share storage owned by another task. Never evaluate such a chain early.
+    for (auto v : section.const_sync_topo) {
+      auto &np = g[v];
+      np.can_evaluate =
+          np.can_evaluate &&
+          std::ranges::all_of(
+              np.out_tids,
+              [&](int tid) { return res.memory_blocks.contains(res.tid_to_sid.at(tid)); }) &&
+          std::ranges::all_of(boost::make_iterator_range(in_edges(v, g)),
+                              [&](auto e) { return g[source(e, g)].can_evaluate; });
+    }
+
+    std::set<int>                          requested;
+    std::set<GraphPlan::vertex_descriptor> required;
+    for (auto v : section.sync_topo) {
+      if (!g[v].infer.specialize_scalar_inputs)
+        continue;
+      for (auto e : boost::make_iterator_range(in_edges(v, g))) {
+        auto u = source(e, g);
+        if (g[u].constant_scalar(g[e].spec.out_idx)) {
+          required.insert(u);
+          requested.insert(g[e].tid);
+        }
+      }
+    }
+    if (requested.empty())
+      continue;
+
+    // Synchronous edges stay in one section. Walk its existing topological order twice to
+    // collect and then execute the union of the requested dependencies, including shared ones.
+    for (auto v : std::views::reverse(section.const_sync_topo))
+      if (required.contains(v))
+        for (auto e : boost::make_iterator_range(in_edges(v, g)))
+          required.insert(source(e, g));
+
+    auto              host = curaii::make_unique_host_ptr<float>(requested.size());
+    std::atomic<bool> cancelled{false};
+    for (auto v : section.const_sync_topo) {
+      if (!required.contains(v))
+        continue;
+      auto &np                    = g[v];
+      failure_node_name_          = np.spec.name;
+      auto               &factory = registry_.get_sync(np.spec.kind);
+      core::SyncCreateCtx ctx{.stream = section.stream};
+      auto               &task = res.tasks[np.spec.name];
+      task                     = create_or_update_task<core::ISyncTask>(factory, np, ctx, true);
+      auto          inputs = views(np.in_tids), outputs = views(np.out_tids);
+      core::SyncCtx execution{inputs, outputs, &cancelled, nullptr, nullptr};
+      if (static_cast<core::ISyncTask &>(*task).execute(execution) != core::OpResult::Ok)
+        throw CompilerException("Constant evaluation failed on " + np.spec.name);
+      np.evaluated = true;
+    }
+
+    // Keep the staging buffer alive even when enqueueing a later copy fails.
+    size_t i = 0;
+    try {
+      for (int tid : requested)
+        CUDA_CHECK(cudaMemcpyAsync(host.get() + i++, view(tid).data(), sizeof(float),
+                                   cudaMemcpyDeviceToHost, section.stream));
+    } catch (...) {
+      (void)cudaStreamSynchronize(section.stream);
+      throw;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(section.stream));
+    i = 0;
+    for (int tid : requested)
+      scalars.emplace(tid, host.get()[i++]);
+  }
+}
+
+void Compiler::Impl::instantiate_tasks(const std::map<int, float> &scalars) {
   auto &g     = out_->graph;
   auto &tasks = out_->resources.tasks;
 
-  tasks.clear();
-
   for (auto v : boost::make_iterator_range(boost::vertices(g))) {
     const auto &np = g[v];
+    if (np.evaluated)
+      continue;
 
     if (np.infer.kind == core::TaskKind::Sync) {
       size_t sid    = node_to_section_map_.at(np.spec.name);
       auto   stream = out_->resources.streams.at(sid).get();
 
-      core::SyncCreateCtx ctx{.stream = stream};
+      std::vector<std::optional<float>> values;
+      if (np.infer.specialize_scalar_inputs && !scalars.empty()) {
+        values.resize(np.in_tids.size());
+        for (size_t i = 0; i < np.in_tids.size(); ++i)
+          if (auto it = scalars.find(np.in_tids[i]); it != scalars.end())
+            values[i] = it->second;
+      }
+      core::SyncCreateCtx ctx{.stream = stream, .constant_scalars = values};
       auto               &factory = registry_.get_sync(np.spec.kind);
 
       auto task = create_or_update_task<core::ISyncTask>(factory, np, ctx);

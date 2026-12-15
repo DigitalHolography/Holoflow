@@ -396,6 +396,11 @@ struct InferResult {
   std::vector<std::vector<size_t>> output_groups; ///< Empty means one coupled group.
   bool read_only_outputs = false; ///< Owned outputs may share immutable backing data.
   bool reserved_pop_eof  = false; ///< Reserved pops report finite closure.
+  /// Pure device operation safe to run on the section stream during compilation, before
+  /// scheduler/event setup. Outputs depend only on settings and inputs. Must return Ok.
+  bool supports_constant_evaluation = false;
+  /// Request known float32 singleton inputs during creation and update.
+  bool specialize_scalar_inputs = false;
 };
 
 /// Controls how dependent executables are invalidated during a task update.
@@ -456,6 +461,8 @@ struct SyncCreateCtx {
   /// Borrowed invalidation handle supplied by the compiler during updates. Null during initial
   /// creation or when omitted by standalone callers; invalidate_execution() then does nothing.
   ExecutionInvalidation *execution_invalidation = nullptr;
+  /// Borrowed for this call only. Empty or indexed by graph input port, with nullopt for buffers.
+  std::span<const std::optional<float>> constant_scalars{};
   void                   invalidate_execution() const noexcept {
     if (execution_invalidation)
       execution_invalidation->invalidate();

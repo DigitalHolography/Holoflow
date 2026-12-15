@@ -9,7 +9,6 @@ namespace numpy::opt {
 // Only declared laws permit a transform to cross an operation.
 enum class Law {
   unknown,
-  literal,
   conjugate,
   equivariant,
   invariant,

@@ -35,7 +35,7 @@ struct Arange {
             "numpy.arange requires finite bounds and a nonzero step");
     const double count = std::ceil((stop - start) / step);
     require(count >= 1 && count <= INT_MAX, "numpy.arange requires a nonempty supported range");
-    return result(inputs, {dense({static_cast<size_t>(count)}, D::F32)});
+    return pure_result(inputs, {dense({static_cast<size_t>(count)}, D::F32)});
   }
 
   static Launch prepare(const Result &r, const Json &settings, cudaStream_t stream) {
@@ -57,7 +57,7 @@ template <bool scalar> struct Constant {
         "invalid constant descriptor");
     if (!scalar)
       require(j.at("values").size() == o.num_elements(), "constant value count");
-    return result(in, {o});
+    return pure_result(in, {o});
   }
   static Launch prepare(const Result &r, const Json &j, cudaStream_t stream) {
     const auto  &o     = r.output_descs[0];
@@ -259,7 +259,7 @@ template <ArrayOp op> struct Array {
     if (!alias)
       require(o.num_elements() <= std::numeric_limits<size_t>::max() / hc::size_of(o.dtype),
               "array byte count overflow");
-    return result(in, {o}, alias);
+    return pure_result(in, {o}, alias);
   }
   static Launch prepare(const Result &r, const Json &j, cudaStream_t s) {
     if (!r.in_place.empty())
@@ -304,8 +304,7 @@ template <ArrayOp op> struct Array {
 };
 void register_arrays(hc::Registry &r) {
   bind<Arange>(r, "numpy.arange");
-  r.register_sync("numpy.scalar",
-                  std::make_unique<opt::Declared<Factory<Constant<true>>, opt::Law::literal>>());
+  bind<Constant<true>>(r, "numpy.scalar");
   bind<Constant<false>>(r, "numpy.array");
   bind<Array<ArrayOp::reshape>>(r, "numpy.reshape");
   r.register_sync(

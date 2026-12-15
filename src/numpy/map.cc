@@ -3,6 +3,8 @@
 #include "holoflow/runtime/detail/ptx_kernel.hh"
 #include "range.cuh"
 #include "region.hh"
+#include <bit>
+#include <format>
 #include <set>
 #include <sstream>
 
@@ -27,6 +29,11 @@ std::string type(hc::DType dtype) {
   }
 }
 
+// Preserve the exact float32 bits, including signed zero and nonfinite values.
+std::string literal(float value) {
+  return std::format("__uint_as_float({}u)", std::bit_cast<unsigned>(value));
+}
+
 struct Value {
   std::string code;
   bool        pending = false;
@@ -37,18 +44,11 @@ struct Value {
 // properties forward. The extrema pass consumes the very same scalar expression.
 struct Generator {
   const Region                                &region;
-  std::ostringstream                           definitions, parameters;
-  std::vector<float>                           scalars;
-  std::ostringstream                           locals;
+  std::span<const std::optional<float>>        scalars;
+  std::span<const size_t>                      ports;
+  std::ostringstream                           definitions, locals;
   std::set<int>                                defined;
   std::map<std::pair<int, Coordinates>, Value> computed;
-
-  std::string parameter(float value) {
-    auto id = "param" + to_string(scalars.size());
-    scalars.push_back(value);
-    parameters << ",float " << id;
-    return id;
-  }
 
   // A shared stage can be reused only at the same logical coordinates.
   Value expression(int ref, Coordinates coords, bool linear = true) {
@@ -71,6 +71,9 @@ struct Generator {
       if (desc.shape[d] == 1)
         coords[d] = "0";
     if (ref < 0) {
+      auto port = static_cast<size_t>(-1 - ref);
+      if (!scalars.empty() && scalars[port])
+        return {literal(*scalars[port])};
       if (linear && desc.strides == hc::TDesc(desc.shape, desc.dtype, desc.mem_loc).strides)
         return {"in" + to_string(-1 - ref) + "[i]"};
       std::string offset = "0";
@@ -80,12 +83,10 @@ struct Generator {
       return {"in" + to_string(-1 - ref) + "[" + offset + "]"};
     }
     const auto &stage = region.stages[ref];
-    if (stage.law == Law::literal)
-      return {parameter(stage.settings.at("value").get<float>())};
     if (is_extremum(stage.law)) {
       std::string value = "range";
       if (stage.settings.contains("initial")) {
-        auto id = parameter(stage.settings.at("initial").get<float>());
+        auto id = literal(stage.settings.at("initial").get<float>());
         value   = "merge(range,{" + id + "," + id + "})";
       }
       return {value + (stage.law == Law::minimum ? ".x" : ".y")};
@@ -123,10 +124,10 @@ struct Generator {
   }
 
   std::string source(bool grid) {
-    const auto &out = region.stages.back().output;
-    for (size_t i = 0; i < region.inputs.size(); ++i)
+    const auto        &out = region.stages.back().output;
+    std::ostringstream parameters;
+    for (auto i : ports)
       parameters << "const " << type(region.inputs[i].dtype) << " *in" << i << ",";
-    // Dense maps can share one compiled program across shapes and range values.
     parameters << type(out.dtype) << " *out,size_t n";
     Coordinates coords;
     size_t      stride = out.num_elements();
@@ -204,13 +205,17 @@ struct Map final : hc::ISyncTask, hc::fusion::ExecutionPath {
   std::shared_ptr<jit::PtxKernel>   kernel;
   CUfunction                        first_pass{};
   curaii::unique_device_ptr<float2> partial;
-  std::vector<float>                scalars;
   size_t                            count;
   unsigned                          blocks;
   bool                              grid = false;
+  std::vector<size_t>               ports;
 
   Map(const Region &r, const hc::SyncCreateCtx &ctx)
       : stream(ctx.stream), count(r.stages.back().output.num_elements()) {
+    // Keep graph port IDs in the source and use the same compact ABI for every entry point.
+    for (size_t i = 0; i < r.inputs.size(); ++i)
+      if (ctx.constant_scalars.empty() || !ctx.constant_scalars[i])
+        ports.push_back(i);
     blocks = static_cast<unsigned>(std::min<size_t>(65535, (count + 255) / 256));
     if (r.reduction >= 0) {
       partial = curaii::make_unique_device_ptr<float2>(extrema::tiles, stream);
@@ -220,15 +225,14 @@ struct Map final : hc::ISyncTask, hc::fusion::ExecutionPath {
       CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
       if (supported && count <= extrema::max_samples) {
         try {
-          Generator gen{r};
+          Generator gen{r, ctx.constant_scalars, ports};
           auto      candidate = jit::compile_map(gen.source(true));
           int       resident{};
           jit::check_driver(
               cuOccupancyMaxActiveBlocksPerMultiprocessor(&resident, candidate->kernel, 256, 0));
           if (resident * sms >= static_cast<int>(extrema::tiles)) {
-            kernel  = std::move(candidate);
-            scalars = std::move(gen.scalars);
-            grid    = true;
+            kernel = std::move(candidate);
+            grid   = true;
             return;
           }
         } catch (const std::runtime_error &) {
@@ -237,9 +241,8 @@ struct Map final : hc::ISyncTask, hc::fusion::ExecutionPath {
         }
       }
     }
-    Generator gen{r};
-    kernel  = jit::compile_map(gen.source(false));
-    scalars = std::move(gen.scalars);
+    Generator gen{r, ctx.constant_scalars, ports};
+    kernel = jit::compile_map(gen.source(false));
     if (partial) {
       blocks = std::min(blocks, extrema::tiles);
       jit::check_driver(cuModuleGetFunction(&first_pass, kernel->handle, "extrema"));
@@ -253,16 +256,14 @@ struct Map final : hc::ISyncTask, hc::fusion::ExecutionPath {
 
   void launch(std::span<hc::TView> in, hc::TView &out, cudaStream_t queue) {
     std::vector<void *> ptrs, args;
-    ptrs.reserve(in.size() + 1);
-    args.reserve(in.size() + scalars.size() + 3);
-    for (auto &input : in)
-      ptrs.push_back(input.data());
+    ptrs.reserve(ports.size() + 1);
+    args.reserve(ports.size() + 3);
+    for (auto port : ports)
+      ptrs.push_back(in[port].data());
     ptrs.push_back(out.data());
     for (auto &p : ptrs)
       args.push_back(&p);
     args.push_back(&count);
-    for (auto &scalar : scalars)
-      args.push_back(&scalar);
     auto table = partial.get();
     if (table)
       args.push_back(&table);

@@ -26,6 +26,7 @@
 #include <functional>
 #include <iomanip>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <span>
 #include <sstream>
@@ -299,11 +300,144 @@ static void write_compiled_graph_header(std::ostringstream                 &ss,
   ss << "  edge [fontname=\"Helvetica\"];\n\n";
 }
 
-static void write_compiled_nodes(std::ostringstream &ss, const runtime::GraphPlan &g,
-                                 const std::map<size_t, size_t>      &tid_to_sid,
-                                 const GraphCompiledDumpPreferences  &prefs,
-                                 const std::vector<runtime::Section> &sections,
-                                 std::string_view                     failure_node) {
+static bool has_settings(const nlohmann::json &settings) {
+  return !settings.is_null() && !(settings.is_object() && settings.empty());
+}
+
+static void write_sync_node(std::ostringstream &ss, std::string_view id, const std::string &label,
+                            bool failed = false, bool constant = false) {
+  const auto fill = constant ? kConstantSyncFillColor : kSyncFillColor;
+  ss << std::format("  {} [label=\"{}\", fillcolor=\"{}\", color=\"{}\", penwidth={}];\n", id,
+                    escape_for_label(label), failed ? kFailureFillColor : fill,
+                    failed ? kFailureBorderColor : kSyncBorderColor, failed ? 3 : 1);
+}
+
+// A single compiled port can feed several stage arguments. Keep that mapping until the
+// surrounding graph's edges have been routed, then place the cluster in its owning section.
+struct FusionView {
+  std::vector<std::vector<std::pair<std::string, int>>> inputs;
+  std::vector<std::string>                              outputs;
+  std::string                                           cluster;
+};
+using FusionViews = std::map<std::string, FusionView>;
+
+static std::optional<FusionView> fusion_view(const GraphPlan &g, size_t v,
+                                             const nlohmann::json               &recipe,
+                                             const GraphCompiledDumpPreferences &prefs,
+                                             const std::string &ids, const auto &fmt_id,
+                                             bool failed) {
+  const auto &spec = g[v].spec;
+  for (auto key : {"stages", "absorbed", "exports"})
+    if (!recipe.contains(key) || !recipe[key].is_array())
+      return {};
+  const auto &stages = recipe["stages"];
+  const auto &names  = recipe["absorbed"];
+  if (stages.empty() || stages.size() != names.size())
+    return {};
+
+  FusionView view;
+  view.inputs.resize(in_degree(v, g));
+  auto               id = [v](size_t i) { return std::format("v{}_s{}", v, i); };
+  std::ostringstream cluster;
+  auto               title = prefs.dump_node_name ? spec.name + "  |  " : std::string{};
+  title += std::format("CooperativeFusion  |  {} stages", stages.size()) + ids;
+  cluster << std::format("    subgraph cluster_fusion_v{} {{\n"
+                         "      label=\"{}\"; style=rounded; color=\"{}\"; bgcolor=\"{}\"; "
+                         "penwidth={}; fontname=\"Helvetica\"; margin=14;\n",
+                         v, escape_for_label(title), failed ? kFailureBorderColor : "#b77912",
+                         failed ? kFailureFillColor : "#fff8e6", failed ? 3 : 2);
+  // Keep the full recipe available in the DOT source without typesetting it in the diagram.
+  cluster << "      // " << recipe.dump() << "\n";
+  // Only exported stages have compiled tensor IDs. Name intermediate results after
+  // their producers so that both ends of each internal edge use the same reference.
+  std::vector<std::string> values(stages.size());
+  for (const auto &index : recipe["exports"]) {
+    if (!index.is_number_integer() || index.get<size_t>() >= stages.size())
+      return {};
+    const size_t stage = index.get<size_t>();
+    const size_t port  = view.outputs.size();
+    if (port < g[v].out_tids.size())
+      values[stage] = fmt_id(g[v].out_tids[port]);
+    view.outputs.push_back(id(stage));
+  }
+  for (size_t i = 0; i < stages.size(); ++i) {
+    const auto &stage = stages[i];
+    if (!names[i].is_string() || !stage.contains("kind") || !stage["kind"].is_string())
+      return {};
+    auto label = prefs.dump_node_name ? names[i].get<std::string>() : std::string{};
+    if (values[i].empty())
+      values[i] = label.empty() ? std::format("stage {}", i) : label;
+    if (stage.contains("settings") && has_settings(stage["settings"])) {
+      if (!label.empty())
+        label += "\n";
+      label += replace_newlines_with_l(stage["settings"].dump(2)) + "\\l";
+    }
+    label += "\n(" + stage["kind"].get<std::string>() + ")";
+    std::string inputs;
+
+    // Algebra and tile recipes store explicit references. A host chain consumes the
+    // previous stage (input zero for its first stage) plus an optional side input.
+    auto connect = [&](int64_t ref, int port) {
+      if (ref < -static_cast<int64_t>(view.inputs.size()) || ref >= static_cast<int64_t>(i))
+        return false;
+      if (port)
+        inputs += ",";
+      if (ref < 0) {
+        const auto input = static_cast<size_t>(-1 - ref);
+        view.inputs[input].emplace_back(id(i), port);
+        inputs += input < g[v].in_tids.size() ? fmt_id(g[v].in_tids[input])
+                                              : std::format("input {}", input);
+      } else {
+        inputs += values[ref];
+        cluster << std::format("      {} -> {}", id(ref), id(i));
+        if (prefs.dump_edge_indices)
+          cluster << std::format(" [headlabel=\"{}\"]", port);
+        cluster << ";\n";
+      }
+      return true;
+    };
+    if (stage.contains("args")) {
+      if (!stage["args"].is_array())
+        return {};
+      int port = 0;
+      for (const auto &arg : stage["args"])
+        if (!arg.is_number_integer() || !connect(arg.get<int64_t>(), port++))
+          return {};
+    } else {
+      if (!recipe.contains("anchor") || !connect(static_cast<int64_t>(i) - 1, 0))
+        return {};
+      if (stage.contains("side_port")) {
+        const auto &side = stage["side_port"];
+        if (!side.is_number_integer() || side.get<size_t>() >= view.inputs.size())
+          return {};
+        connect(-1 - side.get<int64_t>(), 1);
+      }
+    }
+    if (prefs.dump_node_in_out_tids)
+      label += std::format("\nIn: [{}]\nOut: [{}]", inputs, values[i]);
+    cluster << "    ";
+    write_sync_node(cluster, id(i), label + "\n");
+  }
+  // Partial compilation failures can leave a recipe inconsistent with the graph.
+  // Fall back to the original node in that case, preserving every external edge.
+  if (std::ranges::any_of(view.inputs, [](const auto &ports) { return ports.empty(); }))
+    return {};
+  for (auto e : boost::make_iterator_range(in_edges(v, g)))
+    if (static_cast<size_t>(g[e].spec.in_idx) >= view.inputs.size())
+      return {};
+  for (auto e : boost::make_iterator_range(out_edges(v, g)))
+    if (static_cast<size_t>(g[e].spec.out_idx) >= view.outputs.size())
+      return {};
+  cluster << "    }\n";
+  view.cluster = cluster.str();
+  return view;
+}
+
+static FusionViews write_compiled_nodes(std::ostringstream &ss, const runtime::GraphPlan &g,
+                                        const std::map<size_t, size_t>      &tid_to_sid,
+                                        const GraphCompiledDumpPreferences  &prefs,
+                                        const std::vector<runtime::Section> &sections,
+                                        std::string_view                     failure_node) {
   std::unordered_set<runtime::GraphPlan::vertex_descriptor> constant_nodes;
   for (const auto &section : sections)
     constant_nodes.insert(section.const_sync_topo.begin(), section.const_sync_topo.end());
@@ -315,6 +449,7 @@ static void write_compiled_nodes(std::ostringstream &ss, const runtime::GraphPla
     return std::to_string(tid);
   };
 
+  FusionViews fusions;
   std::string ids_line = "";
   for (auto v : boost::make_iterator_range(boost::vertices(g))) {
     const auto &np = g[v];
@@ -323,8 +458,8 @@ static void write_compiled_nodes(std::ostringstream &ss, const runtime::GraphPla
     if (prefs.dump_node_name)
       label_base << (np.spec.name.empty() ? "(unnamed)" : np.spec.name);
 
-    if (prefs.dump_node_settings && np.spec.debug && !np.spec.settings.is_null() &&
-        !(np.spec.settings.is_object() && np.spec.settings.empty())) {
+    if (np.spec.kind != "CooperativeFusion" && prefs.dump_node_settings && np.spec.debug &&
+        has_settings(np.spec.settings)) {
       if (!label_base.str().empty()) {
         label_base << "\n";
       }
@@ -400,19 +535,28 @@ static void write_compiled_nodes(std::ostringstream &ss, const runtime::GraphPla
           }
         }
       } else {
+        if (np.spec.kind == "CooperativeFusion" && prefs.dump_node_settings && np.spec.debug) {
+          auto recipe = np.spec.settings;
+          round_json_floating_point_values(recipe, prefs.floating_point_precision);
+          // Row layouts constrain every task in a section to one rank.
+          if (!uses_section_layout(prefs)) {
+            if (auto view = fusion_view(g, v, recipe, prefs, ids_line, fmt_id, is_failure_node)) {
+              fusions.emplace(std::format("v{}", v), std::move(*view));
+              continue;
+            }
+          }
+          ss << "  // " << recipe.dump() << "\n";
+        }
         const bool        is_constant = constant_nodes.contains(v);
-        const auto        fill_color  = is_constant ? kConstantSyncFillColor : kSyncFillColor;
-        const std::string label = label_base.str() + "\n(" + np.spec.kind + ")" +
-                                  (is_constant ? "\nConstant (runs once per scheduler)" : "") +
-                                  ids_line + "\n";
-        ss << std::format(
-            "  v{} [label=\"{}\", fillcolor=\"{}\", color=\"{}\", "
-            "penwidth={}];\n",
-            v, escape_for_label(label), is_failure_node ? kFailureFillColor : fill_color,
-            is_failure_node ? kFailureBorderColor : kSyncBorderColor, is_failure_node ? 3 : 1);
+        const auto constant_label     = np.evaluated ? "\nConstant (evaluated during compilation)"
+                                                     : "\nConstant (runs once per scheduler)";
+        const std::string label       = label_base.str() + "\n(" + np.spec.kind + ")" +
+                                  (is_constant ? constant_label : "") + ids_line + "\n";
+        write_sync_node(ss, std::format("v{}", v), label, is_failure_node, is_constant);
       }
     }
   }
+  return fusions;
 }
 
 static std::vector<size_t> get_section_layout_order(const std::vector<runtime::Section> &sections);
@@ -420,6 +564,7 @@ static std::vector<size_t> get_section_layout_order(const std::vector<runtime::S
 static void write_compiled_edges(std::ostringstream &ss, const runtime::GraphPlan &g,
                                  const std::map<size_t, size_t>      &tid_to_sid,
                                  const GraphCompiledDumpPreferences  &prefs,
+                                 const FusionViews                   &fusions,
                                  const std::vector<runtime::Section> &sections) {
 
   auto get_visual_id = [&](size_t v, bool is_source) -> std::string {
@@ -451,7 +596,9 @@ static void write_compiled_edges(std::ostringstream &ss, const runtime::GraphPla
     for (size_t i = 0; i < groups.size(); ++i)
       if (std::ranges::find(groups[i], static_cast<size_t>(ep.spec.out_idx)) != groups[i].end())
         group = i;
-    const auto u_vis = group == 0 ? get_visual_id(u, true) : std::format("v{}_out{}", u, group);
+    auto u_vis = group == 0 ? get_visual_id(u, true) : std::format("v{}_out{}", u, group);
+    if (auto it = fusions.find(u_vis); it != fusions.end())
+      u_vis = it->second.outputs.at(ep.spec.out_idx);
     const std::string v_vis = get_visual_id(v, false);
 
     bool reverse_edge = false;
@@ -487,20 +634,30 @@ static void write_compiled_edges(std::ostringstream &ss, const runtime::GraphPla
     }
     edge_lbl << "\\n" << format_tdesc(ep.desc);
 
-    ss << std::format("  {} -> {} ", reverse_edge ? v_vis : u_vis, reverse_edge ? u_vis : v_vis);
-    if (reverse_edge) {
-      ss << "[dir=back]";
+    bool describe = prefs.dump_edge_descriptions;
+    auto emit     = [&](const std::string &target_id, int input) {
+      ss << std::format("  {} -> {} ", reverse_edge ? target_id : u_vis,
+                        reverse_edge ? u_vis : target_id);
+      if (reverse_edge) {
+        ss << "[dir=back]";
+      }
+      if (prefs.dump_edge_indices) {
+        ss << std::format("[taillabel=\"{}\", headlabel=\"{}\"]",
+                          reverse_edge ? input : ep.spec.out_idx,
+                          reverse_edge ? ep.spec.out_idx : input);
+      }
+      if (describe) {
+        ss << std::format("[label=\"{}\\l\"]", replace_newlines_escaped_with_l(edge_lbl.str()));
+        describe = false; // One descriptor per compiled edge, even with multiple stage uses.
+      }
+      ss << ";\n";
+    };
+    if (auto it = fusions.find(v_vis); it != fusions.end()) {
+      for (const auto &[stage, port] : it->second.inputs.at(ep.spec.in_idx))
+        emit(stage, port);
+    } else {
+      emit(v_vis, ep.spec.in_idx);
     }
-    if (prefs.dump_edge_indices) {
-      ss << std::format("[taillabel=\"{}\", headlabel=\"{}\"]",
-                        reverse_edge ? ep.spec.in_idx : ep.spec.out_idx,
-                        reverse_edge ? ep.spec.out_idx : ep.spec.in_idx);
-    }
-    if (prefs.dump_edge_descriptions) {
-      auto formated = replace_newlines_escaped_with_l(edge_lbl.str());
-      ss << std::format("[label=\"{}\\l\"]", formated);
-    }
-    ss << ";\n";
   }
 }
 
@@ -580,8 +737,8 @@ static std::vector<size_t> get_section_layout_order(const std::vector<runtime::S
 
 static void write_compiled_sections(std::ostringstream                  &ss,
                                     const std::vector<runtime::Section> &sections,
-                                    const GraphCompiledDumpPreferences  &prefs,
-                                    const CompiledGraphDumpMetadata     &metadata) {
+                                    const GraphCompiledDumpPreferences &prefs, FusionViews &fusions,
+                                    const CompiledGraphDumpMetadata &metadata) {
   const bool row_layout   = uses_section_layout(prefs);
   const bool block_layout = uses_block_layout(prefs);
   const bool snake_layout = uses_snake_layout(prefs);
@@ -666,7 +823,10 @@ static void write_compiled_sections(std::ostringstream                  &ss,
     }
 
     for (const auto &visual_id : visual_ids) {
-      ss << std::format("      {};\n", visual_id);
+      if (auto fusion = fusions.extract(visual_id); !fusion.empty())
+        ss << fusion.mapped().cluster;
+      else
+        ss << std::format("      {};\n", visual_id);
     }
 
     if (block_layout && !visual_ids.empty()) {
@@ -719,13 +879,15 @@ render_compiled_graph(const GraphPlan &graph, const std::vector<Section> &sectio
   if (prefs.dump_resource_info) {
     write_compiled_resources(ss, metadata);
   }
-  write_compiled_nodes(ss, graph, tid_to_sid, prefs, sections, failure_node);
+  auto fusions = write_compiled_nodes(ss, graph, tid_to_sid, prefs, sections, failure_node);
   ss << "\n";
-  write_compiled_edges(ss, graph, tid_to_sid, prefs, sections);
+  write_compiled_edges(ss, graph, tid_to_sid, prefs, fusions, sections);
   ss << "\n";
   if (prefs.dump_section_info) {
-    write_compiled_sections(ss, sections, prefs, metadata);
+    write_compiled_sections(ss, sections, prefs, fusions, metadata);
   }
+  for (const auto &[id, view] : fusions)
+    ss << view.cluster;
   ss << "}\n";
   return ss.str();
 }

@@ -56,6 +56,10 @@ TEST(CooperativePlanner, PreservesProducerPortsAndEverySpectrumConsumer) {
   offer       = *chosen.front();
   offer.nodes = {1, 3};
   EXPECT_TRUE(planner::select(graph, {offer}).empty());
+
+  for (int v = 0; v <= 3; ++v)
+    graph[v].infer.constness = core::ConstInferenceState::Constant;
+  EXPECT_TRUE(planner::discover(graph, registry).empty());
 }
 
 TEST(CooperativePlanner, TappedTemporalMeanFeedsBothConsumersFromOneMaterializedPort) {
@@ -93,6 +97,10 @@ TEST(CooperativePlanner, TappedTemporalMeanFeedsBothConsumersFromOneMaterialized
   EXPECT_EQ(sinks.at("sink6"), sinks.at("sink7"));
   EXPECT_EQ(sinks.at("sink6").first, sinks.at("sink8").first);
   EXPECT_NE(sinks.at("sink6").second, sinks.at("sink8").second);
+
+  for (int v = 0; v <= 5; ++v)
+    graph[v].infer.constness = core::ConstInferenceState::Constant;
+  EXPECT_TRUE(planner::discover(graph, registry).empty());
 }
 
 TEST(CooperativePlanner, StridedSourceCannotEnterContiguousHost) {

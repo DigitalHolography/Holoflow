@@ -951,7 +951,8 @@ void Scheduler::Impl::init_const_task_states() {
   for (auto v : boost::make_iterator_range(boost::vertices(graph_))) {
     if (graph_[v].infer.constness == core::ConstInferenceState::Constant) {
       const auto idx             = boost::get(boost::vertex_index, graph_, v);
-      const_task_states_.at(idx) = core::ConstTaskState::ConstantNotComputed;
+      const_task_states_.at(idx) = graph_[v].evaluated ? core::ConstTaskState::ConstantComputed
+                                                       : core::ConstTaskState::ConstantNotComputed;
     }
   }
 }

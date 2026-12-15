@@ -42,7 +42,8 @@ void discover_tiles(const Graph &g, const core::Registry &registry, std::span<co
   for (auto v : order) {
     auto       &s = stages[v];
     const auto &n = g[v];
-    if (!registry.is_sync_registered(n.spec.kind) || n.infer.output_descs.size() != 1 ||
+    if (n.infer.constness == core::ConstInferenceState::Constant ||
+        !registry.is_sync_registered(n.spec.kind) || n.infer.output_descs.size() != 1 ||
         n.infer.input_descs.empty() || in_degree(v, g) != n.infer.input_descs.size())
       continue;
     s.args.resize(in_degree(v, g));

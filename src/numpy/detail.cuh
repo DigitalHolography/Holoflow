@@ -65,6 +65,12 @@ inline Result result(Inputs in, std::vector<hc::TDesc> out, bool alias = false) 
     r.constness = hc::ConstInferenceState::Constant;
   return r;
 }
+// Only deterministic primitives that run with plain tensor views opt into compiler execution.
+inline Result pure_result(Inputs in, std::vector<hc::TDesc> out, bool alias = false) {
+  auto r                         = result(in, std::move(out), alias);
+  r.supports_constant_evaluation = true;
+  return r;
+}
 template <class T> T *ptr(hc::TView &v) { return reinterpret_cast<T *>(v.data()); }
 struct Task : hc::ISyncTask {
   explicit Task(Launch f) : launch(std::move(f)) {}

@@ -61,7 +61,7 @@ public:
 
   OpResult execute(holoflow::core::SyncCtx &ctx) override {
     ++counter_->calls;
-    if (!ctx.outputs.empty()) {
+    if (!ctx.outputs.empty() && ctx.outputs[0].desc.mem_loc == MemLoc::Host) {
       auto *output = reinterpret_cast<float *>(ctx.outputs[0].data());
       output[0]     = 42.0F;
     }
@@ -275,6 +275,79 @@ TEST(ConstTasksTest, SchedulerExecutesConstantOnlyGraphOnce) {
   scheduler.start();
   scheduler.wait();
   EXPECT_EQ(counter->calls.load(), 1);
+}
+
+TEST(ConstTasksTest, CompileEvaluatesOnlyRequestedPureDependenciesOnce) {
+  class ScalarFactory final : public holoflow::core::ISyncTaskFactory {
+  public:
+    explicit ScalarFactory(std::shared_ptr<Counter> calls) : calls_(std::move(calls)) {}
+
+    InferResult infer(std::span<const TDesc> inputs,
+                      const nlohmann::json  &settings) const override {
+      const bool sink = settings.contains("sink");
+      return {.input_descs   = std::vector<TDesc>(inputs.begin(), inputs.end()),
+              .output_descs  = sink ? std::vector<TDesc>{}
+                                    : std::vector<TDesc>{TDesc({1}, DType::F32, MemLoc::Device)},
+              .owned_inputs  = std::vector<bool>(inputs.size(), false),
+              .owned_outputs = std::vector<bool>(sink ? 0 : 1, false),
+              .kind          = TaskKind::Sync,
+              .constness     = sink ? ConstInferenceState::Mutable : ConstInferenceState::Constant,
+              .supports_constant_evaluation = !sink && !settings.contains("external"),
+              .specialize_scalar_inputs     = sink};
+    }
+
+    std::unique_ptr<holoflow::core::ISyncTask>
+    create(std::span<const TDesc>, const nlohmann::json &settings,
+           const holoflow::core::SyncCreateCtx &ctx) const override {
+      if (settings.contains("sink")) {
+        EXPECT_EQ(ctx.constant_scalars.size(), 3);
+        if (ctx.constant_scalars.size() == 3) {
+          EXPECT_EQ(ctx.constant_scalars[0], 0.0F);
+          EXPECT_FALSE(ctx.constant_scalars[1]);
+          EXPECT_EQ(ctx.constant_scalars[2], 0.0F);
+        }
+        return std::make_unique<CountingTask>(calls_, [](auto &) { return OpResult::Eof; });
+      }
+      return std::make_unique<CountingTask>(calls_, [stream = ctx.stream](auto &execution) {
+        EXPECT_EQ(cudaMemsetAsync(execution.outputs[0].data(), 0, sizeof(float), stream),
+                  cudaSuccess);
+        return OpResult::Ok;
+      });
+    }
+
+  private:
+    std::shared_ptr<Counter> calls_;
+  };
+
+  auto                     early = std::make_shared<Counter>();
+  auto                     late  = std::make_shared<Counter>();
+  holoflow::core::Registry factories;
+  factories.register_sync("early", std::make_unique<ScalarFactory>(early));
+  factories.register_sync("late", std::make_unique<ScalarFactory>(late));
+  factories.register_sync("sink", std::make_unique<ScalarFactory>(std::make_shared<Counter>()));
+  GraphSpec  graph;
+  const auto source   = add_vertex(NodeSpec{"source", "early", {}}, graph);
+  const auto shared   = add_vertex(NodeSpec{"shared", "early", {}}, graph);
+  const auto external = add_vertex(NodeSpec{"external", "late", {{"external", true}}}, graph);
+  const auto derived  = add_vertex(NodeSpec{"derived", "late", {}}, graph);
+  const auto sink     = add_vertex(NodeSpec{"sink", "sink", {{"sink", true}}}, graph);
+  add_edge(source, shared, {0, 0}, graph);
+  add_edge(external, derived, {0, 0}, graph);
+  add_edge(shared, sink, {0, 0}, graph);
+  add_edge(derived, sink, {0, 1}, graph);
+  add_edge(shared, sink, {0, 2}, graph);
+
+  holoflow::runtime::Compiler compiler(factories, {.dump_dot_on_failure = false});
+  const auto                  output = compiler.compile(graph);
+  EXPECT_EQ(early->calls.load(), 2);
+  EXPECT_EQ(late->calls.load(), 0);
+  holoflow::runtime::Scheduler scheduler(output->graph, output->sections, output->resources);
+  for (int i = 0; i < 2; ++i) {
+    scheduler.start();
+    scheduler.wait();
+    EXPECT_EQ(early->calls.load(), 2);
+    EXPECT_EQ(late->calls.load(), 2);
+  }
 }
 
 TEST(ConstTasksTest, FinishesConstantInitializationAcrossSections) {

@@ -206,7 +206,7 @@ template <Element op> struct Elementwise {
                   j.value("strategy", std::string("Real")) == "Real",
               "unsupported cast");
     }
-    return result(in, {dense(shape, t)});
+    return pure_result(in, {dense(shape, t)});
   }
   static Launch prepare(const Result &r, const Json &, cudaStream_t s) {
     auto a = r.input_descs[0], b = binary ? r.input_descs[1] : a, o = r.output_descs[0];
@@ -281,7 +281,7 @@ template <bool select> struct Ternary {
         n = std::max(n, m);
       }
     }
-    return result(in, {dense(shape, t)});
+    return pure_result(in, {dense(shape, t)});
   }
   static Launch prepare(const Result &r, const Json &, cudaStream_t s) {
     auto a = r.input_descs[0], b = r.input_descs[1], c = r.input_descs[2], out = r.output_descs[0];

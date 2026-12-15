@@ -72,6 +72,84 @@ TEST(CompiledGraphDisplayTest, RendersSyncAsyncEdgesSectionsAndResources) {
   EXPECT_EQ(failure_dot.find("fillcolor=\"#dcefdc\""), std::string::npos);
 }
 
+TEST(CompiledGraphDisplayTest, RoutesHostExportsAndRepeatedMapArgumentsInsideFusionClusters) {
+  using namespace holoflow::runtime;
+  CompilerOutput output;
+  auto           node = [&](const char *name, const char *kind, nlohmann::json settings = {}) {
+    return add_vertex(
+        NodePlan{.spec = {name, kind, settings}, .infer = {.kind = holoflow::core::TaskKind::Sync}},
+        output.graph);
+  };
+  const auto                  source = node("data", "input");
+  const auto                  side   = node("weight", "constant");
+  const auto                  host = node("fft", "CooperativeFusion", nlohmann::json::parse(R"({
+    "absorbed":["scale","fft"], "anchor":1, "exports":[0,1], "value":1.234567,
+    "stages":[{"kind":"multiply","side_port":1},{"kind":"transform","settings":{"axis":2}}]
+  })"));
+  const auto                  map  = node("sum", "CooperativeFusion", nlohmann::json::parse(R"({
+    "absorbed":["square","sum"], "exports":[1],
+    "stages":[{"kind":"multiply","args":[-1,-1]},{"kind":"add","args":[-2,0],"settings":[]}]
+  })"));
+  const holoflow::core::TDesc desc({4}, holoflow::core::DType::F32, holoflow::core::MemLoc::Host);
+  add_edge(source, host, EdgePlan{{0, 0}, desc, 0}, output.graph);
+  add_edge(side, host, EdgePlan{{0, 1}, desc, 1}, output.graph);
+  add_edge(host, map, EdgePlan{{1, 0}, desc, 2}, output.graph);
+  add_edge(host, map, EdgePlan{{0, 1}, desc, 3}, output.graph);
+  output.graph[host].in_tids  = {0, 1};
+  output.graph[host].out_tids = {3, 2};
+  output.graph[map].in_tids   = {2, 3};
+  output.graph[map].out_tids  = {4};
+  output.resources.tid_to_sid.emplace(2, 8);
+  output.sections.push_back({.id = 3, .sync_topo = {source, side, host, map}});
+
+  const auto dot = to_dot(output);
+  EXPECT_EQ(to_dot(*make_graph_compiled_dump_snapshot(output)), dot);
+  EXPECT_LT(dot.find("subgraph cluster_section_3"), dot.find("subgraph cluster_fusion_v2"));
+  EXPECT_NE(dot.find("subgraph cluster_fusion_v2"), std::string::npos);
+  EXPECT_NE(dot.find("subgraph cluster_fusion_v3"), std::string::npos);
+  EXPECT_NE(dot.find(R"(color="#b77912"; bgcolor="#fff8e6")"), std::string::npos);
+  EXPECT_NE(
+      dot.find(R"(v2_s0 [label="scale\n(multiply)\nIn: [0,1]\nOut: [3]\n", fillcolor="#ccffcc")"),
+      std::string::npos);
+  EXPECT_NE(
+      dot.find(R"(v2_s1 [label="fft\n{\l  \"axis\": 2\l}\l\n(transform)\nIn: [3]\nOut: [2(s:8)])"),
+      std::string::npos);
+  EXPECT_NE(dot.find(R"(v3_s0 [label="square\n(multiply)\nIn: [2(s:8),2(s:8)]\nOut: [square])"),
+            std::string::npos);
+  EXPECT_NE(dot.find(R"(v3_s1 [label="sum\n[]\l\n(add)\nIn: [3,square]\nOut: [4])"),
+            std::string::npos);
+  EXPECT_NE(dot.find("v1 -> v2_s0 "), std::string::npos);
+  EXPECT_NE(dot.find("v2_s0 -> v2_s1 "), std::string::npos);
+  EXPECT_NE(dot.find("v2_s0 -> v3_s1 "), std::string::npos);
+  EXPECT_NE(dot.find("v3_s0 -> v3_s1 "), std::string::npos);
+  EXPECT_NE(dot.find(R"(v2_s1 -> v3_s0 [taillabel="1", headlabel="0"])"), std::string::npos);
+  EXPECT_NE(dot.find(R"(v2_s1 -> v3_s0 [taillabel="1", headlabel="1"])"), std::string::npos);
+  EXPECT_NE(dot.find("tid:2"), std::string::npos);
+  EXPECT_EQ(dot.find("tid:2"), dot.rfind("tid:2"));
+
+  GraphCompiledDumpPreferences prefs;
+  prefs.layout                   = GraphCompiledDumpPreferences::Layout::Block;
+  prefs.floating_point_precision = 2;
+  const auto compact             = to_dot(output, prefs);
+  EXPECT_EQ(compact.find("subgraph cluster_fusion_"), std::string::npos);
+  EXPECT_NE(compact.find(R"("value":1.23})"), std::string::npos);
+  prefs.dump_section_info = false;
+  EXPECT_NE(to_dot(output, prefs).find("subgraph cluster_fusion_v3"), std::string::npos);
+  prefs.dump_node_name        = false;
+  prefs.dump_node_in_out_tids = false;
+  const auto kinds            = to_dot(output, prefs);
+  EXPECT_NE(kinds.find(R"(v3_s1 [label="[]\l\n(add)\n")"), std::string::npos);
+  EXPECT_EQ(kinds.find("In: ["), std::string::npos);
+  prefs.dump_node_settings = false;
+  EXPECT_EQ(to_dot(output, prefs).find("absorbed"), std::string::npos);
+  EXPECT_NE(to_dot(output, prefs).find("v2 -> v3 "), std::string::npos);
+
+  output.graph[map].spec.settings["stages"][0]["args"][0] = -9;
+  const auto partial                                      = to_dot(output);
+  EXPECT_EQ(partial.find("subgraph cluster_fusion_v3"), std::string::npos);
+  EXPECT_NE(partial.find("v2_s1 -> v3 "), std::string::npos);
+}
+
 TEST(CompiledGraphDisplayTest, RendersEmptyOutput) {
   holoflow::runtime::CompilerOutput output;
   // holoflow::core::Registry          registry;

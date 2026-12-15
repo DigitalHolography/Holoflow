@@ -29,13 +29,17 @@ uint64_t bytes(const hc::TDesc &desc) { return desc.num_elements() * hc::size_of
 
 // Charge a buffer once per pass that consumes it. A two-pass reduction
 // rereads the inputs used to recompute shared pointwise expressions.
-Cost map_cost(const Region &r) {
+Cost map_cost(const Region &r, const Graph &g, const Offer &offer) {
+  auto input_bytes = [&](size_t i) {
+    auto [v, port] = offer.inputs[i];
+    return g[v].constant_scalar(port) ? uint64_t{0} : bytes(r.inputs[i]);
+  };
   const auto &out = r.stages.back().output;
   Cost        cost;
   if (r.reduction < 0 || out.num_elements() <= extrema::max_samples) {
     uint64_t reads = 0;
-    for (const auto &input : r.inputs)
-      reads += bytes(input);
+    for (size_t i = 0; i < r.inputs.size(); ++i)
+      reads += input_bytes(i);
     cost.pass(reads, bytes(out));
     return cost;
   }
@@ -45,7 +49,7 @@ Cost map_cost(const Region &r) {
       if (!seen.insert(ref).second)
         return 0;
       if (ref < 0)
-        return bytes(r.desc(ref));
+        return input_bytes(-1 - ref);
       const auto &stage = r.stages[ref];
       if (!reduce && is_extremum(stage.law))
         return 0;
@@ -157,8 +161,6 @@ Plan resolve(const hc::Registry &registry, Inputs inputs, const Json &recipe) {
       product      = index;
       plan.backend = dynamic_cast<const ProductBackend *>(meta);
       check(plan.backend != nullptr);
-    } else if (meta->law() == Law::literal) {
-      check(output.dtype == hc::DType::F32 && args.empty());
     } else if (is_extremum(meta->law())) {
       check(output.num_elements() == 1);
       if (plan.reduction < 0)
@@ -245,8 +247,11 @@ public:
     if (settings.value("host", "") != "algebra")
       return fallback->infer(in, settings);
     auto plan = resolve(registry, in, settings);
-    return {plan.inputs, {plan.stages.back().output}, {}, std::vector<bool>(in.size()),
-            {false},     hc::TaskKind::Sync};
+    hc::InferResult result{plan.inputs, {plan.stages.back().output},
+                           {},          std::vector<bool>(in.size()),
+                           {false},     hc::TaskKind::Sync};
+    result.specialize_scalar_inputs = !plan.u8_product && !plan.backend;
+    return result;
   }
   TaskPtr create(Inputs in, const Json &settings, const hc::SyncCreateCtx &ctx) const override {
     if (settings.value("host", "") != "algebra")
@@ -268,7 +273,8 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
   for (auto v : order) {
     rank.emplace(v, rank.size());
     const auto &node = g[v];
-    if (!registry.is_sync_registered(node.spec.kind) || node.infer.output_descs.size() != 1 ||
+    if (node.infer.constness == hc::ConstInferenceState::Constant ||
+        !registry.is_sync_registered(node.spec.kind) || node.infer.output_descs.size() != 1 ||
         in_degree(v, g) != node.infer.input_descs.size())
       continue;
     const auto &f    = registry.get_sync(node.spec.kind);
@@ -276,14 +282,12 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
     if (!meta)
       continue;
     auto law = meta->law();
-    if ((law == Law::literal && node.infer.output_descs.front().dtype == hc::DType::F32) ||
-        law == Law::product || law == Law::permutation || is_extremum(law) ||
+    if (law == Law::product || law == Law::permutation || is_extremum(law) ||
         f.pointwise(node.infer.input_descs, node.spec.settings))
       laws[v] = law;
   }
   for (auto root : order) {
-    if (!laws.contains(root) || laws.at(root) == Law::literal ||
-        laws.at(root) == Law::permutation || is_extremum(laws.at(root)))
+    if (!laws.contains(root) || laws.at(root) == Law::permutation || is_extremum(laws.at(root)))
       continue;
     bool product = laws.at(root) == Law::product;
     bool real_product = product && g[root].infer.output_descs.front().dtype == hc::DType::F32;
@@ -388,7 +392,7 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
       } else {
         Cost original;
         for (const auto &stage : plan.stages) {
-          if (stage.law == Law::permutation || stage.law == Law::literal)
+          if (stage.law == Law::permutation)
             continue;
           uint64_t reads = 0;
           for (int arg : stage.args)
@@ -406,7 +410,7 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
           }
           original.pass(reads, bytes(stage.output));
         }
-        auto fused = map_cost(plan);
+        auto fused = map_cost(plan, g, offer);
         if (original.launches < 2 || !(fused < original))
           continue;
         recipe["original_bytes"]     = original.bytes;

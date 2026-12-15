@@ -509,10 +509,32 @@ def test_uint8_divide_before_scaling(tmp_path, hf, shape, fusion):
     assert {"numpy.min", "numpy.max", "numpy.isfinite", "numpy.divide", "numpy.floor", "numpy.clip"} <= kinds
     assert not kinds.intersection({"numpy.scale", "numpy.divide_or_zero"})
     assert nodes["bytes"]["type"] == "numpy.astype"
-    with traced.compile(capture=True, cooperative_fusion=fusion, fuse_tasks=fusion,
+    with traced.compile(tmp_path, capture=True, cooperative_fusion=fusion, fuse_tasks=fusion,
                         fuse_specialized_tasks=False) as execution:
         if fusion:
             assert {"ratio", "scale", "bytes"} <= set(execution.cooperative_stages["bytes"])
+            scalars = {name for name, node in nodes.items() if node["type"] == "numpy.scalar"}
+            assert len(scalars) == 7
+            assert scalars.isdisjoint(execution.cooperative_stages["bytes"])
+            hf._native.flush_diagnostics()
+            dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
+            lines = dot.splitlines()
+
+            def vertex(name):
+                line, = (line for line in lines if f'[label="{name}\\n' in line)
+                return line.split()[0]
+
+            group, _ = vertex("bytes").rsplit("_s", 1)
+            assert f"subgraph cluster_fusion_{group} {{" in dot
+            inputs = [edge for edge in traced.to_json()["edges"] if edge["from"] in scalars]
+            assert {edge["from"] for edge in inputs} == scalars
+            for edge in inputs:
+                src, dst = vertex(edge["from"]), vertex(edge["to"])
+                assert not src.startswith(group + "_s")
+                assert dst.startswith(group + "_s")
+                ports = f'[taillabel="{edge["out"]}", headlabel="{edge["in"]}"]'
+                assert f" {src} -> {dst} {ports}" in dot
+            assert dot.count("Constant (evaluated during compilation)") == len(scalars)
             assert execution.cooperative_paths["bytes"] in {"extrema-grid", "extrema-two-pass"}
             if h * w > 262144:
                 assert execution.cooperative_paths["bytes"] == "extrema-two-pass"
@@ -521,6 +543,153 @@ def test_uint8_divide_before_scaling(tmp_path, hf, shape, fusion):
         execution.start()
         result = execution.result()
     np.testing.assert_array_equal(result, np.resize([0, 170, 255, 128, 128], shape))
+
+
+def _replayed_tasks(hf, execution, *names):
+    hf._native.flush_diagnostics()
+    report = execution.artifacts.directory / "section_cuda_graphs.json"
+    sections = json.loads(report.read_text())
+    for name in names:
+        section, = (s for s in sections if any(task["name"] == name for task in s["tasks"]))
+        assert section["launches"] > 0, section["blockers"]
+    return {task["kind"] for s in sections for task in s["tasks"]}
+
+
+def test_fixed_levels_recompile(tmp_path, hf):
+    np = pytest.importorskip("numpy")
+    from holodoppler.computations.postprocessing import scale
+
+    raw = np.array([0, 1, 3, 10, 255, 511, 2, 5, 15, 23, 254, 509], np.uint16).reshape(3, 1, 4)
+    source = tmp_path / "fixed.holo"
+    source.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 4, 1, 3,
+                                   raw.nbytes, 0, bytes(35)) + raw.tobytes())
+
+    def graph(high):
+        frames = hf.sources.holofile(str(source), batch_size=1, loop=False).to("device")
+        with hf.numpy.target():
+            x = hf.batch_queue(frames, 2, 1, 1).astype(hf.float32)
+            packed = scale(x, (0, high)).astype(hf.numpy.uint8, node_id="packed")
+            # Start with a binary operation so a cast/abs offer cannot split this map.
+            positive = hf.numpy.square(hf.numpy.add(x, x))
+            signed = hf.numpy.multiply(positive, hf.numpy.asarray(-0.0), node_id="signed")
+        return tuple(hf.sinks.numpy(hf.batch_queue(y, 2, 1, 1)) for y in (packed, signed))
+
+    def check(execution, gain):
+        assert execution.cooperative_paths["packed"] == execution.cooperative_paths["signed"] == "cuda-map"
+        assert gain_id not in execution.cooperative_stages["packed"]
+        execution.start()
+        packed, signed = execution.result()
+        _replayed_tasks(hf, execution, "packed", "signed")
+        dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
+        assert any(f'[label="{gain_id}\\n' in line and "Constant (evaluated during compilation)" in line
+                   for line in dot.splitlines())
+        expected = np.floor(np.clip(raw.astype(np.float32) * gain, 0, 255) + 0.5)
+        assert packed.dtype == np.uint8 and signed.dtype == np.float32
+        np.testing.assert_array_equal(packed, expected)
+        np.testing.assert_array_equal(signed, np.zeros_like(raw))
+        assert np.signbit(signed).all()
+
+    options = dict(capture=False, cooperative_fusion=True, fuse_specialized_tasks=False)
+    trace = hf.trace(graph, 510)
+    gain_id, = (name for name, node in trace.to_json()["nodes"].items() if node["type"] == "numpy.divide")
+    with trace.compile(tmp_path, **options) as first:
+        check(first, 0.5)
+        changed = hf.trace(graph, 255)
+        with changed._compile(hf.Artifacts.create(tmp_path), previous=first, **options) as updated:
+            check(updated, 1.0)
+    with changed.compile(tmp_path, **options) as fresh:
+        check(fresh, 1.0)
+
+
+@pytest.mark.parametrize("case", ["tensor", "singleton", "shared", "limit", "view", "keepdims"])
+def test_numpy_constant_boundary(tmp_path, hf, case):
+    np = pytest.importorskip("numpy")
+    from holoflow import numpy as hnp
+
+    raw = np.arange(12, dtype=np.uint16).reshape(3, 1, 4)
+    source = tmp_path / "constant.holo"
+    source.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 4, 1, 3,
+                                   raw.nbytes, 0, bytes(35)) + raw.tobytes())
+    value = {"tensor": [0., 1., 2., 3.], "singleton": [2.], "shared": 2., "limit": 1.,
+             "view": [11., 2., 3.], "keepdims": [[1., 2.], [3., 4.]]}[case]
+
+    def graph():
+        frames = hf.sources.holofile(str(source), batch_size=1, loop=False).to("device")
+        with hnp.target():
+            x = hf.batch_queue(frames, 2, 1, 1).astype(hnp.float32, node_id="cast")
+            base = offset = hnp.asarray(value)
+            if case == "view":
+                offset = base[1:2]
+            elif case == "keepdims":
+                offset = hnp.sum(base, axis=(0, 1), keepdims=True)
+            else:
+                for _ in range(65 if case == "limit" else 2):
+                    offset = hnp.square(offset)
+            gain = hnp.copy(base) if case == "shared" else offset
+            shifted = hnp.add(x, offset, node_id="shift")
+            result = hnp.multiply(shifted, gain, node_id="result")
+        return hf.sinks.numpy(hf.batch_queue(result, 2, 1, 1))
+
+    trace = hf.trace(graph)
+    with trace.compile(tmp_path, capture=False, cooperative_fusion=True, fuse_specialized_tasks=False) as execution:
+        assert {"shift", "result"} <= set(execution.cooperative_stages["result"])
+        absorbed = set().union(*execution.cooperative_stages.values())
+        assert absorbed <= {"cast", "shift", "result"}
+        execution.start()
+        actual = execution.result()
+        live = _replayed_tasks(hf, execution, "result")
+        dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
+        phase = "runs once per scheduler" if case == "tensor" else "evaluated during compilation"
+        constants = {name for name, node in trace.to_json()["nodes"].items()
+                     if node["type"] in {"numpy.array", "numpy.scalar", "numpy.square",
+                                         "numpy.sum", "numpy.slice", "numpy.copy"}}
+        assert constants
+        assert dot.count(f"Constant ({phase})") == len(constants)
+    assert "numpy.square" not in live
+    base = np.asarray(value, np.float32)
+    if case == "view":
+        offset = base[1:2]
+    elif case == "keepdims":
+        offset = base.sum(keepdims=True)
+    else:
+        offset = base ** 4
+    expected = (raw.astype(np.float32) + offset) * (base if case == "shared" else offset)
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_numpy_writable_constant_alias(tmp_path, hf):
+    np = pytest.importorskip("numpy")
+    from holoflow import numpy as hnp
+
+    raw = np.arange(4, dtype=np.uint16).reshape(1, 1, 4)
+    source = tmp_path / "alias.holo"
+    source.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 4, 1, 1,
+                                   raw.nbytes, 0, bytes(35)) + raw.tobytes())
+
+    def graph():
+        frames = hf.sources.holofile(str(source), batch_size=1, loop=False).to("device")
+        with hnp.target():
+            x = frames.astype(hnp.float32)
+            c = hnp.asarray([-1.0])
+            # The scheduler writes through this view before either input is consumed.
+            wrapped = hf.wrap2pi(c[0:1])
+            result = hnp.add(hnp.add(x, c), wrapped, node_id="result")
+        return hf.sinks.numpy(result.to("host"))
+
+    trace = hf.trace(graph)
+    outputs = []
+    for fusion in (False, True):
+        with trace.compile(tmp_path, capture=False, cooperative_fusion=fusion,
+                           fuse_tasks=fusion, fuse_specialized_tasks=False) as execution:
+            if fusion:
+                assert execution.cooperative_paths["result"] == "cuda-map"
+            execution.start()
+            outputs.append(execution.result())
+            hf._native.flush_diagnostics()
+            dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
+            assert "Constant (evaluated during compilation)" not in dot
+    np.testing.assert_allclose(outputs[0], raw + 2 * (2 * np.pi - 1), rtol=1e-6)
+    np.testing.assert_array_equal(outputs[1], outputs[0])
 
 
 def test_numpy_uint8_cast_without_scaling(tmp_path, hf):

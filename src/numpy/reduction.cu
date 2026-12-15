@@ -157,7 +157,7 @@ template <bool minimum> struct Extremum {
     }
     if (j.contains("initial"))
       (void)j.at("initial").get<float>();
-    return result(in, {dense(Reduction(in[0], j).shape, D::F32)});
+    return pure_result(in, {dense(Reduction(in[0], j).shape, D::F32)});
   }
   static Launch prepare(const Result &r, const Json &j, cudaStream_t stream) {
     using Op      = ExtremumOp<minimum>;
@@ -196,7 +196,7 @@ template <bool minimum> struct Extremum {
 struct Sum {
   static Result infer(Inputs in, const Json &j) {
     require(in.size() == 1 && in[0].dtype == D::F32, "sum requires float32");
-    return result(in, {dense(Reduction(in[0], j).shape, D::F32)});
+    return pure_result(in, {dense(Reduction(in[0], j).shape, D::F32)});
   }
   static Launch prepare(const Result &r, const Json &j, cudaStream_t s) {
     auto      a = r.input_descs[0];

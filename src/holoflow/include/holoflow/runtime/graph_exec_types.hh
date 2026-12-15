@@ -40,6 +40,14 @@ struct NodePlan {
   core::InferResult infer;    ///< Inference metadata.
   std::vector<int>  in_tids;  ///< Input tensor IDs.
   std::vector<int>  out_tids; ///< Output tensor IDs.
+  bool can_evaluate = false;  ///< This constant and all dependencies allow early execution.
+  bool evaluated    = false;  ///< Outputs already initialized during this compilation.
+
+  bool constant_scalar(size_t port) const {
+    const auto &desc = infer.output_descs.at(port);
+    return can_evaluate && desc.mem_loc == core::MemLoc::Device && desc.dtype == core::DType::F32 &&
+           desc.num_elements() == 1;
+  }
 };
 
 struct EdgePlan {

@@ -63,6 +63,10 @@ outputs:
 
 Set `cooperative_fusion: true` to let the compiler combine compatible operations. The default `false` disables fusion. HoloDoppler disables specialized fusion passes in both modes. The runner reports graph compilation time and lists the backend and original nodes for each cooperative region when enabled. A fallback backend can still execute separate kernels. Use `export_graphs` to inspect the corresponding operations.
 
+In the default compiled DOT view, each amber cluster represents one cooperative fusion task. Each operation shows its name, settings, kind, inputs and outputs. Values crossing the cluster boundary keep their tensor and storage IDs. Internal results use the producing operation's name because they have no separate tensor allocation. The DOT source retains the full fusion recipe in a comment.
+
+The Fresnel chirp and periodic flat-field mask are computed once during initialization. Recurring kernels read the resulting tensors. With cooperative fusion, the compiler computes the gain for fixed display bounds once and embeds its float32 value in the generated CUDA source. The compiled graph keeps the constant producers and their edges visible and marks those evaluated during compilation. Automatic scaling still computes the finite minimum and maximum of each image.
+
 ### PCA transform order
 
 The fast PCA profile selects `temporal_first`. Set the order explicitly in the PCA section to compare both paths. Omitting `transform_order` preserves `spatial_first` for existing configurations.
