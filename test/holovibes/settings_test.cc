@@ -126,6 +126,33 @@ TEST(AngularSpectrumPaddingSettingsTest, ValidationRejectsInvalidResolution) {
   EXPECT_FALSE(has_issue(valid_padding, "asp_padding_not_even"));
 }
 
+TEST(View3DCutsSettingsTest, ValidationRejectsRangesOutsideTheProcessedImage) {
+  Settings settings{};
+  settings.view_type    = ViewType::PROCESSED;
+  settings.view_3d_cuts = true;
+  settings.time_method  = TimeMethod::FFT;
+  settings.time_window  = 8;
+  settings.time_z_end   = 1;
+  settings.time_x_begin = 500;
+  settings.time_x_end   = 600;
+  settings.time_y_begin = 0;
+  settings.time_y_end   = 512;
+  ValidationContext context{.source_width = 512, .source_height = 512};
+
+  EXPECT_TRUE(has_issue(validate_settings(settings, context), "view_3d_cuts_range_out_of_bounds"));
+
+  // Angular Spectrum padding enlarges the processed image the cuts are taken from.
+  settings.spacial_method      = SpacialMethod::ANGULAR_SPECTRUM;
+  settings.asp_padding_enabled = true;
+  settings.asp_padded_width    = 1024;
+  settings.asp_padded_height   = 1024;
+  EXPECT_FALSE(has_issue(validate_settings(settings, context), "view_3d_cuts_range_out_of_bounds"));
+
+  // Without a known source size the graph builder remains the only check.
+  settings.asp_padding_enabled = false;
+  EXPECT_FALSE(has_issue(validate_settings(settings, {}), "view_3d_cuts_range_out_of_bounds"));
+}
+
 TEST(SignalPlotSettingsTest, DerivesSampleTimeFromFrequencyStride) {
   Settings settings{};
   settings.input_sampling_frequency_hz = 40'000.0;
