@@ -364,6 +364,131 @@ class FiniteTest(unittest.TestCase):
                 np.testing.assert_allclose(result.reshape(expected.shape), expected,
                                            rtol=2e-5, atol=2e-6 * abs(expected).max())
 
+    def test_hermitian_expansion(self):
+        import holoflow.numpy as hn
+
+        rng = np.random.default_rng(814)
+        compact = "cufft-hermitian-compact"
+        inverse = "cufft-hermitian-inverse"
+        load = "cufft-hermitian-load"
+        paired = "cufft-hermitian-paired"
+        for mode, n, dtype, norm, path in (
+            ("asymmetric", 8, np.uint8, "backward", inverse),
+            ("real-asymmetric", 7, np.uint16, "ortho", inverse),
+            ("selected-inverse", 7, np.uint8, "forward", inverse),
+            ("negative-inverse", 9, np.uint8, "backward", inverse),
+            ("negative-filtered", 9, np.uint16, "ortho", load),
+            ("dynamic", 8, np.uint8, "backward", inverse),
+            ("fallback", 7, np.uint8, "backward", "fft-hermitian-separate"),
+            ("filter", 8, np.uint8, "backward", compact),
+            ("forward", 7, np.uint8, "ortho", compact),
+            ("temporal", 7, np.uint16, "ortho", compact),
+            ("selected-product", 8, np.uint16, "forward", load),
+            ("selected-paired", 8, np.uint8, "forward", paired),
+            ("selected-explicit", 8, np.uint8, "backward", "fft-hermitian-separate"),
+            ("filtered-product", 7, np.uint8, "backward", paired),
+            ("shared", 8, np.uint8, "backward", None),
+            ("complex", 7, np.uint8, "backward", None),
+            ("disabled", 8, np.uint8, "backward", None),
+        ):
+            with self.subTest(mode=mode):
+                h, w = 5, 6
+                raw = rng.integers(0, 256, (6*n, h, w), dtype=dtype)
+                self.path.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, raw.itemsize * 8,
+                                                  w, h, len(raw), raw.nbytes, 0, bytes(35))
+                                      + raw.tobytes())
+                phase = rng.standard_normal((h, w)).astype(np.float32)
+                selected = mode.startswith("selected") or mode == "fallback"
+                negative = mode.startswith("negative")
+                count = 4 if selected else 2 if negative else n
+
+                def pipeline():
+                    samples = hf.sources.holofile(self.path, batch_size=n, loop=False).to("device")
+                    x = hf.batch_queue(samples, 2*n, n, n).astype(hn.float32)
+                    if mode == "complex":
+                        x = x * (1+1j)
+                    if mode == "real-asymmetric":
+                        x = x * 0.5
+                    if mode in ("selected-paired", "selected-explicit"):
+                        u = operation("FFT", (x,), dict(axis=0, inverse=False, norm=norm, pair_products=True,
+                                                       allow_load_callback=mode == "selected-paired"))
+                    elif mode == "fallback":
+                        u = operation("FFT", (x,), dict(axis=0, inverse=False, norm=norm,
+                                                       allow_load_callback=False))
+                    else:
+                        u = hn.fft.fft(x, axis=0, norm=norm)
+                    if selected:
+                        u = hn.concatenate((u[-2:], u[1:3]))
+                    if negative:
+                        u = hn.copy(u[-3:-1])
+                    if mode not in ("forward", "temporal", "filter"):
+                        q = x[0] * 0.01 if mode == "dynamic" else hn.asarray(phase)
+                        if mode != "real-asymmetric":
+                            q = hn.exp(q * 1j)
+                    if mode == "temporal":
+                        v = hn.abs(u)
+                    elif mode == "forward":
+                        v = hn.copy(hn.conj(hn.fft.fft2(u, norm=norm)).transpose(0, 2, 1))
+                    elif mode in ("filter", "filtered-product", "negative-filtered"):
+                        y = hn.fft.fftfreq(h, d=1/h).reshape((h, 1))
+                        x = hn.fft.fftfreq(w, d=1/w)
+                        mask = hn.clip(5.0 - (hn.square(y) + hn.square(x)), 0.0, 1.0)
+                        v = hn.fft.ifft2(hn.fft.fft2(u) * mask)
+                        if mode != "filter":
+                            v = hn.fft.fft2(v * q)
+                    elif mode in ("selected-product", "selected-paired", "selected-explicit"):
+                        v = hn.square(hn.abs(hn.fft.fft2(u * q, norm=norm)))
+                    else:
+                        v = hn.fft.ifft2(hn.fft.fft2(u, norm=norm) * q, norm=norm)
+                        if mode == "asymmetric":
+                            v = hn.abs(v)
+                    sink = hf.sinks.numpy(hf.batch_queue(v, 2*count, count, count))
+                    return (sink, hf.sinks.numpy(u)) if mode == "shared" else sink
+
+                with hf.trace(pipeline).compile(log_dir=self.directory.name, capture=False,
+                                                cooperative_fusion=mode != "disabled",
+                                                fuse_specialized_tasks=False) as execution:
+                    paths = [p for p in execution.cooperative_paths.values() if "hermitian" in p]
+                    self.assertEqual(paths, [path] if path else [])
+                    execution.start()
+                    actual = execution.result()
+                if path:
+                    self.assert_replayed(execution, path)
+
+                frames = raw.reshape(6, n, h, w).astype(np.float64)
+                frames = frames * ((1+1j) if mode == "complex" else 0.5 if mode == "real-asymmetric" else 1)
+                u = np.fft.fft(frames, axis=1, norm=norm)
+                if selected:
+                    u = u[:, [-2, -1, 1, 2]]
+                if negative:
+                    u = u[:, -3:-1]
+                q = phase if mode == "real-asymmetric" else np.exp(1j * phase.astype(np.float64))
+                if mode == "dynamic":
+                    q = np.exp(0.01j * frames[:, :1])
+                if mode == "temporal":
+                    expected = np.abs(u)
+                elif mode == "forward":
+                    expected = np.fft.fft2(u, norm=norm).conj().swapaxes(-2, -1)
+                elif mode in ("filter", "filtered-product", "negative-filtered"):
+                    r2 = np.fft.fftfreq(h, d=1/h)[:, None]**2 + np.fft.fftfreq(w, d=1/w)**2
+                    expected = np.fft.ifft2(np.fft.fft2(u) * (r2 < 5))
+                    if mode != "filter":
+                        expected = np.fft.fft2(expected * q)
+                elif mode in ("selected-product", "selected-paired", "selected-explicit"):
+                    expected = abs(np.fft.fft2(u * q, norm=norm))**2
+                else:
+                    expected = np.fft.ifft2(np.fft.fft2(u, norm=norm) * q, norm=norm)
+                    if mode == "asymmetric":
+                        expected = abs(expected)
+                if mode == "shared":
+                    actual, observed = actual
+                    np.testing.assert_allclose(observed.reshape(u.shape), u, rtol=2e-5,
+                                               atol=2e-6 * abs(u).max())
+                self.assertEqual(actual.dtype, np.complex64 if np.iscomplexobj(expected) else np.float32)
+                self.assertEqual(actual.shape, (6*count, *expected.shape[2:]))
+                np.testing.assert_allclose(actual.reshape(expected.shape), expected,
+                                           rtol=2e-5, atol=2e-6 * abs(expected).max())
+
     def test_weighted_sums_preserve_reduction_order(self):
         samples = np.ones((9, 1, 2), dtype=np.uint16)
         self.path.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 2, 1, 9,
