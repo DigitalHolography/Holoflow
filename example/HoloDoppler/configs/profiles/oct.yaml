@@ -121,6 +121,9 @@ prepare_cuda: false
 # Enable cooperative compiler fusion. Specialized fusion passes are always disabled in HoloDoppler.
 # Default: false
 cooperative_fusion: false
+# Simplify tensor algebra before fusion. Null follows cooperative_fusion.
+# Default: null
+algebraic_simplification: null
 # Loop complete packets until Ctrl+C or the end of Nsight capture. Automatically disables HDF5 output.
 # Default: false
 steady_state: false

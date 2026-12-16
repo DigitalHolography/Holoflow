@@ -183,6 +183,7 @@ def run(config, *, overwrite=False):
             with graph.compile(log_dir=graph_dir, capture=False,
                                fuse_tasks=config.cooperative_fusion,
                                cooperative_fusion=config.cooperative_fusion,
+                               algebraic_simplification=config.algebraic_simplification,
                                fuse_specialized_tasks=False) as execution:
                 compilation_ms = (perf_counter() - started) * 1000
                 if config.cooperative_fusion:

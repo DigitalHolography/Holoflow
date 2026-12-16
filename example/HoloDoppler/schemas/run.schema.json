@@ -1240,6 +1240,19 @@
       "title": "Cooperative Fusion",
       "type": "boolean"
     },
+    "algebraic_simplification": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Simplify tensor algebra before fusion. Null follows cooperative_fusion.",
+      "title": "Algebraic Simplification"
+    },
     "steady_state": {
       "default": false,
       "description": "Loop complete packets until Ctrl+C or the end of Nsight capture. Automatically disables HDF5 output.",

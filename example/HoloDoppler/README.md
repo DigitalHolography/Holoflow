@@ -195,13 +195,13 @@ Float32 eigensolvers can select different subspaces when the rejection boundary 
 
 In the compiled graph for unfiltered `fast_fft`, look for the conversion to float32 beside the temporal FFT. The cuFFT load callback reads the integer samples directly. The spatial FFT multiplies by the Fresnel chirp on load and computes power on store. A single kernel then reads each power value once and accumulates the three moment images. The two weighted power cubes never need their own buffers.
 
-Run with `cooperative_fusion: false` to see the individual operations. The runner prints the selected [cooperative implementations](../../src/numpy/README.md#temporal-fft-and-weighted-sums) when fusion is enabled.
+Set `cooperative_fusion: false` to see the individual operations. The optional top-level `algebraic_simplification` defaults to the value of `cooperative_fusion` when omitted or set to `null`. Set it to `true` for algebraic rewrites even when fusion is off, or `false` to combine operations without the rewrites. The runner prints the selected [cooperative implementations](../../src/numpy/README.md#temporal-fft-and-weighted-sums) when fusion is enabled.
 
 With `outputs.export_graphs: true`, open `compilation_success.svg`. Each cooperative region names the backend that was built. The nodes inside show the original operations. An `Exec` line describes how the backend implements that stage. For example, a cast handled by a load callback needs no separate conversion kernel.
 
 For the 512-frame OCT profile, look for `cufft-hermitian-inverse`. The real temporal FFT produces 257 planes, so the forward spatial FFT runs 257 transforms. The inverse load callback reconstructs the missing frequencies and applies the complex transfer before all 512 inverse transforms. The store callback computes the magnitude. If cuFFT cannot install the callbacks, the graph shows `fft-hermitian-separate` and the separate kernels instead.
 
-Compact storage is local to the region. Outgoing edges carry dense tensors with all requested planes. A downstream region does not inherit the compact representation. The logical traffic estimate compares the differing stages of the original and optimized plans. It excludes PCIe transfers and cuFFT internals and is not a measurement of memory bandwidth.
+Inspect the reflection axes and logical and physical shapes to see where compact storage crosses task or region boundaries. Compatible branches can share the compact FFT even when another consumer needs all planes. Dense consumers receive an expanded value. Shared sparse selections can require earlier expansion. See [NumPy planning](../../src/numpy/README.md#algebraic-simplification) for the four combinations of compiler settings. The logical traffic estimate compares the differing stages of the original and optimized plans. It excludes PCIe transfers and cuFFT internals and is not a measurement of memory bandwidth.
 
 ## Output
 
@@ -210,6 +210,7 @@ For a performance run, set `prepare_cuda` at the top level and select the export
 ```yaml
 prepare_cuda: true
 cooperative_fusion: false
+algebraic_simplification: null
 outputs:
   products: [pca_sum]
   batch_size: 8
@@ -220,7 +221,7 @@ outputs:
 
 Set `cooperative_fusion: true` to let the compiler combine compatible operations. The default `false` disables fusion. HoloDoppler disables specialized fusion passes in both modes. The runner reports graph compilation time and lists the backend and original nodes for each cooperative region when enabled. A fallback backend can still execute separate kernels. Use `export_graphs` to inspect the corresponding operations.
 
-In the default compiled DOT view, each amber cluster represents one cooperative fusion task. Each operation shows its name, settings, kind, inputs and outputs. Values crossing the cluster boundary keep their tensor and storage IDs. Internal results use the producing operation's name because they have no separate tensor allocation. The DOT source retains the full fusion recipe in a comment.
+In the default compiled DOT view, each amber cluster represents one cooperative fusion task. Each operation shows its name, settings, kind, inputs and outputs. Values crossing the cluster boundary keep their tensor and storage IDs. Internal results use the producing operation's name. A `Virtual` shape inside a region describes the planned representation. For example, a callback can index selected bins directly in the temporal FFT buffer. `Physical` shapes on edges between tasks describe the tensors actually passed to their consumers. The DOT source retains the full fusion recipe in a comment.
 
 The Fresnel chirp and periodic flat-field mask are computed once during initialization. Recurring kernels read the resulting tensors. With cooperative fusion, the compiler computes the gain for fixed display bounds once and embeds its float32 value in the generated CUDA source. The compiled graph keeps the constant producers and their edges visible and marks those evaluated during compilation. Automatic scaling still computes the finite minimum and maximum of each image.
 

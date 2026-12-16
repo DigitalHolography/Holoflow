@@ -122,6 +122,16 @@ def test_cooperative_fusion():
     cfg['cooperative_fusion']=True
     assert RunConfig.model_validate(cfg).cooperative_fusion is True
 
+def test_independent_algebra():
+    cfg = data()
+    cfg.pop("algebraic_simplification", None)
+    assert RunConfig.model_validate(cfg).algebraic_simplification is None
+    for value in (True, False):
+        cfg.update(algebraic_simplification=value, cooperative_fusion=not value)
+        assert RunConfig.model_validate(cfg).algebraic_simplification is value
+    with pytest.raises(ValidationError):
+        RunConfig.model_validate(dict(cfg, algebraic_simplification="true"))
+
 def test_playback_defaults():
     cfg = data()
     del cfg['steady_state'], cfg['nsight']
