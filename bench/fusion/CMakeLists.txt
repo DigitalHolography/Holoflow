@@ -3,7 +3,7 @@
 find_package(CUDAToolkit REQUIRED)
 find_package(cufftdx REQUIRED CONFIG PATHS "${mathdx_DIR}/../cufftdx")
 find_package(Python3 3.14 COMPONENTS Interpreter Development.Module REQUIRED)
-add_library(fusion_study_common OBJECT gpu.cc ../fusion_v2/projection_reference.cu
+add_library(fusion_study_common OBJECT gpu.cc ../fusion_v2/projection_reference.cu ../fusion_v2/oct.cu
     spatial_contrast_reference.cu pctclip_sort.cu abs_max.cu min_max_mean.cu)
 target_link_libraries(fusion_study_common PUBLIC holonp holotask CUDA::cuda_driver
     PRIVATE pybind11::module numpy scipy INTERFACE "$<LINK_ONLY:numpy>" "$<LINK_ONLY:scipy>")

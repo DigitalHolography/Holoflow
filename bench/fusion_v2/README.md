@@ -8,6 +8,10 @@ The `square-abs` experiment uses the same twelve inputs and returns a float32 vo
 
 The [SVD study](svd_projection.md) compares spatial-first filtering, sensor filtering followed by a full temporal FFT, and projection directly onto the selected frequency planes. It checks moment images, sliding means and flat-field correction before timing.
 
+### OCT angular propagation
+
+The [OCT study](oct_r2c.md) benchmarks a full 512-frame temporal FFT, a real-input FFT and a variant that shares the forward spatial FFT between opposite temporal frequencies. It checks the full magnitude volume and the three selected views before timing resident replay through the cuts.
+
 ### PCIe transfers
 
 The RTX 3090 negotiated PCIe Gen4 ×16 under load. For 32 U8 input frames at 320 × 512, the upload is 5 MiB per packet. The raw sum, sliding mean and corrected output together require 1.875 MiB in float32. At 3,316 packets/s that is 17.38 GB/s in and 6.52 GB/s out. Transfer times can overlap computation and each other. These results show a transfer cost, with no evidence of a hard limit on downloads.

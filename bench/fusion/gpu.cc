@@ -93,6 +93,7 @@ static py::bytes download_bytes(const void *source, size_t size) {
 #include "../fusion_v2/flatfield_fft.hh"
 #include "../fusion_v2/fresnel_atomic.hh"
 #include "../fusion_v2/fresnel_dx.hh"
+#include "../fusion_v2/oct_plans.hh"
 #include "cache_study.hh"
 #include "min_schedules.hh"
 
@@ -308,15 +309,47 @@ public:
     return {output, info.dump()};
   }
 
+  std::pair<Buffer, std::string> oct_r2c(const Buffer &input, const Buffer &lens,
+                                         const std::string &scope, bool paired,
+                                         const std::string &cuts) {
+    using namespace fusion_study::oct;
+    const bool raw = scope != "spatial", temporal_only = scope == "temporal";
+    if (!steps_.empty() || graph_ || !input || !lens ||
+        (!temporal_only && raw && scope != "complete") || (temporal_only && !cuts.empty()) ||
+        lens->desc().dtype != core::DType::CF32 ||
+        lens->desc().shape != std::vector<size_t>{N, N} ||
+        input->desc().dtype != (raw ? core::DType::U8 : core::DType::CF32) ||
+        input->desc().shape != std::vector<size_t>{size_t(raw ? N : K), N, N})
+      throw std::invalid_argument("Invalid OCT program, scope or input");
+    auto volume = temporal_only ? allocate({K, N, N}, "CF32") : allocate({N, N, N}, "F32");
+    auto output = volume;
+    Json info;
+    // Compile the same cut graph as the baseline first, so all plans bind
+    // to the compiler's stream before the reconstruction step is inserted.
+    if (!cuts.empty()) {
+      auto [packed, evidence] = compiled_region(volume, cuts, true);
+      output                  = packed;
+      info["cuts"]            = Json::parse(evidence);
+    }
+    auto launch = fusion_study::oct::prepare(lens, raw, temporal_only, paired, stream_.get(), info);
+    steps_.insert(steps_.begin(), [this, input, lens, volume, launch] {
+      if (view(lens).data() != lens->data())
+        throw std::logic_error("The OCT transfer is fixed at plan creation");
+      launch(view(input).data(), view(volume).data());
+    });
+    return {output, info.dump()};
+  }
+
   Buffer projection_reference(const Buffer &field, const Buffer &basis) {
     const auto &a = field->desc(), &b = basis->desc();
     if (a.rank() != 2 || a.shape[0] != 32 || !a.shape[1] || a.shape[1] > INT_MAX / 32 ||
-        b.shape != std::vector<size_t>{32, 32} || a.dtype != core::DType::CF32 || b.dtype != a.dtype)
+        b.shape != std::vector<size_t>{32, 32} || a.dtype != core::DType::CF32 ||
+        b.dtype != a.dtype)
       throw std::invalid_argument("Expected complex64 projection inputs (32, rows) and (32, 32)");
     auto output = allocate({a.shape[1]}, "F32");
     steps_.push_back([this, field, basis, output, rows = int(a.shape[1])] {
-      fusion_study::projection_reference(view(field).data(), view(basis).data(), view(output).data(),
-                                         rows, stream_.get());
+      fusion_study::projection_reference(view(field).data(), view(basis).data(),
+                                         view(output).data(), rows, stream_.get());
     });
     return output;
   }
@@ -396,7 +429,8 @@ public:
     // Bind the rotating graph's actual addresses on device before each replay.
     auto io = map(R"(extern "C" __global__ void map_kernel(float *in, float *out, float **io) {
       if (threadIdx.x == 0) { io[0] = in; io[1] = out; }
-    })", {image, output}, {2}, "CF32");
+    })",
+                  {image, output}, {2}, "CF32");
     auto forward = std::make_shared<curaii::CufftHandle>();
     CUFFT_CHECK(cufftSetStream(forward->get(), stream_.get()));
     size_t work{};
@@ -407,7 +441,8 @@ public:
       if (view(response).data() != response->data())
         throw std::invalid_argument("The Gaussian spectrum must stay resident");
       auto *freq = reinterpret_cast<cufftComplex *>(spectrum->data());
-      CUFFT_CHECK(cufftExecR2C(forward->get(), reinterpret_cast<float *>(view(padded).data()), freq));
+      CUFFT_CHECK(
+          cufftExecR2C(forward->get(), reinterpret_cast<float *>(view(padded).data()), freq));
       CUFFT_CHECK(cufftExecC2R(inverse->get(), freq, reinterpret_cast<float *>(nominal->data())));
     });
     return output;
@@ -971,6 +1006,7 @@ PYBIND11_MODULE(_fusion_gpu, m) {
       .def("compiled_region", &Program::compiled_region)
       .def("compiled_graph", &Program::compiled_graph)
       .def("bidirectional", &Program::bidirectional)
+      .def("oct_r2c", &Program::oct_r2c)
       .def("kernel_count", &Program::kernel_count)
       .def("fresnel_mean", &Program::fresnel_mean)
       .def("flatfield_fft", &Program::flatfield_fft)
