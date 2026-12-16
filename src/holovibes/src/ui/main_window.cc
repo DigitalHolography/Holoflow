@@ -751,8 +751,9 @@ void MainWindow::refresh_cut_guides() {
   const auto columns = [](double start, double size) { return QRectF(start, 0.0, size, 1.0); };
   const auto rows    = [](double start, double size) { return QRectF(0.0, start, 1.0, size); };
   xy_processed_widget_->set_slice_guides({columns(x, x_size), rows(y, y_size)});
-  xz_processed_widget_->set_slice_guides({columns(x, x_size), rows(z, z_size)});
-  yz_processed_widget_->set_slice_guides({columns(z, z_size), rows(y, y_size)});
+  // XZ and YZ only show the depth band, the only one their mouse moves.
+  xz_processed_widget_->set_slice_guides({rows(z, z_size)});
+  yz_processed_widget_->set_slice_guides({columns(z, z_size)});
 }
 
 void MainWindow::select_configurable_widget(ZernikeHistoryWidget *widget) {
