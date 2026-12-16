@@ -70,7 +70,8 @@ PipelineQueuesWidget::PipelineQueuesWidget(QWidget *parent)
                                                                          8, 8,  64, 8, 4, 8};
   stored_manual_depths_ = queue_defaults;
   for (std::size_t i = 0; i < manual_queue_spins_.size(); ++i) {
-    manual_queue_labels_[i] = new QLabel(queue_names[i], this);
+    manual_queue_names_[i]  = queue_names[i];
+    manual_queue_labels_[i] = new QLabel(manual_queue_names_[i], this);
     layout->addWidget(manual_queue_labels_[i], row, 0);
     manual_queue_spins_[i] = create_spin_box(this, queue_defaults[i]);
     manual_queue_spins_[i]->setToolTip(tr("Queue target capacity, in frames."));
@@ -85,11 +86,12 @@ PipelineQueuesWidget::PipelineQueuesWidget(QWidget *parent)
   total_vram_label_ = new QLabel(this);
   layout->addWidget(total_ram_label_, row, 0, 1, 2);
   layout->addWidget(total_vram_label_, row + 1, 0, 1, 2);
-  set_memory_estimates({}, 0, 0);
+  set_memory_estimates({}, {}, 0, 0);
 }
 
 void PipelineQueuesWidget::set_memory_estimates(
-    const std::array<qulonglong, pipeline::kManualQueueDepthCount> &bytes, qulonglong total_ram,
+    const std::array<qulonglong, pipeline::kManualQueueDepthCount> &bytes,
+    const std::array<bool, pipeline::kManualQueueDepthCount> &active, qulonglong total_ram,
     qulonglong total_vram) {
   constexpr double                                                mb = 1'000'000.0;
   constexpr double                                                gb = 1'000'000'000.0;
@@ -97,12 +99,16 @@ void PipelineQueuesWidget::set_memory_estimates(
       false, true, true, true, true, false, false, true, true, true, false, false, true};
   qulonglong ram = 0, vram = 0;
   for (std::size_t i = 0; i < bytes.size(); ++i) {
+    manual_queue_labels_[i]->setEnabled(active[i]);
+    manual_queue_spins_[i]->setEnabled(active[i]);
+    manual_queue_labels_[i]->setText(manual_queue_names_[i]);
+    if (!active[i])
+      continue;
     const QString memory = device[i] ? tr("VRAM") : tr("RAM");
     const auto    amount = static_cast<double>(bytes[i]) / mb;
-    manual_queue_labels_[i]->setText(
-        QStringLiteral("%1 (%2: %3 MB)")
-            .arg(manual_queue_labels_[i]->text().section(" (", 0, 0), memory)
-            .arg(amount, 0, 'f', 2));
+    manual_queue_labels_[i]->setText(QStringLiteral("%1 (%2: %3 MB)")
+                                         .arg(manual_queue_names_[i].section(" (", 0, 0), memory)
+                                         .arg(amount, 0, 'f', 2));
     (device[i] ? vram : ram) += bytes[i];
   }
   const auto set_total = [gb](QLabel *label, const QString &title, qulonglong used,
