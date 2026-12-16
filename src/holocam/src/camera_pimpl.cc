@@ -18,6 +18,7 @@
 
 #include "logger.hh"
 
+#include <algorithm>
 #include <cassert>
 #include <format>
 
@@ -132,10 +133,25 @@ void CameraBase::Impl::init_record_context(const char *short_name, const RecordO
       record_callbacks.flushing_finished);
 }
 
-void CameraBase::Impl::cancel_all_records() {
-  if (recording_context_.has_value()) {
+void CameraBase::Impl::cancel_all_records() { cancel_record(true); }
+
+void CameraBase::Impl::cancel_record(bool cancel_flushing_record) {
+  if (!recording_context_.has_value())
+    return;
+
+  if (cancel_flushing_record) {
     recording_context_->stop_all_record();
     current_recording_session_ = nullptr;
+    return;
+  }
+
+  auto session = std::ranges::find_if(recording_context_->sessions, [](const auto &candidate) {
+    return candidate.state() == RecordingSession::State::Recording;
+  });
+  if (session != recording_context_->sessions.end()) {
+    session->stop_if_recording();
+    if (current_recording_session_ == &*session)
+      current_recording_session_ = nullptr;
   }
 }
 RecordingSessionId CameraBase::Impl::current_recording_session_id() {
@@ -160,9 +176,9 @@ size_t CameraBase::Impl::find_grabber_index_for_bank(size_t id) {
   throw std::runtime_error(std::format("could not find grabber for ConnectedBankID={}", id));
 }
 
-void CameraBase::Impl::stop_acquisition() {
+void CameraBase::Impl::stop_acquisition(bool cancel_flushing_records) {
   if (acquisition_thread_.has_value() && acquisition_thread_->joinable()) {
-    cancel_all_records();
+    cancel_record(cancel_flushing_records);
     acquisition_thread_->request_stop();
     acquisition_thread_->join();
     acquisition_thread_.reset();
@@ -176,7 +192,7 @@ void CameraBase::Impl::stop_acquisition() {
 }
 
 void CameraBase::Impl::start_acquisition() {
-  stop_acquisition();
+  stop_acquisition(false);
   grabber_->restart();
   buffer_queue_->open();
   grabber_restart_try_count_ = 0;
@@ -258,7 +274,7 @@ void CameraBase::Impl::acquisition_loop(std::stop_token cancelled) {
     logger()->error(
         "[CameraBase::Impl::acquisition_loop] acquisition loop stopped due to unknown error");
   }
-  cancel_all_records();
+  cancel_record(!cancelled.stop_requested());
 }
 
 void CameraBase::Impl::check_for_record_failure() {
@@ -310,7 +326,7 @@ void CameraBase::Impl::stop_raw_record() {
 
 void CameraBase::Impl::set_recording_options(std::optional<RecordOptions> o,
                                              const char                  *short_name) {
-  cancel_all_records();
+  cancel_record(true);
   if (o.has_value()) {
     init_record_context(short_name, *o, total_buffer_size_, config_);
   } else {

@@ -39,7 +39,7 @@ public:
   void update_record_path(const std::string &path);
 
   void start_acquisition();
-  void stop_acquisition();
+  void stop_acquisition(bool cancel_flushing_records = true);
   bool start_raw_record();
   void stop_raw_record();
   void cancel_all_records();
@@ -78,6 +78,7 @@ private:
   void acquisition_loop(std::stop_token cancelled);
 
   void check_for_record_failure();
+  void cancel_record(bool cancel_flushing_record);
 
 private:
   static constexpr size_t   safety_buffer_count = 16;

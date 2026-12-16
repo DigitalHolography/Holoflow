@@ -210,6 +210,15 @@ public:
 
   [[nodiscard]] std::optional<holoflow_event::Event> ui_try_receive() noexcept;
 
+  /// Run every node pause callback for a section on that section's worker thread.
+  void pause_section(const Section &section);
+
+  /// Run a sync node pause callback.
+  void pause_sync(GraphPlan::vertex_descriptor v);
+
+  /// Run an async node pause callback.
+  void pause_async(GraphPlan::vertex_descriptor v);
+
   /// run cancel callback of a sync node
   /// @warning This function must be called after having cancelled the node
   void cancel_sync(GraphPlan::vertex_descriptor v);
@@ -533,6 +542,7 @@ void Scheduler::Impl::start() {
 void Scheduler::Impl::request_pause() {
   if (!running_.load() || stop_.load())
     return;
+
   paused_.store(true);
   stop_.store(true);
   const_init_cv_.notify_all();
@@ -810,8 +820,11 @@ void Scheduler::Impl::run_section(int section_id) {
       }
     }
 
-    if (stop_.load())
+    if (stop_.load()) {
+      if (paused_.load())
+        pause_section(sec);
       return;
+    }
 
     while (checkpoint.const_release_node < checkpoint.completed_const_nodes.size()) {
       const auto v                = checkpoint.completed_const_nodes[checkpoint.const_release_node];
@@ -830,8 +843,11 @@ void Scheduler::Impl::run_section(int section_id) {
       checkpoint.const_output_port = 0;
     }
 
-    if (stop_.load())
+    if (stop_.load()) {
+      if (paused_.load())
+        pause_section(sec);
       return;
+    }
 
     checkpoint.completed_const_nodes.clear();
     checkpoint.const_release_node = 0;
@@ -863,11 +879,19 @@ void Scheduler::Impl::run_section(int section_id) {
     }
 
     if (stop_.load()) {
+      if (paused_.load()) {
+        pause_section(sec);
+      }
       return;
     }
     const bool section_has_recurring_work =
         !sec.sync_topo.empty() || !sec.async_cons.empty() || !sec.async_prod.empty();
     if (!section_has_recurring_work) {
+      while (!stop_.load())
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      if (paused_.load()) {
+        pause_section(sec);
+      }
       return;
     }
 
@@ -1038,6 +1062,9 @@ void Scheduler::Impl::run_section(int section_id) {
       }
       checkpoint = SectionCheckpoint{};
     }
+    if (paused_.load()) {
+      pause_section(sec);
+    }
   } catch (...) {
     aborted_.store(true);
     paused_.store(false);
@@ -1092,6 +1119,71 @@ void Scheduler::Impl::release_owned_outputs(GraphPlan::vertex_descriptor v, size
       return;
     task->release_output(static_cast<int>(i));
   }
+}
+
+void Scheduler::Impl::pause_section(const Section &section) {
+  std::vector<GraphPlan::vertex_descriptor> nodes;
+  const auto                                append_unique = [&nodes](const auto &section_nodes) {
+    for (const auto v : section_nodes) {
+      if (std::ranges::find(nodes, v) == nodes.end())
+        nodes.push_back(v);
+    }
+  };
+
+  append_unique(section.const_sync_topo);
+  append_unique(section.sync_topo);
+  append_unique(section.async_cons);
+  append_unique(section.async_prod);
+
+  logger()->debug("[Scheduler::pause_section] Pausing {} nodes in section '{}'", nodes.size(),
+                  section.name);
+  for (const auto v : nodes) {
+    const auto idx = boost::get(boost::vertex_index, graph_, v);
+    if (std::holds_alternative<SyncRt>(node_rts_.at(idx)))
+      pause_sync(v);
+    else
+      pause_async(v);
+  }
+}
+
+void Scheduler::Impl::pause_sync(GraphPlan::vertex_descriptor v) {
+  using clock     = std::chrono::high_resolution_clock;
+  const auto  idx = boost::get(boost::vertex_index, graph_, v);
+  const auto &np  = graph_[v];
+  auto       &srt = std::get<SyncRt>(node_rts_.at(idx));
+
+  logger()->trace("[Scheduler::pause_sync] Pausing node '{}'", np.spec.name);
+  const auto range_name = task_range_name("sync pause", np.spec);
+  auto       t0         = clock::now();
+  {
+    nvtx3::scoped_range task_range{range_name.c_str()};
+    srt.task->pause(srt.ctx);
+  }
+  auto       t1          = clock::now();
+  const auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+
+  logger()->debug("[Scheduler::pause_sync] Node '{}' pause callback took {} ms", np.spec.name,
+                  duration_ms);
+}
+
+void Scheduler::Impl::pause_async(GraphPlan::vertex_descriptor v) {
+  using clock     = std::chrono::high_resolution_clock;
+  const auto  idx = boost::get(boost::vertex_index, graph_, v);
+  const auto &np  = graph_[v];
+  auto       &art = std::get<AsyncRt>(node_rts_.at(idx));
+
+  logger()->trace("[Scheduler::pause_async] Pausing node '{}'", np.spec.name);
+  const auto range_name = task_range_name("async pause", np.spec);
+  auto       t0         = clock::now();
+  {
+    nvtx3::scoped_range task_range{range_name.c_str()};
+    art.task->pause();
+  }
+  auto       t1          = clock::now();
+  const auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+
+  logger()->debug("[Scheduler::pause_async] Node '{}' pause callback took {} ms", np.spec.name,
+                  duration_ms);
 }
 
 void Scheduler::Impl::cancel_sync(GraphPlan::vertex_descriptor v) {

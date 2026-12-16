@@ -60,7 +60,8 @@ public:
   [[nodiscard]] nlohmann::json                     section_graph_diagnostics() const;
 
   void start();
-  /// Suspend with acquired buffers and completed operations retained for start().
+  /// Call task pause callbacks, then suspend with acquired buffers and completed operations
+  /// retained for start().
   void request_pause();
   void request_stop();
   void wait();

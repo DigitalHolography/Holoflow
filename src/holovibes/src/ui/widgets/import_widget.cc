@@ -98,7 +98,6 @@ void ImportWidget::set_camera_type(const QString &type) {
   update_source();
 }
 void ImportWidget::set_camera_mode(bool enabled) { cam_check_->setChecked(enabled); }
-
 void ImportWidget::set_start_enabled(bool enabled) { start_button_->setEnabled(enabled); }
 void ImportWidget::set_stop_enabled(bool enabled) { stop_button_->setEnabled(enabled); }
 bool ImportWidget::is_stop_enabled() const { return stop_button_->isEnabled(); }
@@ -156,7 +155,9 @@ void ImportWidget::setup_ui() {
   stack_->addWidget(create_file_page());
   stack_->addWidget(create_camera_page());
 
-  auto *frequency_layout = new QHBoxLayout();
+  auto *sampling_frequency_row = new QWidget(this);
+  auto *frequency_layout       = new QHBoxLayout(sampling_frequency_row);
+  frequency_layout->setContentsMargins(0, 0, 0, 0);
   frequency_layout->addWidget(new QLabel("Input sampling frequency", this));
   sampling_frequency_spin_ = new QDoubleSpinBox(this);
   sampling_frequency_spin_->setRange(0.001, 1.0e9);
@@ -164,9 +165,11 @@ void ImportWidget::setup_ui() {
   sampling_frequency_spin_->setValue(1.0e6 / 27.0);
   sampling_frequency_spin_->setSuffix(" Hz");
   frequency_layout->addWidget(sampling_frequency_spin_);
-  main_layout->addLayout(frequency_layout);
+  main_layout->addWidget(sampling_frequency_row);
 
-  auto *pixel_pitch_layout = new QHBoxLayout();
+  auto *pixel_space_size_row = new QWidget(this);
+  auto *pixel_pitch_layout   = new QHBoxLayout(pixel_space_size_row);
+  pixel_pitch_layout->setContentsMargins(0, 0, 0, 0);
   pixel_pitch_layout->addWidget(new QLabel("Pixel space size", this));
   pixel_space_size_spin_ = new QDoubleSpinBox(this);
   pixel_space_size_spin_->setRange(1.0e-3, 1.0e3);
@@ -174,7 +177,7 @@ void ImportWidget::setup_ui() {
   pixel_space_size_spin_->setValue(20);
   pixel_space_size_spin_->setSuffix(" um");
   pixel_pitch_layout->addWidget(pixel_space_size_spin_);
-  main_layout->addLayout(pixel_pitch_layout);
+  main_layout->addWidget(pixel_space_size_row);
 
   auto *button_layout = new QHBoxLayout();
   start_button_       = new QPushButton("Start", this);
@@ -371,18 +374,20 @@ void ImportWidget::update_source() {
 
   auto spacial_pixel_size = default_spacial_pixel_size;
   if (!is_camera_mode()) {
-    try {
+    if (is_source_valid()) {
       auto load_path = get_file_path().toStdString();
-      auto reader    = holofile::Reader(load_path);
-      auto footer    = reader.footer();
-      spacial_pixel_size =
-          footer->pipeline_settings.at("info").at("pixel_pitch").at("x").get<float>();
-      logger()->debug("[ImportWidget::update_source] read spacial_pixel_size from file {}um ",
-                      spacial_pixel_size);
-    } catch (const std::exception &e) {
-      logger()->warn("[ImportWidget::update_source] could not read pixel pitch from "
-                     "holofile fallback to default={}, cause: {}",
-                     default_spacial_pixel_size, e.what());
+      try {
+        auto reader = holofile::Reader(load_path);
+        auto footer = reader.footer();
+        spacial_pixel_size =
+            footer->pipeline_settings.at("info").at("pixel_pitch").at("x").get<float>();
+        logger()->debug("[ImportWidget::update_source] read spacial_pixel_size from file {}um ",
+                        spacial_pixel_size);
+      } catch (const std::exception &error) {
+        logger()->warn("[ImportWidget::update_source] could not read pixel pitch from {}: {}; "
+                       "using default={}",
+                       load_path, error.what(), default_spacial_pixel_size);
+      }
     }
   } else {
     QString source      = get_camera_type();

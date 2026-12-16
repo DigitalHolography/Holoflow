@@ -215,9 +215,10 @@ public:
       return holoflow::core::OpResult::Ok;
     }
 
-    cancel(ctx);
     return holoflow::core::OpResult::Cancelled;
   }
+
+  void pause(holoflow::core::SyncCtx &) override { stop_acquisition(false); }
 
   void cancel(holoflow::core::SyncCtx &ctx) override {
     stop_acquisition();
@@ -245,6 +246,7 @@ public:
   }
 
   void start_acquisition() {
+    const std::lock_guard lock(acquisition_mutex_);
     if (running_.load(std::memory_order_acquire)) {
       logger()->warn("[CameraTask::start_acquisition] acquisition is already running");
     } else {
@@ -253,11 +255,12 @@ public:
     }
   }
 
-  void stop_acquisition() {
+  void stop_acquisition(bool cancel_flushing_records = true) {
+    const std::lock_guard lock(acquisition_mutex_);
     if (!running_.load(std::memory_order_acquire)) {
       logger()->warn("[CameraTask::stop_acquisition] acquisition is not running");
     } else {
-      camera_->stop_acquisition();
+      camera_->stop_acquisition(cancel_flushing_records);
       running_.store(false, std::memory_order_release);
     }
   }
@@ -466,6 +469,7 @@ private:
   inline static holocam::CameraFactory factory_{};
   CameraSettings                       settings_;
   std::unique_ptr<holocam::CameraBase> camera_;
+  std::mutex                           acquisition_mutex_;
   std::atomic<bool>                    running_{false};
 
   holoflow::core::SyncCtx *ctx_{nullptr};

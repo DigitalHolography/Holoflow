@@ -28,8 +28,9 @@ constexpr size_t kFrameSize = 4;
 // Only the file reader and UI display are replaced; all processing inference is real.
 class SourceFactory final : public holoflow::core::ISyncTaskFactory {
 public:
-  SourceFactory(size_t height = kFrameSize, size_t width = kFrameSize)
-      : height_(height), width_(width) {}
+  explicit SourceFactory(holoflow::core::DType dtype = holoflow::core::DType::U8,
+                         size_t width = kFrameSize, size_t height = kFrameSize)
+      : dtype_(dtype), height_(height), width_(width) {}
 
   holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc>,
                                     const nlohmann::json &settings) const override {
@@ -41,7 +42,7 @@ public:
             : MemLoc::Host;
     return {.input_descs   = {},
             .output_descs  = {TDesc({static_cast<size_t>(source.batch_size), height_, width_},
-                                    DType::U8, location)},
+                                    dtype_, location)},
             .in_place      = {},
             .owned_inputs  = {},
             .owned_outputs = {false},
@@ -54,8 +55,17 @@ public:
   }
 
 private:
-  size_t height_;
-  size_t width_;
+  holoflow::core::DType dtype_;
+  size_t                height_;
+  size_t                width_;
+};
+
+// Display task that drops its frames, so graphs that run can still reach their views.
+class DiscardDisplay final : public holoflow::core::ISyncTask {
+public:
+  holoflow::core::OpResult execute(holoflow::core::SyncCtx &) override {
+    return holoflow::core::OpResult::Ok;
+  }
 };
 
 class DisplayFactory final : public holoflow::core::ISyncTaskFactory {
@@ -79,7 +89,7 @@ public:
   std::unique_ptr<holoflow::core::ISyncTask>
   create(std::span<const holoflow::core::TDesc>, const nlohmann::json &,
          const holoflow::core::SyncCreateCtx &) const override {
-    return nullptr;
+    return std::make_unique<DiscardDisplay>();
   }
 
 private:

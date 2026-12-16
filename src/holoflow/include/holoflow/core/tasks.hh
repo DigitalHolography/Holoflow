@@ -262,6 +262,9 @@ public:
   /// Append work to the current top-level graph, never launch or embed a task-local graph.
   virtual void record_cuda_graph(CudaGraphCtx &ctx);
 
+  /// Called on the owning section thread when the scheduler pauses.
+  virtual void pause(SyncCtx &ctx) { (void)ctx; }
+
   // handle cancel properly
   // It is called for each task after a cancel request
   virtual void cancel(SyncCtx &ctx) { (void)ctx; }
@@ -295,6 +298,9 @@ public:
   /// Overwrites owned output slots in ctx.outputs.
   /// @returns control-flow result; errors via exceptions.
   [[nodiscard]] virtual OpResult try_pop(AsyncPopCtx &ctx) = 0;
+
+  /// Called on the owning section thread when the scheduler pauses.
+  virtual void pause() {}
 
   // handle cancel properly
   // It is called for each task after a cancel request
