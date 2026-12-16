@@ -50,4 +50,19 @@ def profiles() -> dict[str,RunConfig]:
         ),
         outputs=dict(products=["pca_sum"]),
     )
-    return {"fast_fft": fft, "fast_pca": pca}
+    oct_profile = RunConfig(
+        provenance=dict(status="illustrative", description="512-frame OCT volumes with Holovibes 14.16.4 cuts."),
+        input=dict(path=r"D:\OCT_20201023_155140_8b.holo", load_kind="cpu_cached"),
+        acquisition=dict(sampling_frequency_hz=50000, pixel_pitch_m=[12e-6, 12e-6], wavelength_m=852e-9),
+        pipeline=dict(
+            partitioning=dict(window_size=512),
+            temporal_analysis=dict(method="fft", transform_order="temporal_first", normalization="backward"),
+            filter2d=dict(inner_radius=40, outer_radius=362),
+            propagation=dict(method="angular_spectrum", distance_m=0.002),
+            cuts=dict(x=dict(start=208, width=16), y=dict(start=155, width=16), z=dict(start=66, width=16)),
+            postprocessing=dict(contrast=dict(method="percentile", range=[0.5, 99.5],
+                                              scope="whole_recording", products=["oct_xz", "oct_yz"])),
+        ),
+        outputs=dict(directory=r"D:\holoflow_holodoppler_out", products=["oct_xy", "oct_xz", "oct_yz"]),
+    )
+    return {"fast_fft": fft, "fast_pca": pca, "oct": oct_profile}

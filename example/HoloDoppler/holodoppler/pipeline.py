@@ -17,10 +17,12 @@
 Holoflow traces the NumPy-like operations in each stage into a graph for the GPU.
 """
 
+from .computations.oct import pack_views
 from .computations.postprocessing import output_planes, pack_products, sliding_average_outputs
-from .computations.spatial_propagation import fresnel
+from .computations.spatial_propagation import angular_spectrum, filter2d, fresnel
 from .computations.temporal_analysis import pca, svd
 from .computations.temporal_analysis.fft import select_bins, spectral_moments, temporal_fft
+from .config.oct import OCTPipeline
 from .outputs.products import ProductStreams
 from .runtime import recording
 from .runtime.bindings import load_holoflow
@@ -50,15 +52,32 @@ def build_pipeline(config, end):
     # Resolve output names to source images. For example, moment0_ff needs moment0.
     products = ProductStreams(config, end=end)
     frames, direct_u8 = recording.upload_frames(frames, config, products)
+    settings = config.pipeline.filter2d
+    mask = filter2d.mask(frames.shape[-2:], settings) if settings is not None else None
 
     # ---- Temporal analysis at the sensor --------------------------------------------------------
-    bins = config.fft_bins()
     analysis = config.pipeline.temporal_analysis
+    if isinstance(config.pipeline, OCTPipeline):
+        # Depth is the complete, unshifted temporal FFT. Extract cuts only after propagation.
+        spectrum = temporal_fft(frames, norm=analysis.normalization)
+        field = propagate(spectrum, config, mask)
+        if config.pipeline.propagation.method == "fresnel":
+            field = hnp.fft.fftshift(field, axes=(-2, -1))
+        views = pack_views(field, config.pipeline.cuts, products.sources, config.outputs.uint8_ranges)
+        output(recording.queue_products(views), None, config)
+        return
+
+    bins = config.fft_bins()
     temporal_first = analysis.transform_order == "temporal_first"
     filtering = analysis.method == "fft" and analysis.svd is not None and analysis.svd.enabled
     # Temporal centering commutes with Fresnel for both transform orders.
     planes = svd.center_frames(frames, analysis.svd) if filtering else frames
     if temporal_first and filtering:
+        if mask is not None:
+            # Filtering changes the covariance and must precede spatial DC removal.
+            # The symmetric mask maps real frames to real frames up to roundoff.
+            planes = filter2d.apply(planes, mask).astype(hnp.float32)
+            mask = None
         planes = svd.spectrum(planes, config, bins, queue_packets=recording.queue_capacity(config))
     elif temporal_first:
         # Propagate only the selected complex frequencies or real PCA modes.
@@ -70,7 +89,7 @@ def build_pipeline(config, end):
         planes = planes - planes[:1, :, :]
 
     # ---- Spatial propagation --------------------------------------------------------------------
-    field = propagate(planes, config)
+    field = propagate(planes, config, mask)
 
     # ---- Temporal analysis after propagation ----------------------------------------------------
     if not temporal_first and filtering:
@@ -150,12 +169,20 @@ def output(original, averaged, config):
 # -------------------------------------------------------------------------------------------------
 
 
-def propagate(planes, config):
+def propagate(planes, config, mask):
     acquisition = config.acquisition
     propagation = config.pipeline.propagation
-    if propagation.method != "fresnel":
-        raise ValueError(f"Unsupported spatial propagation method {propagation.method!r}")
+    if propagation.method == "angular_spectrum":
+        return angular_spectrum.propagate(
+            planes,
+            pixel_pitch_m=acquisition.pixel_pitch_m,
+            wavelength_m=acquisition.wavelength_m,
+            distance_m=propagation.distance_m,
+            mask=mask,
+        )
 
+    if mask is not None:
+        planes = filter2d.apply(planes, mask)
     return fresnel.propagate(
         planes,
         pixel_pitch_m=acquisition.pixel_pitch_m,

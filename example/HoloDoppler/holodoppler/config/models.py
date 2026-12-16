@@ -18,7 +18,8 @@ from typing import Literal
 from pydantic import Field, StrictBool, model_validator
 from typing_extensions import Self
 from .common import Config, Input, Acquisition, FastPartition, PositiveFloat, PositiveInt, NonnegativeInt, NonnegativeFloat
-from .propagation import Fresnel
+from .oct import OCTPipeline
+from .propagation import Filter2D, Fresnel
 from .temporal import FastAnalysis, FastFFT, PCA, SignedCount, bin_spacing
 from .output import Outputs, ScalarFigure
 
@@ -40,6 +41,7 @@ class Postprocessing(Config):
 
 class FastPipeline(Config):
     partitioning: FastPartition = Field(default_factory=FastPartition)
+    filter2d: Filter2D | None = None
     propagation: Fresnel
     temporal_analysis: FastAnalysis
     postprocessing: Postprocessing = Field(default_factory=Postprocessing)
@@ -86,7 +88,7 @@ class RunConfig(Config):
     provenance: Provenance
     input: Input = Field(default_factory=Input)
     acquisition: Acquisition
-    pipeline: FastPipeline
+    pipeline: FastPipeline | OCTPipeline
     prepare_cuda: StrictBool = Field(False, description="Run CUDA benchmark preparation after compilation and before processing the recording.")
     cooperative_fusion: StrictBool = Field(False, description="Enable cooperative compiler fusion. Specialized fusion passes are always disabled in HoloDoppler.")
     steady_state: StrictBool = Field(False, description="Loop complete packets until Ctrl+C or the end of Nsight capture. Automatically disables HDF5 output.")
@@ -109,7 +111,7 @@ class RunConfig(Config):
         if ranges and ranges != "auto":
             products = set(self.outputs.products)
             allowed = products.copy()
-            if p.postprocessing.sliding_average:
+            if isinstance(p, FastPipeline) and p.postprocessing.sliding_average:
                 allowed.update(name + "_avg" for name in products if not name.endswith("_ff"))
             if not products <= ranges.keys() <= allowed:
                 raise ValueError("uint8_ranges must cover every product, with optional _avg overrides")
@@ -145,6 +147,9 @@ class RunConfig(Config):
         out = {'effective_sampling_frequency_hz':fs,'packet_size':n}
         spacing = float(bin_spacing(n, fs))
         out.update(output_stride_raw_frames=n, output_frequency_hz=spacing)
+        if isinstance(p, OCTPipeline):
+            out.update(fft_length=n, bin_spacing_hz=spacing, depth_bins=n,
+                       cuts=p.cuts.model_dump(), products=self.outputs.products)
         selected = self.fft_bins()
         if selected:
             out.update(fft_length=n, bin_spacing_hz=spacing, selected_bins=list(selected),

@@ -14,20 +14,23 @@
 
 """Stream named packet maps into an atomically published HDF5 archive."""
 from contextlib import contextmanager, nullcontext
+from math import prod
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from ..config.oct import OCTPipeline
 from .products import ProductStreams
 
 
 class ProductWriter:
-    def __init__(self, archive, config, packet_count):
+    def __init__(self, archive, config, packet_count, *, view_shapes=None):
         self.archive = archive
         self.streams = ProductStreams(config)
         self.count = packet_count if self.streams.original else 0
         self.written = 0
-        self.average = config.pipeline.postprocessing.sliding_average
-        self.flatfield = config.pipeline.postprocessing.flatfield
+        self.average = self.streams.average
+        self.flatfield = self.streams.flatfield
+        self.view_shapes = view_shapes
         self.average_count = self.average.output_count(packet_count) if self.average else 0
         self.averages_written = 0
         if archive is None:
@@ -36,15 +39,32 @@ class ProductWriter:
         rate = config.acquisition.sampling_frequency_hz
         archive.attrs.update(config_json=config.model_dump_json(), first_frame=config.input.first_frame,
                              output_frame_stride=size, sampling_hz=rate, output_fps=rate / size)
+        if view_shapes is not None:
+            for name in self.streams.original:
+                archive.create_dataset(name, (self.count, *view_shapes[name]), dtype="float32")
 
     def append(self, batch, *, averaged=False):
         start = self.averages_written if averaged else self.written
         count = self.average_count if averaged else self.count
         end = start + len(batch)
         names = self.streams.averaged if averaged else self.streams.original
-        if end > count or batch.shape[1] != len(names):
+        if end > count:
             raise RuntimeError("Product stream does not match the configured output shape")
-        if self.archive is not None:
+        if self.view_shapes is not None:
+            # Unpack the contiguous row in the same order used by pack_views on the device.
+            width = sum(prod(self.view_shapes[name]) for name in names)
+            if batch.shape[1:] != (1, width):
+                raise RuntimeError("OCT stream does not match the configured view shapes")
+            offset = 0
+            for name in names:
+                shape = self.view_shapes[name]
+                stop = offset + prod(shape)
+                if self.archive is not None:
+                    self.archive[name][start:end] = batch[:, 0, offset:stop].reshape(len(batch), *shape)
+                offset = stop
+        elif batch.shape[1] != len(names):
+            raise RuntimeError("Product stream does not match the configured output shape")
+        elif self.archive is not None:
             if self.written == self.averages_written == 0:
                 self.create_datasets(batch.shape[-2:])
             for index, name in enumerate(names):
@@ -72,6 +92,28 @@ class ProductWriter:
                             self.average.discard_first * attrs["output_frame_stride"])
 
 
+def _contrast(config):
+    if isinstance(config.pipeline, OCTPipeline):
+        contrast = config.pipeline.postprocessing.contrast
+        if contrast and set(contrast.products).intersection(config.outputs.products):
+            return contrast
+    return None
+
+
+def _clip_view(dataset, percentiles):
+    import numpy as np
+
+    # Partition one view in place, then restore pixel order in the same buffer.
+    values = dataset[...]
+    if not np.isfinite(values).all():
+        raise ValueError(f"Cannot adjust contrast for {dataset.name} with nonfinite magnitudes")
+    limits = np.percentile(values, percentiles, overwrite_input=True).astype(np.float32)
+    dataset.read_direct(values)
+    np.clip(values, *limits, out=values)
+    dataset[...] = values
+    dataset.attrs.update(display_limits=limits, percentiles=percentiles)
+
+
 def output_path(config):
     if not config.input.path:
         raise ValueError("run requires input.path")
@@ -80,7 +122,8 @@ def output_path(config):
     if not config.outputs.export_hdf5:
         return None
     source = Path(config.input.path)
-    return Path(config.outputs.directory or source.parent) / (source.stem + ".h5")
+    suffix = "_display.h5" if _contrast(config) else ".h5"
+    return Path(config.outputs.directory or source.parent) / (source.stem + suffix)
 
 
 @contextmanager
@@ -102,11 +145,15 @@ def _open_archive(destination, overwrite):
 
 
 @contextmanager
-def product_archive(destination, config, packet_count, *, overwrite=False):
+def product_archive(destination, config, packet_count, *, overwrite=False, view_shapes=None):
     with (_open_archive(destination, overwrite) if destination is not None else nullcontext()) as archive:
-        writer = ProductWriter(archive, config, packet_count)
+        writer = ProductWriter(archive, config, packet_count, view_shapes=view_shapes)
         yield writer
         if writer.written != writer.count:
             raise RuntimeError(f"Expected {writer.count} packets, received {writer.written}")
         if writer.averages_written != writer.average_count:
             raise RuntimeError(f"Expected {writer.average_count} averaged images, received {writer.averages_written}")
+        if archive is not None and (contrast := _contrast(config)):
+            for name in contrast.products:
+                if name in archive:
+                    _clip_view(archive[name], contrast.range)

@@ -41,6 +41,11 @@ def reference(raw, cfg):
     x = (np.arange(w) - round(w / 2)) * dx
     y = (np.arange(h) - round(h / 2)) * dy
     phase = np.pi * (x**2 + y[:, None]**2) / wavelength_z
+    mask = cfg.pipeline.filter2d
+    if mask is not None:
+        r = np.hypot((np.arange(h) - h // 2)[:, None], np.arange(w) - w // 2)
+        band = np.fft.ifftshift((r >= mask.inner_radius) & (r < mask.outer_radius))
+        raw = np.fft.ifft2(np.fft.fft2(raw.astype(np.float64)) * band)
     field = np.fft.fft2(raw * np.exp(1j * phase), norm=optics.normalization)
     if optics.apply_output_phase_offset:
         fx, fy = np.fft.fftfreq(w, dx), np.fft.fftfreq(h, dy)
@@ -209,7 +214,16 @@ def test_paired_svd_replay(tmp_path, hf, monkeypatch, settings):
     _check_replay(tmp_path, monkeypatch, "selected", 32, settings, False, [[7, 14], [19, 26]])
 
 
-def _check_replay(tmp_path, monkeypatch, schedule, n, settings, phase, ranges):
+@pytest.mark.parametrize("settings", [
+    dict(mode="signed_count", count=0),  # Direct FFT without SVD.
+    dict(mode="number_of_values", threshold=2, remove_dc=True, remove_spatial_dc=True),
+])
+def test_filtered_sensor_replay(tmp_path, hf, monkeypatch, settings):
+    _check_replay(tmp_path, monkeypatch, "sensor", 7, settings, False, [[1, 4]],
+                  filter2d=dict(inner_radius=1, outer_radius=3))
+
+
+def _check_replay(tmp_path, monkeypatch, schedule, n, settings, phase, ranges, *, filter2d=None):
     from holodoppler import pipeline
     from holodoppler.runtime.runner import run
 
@@ -231,6 +245,7 @@ def _check_replay(tmp_path, monkeypatch, schedule, n, settings, phase, ranges):
     data.update(prepare_cuda=False, cooperative_fusion=n != 7)
     data["input"]["path"] = str(source)
     data["pipeline"]["partitioning"]["window_size"] = n
+    data["pipeline"]["filter2d"] = filter2d
     data["pipeline"]["postprocessing"] = {}
     data["pipeline"]["propagation"].update(apply_output_phase_offset=phase,
                                            normalization="backward" if n == 8 else "ortho")

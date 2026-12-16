@@ -1,0 +1,177 @@
+# yaml-language-server: $schema=../../schemas/run.schema.json
+# Generated reference profile; copy before editing.
+# Fixed: 1
+# Default: 1
+schema_version: 1
+provenance:
+  # Fixed: 9e63864c7f479426645af30f30ad92511ee40c36
+  # Default: "9e63864c7f479426645af30f30ad92511ee40c36"
+  reference_commit: 9e63864c7f479426645af30f30ad92511ee40c36
+  # Reference subset reproduces reviewed mathematical conventions; illustrative is not a literal legacy preset.
+  # Allowed: reference_subset, illustrative
+  status: illustrative
+  description: 512-frame OCT volumes with Holovibes 14.16.4 cuts.
+input:
+  # Recording path; null in reusable profiles. Required for run.
+  # Default: null
+  path: D:\OCT_20201023_155140_8b.holo
+  # Raw recording format.
+  # Allowed: auto, holo
+  # Default: "auto"
+  format: auto
+  # Read packets on demand or preload the selected frames into CPU memory.
+  # Allowed: live, cpu_cached
+  # Default: "live"
+  load_kind: cpu_cached
+  # First raw frame, inclusive.
+  # Default: 0
+  # Constraints: minimum=0
+  first_frame: 0
+  # Exclusive raw frame index; null means recording end.
+  # Default: null
+  end_frame: null
+acquisition:
+  # Raw camera sample frequency in Hz, before subsampling.
+  # Constraints: exclusiveMinimum=0
+  sampling_frequency_hz: 50000.0
+  # Sensor pitch in metres, ordered [y, x].
+  # Constraints: minItems=2, maxItems=2
+  pixel_pitch_m: [1.2e-05, 1.2e-05]
+  # Optical wavelength in metres.
+  # Constraints: exclusiveMinimum=0
+  wavelength_m: 8.52e-07
+pipeline:
+  partitioning:
+    # Contiguous samples per independent packet.
+    # Default: 64
+    # Constraints: exclusiveMinimum=0
+    window_size: 512
+    # Dedicated fast path does not decimate.
+    # Fixed: 1
+    # Default: 1
+    sample_stride: 1
+    # Discard incomplete packets.
+    # Fixed: discard
+    # Default: "discard"
+    incomplete_window: discard
+  temporal_analysis:
+    # Fixed: fft
+    method: fft
+    # Temporal FFT. ortho preserves energy. backward leaves the forward transform unscaled.
+    # Allowed: ortho, backward
+    # Default: "ortho"
+    normalization: backward
+    # Fixed: temporal_first
+    # Default: "temporal_first"
+    transform_order: temporal_first
+  # Default: null
+  filter2d:
+    # Inclusive radius in spatial FFT bins.
+    # Constraints: minimum=0
+    inner_radius: 40
+    # Exclusive radius in spatial FFT bins.
+    # Constraints: exclusiveMinimum=0
+    outer_radius: 362
+  propagation:
+    # Fixed: angular_spectrum
+    method: angular_spectrum
+    # Signed propagation distance in metres.
+    distance_m: 0.002
+  cuts:
+    x:
+      # First index, starting at zero.
+      # Constraints: minimum=0
+      start: 208
+      # Offset to the last included index. Zero selects one sample.
+      # Constraints: minimum=0
+      width: 16
+    y:
+      # First index, starting at zero.
+      # Constraints: minimum=0
+      start: 155
+      # Offset to the last included index. Zero selects one sample.
+      # Constraints: minimum=0
+      width: 16
+    z:
+      # First index, starting at zero.
+      # Constraints: minimum=0
+      start: 66
+      # Offset to the last included index. Zero selects one sample.
+      # Constraints: minimum=0
+      width: 16
+  postprocessing:
+    # Clip each selected HDF5 view in magnitude units. Omit or set null to save raw values.
+    # Default: null
+    contrast:
+      # Fixed: percentile
+      # Default: "percentile"
+      method: percentile
+      # Default: [0.5, 99.5]
+      # Constraints: minItems=2, maxItems=2
+      range: [0.5, 99.5]
+      # Fixed: whole_recording
+      # Default: "whole_recording"
+      scope: whole_recording
+      # Clip only these views among the exported products.
+      # Constraints: minItems=1
+      products: [oct_xz, oct_yz]
+# Run CUDA benchmark preparation after compilation and before processing the recording.
+# Default: false
+prepare_cuda: false
+# Enable cooperative compiler fusion. Specialized fusion passes are always disabled in HoloDoppler.
+# Default: false
+cooperative_fusion: false
+# Loop complete packets until Ctrl+C or the end of Nsight capture. Automatically disables HDF5 output.
+# Default: false
+steady_state: false
+nsight:
+  # Launch Nsight Systems from the CLI and save one timed capture in the output directory.
+  # Default: false
+  enabled: false
+  # Trace individual CUDA graph nodes or each graph as a whole.
+  # Allowed: node, graph
+  # Default: "node"
+  cuda_graph_trace: node
+  # Prefer hardware tracing when available (auto) or force software tracing.
+  # Allowed: auto, software
+  # Default: "auto"
+  cuda_trace: auto
+  # Project NVTX task names onto CUDA graph kernels. Automatically disabled for whole graphs.
+  # Default: true
+  task_attribution: true
+  # Seconds to run before starting capture.
+  # Default: 2.0
+  # Constraints: minimum=0
+  warmup_seconds: 2.0
+  # Seconds to capture before stopping execution automatically.
+  # Default: 5.0
+  # Constraints: exclusiveMinimum=0
+  capture_seconds: 5.0
+outputs:
+  # Default: null
+  directory: D:\holoflow_holodoppler_out
+  # Reconstructed time points per batch delivered by each output stream.
+  # Default: 1
+  # Constraints: exclusiveMinimum=0
+  batch_size: 1
+  # Write the selected product streams to an HDF5 archive. Disabled automatically in steady-state mode.
+  # Default: true
+  export_hdf5: true
+  # Export descriptor and compiled graphs as DOT and SVG beside the recording output.
+  # Default: false
+  export_graphs: false
+  # Save the Holoflow runtime trace beside the recording output.
+  # Default: false
+  export_perfetto: false
+  # Fixed: hdf5
+  # Default: "hdf5"
+  format: hdf5
+  # Fixed: float32
+  # Default: "float32"
+  dtype: float32
+  # Steady-state downloads only. Use auto for per-image min/max or [low, high] per product. Empty keeps float32.
+  uint8_ranges: {}
+  # Products to compute and stream. Select a primary intensity with the _ff suffix for flat-field correction.
+  # Constraints: minItems=1
+  products: [oct_xy, oct_xz, oct_yz]
+figures: {}

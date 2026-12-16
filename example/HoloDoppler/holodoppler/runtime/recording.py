@@ -36,7 +36,7 @@ def queue_capacity(config, *, sliding_average=False):
 def measured_output(group, config, *, averaged=False):
     """Download and measure one stream, accounting for the averaging window."""
     size = config.pipeline.partitioning.window_size
-    avg = config.pipeline.postprocessing.sliding_average
+    avg = config.pipeline.postprocessing.sliding_average if averaged else None
     group = group.to("host", node_id="download_products")
     group = hf.batch_queue(group, 2, 1, 1, node_id="host_products")
     group = hf.throughput(group, node_id="output_fps")

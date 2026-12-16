@@ -22,9 +22,11 @@ class MinMax(Config):
     method: Literal['minmax'] = 'minmax'
     scope: Literal['per_frame','first_frame','whole_recording'] = 'per_frame'
 
+PercentileValue = Annotated[float, Field(ge=0, le=100)]
+
 class Percentile(Config):
     method: Literal['percentile'] = 'percentile'
-    range: tuple[Annotated[float, Field(ge=0,le=100)], Annotated[float, Field(ge=0,le=100)]] = (0.2,99.8)
+    range: tuple[PercentileValue, PercentileValue] = (0.2,99.8)
     scope: Literal['per_frame','first_frame','whole_recording'] = 'per_frame'
     @model_validator(mode='after')
     def ordered(self) -> Self:
@@ -41,7 +43,8 @@ class ScalarFigure(Config):
     colormap: Literal['gray','viridis','magma'] = 'gray'
     formats: list[Literal['png','mp4','pdf']] = Field(default_factory=lambda:['png'], min_length=1)
 
-ProductName = Literal['moment0', 'moment1', 'moment2', 'pca_sum', 'moment0_ff', 'pca_sum_ff']
+OCTProduct = Literal['oct_xy', 'oct_xz', 'oct_yz']
+ProductName = Literal['moment0', 'moment1', 'moment2', 'pca_sum', 'moment0_ff', 'pca_sum_ff', OCTProduct]
 
 class Outputs(Config):
     directory: str | None = None

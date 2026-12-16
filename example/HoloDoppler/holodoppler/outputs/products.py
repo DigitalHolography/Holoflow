@@ -3,6 +3,8 @@
 
 """Resolve the selected datasets and their underlying reconstruction planes."""
 
+from ..config.oct import OCTPipeline
+
 
 class ProductStreams:
     """Select products for the full archive or a particular recording interval.
@@ -14,8 +16,10 @@ class ProductStreams:
     def __init__(self, config, *, end=None):
         names = config.outputs.products
         self.sources = list(dict.fromkeys(name.removesuffix("_ff") for name in names))
-        average = config.pipeline.postprocessing.sliding_average
-        if average is None:
+        post = None if isinstance(config.pipeline, OCTPipeline) else config.pipeline.postprocessing
+        self.average = post.sliding_average if post else None
+        self.flatfield = post.flatfield if post else None
+        if self.average is None:
             self.original = names
             self.averaged = []
             return
@@ -26,5 +30,5 @@ class ProductStreams:
         # A looping source can fill the window over multiple passes.
         if end is not None and not config.steady_state:
             packets = (end - config.input.first_frame) // config.pipeline.partitioning.window_size
-            if not average.output_count(packets):
+            if not self.average.output_count(packets):
                 self.averaged = []

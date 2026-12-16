@@ -20,6 +20,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from time import perf_counter, sleep
 
+from ..config.oct import OCTPipeline
 from ..outputs.graphs import graphviz_executable, render_graphs
 from ..outputs.hdf5 import output_path, product_archive
 from ..pipeline import build_pipeline
@@ -152,6 +153,9 @@ def run(config, *, overwrite=False):
     count = (end - config.input.first_frame) // size
     if end > length or count < 1:
         raise ValueError("Frame interval must lie within the recording and contain a complete packet")
+    view_shapes = None
+    if isinstance(config.pipeline, OCTPipeline):
+        view_shapes = config.pipeline.view_shapes(hf._native.file_frame_shape(str(source)))
     if destination is not None and destination.is_dir():
         raise IsADirectoryError(destination)
     if destination is not None and destination.exists():
@@ -167,7 +171,8 @@ def run(config, *, overwrite=False):
     graph_dir = directory / (source.stem + "_graphs") if dot else None
     metrics = RunMetrics()
     preparation_ms = None
-    archive = nullcontext() if config.steady_state else product_archive(destination, config, count, overwrite=overwrite)
+    archive = nullcontext() if config.steady_state else product_archive(
+        destination, config, count, overwrite=overwrite, view_shapes=view_shapes)
     with suppress(_DiscardPartialRecording), archive as writer:
         if destination is not None and not writer.count and not writer.average_count:
             writer.create_datasets(hf._native.file_frame_shape(str(source)))

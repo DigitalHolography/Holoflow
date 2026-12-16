@@ -13,8 +13,25 @@
 # limitations under the License.
 
 from typing import Literal
-from pydantic import Field, StrictBool, StrictFloat, field_validator
-from .common import Config
+from pydantic import Field, StrictBool, StrictFloat, field_validator, model_validator
+from .common import Config, NonnegativeInt, PositiveInt
+
+
+class Filter2D(Config):
+    inner_radius: NonnegativeInt = Field(description="Inclusive radius in spatial FFT bins.")
+    outer_radius: PositiveInt = Field(description="Exclusive radius in spatial FFT bins.")
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.inner_radius >= self.outer_radius:
+            raise ValueError("filter2d requires inner_radius < outer_radius")
+        return self
+
+
+class AngularSpectrum(Config):
+    method: Literal["angular_spectrum"]
+    distance_m: StrictFloat = Field(description="Signed propagation distance in metres.")
+
 
 class Fresnel(Config):
     method: Literal['fresnel'] = 'fresnel'

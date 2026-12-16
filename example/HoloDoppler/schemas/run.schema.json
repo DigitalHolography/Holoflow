@@ -78,6 +78,71 @@
       "title": "Acquisition",
       "type": "object"
     },
+    "AngularSpectrum": {
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "angular_spectrum",
+          "title": "Method",
+          "type": "string"
+        },
+        "distance_m": {
+          "description": "Signed propagation distance in metres.",
+          "title": "Distance M",
+          "type": "number"
+        }
+      },
+      "required": [
+        "method",
+        "distance_m"
+      ],
+      "title": "AngularSpectrum",
+      "type": "object"
+    },
+    "Cut": {
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "description": "First index, starting at zero.",
+          "minimum": 0,
+          "title": "Start",
+          "type": "integer"
+        },
+        "width": {
+          "description": "Offset to the last included index. Zero selects one sample.",
+          "minimum": 0,
+          "title": "Width",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start",
+        "width"
+      ],
+      "title": "Cut",
+      "type": "object"
+    },
+    "Cuts": {
+      "additionalProperties": false,
+      "properties": {
+        "x": {
+          "$ref": "#/$defs/Cut"
+        },
+        "y": {
+          "$ref": "#/$defs/Cut"
+        },
+        "z": {
+          "$ref": "#/$defs/Cut"
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "z"
+      ],
+      "title": "Cuts",
+      "type": "object"
+    },
     "FastFFT": {
       "additionalProperties": false,
       "properties": {
@@ -217,6 +282,17 @@
         "partitioning": {
           "$ref": "#/$defs/FastPartition"
         },
+        "filter2d": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Filter2D"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "propagation": {
           "$ref": "#/$defs/Fresnel"
         },
@@ -247,6 +323,29 @@
         "temporal_analysis"
       ],
       "title": "FastPipeline",
+      "type": "object"
+    },
+    "Filter2D": {
+      "additionalProperties": false,
+      "properties": {
+        "inner_radius": {
+          "description": "Inclusive radius in spatial FFT bins.",
+          "minimum": 0,
+          "title": "Inner Radius",
+          "type": "integer"
+        },
+        "outer_radius": {
+          "description": "Exclusive radius in spatial FFT bins.",
+          "exclusiveMinimum": 0,
+          "title": "Outer Radius",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "inner_radius",
+        "outer_radius"
+      ],
+      "title": "Filter2D",
       "type": "object"
     },
     "Flatfield": {
@@ -328,6 +427,37 @@
         "distance_m"
       ],
       "title": "Fresnel",
+      "type": "object"
+    },
+    "FullFFT": {
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "fft",
+          "title": "Method",
+          "type": "string"
+        },
+        "normalization": {
+          "default": "ortho",
+          "description": "Temporal FFT. ortho preserves energy. backward leaves the forward transform unscaled.",
+          "enum": [
+            "ortho",
+            "backward"
+          ],
+          "title": "Normalization",
+          "type": "string"
+        },
+        "transform_order": {
+          "const": "temporal_first",
+          "default": "temporal_first",
+          "title": "Transform Order",
+          "type": "string"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "FullFFT",
       "type": "object"
     },
     "GlobalSVD": {
@@ -581,6 +711,130 @@
       "title": "Nsight",
       "type": "object"
     },
+    "OCTContrast": {
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "percentile",
+          "default": "percentile",
+          "title": "Method",
+          "type": "string"
+        },
+        "range": {
+          "default": [
+            0.5,
+            99.5
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            }
+          ],
+          "title": "Range",
+          "type": "array"
+        },
+        "scope": {
+          "const": "whole_recording",
+          "default": "whole_recording",
+          "title": "Scope",
+          "type": "string"
+        },
+        "products": {
+          "description": "Clip only these views among the exported products.",
+          "items": {
+            "enum": [
+              "oct_xy",
+              "oct_xz",
+              "oct_yz"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Products",
+          "type": "array"
+        }
+      },
+      "required": [
+        "products"
+      ],
+      "title": "OCTContrast",
+      "type": "object"
+    },
+    "OCTPipeline": {
+      "additionalProperties": false,
+      "properties": {
+        "partitioning": {
+          "$ref": "#/$defs/FastPartition"
+        },
+        "temporal_analysis": {
+          "$ref": "#/$defs/FullFFT"
+        },
+        "filter2d": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Filter2D"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "propagation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AngularSpectrum"
+            },
+            {
+              "$ref": "#/$defs/Fresnel"
+            }
+          ],
+          "title": "Propagation"
+        },
+        "cuts": {
+          "$ref": "#/$defs/Cuts"
+        },
+        "postprocessing": {
+          "$ref": "#/$defs/OCTPostprocessing"
+        }
+      },
+      "required": [
+        "partitioning",
+        "temporal_analysis",
+        "propagation",
+        "cuts"
+      ],
+      "title": "OCTPipeline",
+      "type": "object"
+    },
+    "OCTPostprocessing": {
+      "additionalProperties": false,
+      "properties": {
+        "contrast": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OCTContrast"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Clip each selected HDF5 view in magnitude units. Omit or set null to save raw values."
+        }
+      },
+      "title": "OCTPostprocessing",
+      "type": "object"
+    },
     "Outputs": {
       "additionalProperties": false,
       "properties": {
@@ -668,7 +922,10 @@
               "moment2",
               "pca_sum",
               "moment0_ff",
-              "pca_sum_ff"
+              "pca_sum_ff",
+              "oct_xy",
+              "oct_xz",
+              "oct_yz"
             ],
             "type": "string"
           },
@@ -961,7 +1218,15 @@
       "$ref": "#/$defs/Acquisition"
     },
     "pipeline": {
-      "$ref": "#/$defs/FastPipeline"
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FastPipeline"
+        },
+        {
+          "$ref": "#/$defs/OCTPipeline"
+        }
+      ],
+      "title": "Pipeline"
     },
     "prepare_cuda": {
       "default": false,

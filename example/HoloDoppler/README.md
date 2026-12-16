@@ -1,8 +1,8 @@
 # HoloDoppler
 
-HoloDoppler reconstructs Doppler images from a recording of holograms. Start with [`build_pipeline` in pipeline.py](holodoppler/pipeline.py) to follow a packet of sensor frames `(time, y, x)` from a `.holo` file through GPU reconstruction to centered images `(y, x)` in the output streams.
+HoloDoppler reconstructs Doppler images and [orthogonal OCT views](#reconstruct-oct-views) from hologram recordings. Start with [`build_pipeline` in pipeline.py](holodoppler/pipeline.py) to follow a packet of sensor frames `(time, y, x)` from a `.holo` file through GPU reconstruction to the output streams.
 
-Each packet passes through Fresnel propagation once. The temporal transform runs either before or after it.
+Each packet passes through spatial propagation once. Doppler profiles use Fresnel propagation. OCT supports angular spectrum and Fresnel propagation.
 
 | Method | Before propagation | Propagated planes | After propagation | Data extraction |
 |---|---|---|---|---|
@@ -10,6 +10,7 @@ Each packet passes through Fresnel propagation once. The temporal transform runs
 | Spatial-first FFT | Background subtraction for unfiltered, DC-free bands | All frames | Optional SVD and temporal FFT | Moments over selected bins |
 | Temporal-first PCA | Project sensor frames | Selected modes | — | Sum mode magnitudes |
 | Spatial-first PCA | — | All frames | Project complex fields | Sum mode magnitudes |
+| OCT | Temporal FFT | All frequency planes | — | Orthogonal mean magnitude cuts |
 
 ## From holograms to GPU execution
 
@@ -40,7 +41,7 @@ Use `uv run holodoppler validate recording.yaml` to validate configuration, `res
 
 ## Configuration
 
-The Pydantic models in `holodoppler.config` define the interface and generate the editor schema and both reference profiles. Copy a profile and supply the recording path, sampling frequency, pixel pitch, wavelength and propagation distance for your acquisition. Input format defaults to `auto` and also accepts `holo`. Unknown fields and duplicate YAML keys are rejected.
+The Pydantic models in `holodoppler.config` define the interface and generate the editor schema and reference profiles. Copy a profile and supply the recording path, sampling frequency, pixel pitch, wavelength and propagation distance for your acquisition. Input format defaults to `auto` and also accepts `holo`. Unknown fields and duplicate YAML keys are rejected.
 
 By default, `input.load_kind: live` reads the file on demand. Queues before and after the host-to-device upload allow disk reads, uploads, and GPU processing to overlap. With `input.load_kind: cpu_cached`, the source preloads the selected frames into host memory and feeds the upload directly.
 
@@ -54,8 +55,61 @@ The temporal FFT has its own normalization. `fast_fft` sets `pipeline.temporal_a
 |---|---|---|
 | `fast_fft` | FFT with both signs of the 8–16 kHz band | `moment0`, `moment1`, `moment2`, `moment0_ff` |
 | `fast_pca` | Magnitude sum over the selected ascending eigenvalue indices, initially [0, 16) | `pca_sum`, `pca_sum_ff` |
+| `oct` | Full 512-frame temporal FFT in native order | `oct_xy`, `oct_xz`, `oct_yz` |
 
 Select the analysis through `pipeline.temporal_analysis.method`. Export products and scalar figure sources must be available from that analysis. The CLI checks cross-field constraints including packet bounds and product availability. The generated JSON Schema provides structural validation for editors.
+
+### Reconstruct OCT views
+
+The [OCT profile](configs/profiles/oct.yaml) uses `D:\OCT_20201023_155140_8b.holo`, 50 kHz, 12 µm sensor pitch, 852 nm wavelength and +2 mm propagation. Run it from this directory.
+
+```powershell
+uv run holodoppler run configs/profiles/oct.yaml
+```
+
+The unscaled temporal FFT retains all bins, including DC and both frequency signs. Each packet yields a complex volume `(z, y, x)`. Here `z` indexes native FFT bins. Converting these bins to physical depth would require additional calibration. Angular spectrum preserves the sensor coordinates. Fresnel centers the two spatial axes before slicing.
+
+Edit `pipeline.cuts` to choose the slabs and `outputs.products` to select any subset of the views. Following Holovibes 14.16.4, each interval includes both `start` and `start + width`. A width of zero selects one sample. The GPU averages magnitudes along the selected axis and downloads only the requested images.
+
+| Product | Profile interval (inclusive) | HDF5 axes |
+|---|---|---|
+| `oct_xy` | z = 66…82 | (packet, y, x) |
+| `oct_xz` | y = 155…171 | (packet, z, x) |
+| `oct_yz` | x = 208…224 | (packet, y, z) |
+
+With the example recording, 13,312 frames yield 26 complete volumes. The three float32 view datasets occupy 78 MiB in total before HDF5 metadata.
+
+### Adjust OCT contrast
+
+The OCT profile clips the two side views for display and keeps XY raw. Edit the following block under `pipeline` to change the selection and limits.
+
+```yaml
+pipeline:
+  postprocessing:
+    contrast:
+      method: percentile
+      range: [0.5, 99.5]
+      scope: whole_recording
+      products: [oct_xz, oct_yz]
+```
+
+For each listed view present in `outputs.products`, HoloDoppler computes the two percentiles over all pixels and packets in that dataset. It clips values outside these limits and preserves the original float32 magnitude scale. Each affected dataset records the requested `percentiles` and the resulting `display_limits` as attributes.
+
+Clipping runs once at the end of a finite HDF5 export, before the archive is published. It uses host memory for one view across the recording at a time. Continuous playback and runs without HDF5 skip this step. When any exported view uses contrast, the archive is named `<recording-stem>_display.h5`. Omit `contrast`, set it to `null` or select only unaffected views to save raw magnitudes in `<recording-stem>.h5`.
+
+### Filter before propagation
+
+Add `filter2d` under `pipeline` for either OCT or Doppler. Omit the field or use `null` to disable filtering.
+
+```yaml
+pipeline:
+  filter2d: {inner_radius: 40, outer_radius: 362}
+  propagation: {method: angular_spectrum, distance_m: 0.002}
+```
+
+The [radial mask](holodoppler/computations/spatial_propagation/filter2d.py) passes spatial FFT bins at radii `inner_radius ≤ r < outer_radius`. The [angular spectrum calculation](holodoppler/computations/spatial_propagation/angular_spectrum.py) multiplies the mask into its phase transfer function once, sharing one forward and one inverse spatial FFT per plane. As in Holovibes, the propagation phase clamps a negative square-root argument to zero. Evanescent bins inside the passband therefore have unit gain and zero phase.
+
+With `method: fresnel`, filtering completes before the Fresnel chirp. Both SVD orders apply Filter2D to sensor frames after optional temporal centering, before spatial mean removal and covariance estimation. For PCA, temporal-first filters the selected modes while spatial-first filters each sensor frame. The mask can change the PCA basis, so those two results can differ.
 
 ### Select a Doppler band
 
@@ -193,7 +247,7 @@ Each product stream delivers up to `outputs.batch_size` reconstructed time point
 
 Keep the same product selection as the recording you are comparing. The runner still reconstructs, transfers, and drains every selected image and sliding average, and reports throughput and latency. Each export is independent, so you can also enable Perfetto or graph export while HDF5 is disabled.
 
-HDF5 export defaults to true for finite runs. The runner writes one float32 dataset per requested product in `<recording-stem>.h5`. Each dataset has axes (packet, y, x), with the spatial origin centered. Relative paths resolve from the working directory. The destination defaults to the recording directory. When the output archive exists, the CLI prompts before starting an HDF5 export. Enter y to replace it after a successful run, or press Enter to cancel. An incomplete final packet is discarded. Scalar figure rendering is deferred.
+HDF5 export defaults to true for finite runs. The runner writes one float32 dataset per requested product in `<recording-stem>.h5` or `<recording-stem>_display.h5` with [OCT contrast](#adjust-oct-contrast). Doppler datasets have axes (packet, y, x), with the spatial origin centered. [OCT axes](#reconstruct-oct-views) depend on the selected view. Relative paths resolve from the working directory. The destination defaults to the recording directory. When the output archive exists, the CLI prompts before starting an HDF5 export. Enter y to replace it after a successful run, or press Enter to cancel. An incomplete final packet is discarded. Scalar figure rendering is deferred.
 
 
 ### Continuous playback and Nsight Systems

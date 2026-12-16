@@ -36,7 +36,7 @@ def test_profile(name):
 
 def test_generated_files():
     Draft202012Validator.check_schema(schema())
-    assert generate(ROOT,check=True)==3
+    assert generate(ROOT,check=True)==4
 
 def data(name='fast_fft'):
     return profiles()[name].model_dump(mode='json')
@@ -311,7 +311,8 @@ def test_union_requires_discriminator_in_both_validators():
 def test_public_interface(name):
     config = data(name)
     pipeline = config['pipeline']
-    assert set(pipeline) == {'partitioning', 'propagation', 'temporal_analysis', 'postprocessing'}
+    assert set(pipeline) == {'partitioning', 'filter2d', 'propagation', 'temporal_analysis', 'postprocessing'}
+    assert pipeline['filter2d'] is None
     assert 'execution' not in config
     assert 'shape_yx' not in config['acquisition']
     assert profiles()[name].derived()['output_stride_raw_frames'] == (64 if name == 'fast_pca' else 32)
@@ -359,7 +360,7 @@ def test_removed_products(name, product):
 
 
 def test_supported_profiles_and_formats():
-    assert {path.stem for path in (ROOT / 'configs/profiles').glob('*.yaml')} == {'fast_fft', 'fast_pca'}
+    assert {path.stem for path in (ROOT / 'configs/profiles').glob('*.yaml')} == {'fast_fft', 'fast_pca', 'oct'}
     for fmt in ('auto', 'holo'):
         config = data()
         config['input']['format'] = fmt

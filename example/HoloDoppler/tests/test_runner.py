@@ -308,9 +308,9 @@ def test_fft_transform_order(tmp_path, hf, monkeypatch, order, norm, size, metho
     propagate = pipeline.propagate
     batches = []
 
-    def observe(planes, config):
+    def observe(planes, config, mask):
         batches.append((planes.shape[0], planes.dtype))
-        return propagate(planes, config)
+        return propagate(planes, config, mask)
 
     monkeypatch.setattr(pipeline, "propagate", observe)
     path = run(config)
