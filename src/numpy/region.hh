@@ -37,6 +37,8 @@ Cost    u8_product_cost(Inputs);
 TaskPtr make_u8_product(Inputs, const hc::SyncCreateCtx &);
 
 namespace spectral {
+hc::InferResult infer_hermitian(Inputs, const Json &);
+TaskPtr         make_hermitian(Inputs, const Json &, bool callbacks, cudaStream_t);
 hc::InferResult infer(Inputs, const Json &);
 TaskPtr         create(Inputs, const Json &, const hc::SyncCreateCtx &);
 } // namespace spectral

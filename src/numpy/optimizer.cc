@@ -1,6 +1,7 @@
 // Copyright 2026 Digital Holography Foundation
 // SPDX-License-Identifier: Apache-2.0
 #include "numpy/optimizer.hh"
+#include "hermitian.hh"
 #include "holoflow/runtime/cooperative_fusion.hh"
 #include "range.cuh"
 #include "region.hh"
@@ -36,10 +37,12 @@ void bind_input(const Graph &g, Offer &offer, Vertex v, int port) {
 }
 
 void submit(const Graph &g, Offer offer, std::vector<Offer> &offers, const char *schedule,
-            bool callbacks = true) {
+            bool callbacks = true, Json plan = {}) {
   auto &spec = offer.replacement = g[offer.nodes.back()].spec;
   spec.kind                      = "CooperativeFusion";
   spec.settings = {{"host", "spectral"}, {"schedule", schedule}, {"callbacks", callbacks}};
+  if (!plan.is_null())
+    spec.settings["plan"] = std::move(plan);
   std::map<Vertex, int> indices;
   std::vector<int>      exports(offer.outputs.size());
   for (auto v : offer.nodes) {
@@ -83,6 +86,8 @@ void sensor_fft(const Graph &g, Vertex fft, std::vector<Offer> &offers) {
   if (j.value("inverse", false) || j.value("norm", "backward") != "backward" ||
       (axis != 0 && axis != -3) || g[cast].spec.kind != "numpy.astype" ||
       out_degree(cast, g) != 1 || g[cast].infer.output_descs.front().dtype != D::F32 ||
+      (g[cast].infer.input_descs.at(0).dtype != D::U8 &&
+       g[cast].infer.input_descs.at(0).dtype != D::U16) ||
       g[cast].spec.settings.value("strategy", "Real") != "Real")
     return;
   Offer offer;
@@ -90,6 +95,249 @@ void sensor_fft(const Graph &g, Vertex fft, std::vector<Offer> &offers) {
   bind_input(g, offer, cast, 0);
   offer.outputs[{fft, 0}] = 0;
   submit(g, std::move(offer), offers, "sensor", j.value("allow_load_callback", true));
+}
+
+// ---- Hermitian expansion -----------------------------------------------------------------------
+
+// Prove modular evenness for real transfer expressions. A square of an exact
+// signed unit frequency grid is even, including the unpaired Nyquist sample.
+// Arbitrary arrays (even constant ones) carry no such guarantee.
+bool even_transfer(const Graph &g, Vertex v, unsigned depth = 0) {
+  const auto &node = g[v];
+  if (depth > 16 || node.infer.output_descs.size() != 1)
+    return false;
+  const auto &d = node.infer.output_descs[0];
+  if (d.dtype != D::F32)
+    return false;
+  if (d.num_elements() == 1)
+    return true;
+  const auto &kind = node.spec.kind;
+  if (kind == "numpy.square") {
+    auto grid = input(g, v, 0).first;
+    while (g[grid].spec.kind == "numpy.reshape")
+      grid = input(g, grid, 0).first;
+    if (g[grid].spec.kind == "numpy.concatenate" && in_degree(grid, g) == 2 &&
+        std::ranges::count_if(d.shape, [](auto n) { return n > 1; }) == 1) {
+      auto range = [&](int p, double start, size_t count) {
+        const auto &r = g[input(g, grid, p).first];
+        return r.spec.kind == "numpy.arange" && r.spec.settings.at("start") == start &&
+               r.spec.settings.at("step") == 1 &&
+               r.infer.output_descs[0].shape == std::vector<size_t>{count};
+      };
+      auto n = d.num_elements();
+      if (range(0, 0, (n + 1) / 2) && range(1, -double(n / 2), n / 2))
+        return true;
+    }
+  }
+  if (kind != "numpy.square" && kind != "numpy.clip" && kind != "numpy.multiply" &&
+      kind != "numpy.subtract" && kind != "numpy.add")
+    return false;
+  for (auto e : boost::make_iterator_range(in_edges(v, g)))
+    if (!even_transfer(g, source(e, g), depth + 1))
+      return false;
+  return true;
+}
+
+// Restrict expansion to the requested planes. Use inferred slice descriptors
+// so negative bounds and empty slice fields follow the original normalization.
+std::vector<int> select_planes(const Graph &g, Vertex &cursor, Offer &offer) {
+  std::vector<int> bins;
+  if (!out_degree(cursor, g))
+    return bins;
+  const auto &whole = g[cursor].infer.output_descs[0];
+  auto        slice = target(*out_edges(cursor, g).first, g);
+  if (g[slice].spec.kind != "numpy.slice" || out_degree(slice, g) != 1)
+    return bins;
+  auto  join = target(*out_edges(slice, g).first, g);
+  auto &spec = g[join].spec;
+  if (spec.kind != "numpy.copy" && spec.kind != "numpy.concatenate")
+    return bins;
+  int axis = spec.settings.value("axis", 0);
+  if ((axis != 0 && axis != -3) || in_degree(join, g) != out_degree(cursor, g))
+    return bins;
+  for (int p = 0; p < int(in_degree(join, g)); ++p) {
+    auto part = input(g, join, p).first;
+    if (g[part].spec.kind != "numpy.slice" || input(g, part, 0).first != cursor ||
+        out_degree(part, g) != 1)
+      throw std::invalid_argument("Nonlocal slice");
+    const auto &d = g[part].infer.output_descs[0];
+    if (d.rank() != 3 || d.shape[1] != whole.shape[1] || d.shape[2] != whole.shape[2] ||
+        d.strides != whole.strides || d.offset % whole.strides[0] != 0 ||
+        bins.size() + d.shape[0] > whole.shape[0])
+      throw std::invalid_argument("Non-planar slice");
+    for (size_t i = 0; i < d.shape[0]; ++i)
+      bins.push_back(int(d.offset / whole.strides[0] + i));
+    offer.nodes.push_back(part);
+  }
+  offer.nodes.push_back(join);
+  cursor = join;
+  return bins;
+}
+
+void hermitian(const Graph &g, Vertex fft, std::vector<Offer> &offers) {
+  const auto &j    = g[fft].spec.settings;
+  const auto &x    = g[fft].infer.input_descs.at(0);
+  int         axis = j.at("axis");
+  if (x.dtype != D::F32 || (axis != 0 && axis != -3) || j.value("inverse", false) ||
+      !j.value("allow_hermitian", true) || x.shape[0] < 3 || x.shape[0] > 65536 ||
+      x.num_elements() > INT_MAX)
+    return;
+  Offer offer;
+  auto  cast = input(g, fft, 0).first;
+  if (g[cast].spec.kind == "numpy.astype" && out_degree(cast, g) == 1 &&
+      g[cast].spec.settings.value("strategy", "Real") == "Real") {
+    auto type = g[cast].infer.input_descs.at(0).dtype;
+    if (type == D::U8 || type == D::U16)
+      offer.nodes.push_back(cast);
+  }
+  offer.nodes.push_back(fft);
+  bind_input(g, offer, offer.nodes.front(), 0);
+  Vertex cursor = fft;
+  auto   bins   = select_planes(g, cursor, offer);
+  auto   next   = [&](std::string_view kind) -> std::optional<Vertex> {
+    if (out_degree(cursor, g) != 1)
+      return {};
+    auto v = target(*out_edges(cursor, g).first, g);
+    if (g[v].spec.kind != kind || input(g, v, 0).first != cursor)
+      return {};
+    return v;
+  };
+  auto take = [&](Vertex v) {
+    cursor = v;
+    offer.nodes.push_back(v);
+  };
+  auto fft2 = [&](bool inverse) -> std::optional<Vertex> {
+    auto v = next("numpy.fft.fft2");
+    if (v && g[*v].spec.settings.value("inverse", false) == inverse &&
+        !g[*v].spec.settings.value("prefer_fp16", false))
+      return v;
+    return {};
+  };
+  auto multiply = [&]() -> std::optional<Vertex> {
+    auto v = next("numpy.multiply");
+    if (!v)
+      return {};
+    const auto &operand = g[*v].infer.input_descs.at(1);
+    if (operand.shape != std::vector<size_t>{x.shape[1], x.shape[2]} ||
+        (operand.dtype != D::F32 && operand.dtype != D::CF32))
+      return {};
+    return v;
+  };
+  auto norm      = [&](Vertex v) { return g[v].spec.settings.value("norm", "backward"); };
+  bool callbacks = j.value("allow_load_callback", true);
+  Json recipe    = {{"bins", bins}, {"temporal_norm", norm(fft)}};
+  auto transform = [&](Vertex v, const char *key) {
+    const auto &s = g[v].spec.settings;
+    callbacks &= s.value("allow_load_callback", true) && s.value("allow_store_callback", true);
+    recipe[key] = norm(v);
+    take(v);
+  };
+  Symmetry relation{1, true};
+  bool     spatial = false, inverse = false, preserved = true, chirp = false;
+  if (auto forward = fft2(false)) {
+    transform(*forward, "forward_norm");
+    spatial  = true;
+    relation = relation.fourier(6);
+    if (auto m = multiply()) {
+      // Only cross the product when the inverse consumes it immediately.
+      auto previous = cursor;
+      cursor        = *m;
+      auto back     = fft2(true);
+      cursor        = previous;
+      if (back) {
+        bind_input(g, offer, *m, 1);
+        take(*m);
+        preserved = even_transfer(g, input(g, *m, 1).first);
+        inverse   = true;
+        transform(*back, "inverse_norm");
+        relation = preserved ? relation.fourier(6) : Symmetry{};
+      }
+    }
+  }
+  if (relation.axes == 1) {
+    if (auto m = multiply()) {
+      auto previous = cursor;
+      cursor        = *m;
+      auto forward  = fft2(false);
+      cursor        = previous;
+      if (forward) {
+        bind_input(g, offer, *m, 1);
+        take(*m);
+        transform(*forward, "product_norm");
+        chirp    = true;
+        relation = {};
+      }
+    }
+  }
+  if (auto v = next("numpy.conj")) {
+    take(*v);
+    recipe["conj"] = true;
+  }
+  if (auto v = next("numpy.abs")) {
+    take(*v);
+    recipe["abs"] = true;
+    relation      = relation.magnitude();
+    if (auto square = next("numpy.square")) {
+      take(*square);
+      recipe["square"] = true;
+    }
+  }
+  if (!spatial && !chirp && bins.empty() && !recipe.contains("abs"))
+    return;
+  if (relation.axes) {
+    if (auto t = next("numpy.transpose")) {
+      if (g[*t].spec.settings.at("axes") == Json::array({0, 2, 1}) && out_degree(*t, g) == 1) {
+        auto copy = target(*out_edges(*t, g).first, g);
+        if (g[copy].spec.kind == "numpy.copy") {
+          take(*t);
+          take(copy);
+          relation            = relation.transpose(1, 2);
+          recipe["transpose"] = true;
+        }
+      }
+    }
+  }
+  auto         e = expansion(int(x.shape[0]), bins);
+  SpectrumWork work{!bins.empty(),
+                    norm(fft) != "backward",
+                    spatial,
+                    inverse,
+                    preserved,
+                    chirp,
+                    false,
+                    recipe.contains("abs"),
+                    recipe.contains("transpose"),
+                    recipe.contains("conj"),
+                    callbacks};
+  if (chirp) {
+    auto [source, port] = offer.inputs.back();
+    work.real_factor    = g[source].infer.output_descs.at(port).dtype == D::F32;
+  }
+  auto estimate = [&] {
+    return spectral_cost(int(x.shape[0]), int(x.shape[1] * x.shape[2]), e, work);
+  };
+  auto cost = estimate();
+  // Sharing complex coefficient reads can offset the expanded producer
+  // stores. On ties prefer fewer products after a compact inverse. For
+  // standalone products keep the load path unless explicitly benchmarked.
+  if (chirp && j.value("pair_products", inverse && e.unique.size() < e.lookup.size())) {
+    work.paired = true;
+    auto paired = estimate();
+    if (paired.improves() && (paired.compact <= cost.compact || j.value("pair_products", false)))
+      cost = paired;
+    else
+      work.paired = false;
+  }
+  if (!cost.improves())
+    return;
+  recipe["preserved"]        = preserved;
+  recipe["paired"]           = work.paired;
+  recipe["axes"]             = relation.axes;
+  recipe["conjugate"]        = relation.conjugate;
+  recipe["representatives"]  = e.unique.size();
+  recipe["estimated_bytes"]  = {cost.full.bytes, cost.compact.bytes};
+  offer.outputs[{cursor, 0}] = 0;
+  submit(g, std::move(offer), offers, "hermitian", callbacks, std::move(recipe));
 }
 
 bool leading_sum(const Graph &g, Vertex v) {
@@ -144,8 +392,10 @@ void propose(const Graph &g, std::span<const Vertex> order, std::vector<Offer> &
     if (constant(g, v) || outputs.size() != 1 || outputs.front().rank() != 3)
       continue;
     try {
-      if (g[v].spec.kind == "numpy.fft.fft")
+      if (g[v].spec.kind == "numpy.fft.fft") {
         sensor_fft(g, v, offers);
+        hermitian(g, v, offers);
+      }
       if (outputs.front().dtype == hc::DType::F32 && out_degree(v, g) == 3)
         sums(g, v, offers);
     } catch (const std::invalid_argument &) {
@@ -468,7 +718,7 @@ public:
       return spectral::infer(in, settings);
     if (settings.value("host", "") != "algebra")
       return fallback->checked_infer("CooperativeFusion", in, settings);
-    auto plan = resolve(registry, in, settings);
+    auto            plan = resolve(registry, in, settings);
     hc::InferResult result{plan.inputs, {plan.stages.back().output},
                            {},          std::vector<bool>(in.size()),
                            {false},     hc::TaskKind::Sync};
@@ -516,7 +766,7 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
   for (auto root : order) {
     if (!laws.contains(root) || laws.at(root) == Law::permutation || is_extremum(laws.at(root)))
       continue;
-    bool product = laws.at(root) == Law::product;
+    bool product      = laws.at(root) == Law::product;
     bool real_product = product && g[root].infer.output_descs.front().dtype == hc::DType::F32;
     auto can_absorb   = [&](Vertex v) {
       auto law = laws.at(v);
@@ -526,7 +776,7 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
         return g[v].infer.input_descs.front().dtype == hc::DType::U8;
       return out_degree(v, g) == 1 && (law == Law::conjugate || law == Law::permutation);
     };
-    auto last    = root;
+    auto last = root;
     if (product) {
       while (out_degree(last, g) == 1) {
         auto next = target(*out_edges(last, g).first, g);
@@ -637,7 +887,7 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
           // A standalone global extremum first writes one float per block,
           // then launches a second reduction over those partial results.
           if (is_extremum(stage.law)) {
-            auto n = plan.desc(stage.args.front()).num_elements();
+            auto n      = plan.desc(stage.args.front()).num_elements();
             auto blocks = std::min<size_t>(1 + (n - 1) / 256, 1024);
             if (blocks > 1) {
               auto partial = blocks * sizeof(float);

@@ -101,8 +101,8 @@ struct SensorFFT final : hc::ISyncTask, hc::fusion::ExecutionPath {
     auto      make_plan = [&] {
       size_t workspace{};
       CUFFT_CHECK(cufftXtMakePlanMany(plan.get(), 1, &length, &length, pixels, 1, CUDA_C_32F,
-                                           &length, pixels, 1, CUDA_C_32F, pixels, &workspace,
-                                           CUDA_C_32F));
+                                      &length, pixels, 1, CUDA_C_32F, pixels, &workspace,
+                                      CUDA_C_32F));
     };
 
     // cuFFT requires complex alignment even when the loader reads smaller samples.
@@ -161,6 +161,8 @@ hc::InferResult infer(Inputs in, const Json &j) {
                 d.num_elements() > 0 && d.num_elements() <= INT_MAX,
             "Expected compact device operands");
   const auto &x = in.front();
+  if (j.at("schedule") == "hermitian")
+    return infer_hermitian(in, j.at("plan"));
   if (j.at("schedule") == "sensor") {
     require(in.size() == 1 && (x.dtype == D::U8 || x.dtype == D::U16), "Expected sensor samples");
     return result(in, {dense(x.shape, D::CF32)});
@@ -177,6 +179,8 @@ hc::InferResult infer(Inputs in, const Json &j) {
 
 TaskPtr create(Inputs in, const Json &j, const hc::SyncCreateCtx &ctx) {
   (void)infer(in, j);
+  if (j.at("schedule") == "hermitian")
+    return make_hermitian(in, j.at("plan"), j.value("callbacks", true), ctx.stream);
   if (j.at("schedule") == "sensor")
     return std::make_unique<SensorFFT>(in.front(), j.value("callbacks", true), ctx.stream);
 

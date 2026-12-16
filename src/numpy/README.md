@@ -71,6 +71,28 @@ With cooperative fusion enabled, the compiler can combine a forward `numpy.fft.f
 
 The cuFFT store callback applies normalization before the unary operations, then adds each result atomically to its pixel. It uses float32 addition with atomic compare-and-swap to preserve subnormal contributions. The destination is cleared on each execution. Addition order can vary, so pass `allow_atomic_sum=False` to `fft2` to disable this optimization. If callback setup fails, a separate kernel transforms and sums the planes. The legacy `FFT2` factory still requires explicit opt-in.
 
+### Hermitian symmetry
+
+Cooperative fusion can keep a real input's temporal FFT in one-sided storage while preserving the public full shape. The optimizer starts at an axis-0 forward FFT of a contiguous float32 stack, optionally absorbing a private uint8 or uint16 conversion. It tracks modular frequency reflections and conjugation separately. This path accepts lengths 3 through 65,536, up to `INT_MAX` elements, and native frequency order. It retains the original normalization at each transform.
+
+The compiler maps requested bins to `min(k, (-k) % N)`, including a single representative for DC and for Nyquist at even lengths. Contiguous plane slices followed by a copy or concatenation can select sparse bands in any order. The temporal R2C still produces all `N // 2 + 1` planes. Subsequent independent FFT2 operations can run on just the selected representatives.
+
+For a spatial spectrum S of a real temporal input, `S[-k,q] = conj(S[k,-q])` where `-q` reverses both spatial frequencies modulo their dimensions. The inverse load callback uses this rule **before** multiplying by the requested plane's transfer. It works with asymmetric and complex transfers. A proven real even transfer preserves the symmetry and allows a compact inverse too. The proof covers squared signed unit frequency grids, scalar broadcasts and combinations of those expressions by addition, subtraction, multiplication and clipping. An arbitrary real array gets the general inverse path.
+
+A spatial multiplication *before* a forward FFT2 can break the symmetry. The compiler can reconstruct each sign on load or share the input and four real products in the preceding transform's store callback. Both signs then need separate transforms. The planner compares expanded producer writes with saved coefficient reads. On a tie after a compact inverse it favors fewer products. Standalone products use load callbacks by default. The cost estimate counts logical FFT and materialization payloads and breaks ties by launches. It does not predict DRAM traffic or cuFFT internals.
+
+| Execution path | Operation |
+|---|---|
+| `cufft-hermitian-compact` | Keep representatives through compatible transforms and expand at output |
+| `cufft-hermitian-inverse` | Expand and multiply at inverse load |
+| `cufft-hermitian-load` | Reconstruct signed input on forward load |
+| `cufft-hermitian-paired` | Store both input products directly from the preceding transform |
+| `fft-hermitian-separate` | Use explicit conversion, product and projection kernels if callbacks are unavailable |
+
+Final conjugation, magnitude, squared magnitude and a materialized spatial-axis swap can be absorbed where supported. Other consumers get dense outputs. A published intermediate prevents absorption across its boundary. Compilation leaves unsupported graphs available to the ordinary offers. cuFFT algorithms can differ in float32 rounding.
+
+See the [OCT](../../bench/fusion_v2/oct_r2c.md) and [paired product](../../bench/fusion_v2/bidirectional_fresnel.md) comparisons for the GPU validation procedures.
+
 ### Temporal FFT and weighted sums
 
 For a compact three-dimensional stack of uint8 or uint16 frames, the cooperative optimizer can absorb a real float32 cast into a forward, unscaled FFT along axis 0. The `cufft-sensor-load` callback converts each sample to a complex value with zero imaginary part. An unaligned packet stride or unavailable callback selects `fft-sensor-convert`, which converts into an aligned complex buffer before cuFFT. A shared cast stays visible to its other consumers.
