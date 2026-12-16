@@ -333,9 +333,11 @@ def test_numpy_input_layout(hf, kind, dtype, settings):
         return hf._native._pointwise_contract(kind, json.dumps([desc | overrides]), json.dumps(settings))
 
     assert "descriptor" in infer()
-    for invalid in (dict(strides=[]), dict(strides=[size]), dict(offset=1)):
-        with pytest.raises(ValueError, match="layout"):
-            infer(**invalid)
+    for strides in ([], [size]):
+        with pytest.raises(ValueError, match="^invalid tensor stride count$"):
+            infer(strides=strides)
+    with pytest.raises(ValueError, match="layout"):
+        infer(offset=1)
 
 
 @pytest.mark.parametrize("complex_input", [False, True])
