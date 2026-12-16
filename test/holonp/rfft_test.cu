@@ -118,3 +118,51 @@ TEST_F(RFFTUpdateTest, ReusesTaskWithSameConfig) {
   const auto reference = holonp_test::invoke_reference(oi);
   expect_cf32_near(run.output_bytes[0], reference.output_bytes[0]);
 }
+
+// ---- Integer input: camera samples read through the load callback -------------------------------
+
+// [1, 6, 3] samples transformed along axis 1, the layout of the time transform input.
+static std::vector<float> integer_samples() {
+  std::vector<float> v;
+  for (int i = 0; i < 6 * 3; ++i) {
+    v.push_back(static_cast<float>((i * 37) % 251));
+  }
+  return v;
+}
+
+template <typename T> static std::vector<std::byte> samples_as(const std::vector<float> &v) {
+  std::vector<T> out;
+  for (const float f : v) {
+    out.push_back(static_cast<T>(f));
+  }
+  return as_bytes(out);
+}
+
+static void expect_integer_matches_f32(const holoflow::core::ISyncTaskFactory &factory,
+                                       DType dtype, const nlohmann::json &j) {
+  const auto values = integer_samples();
+  const auto f32    = holonp_test::run_sync_factory(
+      factory, std::vector<TDesc>{device_desc({1, 6, 3}, DType::F32)},
+      std::vector<std::vector<std::byte>>{as_bytes(values)}, j);
+  const auto bytes = dtype == DType::U8 ? samples_as<std::uint8_t>(values)
+                                        : samples_as<std::uint16_t>(values);
+  const auto run   = holonp_test::run_sync_factory(
+      factory, std::vector<TDesc>{device_desc({1, 6, 3}, dtype)},
+      std::vector<std::vector<std::byte>>{bytes}, j);
+  expect_cf32_near(run.output_bytes[0], f32.output_bytes[0]);
+}
+
+TEST(RFFTIntegerInputTest, U8MatchesF32) {
+  expect_integer_matches_f32(holonp::RFFTFactory{}, DType::U8, nlohmann::json{{"axis", 1}});
+}
+
+TEST(RFFTIntegerInputTest, U16MatchesF32) {
+  expect_integer_matches_f32(holonp::RFFTFactory{}, DType::U16,
+                             nlohmann::json{{"axis", 1}, {"norm", "ortho"}});
+}
+
+TEST(RFFTIntegerInputTest, RejectsLeadingAxesLargerThanOne) {
+  const std::vector<TDesc> in = {device_desc({2, 6, 3}, DType::U8)};
+  EXPECT_THROW(holonp::RFFTFactory{}.infer(in, nlohmann::json{{"axis", 1}}),
+               std::invalid_argument);
+}

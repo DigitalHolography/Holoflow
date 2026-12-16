@@ -54,6 +54,8 @@ void from_json(const nlohmann::json &j, FFTSettings &s);
 // Factory
 // -------------------------------------------------------------------------------------------------
 
+/// Complex FFT along one axis. The input is CF32, or real F32/U8/U16 samples that a cuFFT load
+/// callback reads as complex values (forward transform only).
 class FFTFactory : public holoflow::core::ISyncTaskFactory {
 public:
   holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc> input_descs,

@@ -177,6 +177,42 @@ TEST(AngularSpectrumPaddingSettingsTest, ValidationRejectsInvalidResolution) {
   EXPECT_FALSE(has_issue(valid_padding, "asp_padding_not_even"));
 }
 
+TEST(View3DCutsSettingsTest, ValidationRejectsRangesOutsideTheProcessedImage) {
+  Settings settings{};
+  settings.view_type    = ViewType::PROCESSED;
+  settings.view_3d_cuts = true;
+  settings.time_method  = TimeMethod::FFT;
+  settings.time_window  = 8;
+  settings.time_z_end   = 1;
+  settings.time_x_begin = 500;
+  settings.time_x_end   = 600;
+  settings.time_y_begin = 0;
+  settings.time_y_end   = 512;
+  ValidationContext context{.source_width = 512, .source_height = 512};
+
+  EXPECT_TRUE(has_issue(validate_settings(settings, context), "view_3d_cuts_range_out_of_bounds"));
+
+  // Fresnel diffraction keeps the source size, so the same range is out of bounds.
+  settings.spacial_method = SpacialMethod::FRESNEL_DIFFRACTION;
+  EXPECT_TRUE(has_issue(validate_settings(settings, context), "view_3d_cuts_range_out_of_bounds"));
+  settings.time_x_begin = 0;
+  settings.time_x_end   = 512;
+  EXPECT_FALSE(has_issue(validate_settings(settings, context), "view_3d_cuts_range_out_of_bounds"));
+  settings.time_x_begin = 500;
+  settings.time_x_end   = 600;
+
+  // Angular Spectrum padding enlarges the processed image the cuts are taken from.
+  settings.spacial_method      = SpacialMethod::ANGULAR_SPECTRUM;
+  settings.asp_padding_enabled = true;
+  settings.asp_padded_width    = 1024;
+  settings.asp_padded_height   = 1024;
+  EXPECT_FALSE(has_issue(validate_settings(settings, context), "view_3d_cuts_range_out_of_bounds"));
+
+  // Without a known source size the graph builder remains the only check.
+  settings.asp_padding_enabled = false;
+  EXPECT_FALSE(has_issue(validate_settings(settings, {}), "view_3d_cuts_range_out_of_bounds"));
+}
+
 TEST(SignalPlotSettingsTest, DerivesSampleTimeFromFrequencyStride) {
   Settings settings{};
   settings.input_sampling_frequency_hz = 40'000.0;
@@ -350,6 +386,50 @@ TEST(SignalPlotSettingsTest, ValidationRejectsInvalidValues) {
 
     EXPECT_TRUE(has_issue(result, "input_sampling_frequency_non_positive"));
   }
+}
+
+// ---- 3D cuts ------------------------------------------------------------------------------------
+
+TEST(CutSettingsTest, DepthFollowsTheTimeTransformOutput) {
+  Settings settings{};
+  settings.time_window = 64;
+
+  settings.time_method = TimeMethod::FFT;
+  EXPECT_EQ(time_transform_depth(settings), 64);
+  settings.time_method = TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS;
+  EXPECT_EQ(time_transform_depth(settings), 64);
+  settings.time_method = TimeMethod::RFFT;
+  EXPECT_EQ(time_transform_depth(settings), 33);
+}
+
+TEST(CutSettingsTest, DetectsUpdatesThatOnlyMoveTheCuts) {
+  Settings before{};
+  before.time_window = 64;
+
+  EXPECT_FALSE(only_cut_ranges_changed(before, before));
+
+  Settings moved     = before;
+  moved.time_x_begin = 3;
+  moved.time_y_end   = 7;
+  moved.time_z_begin = 2;
+  EXPECT_TRUE(only_cut_ranges_changed(before, moved));
+
+  Settings rewindowed    = moved;
+  rewindowed.time_window = 128;
+  EXPECT_FALSE(only_cut_ranges_changed(before, rewindowed));
+}
+
+TEST(CutSettingsTest, ZRangeIsBoundedByTheCutDepth) {
+  Settings settings{};
+  settings.view_type    = ViewType::PROCESSED;
+  settings.time_method  = TimeMethod::RFFT;
+  settings.time_window  = 64;
+  settings.time_z_begin = 0;
+  settings.time_z_end   = 33;
+  EXPECT_FALSE(has_issue(validate_settings(settings, {}), "time_z_range_out_of_bounds"));
+
+  settings.time_z_end = 34;
+  EXPECT_TRUE(has_issue(validate_settings(settings, {}), "time_z_range_out_of_bounds"));
 }
 
 } // namespace holovibes::pipeline

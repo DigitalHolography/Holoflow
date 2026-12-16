@@ -30,6 +30,9 @@ namespace holovibes::pipeline {
 
 struct Settings;
 
+/// Node of the 3D cuts: it takes "set_cut_ranges" events, so the X, Y and Z bands move live.
+inline constexpr const char *kCutsNodeName = "cuts";
+
 // GraphBuilder defines the holographic computation pipeline.
 //
 // It translates a Settings snapshot into a GraphSpec by wiring together the acquisition,

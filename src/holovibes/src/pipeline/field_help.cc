@@ -85,7 +85,12 @@ constexpr auto kTimeZEndConstraints                  = std::to_array<const char 
     "Must be strictly greater than Z start and within the current time transform output.",
 });
 constexpr auto kView3DCutsConstraints                = std::to_array<const char *>({
-    "Not currently supported by the pipeline.",
+    "Enabled by opening the XZ or YZ Processed view.",
+    "Requires a time transform (FFT, RFFT or Global PCA).",
+    "XZ averages the Y range and YZ averages the X range of the processed volume.",
+    "Depth is the whole time transform output; click a view to move the cuts.",
+    "Contrast is clipped to percentiles: PCT bounds when enabled, 0.5-99.5% otherwise.",
+    "For OCT: FFT time transform, Angular Spectrum, and Time Stride equal to the Time Window.",
 });
 constexpr auto kAccumulationConstraints              = std::to_array<const char *>({
     "Must be strictly positive.",

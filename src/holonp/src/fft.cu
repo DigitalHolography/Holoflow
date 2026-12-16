@@ -13,9 +13,11 @@
 // limitations under the License.
 
 #include "holonp/fft.hh"
+#include "utils/fft_common.hh"
 #include "utils/tensor_common.hh"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cuComplex.h>
@@ -27,7 +29,6 @@
 
 #include "curaii/cuda.hh"
 #include "curaii/cufft.hh"
-#include "curaii/nvrtc.hh"
 
 namespace holonp {
 
@@ -91,65 +92,20 @@ struct FFTStoreCallbackInfo {
   float scale = 1.0f;
 };
 
-std::string get_compute_arch() {
-  int device{};
-  CUDA_CHECK(cudaGetDevice(&device));
-  cudaDeviceProp prop{};
-  CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
-  return "compute_" + std::to_string(prop.major) + std::to_string(prop.minor);
-}
-
-std::vector<std::string> get_nvrtc_args() {
-  auto cuda_path = std::getenv("CUDA_PATH");
-  check(cuda_path != nullptr, "CUDA_PATH environment variable not set");
-
-  return {
-      "-I" + std::string{cuda_path} + "/include",
-      "-arch=" + get_compute_arch(),
-      "--std=c++20",
-      "--relocatable-device-code=true",
-      "-default-device",
-      "-dlto",
-  };
-}
-
-std::vector<char> compile_source_to_lto(const std::string &source, const std::string &name) {
-  const auto           args_string = get_nvrtc_args();
-  curaii::NvrtcProgram prog(source.c_str(), name.c_str(), 0, nullptr, nullptr);
-
-  std::vector<char *> args;
-  args.reserve(args_string.size());
-  for (const auto &arg : args_string) {
-    args.push_back(const_cast<char *>(arg.c_str()));
-  }
-
-  try {
-    NVRTC_CHECK(nvrtcCompileProgram(prog.get(), static_cast<int>(args.size()), args.data()));
-    size_t code_size = 0;
-    NVRTC_CHECK(nvrtcGetLTOIRSize(prog.get(), &code_size));
-    std::vector<char> lto(code_size);
-    NVRTC_CHECK(nvrtcGetLTOIR(prog.get(), lto.data()));
-    return lto;
-  } catch (const curaii::NvrtcError &e) {
-    size_t log_size = 0;
-    NVRTC_CHECK(nvrtcGetProgramLogSize(prog.get(), &log_size));
-    std::string log(log_size, '\0');
-    NVRTC_CHECK(nvrtcGetProgramLog(prog.get(), log.data()));
-    throw std::runtime_error(std::string(e.what()) + "\n" + log);
-  }
-}
-
-std::vector<char> load_real_as_complex_lto() {
-  std::string src = R"(
+/// Load callback reading a real F32, U8 or U16 sample as a complex one, so camera integers go
+/// into the FFT without a separate conversion pass.
+std::vector<char> load_real_as_complex_lto(holoflow::core::DType dtype) {
+  const std::string src = R"(
 #include <cuComplex.h>
 
 __device__ cuFloatComplex load_real_as_complex_callback(
     void *data, unsigned long long offset, void *callerInfo, void *sharedPtr) {
-  return make_cuComplex(((float *)data)[offset], 0.0f);
+  return make_cuComplex(static_cast<float>(((const )" +
+                          std::string{real_sample_type(dtype)} + R"( *)data)[offset]), 0.0f);
 }
 )";
 
-  return compile_source_to_lto(src, "load_real_as_complex_callback.cu");
+  return compile_fft_callback_lto(src, "load_real_as_complex_callback.cu");
 }
 
 std::vector<char> store_scaled_complex_lto() {
@@ -169,7 +125,7 @@ __device__ void store_scaled_complex_callback(
 }
 )";
 
-  return compile_source_to_lto(src, "store_scaled_complex_callback.cu");
+  return compile_fft_callback_lto(src, "store_scaled_complex_callback.cu");
 }
 
 class FFT : public holoflow::core::ISyncTask {
@@ -214,15 +170,14 @@ holoflow::core::OpResult FFT::execute(holoflow::core::SyncCtx &ctx) {
   auto *idata = ctx.inputs[0].data();
   auto *odata = ctx.outputs[0].data();
 
-  auto *in_f  = reinterpret_cast<float *>(idata);
-  auto *in_c  = reinterpret_cast<cuFloatComplex *>(idata);
-  auto *out_c = reinterpret_cast<cuFloatComplex *>(odata);
+  auto      *in_bytes = static_cast<std::byte *>(idata);
+  auto      *out_c    = reinterpret_cast<cuFloatComplex *>(odata);
+  const auto item     = holoflow::core::size_of(input_dtype_);
 
   for (size_t i = 0; i < exec_count_; ++i) {
-    const auto offset = i * exec_stride_;
-    auto *in_ptr  = input_dtype_ == holoflow::core::DType::F32 ? static_cast<void *>(in_f + offset)
-                                                               : static_cast<void *>(in_c + offset);
-    auto *out_ptr = out_c + offset;
+    const auto offset  = i * exec_stride_;
+    auto      *in_ptr  = static_cast<void *>(in_bytes + offset * item);
+    auto      *out_ptr = out_c + offset;
     CUFFT_CHECK(cufftXtExec(plan_.get(), in_ptr, out_ptr,
                             settings_.inverse ? CUFFT_INVERSE : CUFFT_FORWARD));
   }
@@ -240,8 +195,8 @@ holoflow::core::InferResult FFTFactory::infer(std::span<const holoflow::core::TD
 
   check(idesc.mem_loc == holoflow::core::MemLoc::Device, "only Device tensors are supported");
   check(utils::is_c_contiguous(idesc), "input must be C-contiguous");
-  check(idesc.dtype == holoflow::core::DType::F32 || idesc.dtype == holoflow::core::DType::CF32,
-        "input dtype must be F32 or CF32");
+  check(idesc.dtype == holoflow::core::DType::CF32 || is_real_fft_input(idesc.dtype),
+        "input dtype must be U8, U16, F32 or CF32");
   check(!settings.inverse || idesc.dtype == holoflow::core::DType::CF32,
         "inverse FFT input must be CF32");
 
@@ -254,6 +209,15 @@ holoflow::core::InferResult FFTFactory::infer(std::span<const holoflow::core::TD
 
   const auto total = utils::product_shape(idesc.shape);
   check(total > 0, "input tensor has zero elements");
+
+  // cuFFT needs aligned input pointers, so integer samples are transformed in one call from the
+  // start of the buffer: every axis before the transform axis must have size 1.
+  if (idesc.dtype == holoflow::core::DType::U8 || idesc.dtype == holoflow::core::DType::U16) {
+    for (int i = 0; i < axis; ++i) {
+      check(idesc.shape[static_cast<size_t>(i)] == 1,
+            "U8/U16 input needs size 1 on every axis before the transform axis");
+    }
+  }
 
   // holoflow::core::TDesc odesc = idesc;
   // odesc.dtype                 = holoflow::core::DType::CF32;
@@ -337,8 +301,8 @@ FFTFactory::create(std::span<const holoflow::core::TDesc> input_descs,
   CUFFT_CHECK(cufftSetStream(plan.get(), ctx.stream));
 
   std::vector<char> load_lto;
-  if (idesc.dtype == holoflow::core::DType::F32) {
-    load_lto = load_real_as_complex_lto();
+  if (is_real_fft_input(idesc.dtype)) {
+    load_lto = load_real_as_complex_lto(idesc.dtype);
     CUFFT_CHECK(cufftXtSetJITCallback(plan.get(), "load_real_as_complex_callback", load_lto.data(),
                                       load_lto.size(), CUFFT_CB_LD_COMPLEX, nullptr));
   }
