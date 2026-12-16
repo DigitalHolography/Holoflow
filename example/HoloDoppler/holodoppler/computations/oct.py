@@ -11,12 +11,15 @@ from .postprocessing import scale
 hnp = load_holoflow().numpy
 
 
-def pack_views(field, cuts, names, ranges):
-    magnitude = hnp.abs(field)
-    z, y, x = magnitude.shape
+def pack_views(field, cuts, names, ranges, diagnostics=None):
+    if field is not None:
+        magnitude = hnp.abs(field)
+        z, y, x = magnitude.shape
     planes = []
     for name in names:
-        if name == "oct_xy":
+        if diagnostics and name in diagnostics:
+            image = diagnostics[name]
+        elif name == "oct_xy":
             image = hnp.mean(magnitude[cuts.z.interval("z", z), :, :], axis=0)
         elif name == "oct_xz":
             # Side cuts are strided. Materialize just the slab for the contiguous reduction.

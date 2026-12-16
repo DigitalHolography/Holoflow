@@ -58,6 +58,7 @@ The temporal FFT has its own normalization. `fast_fft` sets `pipeline.temporal_a
 | `fast_fft_cao` | Temporal-first FFT with adaptive optics | FFT products and CAO diagnostics |
 | `fast_pca_cao` | Temporal-first PCA with adaptive optics | PCA products and CAO diagnostics |
 | `oct` | Full 512-frame temporal FFT in native order | `oct_xy`, `oct_xz`, `oct_yz` |
+| `oct_cao` | Angular-spectrum OCT with selected-depth adaptive optics | OCT views and pupil diagnostics |
 
 Select the analysis through `pipeline.temporal_analysis.method`. Export products and scalar figure sources must be available from that analysis. The CLI checks cross-field constraints including packet bounds and product availability. The generated JSON Schema provides structural validation for editors.
 
@@ -76,9 +77,9 @@ cao:
   skip_outside_pupil: true
 ```
 
-Omit `cao` or set it to null to disable correction. CAO requires positive propagation
-distance. FFT can also use its optional SVD filter. Spatial-first processing and OCT
-do not accept CAO.
+Omit `cao` or set it to null to disable correction. Doppler CAO requires temporal-first
+processing and positive Fresnel propagation distance. FFT can also use its optional SVD
+filter. See [OCT adaptive optics](#oct-adaptive-optics) for angular-spectrum propagation.
 
 The [sensor](holodoppler/computations/adaptive_optics/__init__.py) splits the selected
 frequency planes or modes after spatial filtering into non-overlapping tiles with a
@@ -99,7 +100,7 @@ size grows quadratically with the active tile count. HoloVibes supplies the fixe
 and regularized projection. Choose unique Noll indices 2 through 10. Tip and tilt
 (2 and 3) are zero under the zero-mean convention.
 
-The fitted phase multiplies each delayed plane by `exp(-1j * phase)` before full-frame
+The fitted phase multiplies each delayed plane by `exp(-1j * correction_gain * phase)` before full-frame
 propagation. Sensor images receive no flat-field correction. The usual `_ff` correction
 applies to reconstructed images only.
 
@@ -146,6 +147,73 @@ Edit `pipeline.cuts` to choose the slabs and `outputs.products` to select any su
 | `oct_yz` | x = 208…224 | (packet, y, z) |
 
 With the example recording, 13,312 frames yield 26 complete volumes. The three float32 view datasets occupy 78 MiB in total before HDF5 metadata.
+
+### OCT adaptive optics
+
+```powershell
+uv run holodoppler run configs/profiles/oct_cao.yaml
+```
+
+The [experimental profile](configs/profiles/oct_cao.yaml) saves raw float32 views in
+`<recording-stem>_oct_cao.h5`. Graph and Perfetto artifacts use a separate
+`<recording-stem>_oct_cao` directory. Each complete volume yields one measurement with
+no inter-volume averaging or delay. The [pupil estimator](holodoppler/computations/adaptive_optics/pupil.py)
+centers the filtered angular-spectrum pupil and divides its central 511 x 511 samples
+into 7 x 7 tiles. It averages inverse FFT magnitudes over the 17 bins in `cuts.z`,
+then estimates a common phase for those bins. The phase uses the spatial-frequency
+pitch and the center and radius of the covered grid. The inverse FFT reverses the
+sign of the displacement-to-phase-gradient conversion relative to Fresnel CAO.
+Only the selected bins receive the correction. Keep `postprocessing.contrast: null`
+to compare other XZ and YZ depths without changes from percentile clipping.
+
+These `pipeline.cao` controls are shared with Doppler.
+
+* `correlation_roi.pattern` selects `cosine` (default) or `box`. The centered
+  radius is relative to each tile axis. Cosine defaults to 0.9 and tapers less
+  at larger radii. Box uses uniform weights within the ROI, covering the whole
+  tile at 0.5. Both subtract the mean within the ROI.
+* `slope_mode: full_pairwise` supports optional [TranSync](https://proceedings.neurips.cc/paper_files/paper/2017/hash/9f53d83ec0691550f7d2507d57f4f5a2-Abstract.html).
+  Set `transync.enabled: false` for ordinary least squares or before selecting
+  `single_reference`. TranSync tests both coordinates together against a decreasing
+  residual threshold, reconsiders every pair each iteration, and retains the last
+  connected fit. The initial threshold is the largest residual in tile pixels.
+  `c` controls decay, `min_threshold` the stopping threshold and `max_iterations`
+  the number of traced updates.
+* `correction_gain` sets the signed multiplier in `exp(-1j * correction_gain * phase)`.
+  Use 0 for measurement only, 1 for the standard correction and -1 for reversed sign.
+  The exported phase and coefficients are measured before the gain.
+
+The archive records `cao_z_start` (inclusive), `cao_z_stop` (exclusive) and the resolved
+configuration. `cao_phase` is in centered pupil order. `cao_shack_hartmann` stores
+tile magnitudes in native spatial order. The extra OCT products use the same packet axis.
+
+| Product | Dimensions after time | Values |
+|---|---|---|
+| `cao_coefficients_unfiltered` | modes | Radians before TranSync |
+| `cao_shifts` | pairs, 2 | Measured (x, y) shifts in tile pixels |
+| `cao_correlation_peaks` | pairs | Peak correlation values before subpixel refinement |
+| `cao_pair_residuals` | pairs | Final Euclidean residual in tile pixels |
+| `cao_pair_retained` | pairs | 1 for accepted pairs, 0 otherwise |
+
+The static uint32 table `cao_pair_indices` maps each pair to moving and reference
+tiles in row-major grid order. Center-reference mode includes the center self-pair.
+
+#### Recording-specific calibration
+
+A NumPy study on `OCT_20201023_155140_8b.holo` evaluated 144 combinations on volumes
+0, 3, 6, 9, 12, 16, 20 and 25. It compared grids of 3, 5 and 7, box radii 0.4 and 0.5,
+cosine radii 0.9 and 1.5, center, full and robust pairwise fits, and gains of both signs
+at magnitudes 0.5 and 1. The score combined median XY contrast (standard deviation
+divided by mean) and mean squared gradient energy ratios to the uncorrected views
+by geometric mean, weighting the Gaussian-smoothed gradient twice (sigma 1.25 pixels).
+
+The selected 7 x 7 full box with TranSync and gain -1 improved both gradient metrics
+on all 18 held-out volumes. Median changes were +0.16% for contrast, +6.16% for gradient
+energy and +4.49% for smoothed gradient energy. Ordinary pairwise fitting with the same
+geometry and gain gave +0.77% and -0.99% for the two gradient metrics. TranSync retained
+90.3% of pairs and reduced the median residual from 1.22 to 0.41 tile pixels.
+This sign is specific to the experiment. Higher gradient energy can include noise,
+so validate optical quality and gain on each recording.
 
 ### Adjust OCT contrast
 

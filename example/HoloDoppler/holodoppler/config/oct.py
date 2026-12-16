@@ -3,11 +3,12 @@
 
 """Full-spectrum reconstruction and orthogonal magnitude cuts."""
 
-from typing import Literal
+from typing import Literal, get_args
 from pydantic import Field, model_validator
 
+from .cao import AdaptiveOptics
 from .common import Config, FastPartition, NonnegativeInt
-from .output import OCTProduct, Percentile, PercentileValue
+from .output import CAOProduct, OCTDiagnostic, OCTProduct, Percentile, PercentileValue
 from .propagation import AngularSpectrum, Filter2D, Fresnel
 from .temporal import FFT
 
@@ -57,15 +58,21 @@ class OCTPipeline(Config):
     filter2d: Filter2D | None = None
     propagation: AngularSpectrum | Fresnel
     cuts: Cuts
+    cao: AdaptiveOptics | None = None
     postprocessing: OCTPostprocessing = Field(default_factory=OCTPostprocessing)
 
     @model_validator(mode="after")
     def check_depth(self):
+        if self.cao and not isinstance(self.propagation, AngularSpectrum):
+            raise ValueError("OCT CAO requires angular_spectrum propagation")
         self.cuts.z.interval("z", self.partitioning.window_size)
         return self
 
     def products(self):
-        return {"oct_xy", "oct_xz", "oct_yz"}
+        names = set(get_args(OCTProduct))
+        if self.cao:
+            names.update(get_args(CAOProduct), get_args(OCTDiagnostic))
+        return names
 
     def view_shapes(self, frame_shape):
         y, x = frame_shape

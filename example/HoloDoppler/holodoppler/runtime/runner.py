@@ -21,6 +21,7 @@ from threading import Event
 from time import perf_counter, sleep
 
 from ..config.oct import OCTPipeline
+from ..computations.adaptive_optics.pupil import diagnostic_layout
 from ..outputs.graphs import graphviz_executable, render_graphs
 from ..outputs.hdf5 import output_path, product_archive
 from ..pipeline import build_pipeline
@@ -153,9 +154,15 @@ def run(config, *, overwrite=False):
     count = (end - config.input.first_frame) // size
     if end > length or count < 1:
         raise ValueError("Frame interval must lie within the recording and contain a complete packet")
+    oct_cao = isinstance(config.pipeline, OCTPipeline) and config.pipeline.cao is not None
+    pairs = None
     view_shapes = None
     if isinstance(config.pipeline, OCTPipeline):
-        view_shapes = config.pipeline.view_shapes(hf._native.file_frame_shape(str(source)))
+        shape = hf._native.file_frame_shape(str(source))
+        view_shapes = config.pipeline.view_shapes(shape)
+        if config.pipeline.cao:
+            diagnostics, pairs = diagnostic_layout(config, shape)
+            view_shapes.update(diagnostics)
     elif config.pipeline.cao and any(name.startswith("cao_") for name in config.outputs.products):
         shape = hf._native.file_frame_shape(str(source))
         cao = config.pipeline.cao
@@ -172,6 +179,8 @@ def run(config, *, overwrite=False):
 
     dot = graphviz_executable() if config.outputs.export_graphs else None
     directory = Path(config.outputs.directory or source.parent)
+    if oct_cao:
+        directory /= source.stem + "_oct_cao"
     if dot or config.outputs.export_perfetto:
         directory.mkdir(parents=True, exist_ok=True)
     graph_dir = directory / (source.stem + "_graphs") if dot else None
@@ -180,6 +189,8 @@ def run(config, *, overwrite=False):
     archive = nullcontext() if config.steady_state else product_archive(
         destination, config, count, overwrite=overwrite, view_shapes=view_shapes)
     with suppress(_DiscardPartialRecording), archive as writer:
+        if destination is not None and pairs is not None:
+            writer.write_oct_cao_metadata(config.pipeline.cuts.z.interval("z", size), pairs)
         if destination is not None and view_shapes is None and not writer.count and not writer.average_count:
             writer.create_datasets(hf._native.file_frame_shape(str(source)))
         with (perfetto_trace(hf, directory) if config.outputs.export_perfetto else nullcontext()):
@@ -210,7 +221,8 @@ def run(config, *, overwrite=False):
                 metrics.receive(execution)
         if dot:
             hf._native.flush_diagnostics()
-            render_graphs(execution.artifacts, dot, directory)
+            render_graphs(execution.artifacts, dot, directory,
+                          large_graph=oct_cao and config.pipeline.cao.transync.enabled)
         if truncated:
             if destination is not None:
                 print("Nsight capture ended before EOF. Discarding partial HDF5 output.")

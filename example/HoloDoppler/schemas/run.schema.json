@@ -120,6 +120,18 @@
           "default": true,
           "title": "Skip Outside Pupil",
           "type": "boolean"
+        },
+        "correlation_roi": {
+          "$ref": "#/$defs/CorrelationROI"
+        },
+        "transync": {
+          "$ref": "#/$defs/TranSync"
+        },
+        "correction_gain": {
+          "default": 1.0,
+          "description": "Signed phase multiplier. Zero measures without correcting.",
+          "title": "Correction Gain",
+          "type": "number"
         }
       },
       "title": "AdaptiveOptics",
@@ -144,6 +156,29 @@
         "distance_m"
       ],
       "title": "AngularSpectrum",
+      "type": "object"
+    },
+    "CorrelationROI": {
+      "additionalProperties": false,
+      "properties": {
+        "pattern": {
+          "default": "cosine",
+          "enum": [
+            "cosine",
+            "box"
+          ],
+          "title": "Pattern",
+          "type": "string"
+        },
+        "radius": {
+          "default": 0.9,
+          "description": "Radius relative to each tile axis. A box of radius 0.5 covers the full tile.",
+          "exclusiveMinimum": 0,
+          "title": "Radius",
+          "type": "number"
+        }
+      },
+      "title": "CorrelationROI",
       "type": "object"
     },
     "Cut": {
@@ -862,6 +897,17 @@
         "cuts": {
           "$ref": "#/$defs/Cuts"
         },
+        "cao": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdaptiveOptics"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "postprocessing": {
           "$ref": "#/$defs/OCTPostprocessing"
         }
@@ -987,7 +1033,12 @@
               "oct_yz",
               "cao_coefficients",
               "cao_phase",
-              "cao_shack_hartmann"
+              "cao_shack_hartmann",
+              "cao_coefficients_unfiltered",
+              "cao_shifts",
+              "cao_correlation_peaks",
+              "cao_pair_residuals",
+              "cao_pair_retained"
             ],
             "type": "string"
           },
@@ -1258,6 +1309,39 @@
         "window_size"
       ],
       "title": "SlidingAverage",
+      "type": "object"
+    },
+    "TranSync": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "c": {
+          "default": 0.9,
+          "description": "Geometric decay of the pair residual threshold.",
+          "exclusiveMaximum": 1,
+          "exclusiveMinimum": 0,
+          "title": "C",
+          "type": "number"
+        },
+        "max_iterations": {
+          "default": 30,
+          "minimum": 0,
+          "title": "Max Iterations",
+          "type": "integer"
+        },
+        "min_threshold": {
+          "default": 1e-08,
+          "description": "Stop at this residual threshold in tile pixels.",
+          "minimum": 0,
+          "title": "Min Threshold",
+          "type": "number"
+        }
+      },
+      "title": "TranSync",
       "type": "object"
     }
   },

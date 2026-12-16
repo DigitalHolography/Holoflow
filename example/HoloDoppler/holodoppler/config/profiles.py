@@ -80,4 +80,18 @@ def profiles() -> dict[str,RunConfig]:
             outputs=dict(batch_size=8, products=[*products, "cao_coefficients", "cao_phase",
                                                  "cao_shack_hartmann"]),
         ).model_copy(deep=True)
+    oct_cao = oct_profile.model_dump()
+    oct_cao["provenance"]["description"] = "Angular-spectrum OCT with one pupil correction per selected depth interval."
+    oct_cao["pipeline"].update(
+        cao=dict(subapertures=7, slope_mode="full_pairwise", correlation_roi=dict(pattern="box", radius=0.5),
+                 transync=dict(enabled=True), correction_gain=-1.0),
+        postprocessing=dict(contrast=None),
+    )
+    oct_cao.update(cooperative_fusion=True, nsight=dict(cuda_trace="software", warmup_seconds=5, capture_seconds=1))
+    oct_cao["outputs"].update(export_graphs=True, export_perfetto=True)
+    oct_cao["outputs"]["products"].extend([
+        "cao_coefficients", "cao_coefficients_unfiltered", "cao_phase", "cao_shack_hartmann",
+        "cao_shifts", "cao_correlation_peaks", "cao_pair_residuals", "cao_pair_retained",
+    ])
+    result["oct_cao"] = RunConfig.model_validate(oct_cao)
     return result

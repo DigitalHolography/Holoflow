@@ -14,39 +14,16 @@
 
 import os
 import sys
-from typing import Annotated, Literal, get_args
+from typing import Literal, get_args
 from pydantic import Field, StrictBool, model_validator
 from typing_extensions import Self
+from .cao import AdaptiveOptics
 from .common import Config, Input, Acquisition, FastPartition, PositiveFloat, PositiveInt, NonnegativeInt, NonnegativeFloat
 from .oct import OCTPipeline
 from .propagation import Filter2D, Fresnel
 from .temporal import FastAnalysis, FastFFT, PCA, SignedCount, bin_spacing
 from .output import CAOProduct, Outputs, ScalarFigure
 
-
-class AdaptiveOptics(Config):
-    subapertures: PositiveInt = Field(5, ge=2, description="Subapertures per axis before edge cropping.")
-    slope_mode: Literal["single_reference", "full_pairwise"] = "single_reference"
-    zernike_modes: tuple[Annotated[PositiveInt, Field(ge=2, le=10)], ...] = Field(
-        (4, 5, 6), min_length=1, json_schema_extra={"uniqueItems": True},
-        description="Unique Noll indices in output order. Zero-mean slopes give zero tip and tilt.")
-    skip_outside_pupil: StrictBool = True
-
-    @model_validator(mode="after")
-    def check_modes(self):
-        if len(set(self.zernike_modes)) != len(self.zernike_modes):
-            raise ValueError("CAO requires unique Zernike modes")
-        return self
-
-    def sensor_shape(self, shape):
-        h, w = shape
-        y, x = h // self.subapertures, w // self.subapertures
-        if min(y, x) < 2:
-            raise ValueError("CAO needs at least two pixels per subaperture axis")
-        rows, cols = h // y, w // x
-        if self.slope_mode == "single_reference" and (rows % 2 == 0 or cols % 2 == 0):
-            raise ValueError("CAO single_reference requires an odd reconstructed grid")
-        return rows, cols, y, x
 
 class SlidingAverage(Config):
     window_size: PositiveInt = Field(description="Number of reconstructed images per full sliding mean.")

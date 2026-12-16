@@ -18,6 +18,7 @@ Holoflow traces the NumPy-like operations in each stage into a graph for the GPU
 """
 
 from .computations import adaptive_optics
+from .computations.adaptive_optics.pupil import correct_depths
 from .computations.oct import pack_views
 from .computations.postprocessing import output_planes, pack_products, sliding_average_outputs
 from .computations.spatial_propagation import angular_spectrum, filter2d, fresnel
@@ -61,10 +62,14 @@ def build_pipeline(config, end):
     if isinstance(config.pipeline, OCTPipeline):
         # Depth is the complete, unshifted temporal FFT. Extract cuts only after propagation.
         spectrum = temporal_fft(frames, norm=analysis.normalization)
-        field = propagate(spectrum, config, mask)
+        diagnostics = None
+        if config.pipeline.cao:
+            field, diagnostics = correct_depths(spectrum, config, mask, measure_only=not products.sources)
+        else:
+            field = propagate(spectrum, config, mask)
         if config.pipeline.propagation.method == "fresnel":
             field = hnp.fft.fftshift(field, axes=(-2, -1))
-        views = pack_views(field, config.pipeline.cuts, products.sources, config.outputs.uint8_ranges)
+        views = pack_views(field, config.pipeline.cuts, products.original, config.outputs.uint8_ranges, diagnostics)
         output(recording.queue_products(views), None, config)
         return
 

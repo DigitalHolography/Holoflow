@@ -51,6 +51,16 @@ class ProductWriter:
             for name in self.streams.original:
                 archive.create_dataset(name, (self.count, *view_shapes[name]), dtype="float32")
 
+    def write_oct_cao_metadata(self, cut, pairs):
+        self.archive.attrs.update(cao_z_start=cut.start, cao_z_stop=cut.stop,
+                                  cao_phase_domain="centered spatial-frequency pupil",
+                                  cao_correction_gain=self.cao.correction_gain)
+        pair_products = {"cao_shifts", "cao_correlation_peaks", "cao_pair_residuals", "cao_pair_retained"}
+        if pair_products.intersection(self.streams.diagnostics):
+            # Avoid the HDF5 attribute size limit on larger grids.
+            table = self.archive.create_dataset("cao_pair_indices", data=pairs)
+            table.attrs["order"] = "row-major, moving/reference"
+
     def append(self, batch, *, averaged=False):
         start = self.averages_written if averaged else self.written
         count = self.average_count if averaged else self.count
@@ -88,7 +98,11 @@ class ProductWriter:
             for name in names:
                 dims = self.view_shapes[name] if self.view_shapes and not averaged else shape
                 series = self.archive.create_dataset(name, (count, *dims), dtype="float32")
-                if name in ("cao_coefficients", "cao_phase"):
+                if name in ("cao_shifts", "cao_pair_residuals"):
+                    series.attrs["units"] = "tile pixels"
+                if name == "cao_shifts":
+                    series.attrs["components"] = "x,y"
+                if name in ("cao_coefficients", "cao_coefficients_unfiltered", "cao_phase"):
                     series.attrs["units"] = "rad"
                 if name == "cao_shack_hartmann":
                     series.attrs.update(grid_yx=dims[:2], tile_yx=dims[2:])
@@ -136,6 +150,8 @@ def output_path(config):
         return None
     source = Path(config.input.path)
     suffix = "_display.h5" if _contrast(config) else ".h5"
+    if isinstance(config.pipeline, OCTPipeline) and config.pipeline.cao:
+        suffix = "_oct_cao" + suffix
     return Path(config.outputs.directory or source.parent) / (source.stem + suffix)
 
 

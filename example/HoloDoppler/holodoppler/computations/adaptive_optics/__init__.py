@@ -39,13 +39,16 @@ def sensor_images(planes, config):
     return hnp.fft.fftshift(images, axes=(-2, -1))
 
 
-def zernike_phase(coefficients, modes, shape):
+def zernike_phase(coefficients, modes, shape, *, covered=None, spacing=(1.0, 1.0)):
     """Synthesize the unwrapped phase over the entire sensor, including outside the pupil."""
     height, width = shape
-    x0, y0 = -(width - 1) / 2, -(height - 1) / 2
-    radius = min(shape) / 2
-    x = hnp.arange(x0, x0 + width) / radius
-    y = hnp.arange(y0, y0 + height).reshape((height, 1)) / radius
+    h, w = covered or shape
+    dy, dx = spacing
+    x0 = -((width - w) // 2 + (w - 1) / 2)
+    y0 = -((height - h) // 2 + (h - 1) / 2)
+    radius = min(h * dy, w * dx) / 2
+    x = hnp.arange(x0, x0 + width) / (radius / dx)
+    y = hnp.arange(y0, y0 + height).reshape((height, 1)) / (radius / dy)
     xx, yy = hnp.square(x), hnp.square(y)
 
     def basis(mode):
@@ -86,6 +89,6 @@ def correct(planes, config, *, measure_only=False):
     images = sensor_images(current[0], config)
     coefficients = fit_coefficients(images, config)
     phase = zernike_phase(coefficients, pipeline.cao.zernike_modes, planes.shape[-2:])
-    corrected = None if measure_only else delayed[0] * hnp.exp(phase * -1j)
+    corrected = None if measure_only else delayed[0] * hnp.exp(phase * (-1j * pipeline.cao.correction_gain))
     return corrected, {"cao_coefficients": coefficients, "cao_phase": phase,
                        "cao_shack_hartmann": images[0]}

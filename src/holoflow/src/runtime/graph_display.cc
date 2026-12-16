@@ -753,10 +753,15 @@ static void write_compiled_resources(std::ostringstream              &ss,
   ss << "\n";
 
   ss << "  // tasks: ";
-  first = true;
+  // Graphviz scanners can reject long single-line comments in large graphs.
+  size_t line_size = 0;
   for (const auto &name : metadata.task_names) {
-    ss << (first ? "" : ", ") << name;
-    first = false;
+    if (line_size && line_size + name.size() > 4096) {
+      ss << ",\n  //        ";
+      line_size = 0;
+    }
+    ss << (line_size ? ", " : "") << name;
+    line_size += name.size() + 2;
   }
   ss << "\n\n";
 }

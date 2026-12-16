@@ -69,6 +69,9 @@ def render_model(model: BaseModel, indent=0) -> list[str]:
     props=type(model).model_json_schema().get('properties',{})
     for key in type(model).model_fields:
         value=getattr(model,key); s=props.get(key,{})
+        # Older CAO profiles inherit the original correlation and correction settings.
+        if key in {"correlation_roi", "transync", "correction_gain"} and key not in model.model_fields_set:
+            continue
         if key == "cao" and value is None:
             continue
         for comment in comment_fields(s):

@@ -50,7 +50,9 @@ def test_cao_validation():
     for profile in ("fast_pca", "fast_fft", "oct"):
         cfg = profiles()[profile].model_dump()
         cfg["pipeline"]["cao"] = {}
-        if profile != "oct":
+        if profile == "oct":
+            cfg["pipeline"]["propagation"] = dict(method="fresnel", distance_m=0.002)
+        else:
             cfg["pipeline"]["temporal_analysis"]["transform_order"] = "spatial_first"
         with pytest.raises(ValidationError):
             RunConfig.model_validate(cfg)

@@ -12,7 +12,12 @@ hnp = load_holoflow().numpy
 
 
 def propagate(planes, *, pixel_pitch_m, wavelength_m, distance_m, mask=None):
-    height, width = planes.shape[-2:]
+    transfer = pupil_transfer(planes.shape[-2:], pixel_pitch_m, wavelength_m, distance_m, mask)
+    return filter2d.apply(planes, transfer)
+
+
+def pupil_transfer(shape, pixel_pitch_m, wavelength_m, distance_m, mask):
+    height, width = shape
     dy, dx = pixel_pitch_m
     fy = hnp.fft.fftfreq(height, d=dy).reshape((height, 1))
     fx = hnp.fft.fftfreq(width, d=dx)
@@ -26,4 +31,4 @@ def propagate(planes, *, pixel_pitch_m, wavelength_m, distance_m, mask=None):
     if mask is not None:
         # Combine both spatial transfers once, before broadcasting over the full cube.
         transfer = transfer * mask
-    return filter2d.apply(planes, transfer)
+    return transfer

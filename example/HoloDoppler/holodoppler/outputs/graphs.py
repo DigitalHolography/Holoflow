@@ -26,9 +26,12 @@ def graphviz_executable():
     return dot
 
 
-def render_graphs(artifacts, dot, output_dir):
+def render_graphs(artifacts, dot, output_dir, *, large_graph=False):
+    # Bound ranking and crossing reduction for unrolled TranSync iterations.
+    layout = (["-Gnewrank=true", "-Gnslimit=1", "-Gnslimit1=1", "-Gsplines=line", "-Gmclimit=0.1"]
+              if large_graph else [])
     for path in (artifacts.descriptor_dot, artifacts.compiled_dot):
-        rendered = subprocess.run([dot, "-Tsvg", str(path), "-o", str(path.with_suffix(".svg"))],
+        rendered = subprocess.run([dot, *layout, "-Tsvg", str(path), "-o", str(path.with_suffix(".svg"))],
                                   capture_output=True, text=True, errors="replace")
         if rendered.returncode:
             raise RuntimeError(f"Graphviz failed to render {path}: {rendered.stderr.strip()}")
