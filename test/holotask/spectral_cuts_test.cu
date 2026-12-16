@@ -140,6 +140,44 @@ TEST(SpectralCutsTest, AveragesTheLateralBandAndTheFramesIntoTheCuts) {
     }
 }
 
+TEST(SpectralCutsTest, ReadsAComplexVolumeAsItsMagnitude) {
+  // Each complex sample is (3 v, 4 v), whose magnitude is 5 v.
+  std::vector<float> values;
+  for (size_t n = 0; n < kFrames; ++n)
+    for (size_t z = 0; z < kDepth; ++z)
+      for (size_t y = 0; y < kHeight; ++y)
+        for (size_t x = 0; x < kWidth; ++x) {
+          values.push_back(3.0f * encoded(n, z, y, x));
+          values.push_back(4.0f * encoded(n, z, y, x));
+        }
+  std::vector<std::byte> bytes(values.size() * sizeof(float));
+  std::memcpy(bytes.data(), values.data(), bytes.size());
+
+  const auto run = holonp_test::run_sync_factory(
+      SpectralCutsFactory{},
+      std::array{TDesc({kFrames, kDepth, kHeight, kWidth}, DType::CF32, MemLoc::Device)},
+      std::vector<std::vector<std::byte>>{bytes},
+      nlohmann::json(SpectralCutsSettings{.ranges = kRanges}));
+  std::vector<float> xy(run.output_bytes[0].size() / sizeof(float));
+  std::memcpy(xy.data(), run.output_bytes[0].data(), run.output_bytes[0].size());
+  EXPECT_FLOAT_EQ(xy[0], 5.0f * (encoded(0, 1, 0, 0) + encoded(0, 2, 0, 0)) / 2.0f);
+}
+
+TEST(SpectralCutsTest, FftShiftMovesYAndXLikeHolonp) {
+  // Displayed index i reads source (i + n - n / 2) mod n: Y (3 rows) by 2, X (4 columns) by 2.
+  const auto views = run_cuts({.ranges = {0, 1, 0, 1, 1, 2}, .fft_shift_xy = true});
+  const auto &xy   = views.values[0];
+  for (size_t y = 0; y < kHeight; ++y)
+    for (size_t x = 0; x < kWidth; ++x)
+      EXPECT_FLOAT_EQ(xy[y * kWidth + x], encoded(0, 1, (y + 2) % kHeight, (x + 2) % kWidth));
+
+  // XZ averages displayed row 0 (source row 2); YZ averages displayed column 0 (source column 2).
+  EXPECT_FLOAT_EQ(views.values[1][0 * kWidth + 1],
+                  (encoded(0, 0, 2, 3) + encoded(1, 0, 2, 3)) / 2.0f);
+  EXPECT_FLOAT_EQ(views.values[2][1 * kDepth + 0],
+                  (encoded(0, 0, 0, 2) + encoded(1, 0, 0, 2)) / 2.0f);
+}
+
 TEST(SpectralCutsTest, RejectsBandsOutsideTheVolume) {
   const SpectralCutsFactory factory;
   const auto infer = [&](const TDesc &desc, const SpectralCutsSettings &settings) {
@@ -152,7 +190,7 @@ TEST(SpectralCutsTest, RejectsBandsOutsideTheVolume) {
                std::invalid_argument);
   EXPECT_THROW(infer(volume_desc(), {.ranges = kRanges, .weight_power = 3}),
                std::invalid_argument);
-  EXPECT_THROW(infer(TDesc({kFrames, kDepth, kHeight, kWidth}, DType::CF32, MemLoc::Device), {}),
+  EXPECT_THROW(infer(TDesc({kFrames, kDepth, kHeight, kWidth}, DType::U16, MemLoc::Device), {}),
                std::invalid_argument);
 }
 

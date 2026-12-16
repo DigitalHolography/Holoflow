@@ -808,6 +808,34 @@ void MainWindow::move_cut_slices(std::optional<double> x, std::optional<double> 
   emit view_widget_->settings_changed();
 }
 
+void MainWindow::resize_cut_slices(bool xy, int steps) {
+  if (!cut_geometry_ || steps == 0) {
+    return;
+  }
+  const auto &geometry = *cut_geometry_;
+  const auto  resize   = [&](int origin, int width, int extent, auto set_width, auto set_origin) {
+    const pipeline::Band band =
+        geometry.resized({.begin = origin, .end = origin + width}, steps, extent);
+    (view_widget_->*set_width)(band.count());
+    (view_widget_->*set_origin)(band.begin);
+  };
+  {
+    // One pipeline update for the whole resize, sent below.
+    const QSignalBlocker blocker(view_widget_);
+    if (xy) {
+      resize(view_widget_->get_x_origin(), view_widget_->get_x_width(), geometry.width(),
+             &ViewWidget::set_x_width, &ViewWidget::set_x_origin);
+      resize(view_widget_->get_y_origin(), view_widget_->get_y_width(), geometry.height(),
+             &ViewWidget::set_y_width, &ViewWidget::set_y_origin);
+    } else {
+      resize(view_widget_->get_z_origin(), view_widget_->get_z_width(), geometry.depth(),
+             &ViewWidget::set_z_width, &ViewWidget::set_z_origin);
+    }
+  }
+  // The running pipeline takes the new cut ranges live, without a rebuild.
+  emit view_widget_->settings_changed();
+}
+
 void MainWindow::clear_cut_geometry() {
   cut_update_pending_ = false;
   cut_geometry_.reset();
@@ -1530,6 +1558,13 @@ void MainWindow::initialize_display_widgets() {
           [this](double, double depth) { move_cut_slices(std::nullopt, std::nullopt, depth); });
   connect(yz_processed_widget_, &TensorDisplayWidget::slice_position_requested, this,
           [this](double depth, double) { move_cut_slices(std::nullopt, std::nullopt, depth); });
+  // The wheel sets the width of the bands the mouse moves in that view.
+  connect(xy_processed_widget_, &TensorDisplayWidget::slice_width_requested, this,
+          [this](int steps) { resize_cut_slices(true, steps); });
+  for (auto *widget : {xz_processed_widget_, yz_processed_widget_}) {
+    connect(widget, &TensorDisplayWidget::slice_width_requested, this,
+            [this](int steps) { resize_cut_slices(false, steps); });
+  }
   connect(view_widget_, &ViewWidget::settings_changed, this, &MainWindow::refresh_cut_guides);
   connect(view_widget_, &ViewWidget::reticle_toggled, this, [this](bool checked) {
     xy_processed_widget_->set_reticle_enabled(checked);

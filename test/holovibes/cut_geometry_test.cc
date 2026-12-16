@@ -34,4 +34,13 @@ TEST(CutGeometryTest, ClampsBandsAtVolumeEdges) {
   EXPECT_EQ(geometry.centred(0.5, 1, kDepth), (Band{.begin = 4, .end = 5}));
 }
 
+TEST(CutGeometryTest, ResizesBandsAroundTheirCentre) {
+  const CutGeometry geometry(kDepth, kHeight, kWidth);
+  EXPECT_EQ(geometry.resized({.begin = 3, .end = 4}, 2, kDepth), (Band{.begin = 2, .end = 5}));
+  EXPECT_EQ(geometry.resized({.begin = 2, .end = 5}, -2, kDepth), (Band{.begin = 3, .end = 4}));
+  EXPECT_EQ(geometry.resized({.begin = 3, .end = 4}, -5, kDepth), (Band{.begin = 3, .end = 4}));
+  EXPECT_EQ(geometry.resized({.begin = 6, .end = 8}, 3, kDepth), (Band{.begin = 3, .end = 8}));
+  EXPECT_EQ(geometry.resized({.begin = 0, .end = 2}, 20, kDepth), (Band{.begin = 0, .end = 8}));
+}
+
 } // namespace holovibes::pipeline

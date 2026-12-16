@@ -155,6 +155,8 @@ private:
   void refresh_cut_geometry(const pipeline::Settings &settings, QSize processed_dims);
   /// Centre the View bands on the clicked normalized positions; absent axes keep their band.
   void move_cut_slices(std::optional<double> x, std::optional<double> y, std::optional<double> z);
+  /// Grow (positive) or shrink the X and Y bands, or the Z band, by `steps` planes.
+  void resize_cut_slices(bool xy, int steps);
   void clear_cut_geometry();
   void refresh_cut_guides();
 

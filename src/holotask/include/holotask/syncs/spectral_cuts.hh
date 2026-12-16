@@ -38,7 +38,8 @@ struct SpectralCutsRanges {
   bool operator==(const SpectralCutsRanges &) const = default;
 };
 
-/// Builds the three views of a device F32 [N, Nz, Hy, Hx] spectral magnitude volume:
+/// Builds the three views of a device [N, Nz, Hy, Hx] spectral volume. An F32 volume is read as
+/// is; a CF32 volume is read as its magnitude, so no separate abs pass is needed:
 ///   - output 0, XY [N, 1, Hy, Hx]: weighted mean of the Z band, per frame;
 ///   - output 1, XZ [1, Nz, Hx]: mean of the Y band and of the frames;
 ///   - output 2, YZ [1, Hy, Nz]: mean of the X band and of the frames.
@@ -50,6 +51,8 @@ struct SpectralCutsSettings {
   bool mirror_z_band = false;
   /// XY weights bin k by f^weight_power, with f = k * frequency_step (0, 1 or 2).
   int weight_power = 0;
+  /// Reads the volume fftshifted along Y and X, so the bands are in the shifted coordinates.
+  bool fft_shift_xy = false;
   /// Frequency step between two bins of the Z axis.
   float frequency_step = 1.0f;
   /// The j-th mirrored bin is weighted with f = (z_begin + j) * frequency_step - mirror_shift.

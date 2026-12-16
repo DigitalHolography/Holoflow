@@ -80,6 +80,8 @@ signals:
   void tensorDisplayed();
   /// Pointed position in [0, 1] tensor coordinates: x along columns, y along rows from row 0.
   void slice_position_requested(double x, double y);
+  /// Wheel over unlocked slices: grow (positive) or shrink (negative) them by `steps` planes.
+  void slice_width_requested(int steps);
 
 protected:
   void closeEvent(QCloseEvent *event) override;
@@ -91,6 +93,7 @@ protected:
   void keyPressEvent(QKeyEvent *event) override;
   void mousePressEvent(QMouseEvent *event) override;
   void mouseMoveEvent(QMouseEvent *event) override;
+  void wheelEvent(QWheelEvent *event) override;
   void focusInEvent(QFocusEvent *event) override;
   void focusOutEvent(QFocusEvent *event) override;
 
@@ -159,6 +162,7 @@ private:
   SliceNavigationOverlay *slice_overlay_    = nullptr;
   bool                    slice_navigation_ = false;
   bool                    slices_unlocked_  = false;
+  int                     wheel_remainder_  = 0;
   std::vector<QRectF>     slice_bands_;
 };
 

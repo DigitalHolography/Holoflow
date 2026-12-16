@@ -34,4 +34,13 @@ Band CutGeometry::centred(double normalized, int width_cells, int extent) const 
   return {.begin = begin, .end = begin + count};
 }
 
+Band CutGeometry::resized(Band band, int delta, int extent) const {
+  band            = clamp(band, extent);
+  const int count = std::clamp(band.count() + delta, 1, extent);
+  // Twice the centre, so odd and even widths keep the same middle plane.
+  const int centre2 = band.begin + band.end - 1;
+  const int begin   = std::clamp((centre2 - (count - 1)) / 2, 0, extent - count);
+  return {.begin = begin, .end = begin + count};
+}
+
 } // namespace holovibes::pipeline

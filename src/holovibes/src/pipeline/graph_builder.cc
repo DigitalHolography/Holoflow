@@ -450,11 +450,19 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_preprocessing(TDesc H) {
   // temporal stride scheduling stay identical for every load method.
   H = manual_batch_queue("GPU input", H, 16, s_.time_window, s_.time_stride);
 
+  // FFT and RFFT read U8 and U16 samples through a cuFFT load callback, which saves a conversion
+  // pass and keeps the time-frequency queue in the camera format. PCA needs F32.
+  const bool fft_reads_samples =
+      (s_.time_method == TimeMethod::RFFT || s_.time_method == TimeMethod::FFT) &&
+      (H.dtype == holoflow::core::DType::U8 || H.dtype == holoflow::core::DType::U16);
+  if (fft_reads_samples) {
+    return H;
+  }
   return convert(H, {Target::F32, Strat::Real});
 }
 
 GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_time_frequency_analysis(TDesc H) {
-  // H enters as [T, Hy, Hx] (F32).
+  // H enters as [T, Hy, Hx]: F32, or the U8/U16 camera samples when the FFT reads them directly.
   // We first accumulate N_pre such windows into a batch, producing [N_pre, T, Hy, Hx].
   // Time-frequency analysis then operates along axis 1 (the T dimension).
   // The output is [N_pre, Nz, Hy, Hx], which feeds directly into the post-TFA queue.
@@ -464,7 +472,10 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_time_frequency_analysis(TDes
   int64_t Hy    = static_cast<int64_t>(H.shape.at(1));
   int64_t Hx    = static_cast<int64_t>(H.shape.at(2));
 
-  H = reshape(H, {{1, T, Hy, Hx}, false});
+  // Camera samples read by the FFT come straight from the GPU input queue, which owns its
+  // buffer. A view would give that buffer a second owner, the time-frequency queue, so copy it.
+  const bool from_queue = H.dtype != holoflow::core::DType::F32;
+  H                     = reshape(H, {{1, T, Hy, Hx}, from_queue});
   H = manual_batch_queue("time-frequency input", H, N_pre * 2, N_pre, N_pre); // [N_pre, T, Hy, Hx]
 
   if (s_.time_method == TimeMethod::RFFT || s_.time_method == TimeMethod::FFT) {
@@ -1111,23 +1122,22 @@ void GraphBuilder::Impl::build_3d_cuts(const TDesc &FH_z) {
   check_range(s_.time_y_begin, s_.time_y_end, FH_z.shape.at(kRowAxis), "Y");
   check_range(s_.time_x_begin, s_.time_x_end, FH_z.shape.at(kColumnAxis), "X");
 
-  TDesc magnitude = FH_z.dtype == holoflow::core::DType::F32 ? FH_z : abs(FH_z, {});
-  // Shift before cutting so the cut ranges match the coordinates of the displayed XY image.
-  if (s_.pp_fft_shift) {
-    magnitude = fftshift(magnitude, {{kRowAxis, kColumnAxis}});
-  }
-
+  // The cuts node reads a complex FH_z as its magnitude and applies the Y/X fftshift itself, so
+  // no full-volume abs or fftshift copy is made. The shift keeps the cut ranges in the
+  // coordinates of the displayed XY image.
+  //
   // Same weights as build_freq_weights: bin k is at k * df, and the mirrored FFT band is shifted
   // down by the sampling frequency.
   const double fs   = s_.input_sampling_frequency_hz;
   const auto   cuts = spectral_cuts(
-      magnitude, kCutsNodeName,
+      FH_z, kCutsNodeName,
       {.ranges         = {s_.time_x_begin, s_.time_x_end, s_.time_y_begin, s_.time_y_end,
                           s_.time_z_begin, s_.time_z_end},
          .mirror_z_band  = s_.time_method == TimeMethod::FFT,
          .weight_power   = s_.moment_type == MomentType::M0   ? 0
                            : s_.moment_type == MomentType::M1 ? 1
                                                                 : 2,
+         .fft_shift_xy   = s_.pp_fft_shift,
          .frequency_step = static_cast<float>(fs / static_cast<double>(s_.time_window)),
          .mirror_shift   = static_cast<float>(fs)});
 

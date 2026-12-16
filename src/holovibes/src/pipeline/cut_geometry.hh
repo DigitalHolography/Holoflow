@@ -35,6 +35,9 @@ public:
   [[nodiscard]] Band clamp(Band band, int extent) const;
   /// Band of `width_cells` planes centred on the normalized position in [0, 1].
   [[nodiscard]] Band centred(double normalized, int width_cells, int extent) const;
+  /// `band` grown (positive `delta`) or shrunk by `delta` planes around its centre, kept inside
+  /// [0, extent) and at least one plane wide.
+  [[nodiscard]] Band resized(Band band, int delta, int extent) const;
 
   [[nodiscard]] int depth() const { return depth_; }
   [[nodiscard]] int height() const { return height_; }

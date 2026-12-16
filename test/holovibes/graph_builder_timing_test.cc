@@ -173,6 +173,36 @@ TEST(GraphBuilder3DCutsTest, ComputesEveryBandInOneLiveCutsNode) {
   EXPECT_EQ(cuts_nodes, 1);
 }
 
+TEST(GraphBuilderTimingTest, CopiesCameraSamplesBetweenTheInputAndTimeFrequencyQueues) {
+  // The FFT reads the U8 samples, so no conversion separates the two queues. A view reshape would
+  // make both queues own the same buffer and the graph would not compile.
+  holoflow::core::Registry registry;
+  registry.register_sync("Holofile", std::make_unique<SourceFactory>());
+  registry.register_sync("DisplayTensorXY", std::make_unique<DisplayFactory>());
+  registry.register_sync("DisplayTensorXZ", std::make_unique<DisplayFactory>());
+  registry.register_sync("DisplayTensorYZ", std::make_unique<DisplayFactory>());
+  register_processing_tasks(registry);
+
+  const auto graph       = GraphBuilder(cuts_settings(), registry).build();
+  int        conversions = 0;
+  int        reshapes    = 0;
+  for (auto [vertex, end] = boost::vertices(graph); vertex != end; ++vertex) {
+    const auto &node = graph[*vertex];
+    if (node.kind == "Conversion" && node.settings.at("target") == "F32" &&
+        node.settings.at("strategy") == "Real") {
+      ++conversions;
+    }
+    // The [1, T, Hy, Hx] reshape in front of the time-frequency queue.
+    if (node.kind == "Reshape" && node.settings.at("shape").size() == 4 &&
+        node.settings.at("shape").at(1) == kCutsTimeWindow) {
+      ++reshapes;
+      EXPECT_TRUE(node.settings.at("copy").get<bool>());
+    }
+  }
+  EXPECT_EQ(conversions, 0);
+  EXPECT_EQ(reshapes, 1);
+}
+
 TEST(GraphBuilder3DCutsTest, RejectsCutRangesOutsideTheImage) {
   holoflow::core::Registry registry;
   registry.register_sync("Holofile", std::make_unique<SourceFactory>());

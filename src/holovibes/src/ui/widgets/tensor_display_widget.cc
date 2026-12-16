@@ -27,6 +27,7 @@
 #include <QStyleOption>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -416,7 +417,7 @@ void TensorDisplayWidget::refresh_slice_overlay() {
     bands.push_back(to_display(band));
   }
   const QString hint = !hasFocus()        ? tr("Click view | Space: unlock slices")
-                       : slices_unlocked_ ? tr("Slices unlocked | Move mouse | Space: lock")
+                       : slices_unlocked_ ? tr("Slices unlocked | Move mouse | Wheel: width | Space: lock")
                                           : tr("Slices locked | Space: unlock");
   slice_overlay_->setGeometry(rect());
   slice_overlay_->set_state(getLetterboxRect(), bands, hint);
@@ -470,6 +471,22 @@ void TensorDisplayWidget::mousePressEvent(QMouseEvent *event) {
 void TensorDisplayWidget::mouseMoveEvent(QMouseEvent *event) {
   request_slice_position(event->position());
   QOpenGLWidget::mouseMoveEvent(event);
+}
+
+void TensorDisplayWidget::wheelEvent(QWheelEvent *event) {
+  if (!slice_navigation_ || !slices_unlocked_ || !hasFocus()) {
+    QOpenGLWidget::wheelEvent(event);
+    return;
+  }
+  // One notch is 120 units; touchpads send smaller deltas, which add up to whole steps.
+  constexpr int kNotch = 120;
+  wheel_remainder_ += event->angleDelta().y();
+  const int steps   = wheel_remainder_ / kNotch;
+  wheel_remainder_ -= steps * kNotch;
+  if (steps != 0) {
+    emit slice_width_requested(steps);
+  }
+  event->accept();
 }
 
 void TensorDisplayWidget::focusInEvent(QFocusEvent *event) {
