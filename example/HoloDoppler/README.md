@@ -197,6 +197,12 @@ In the compiled graph for unfiltered `fast_fft`, look for the conversion to floa
 
 Run with `cooperative_fusion: false` to see the individual operations. The runner prints the selected [cooperative implementations](../../src/numpy/README.md#temporal-fft-and-weighted-sums) when fusion is enabled.
 
+With `outputs.export_graphs: true`, open `compilation_success.svg`. Each cooperative region names the backend that was built. The nodes inside show the original operations. An `Exec` line describes how the backend implements that stage. For example, a cast handled by a load callback needs no separate conversion kernel.
+
+For the 512-frame OCT profile, look for `cufft-hermitian-inverse`. The real temporal FFT produces 257 planes, so the forward spatial FFT runs 257 transforms. The inverse load callback reconstructs the missing frequencies and applies the complex transfer before all 512 inverse transforms. The store callback computes the magnitude. If cuFFT cannot install the callbacks, the graph shows `fft-hermitian-separate` and the separate kernels instead.
+
+Compact storage is local to the region. Outgoing edges carry dense tensors with all requested planes. A downstream region does not inherit the compact representation. The logical traffic estimate compares the differing stages of the original and optimized plans. It excludes PCIe transfers and cuFFT internals and is not a measurement of memory bandwidth.
+
 ## Output
 
 For a performance run, set `prepare_cuda` at the top level and select the exports you want:

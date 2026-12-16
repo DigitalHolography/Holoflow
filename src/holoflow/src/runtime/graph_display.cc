@@ -15,6 +15,7 @@
 #include "holoflow/runtime/graph_display.hh"
 #include "holoflow/runtime/diagnostics.hh"
 
+#include "holoflow/core/cooperative_fusion.hh"
 #include "holoflow/core/tensor.hh"
 
 #include <algorithm>
@@ -53,14 +54,16 @@ constexpr std::string_view kAsyncSignalColor         = "#888888";
 constexpr std::string_view kSyncFillColor            = "#ccffcc";
 constexpr std::string_view kConstantSyncFillColor    = "#dcefdc";
 constexpr std::string_view kSyncBorderColor          = "#333333";
+constexpr std::string_view kExecutionFont            = "fontcolor=\"#0b4982\"";
 constexpr std::string_view kSectionBorderColor       = "gray";
 constexpr std::string_view kSectionFillColor         = "#f8f8f8";
 
 struct CompiledGraphDumpMetadata {
-  std::vector<size_t>        stream_ids;
-  std::vector<std::string>   task_names;
-  std::vector<uintptr_t>     section_stream_addresses;
-  std::map<int, std::string> section_cuda_graph_labels;
+  std::vector<size_t>                stream_ids;
+  std::vector<std::string>           task_names;
+  std::vector<uintptr_t>             section_stream_addresses;
+  std::map<int, std::string>         section_cuda_graph_labels;
+  std::map<std::string, std::string> execution_paths;
 };
 
 static std::string replace_newlines_escaped_with_l(const std::string &s) {
@@ -229,8 +232,11 @@ static CompiledGraphDumpMetadata snapshot_compiled_metadata(const std::vector<Se
   for (const auto &[id, stream] : resources.streams)
     metadata.stream_ids.push_back(id);
   metadata.task_names.reserve(resources.tasks.size());
-  for (const auto &[name, task] : resources.tasks)
+  for (const auto &[name, task] : resources.tasks) {
     metadata.task_names.push_back(name);
+    if (auto *path = dynamic_cast<const core::fusion::ExecutionPath *>(task.get()))
+      metadata.execution_paths.emplace(name, path->execution_path());
+  }
   metadata.section_stream_addresses.reserve(sections.size());
   for (const auto &section : sections) {
     metadata.section_stream_addresses.push_back(reinterpret_cast<uintptr_t>(section.stream));
@@ -305,11 +311,14 @@ static bool has_settings(const nlohmann::json &settings) {
 }
 
 static void write_sync_node(std::ostringstream &ss, std::string_view id, const std::string &label,
-                            bool failed = false, bool constant = false) {
+                            bool failed = false, bool constant = false, bool annotated = false) {
   const auto fill = constant ? kConstantSyncFillColor : kSyncFillColor;
-  ss << std::format("  {} [label=\"{}\", fillcolor=\"{}\", color=\"{}\", penwidth={}];\n", id,
+  ss << std::format("  {} [label=\"{}\", fillcolor=\"{}\", color=\"{}\", penwidth={}", id,
                     escape_for_label(label), failed ? kFailureFillColor : fill,
                     failed ? kFailureBorderColor : kSyncBorderColor, failed ? 3 : 1);
+  if (annotated && !failed)
+    ss << ", " << kExecutionFont;
+  ss << "];\n";
 }
 
 // A single compiled port can feed several stage arguments. Keep that mapping until the
@@ -321,8 +330,33 @@ struct FusionView {
 };
 using FusionViews = std::map<std::string, FusionView>;
 
+// Choose notes only for the instantiated backend. A recipe can describe both a
+// preferred path and its fallback, or have no annotations at all.
+struct FusionNotes {
+  std::string           header;
+  const nlohmann::json *stages = nullptr;
+};
+
+static FusionNotes fusion_notes(const CompiledGraphDumpMetadata &metadata,
+                                const core::NodeSpec            &spec) {
+  FusionNotes result;
+  auto        path = metadata.execution_paths.find(spec.name);
+  if (path == metadata.execution_paths.end() || path->second.empty())
+    return result;
+  result.header = "\nBackend: " + path->second;
+  auto notes    = spec.settings.find("annotations");
+  if (notes == spec.settings.end() || !notes->contains(path->second))
+    return result;
+  const auto &selected = notes->at(path->second);
+  if (auto it = selected.find("summary"); it != selected.end() && it->is_string())
+    result.header += "\n" + it->get<std::string>();
+  if (auto it = selected.find("stages"); it != selected.end() && it->is_array())
+    result.stages = &*it;
+  return result;
+}
+
 static std::optional<FusionView> fusion_view(const GraphPlan &g, size_t v,
-                                             const nlohmann::json               &recipe,
+                                             const nlohmann::json &recipe, const FusionNotes &notes,
                                              const GraphCompiledDumpPreferences &prefs,
                                              const std::string &ids, const auto &fmt_id,
                                              bool failed) {
@@ -340,12 +374,14 @@ static std::optional<FusionView> fusion_view(const GraphPlan &g, size_t v,
   auto               id = [v](size_t i) { return std::format("v{}_s{}", v, i); };
   std::ostringstream cluster;
   auto               title = prefs.dump_node_name ? spec.name + "  |  " : std::string{};
-  title += std::format("CooperativeFusion  |  {} stages", stages.size()) + ids;
+  title += std::format("CooperativeFusion  |  {} stages", stages.size()) + notes.header + ids;
   cluster << std::format("    subgraph cluster_fusion_v{} {{\n"
                          "      label=\"{}\"; style=rounded; color=\"{}\"; bgcolor=\"{}\"; "
                          "penwidth={}; fontname=\"Helvetica\"; margin=14;\n",
                          v, escape_for_label(title), failed ? kFailureBorderColor : "#b77912",
                          failed ? kFailureFillColor : "#fff8e6", failed ? 3 : 2);
+  if (!failed && !notes.header.empty())
+    cluster << "      " << kExecutionFont << ";\n";
   // Keep the full recipe available in the DOT source without typesetting it in the diagram.
   cluster << "      // " << recipe.dump() << "\n";
   // Only exported stages have compiled tensor IDs. Name intermediate results after
@@ -373,6 +409,14 @@ static std::optional<FusionView> fusion_view(const GraphPlan &g, size_t v,
       label += replace_newlines_with_l(stage["settings"].dump(2)) + "\\l";
     }
     label += "\n(" + stage["kind"].get<std::string>() + ")";
+    bool annotated = false;
+    if (notes.stages && notes.stages->size() == stages.size()) {
+      const auto &note = notes.stages->at(i);
+      if (note.is_string() && !note.get_ref<const std::string &>().empty()) {
+        annotated = true;
+        label += "\nExec: " + note.get<std::string>();
+      }
+    }
     std::string inputs;
 
     // Algebra and tile recipes store explicit references. A host chain consumes the
@@ -416,7 +460,7 @@ static std::optional<FusionView> fusion_view(const GraphPlan &g, size_t v,
     if (prefs.dump_node_in_out_tids)
       label += std::format("\nIn: [{}]\nOut: [{}]", inputs, values[i]);
     cluster << "    ";
-    write_sync_node(cluster, id(i), label + "\n");
+    write_sync_node(cluster, id(i), label + "\n", false, false, annotated && !failed);
   }
   // Partial compilation failures can leave a recipe inconsistent with the graph.
   // Fall back to the original node in that case, preserving every external edge.
@@ -435,6 +479,7 @@ static std::optional<FusionView> fusion_view(const GraphPlan &g, size_t v,
 
 static FusionViews write_compiled_nodes(std::ostringstream &ss, const runtime::GraphPlan &g,
                                         const std::map<size_t, size_t>      &tid_to_sid,
+                                        const CompiledGraphDumpMetadata     &metadata,
                                         const GraphCompiledDumpPreferences  &prefs,
                                         const std::vector<runtime::Section> &sections,
                                         std::string_view                     failure_node) {
@@ -536,22 +581,25 @@ static FusionViews write_compiled_nodes(std::ostringstream &ss, const runtime::G
         }
       } else {
         if (np.spec.kind == "CooperativeFusion" && prefs.dump_node_settings && np.spec.debug) {
+          auto notes  = fusion_notes(metadata, np.spec);
           auto recipe = np.spec.settings;
           round_json_floating_point_values(recipe, prefs.floating_point_precision);
           // Row layouts constrain every task in a section to one rank.
           if (!uses_section_layout(prefs)) {
-            if (auto view = fusion_view(g, v, recipe, prefs, ids_line, fmt_id, is_failure_node)) {
+            if (auto view =
+                    fusion_view(g, v, recipe, notes, prefs, ids_line, fmt_id, is_failure_node)) {
               fusions.emplace(std::format("v{}", v), std::move(*view));
               continue;
             }
           }
+          label_base << notes.header;
           ss << "  // " << recipe.dump() << "\n";
         }
-        const bool        is_constant = constant_nodes.contains(v);
-        const auto constant_label     = np.evaluated ? "\nConstant (evaluated during compilation)"
-                                                     : "\nConstant (runs once per scheduler)";
-        const std::string label       = label_base.str() + "\n(" + np.spec.kind + ")" +
-                                  (is_constant ? constant_label : "") + ids_line + "\n";
+        const bool is_constant    = constant_nodes.contains(v);
+        const auto constant_label = np.evaluated ? "\nConstant (evaluated during compilation)"
+                                                 : "\nConstant (runs once per scheduler)";
+        const std::string label   = label_base.str() + "\n(" + np.spec.kind + ")" +
+                                    (is_constant ? constant_label : "") + ids_line + "\n";
         write_sync_node(ss, std::format("v{}", v), label, is_failure_node, is_constant);
       }
     }
@@ -879,7 +927,8 @@ render_compiled_graph(const GraphPlan &graph, const std::vector<Section> &sectio
   if (prefs.dump_resource_info) {
     write_compiled_resources(ss, metadata);
   }
-  auto fusions = write_compiled_nodes(ss, graph, tid_to_sid, prefs, sections, failure_node);
+  auto fusions =
+      write_compiled_nodes(ss, graph, tid_to_sid, metadata, prefs, sections, failure_node);
   ss << "\n";
   write_compiled_edges(ss, graph, tid_to_sid, prefs, fusions, sections);
   ss << "\n";

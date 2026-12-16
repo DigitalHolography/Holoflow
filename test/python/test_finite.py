@@ -454,6 +454,32 @@ class FiniteTest(unittest.TestCase):
                     actual = execution.result()
                 if path:
                     self.assert_replayed(execution, path)
+                    # Check the displayed labels, excluding the full recipe in DOT comments.
+                    dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
+                    labels = "\n".join(line for line in dot.splitlines() if not line.lstrip().startswith("//"))
+                    self.assertIn(rf"Backend: {path}\nHermitian symmetry", labels)
+                    self.assertIn(f"Exec: R2C | {n} -> {n//2+1} planes", labels)
+                    if mode == "asymmetric":
+                        self.assertIn("Exec: Forward | 5 transforms", labels)
+                        self.assertIn("Exec: Inverse | 8 transforms", labels)
+                        self.assertIn(r"Hermitian expansion 5 -> 8 planes\nInverse FFT load callback", labels)
+                        self.assertIn("Exec: Inverse FFT store callback", labels)
+                        self.assertIn("Est. logical traffic: 8.44 -> 6.33 KiB (-25.0%)", labels)
+                    elif mode in ("real-asymmetric", "dynamic"):
+                        self.assertIn(rf"R2C | {n} -> {n//2+1} planes\nF32 sample load callback", labels)
+                    elif mode == "filter":
+                        self.assertIn("Exec: Inverse | 5 transforms", labels)
+                        self.assertIn("Hermitian expansion 5 -> 8 planes at output", labels)
+                    elif mode == "selected-product":
+                        self.assertIn("4 selected planes, 2 representatives", labels)
+                        self.assertIn("Exec: Forward | 4 transforms", labels)
+                        self.assertIn("Forward FFT load callback", labels)
+                    elif path == paired:
+                        self.assertIn("Paired products", labels)
+                    elif path == "fft-hermitian-separate":
+                        self.assertNotIn("FFT load callback", labels)
+                        self.assertNotIn("FFT store callback", labels)
+                        self.assertIn("Projection kernel", labels)
 
                 frames = raw.reshape(6, n, h, w).astype(np.float64)
                 frames = frames * ((1+1j) if mode == "complex" else 0.5 if mode == "real-asymmetric" else 1)

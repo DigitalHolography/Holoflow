@@ -5,6 +5,7 @@
 #include "holoflow/runtime/cooperative_fusion.hh"
 #include "range.cuh"
 #include "region.hh"
+#include <format>
 
 namespace numpy::opt {
 
@@ -37,7 +38,7 @@ void bind_input(const Graph &g, Offer &offer, Vertex v, int port) {
 }
 
 void submit(const Graph &g, Offer offer, std::vector<Offer> &offers, const char *schedule,
-            bool callbacks = true, Json plan = {}) {
+            bool callbacks = true, Json plan = {}, Json annotations = {}) {
   auto &spec = offer.replacement = g[offer.nodes.back()].spec;
   spec.kind                      = "CooperativeFusion";
   spec.settings = {{"host", "spectral"}, {"schedule", schedule}, {"callbacks", callbacks}};
@@ -76,6 +77,8 @@ void submit(const Graph &g, Offer offer, std::vector<Offer> &offers, const char 
     if (Json(result.output_descs.at(index)) !=
         Json(g[port.first].infer.output_descs.at(port.second)))
       return;
+  if (!annotations.is_null())
+    spec.settings["annotations"] = std::move(annotations);
   offers.push_back(std::move(offer));
 }
 
@@ -172,6 +175,90 @@ std::vector<int> select_planes(const Graph &g, Vertex &cursor, Offer &offer) {
   offer.nodes.push_back(join);
   cursor = join;
   return bins;
+}
+
+// Describe the chosen work, including where the requested dense planes reappear.
+// Task creation can still fall back to separate kernels after planning.
+Json hermitian_notes(const Graph &g, const Offer &offer, size_t n, const Expansion &e,
+                     const SpectrumWork &w, const SpectralCost &cost) {
+  const auto unique = e.unique.size(), count = e.lookup.size();
+  const bool expand_inverse = w.inverse && !w.preserved;
+  const auto expand = unique == count
+                          ? std::format("Reconstruct {} requested planes", count)
+                          : std::format("Hermitian expansion {} -> {} planes", unique, count);
+  Json       notes;
+  auto       describe = [&](bool callbacks) {
+    std::string summary = "Hermitian symmetry";
+    if (w.selection)
+      summary += std::format(" | {} selected planes, {} representatives", count, unique);
+    if (callbacks == w.callbacks && cost.full.bytes) {
+      double      full = double(cost.full.bytes), compact = double(cost.compact.bytes);
+      const char *unit = "B";
+      for (auto next : {"KiB", "MiB", "GiB"}) {
+        if (full < 1024)
+          break;
+        full /= 1024;
+        compact /= 1024;
+        unit = next;
+      }
+      summary += std::format("\nEst. logical traffic: {:.2f} -> {:.2f} {} ({:+.1f}%)", full,
+                             compact, unit, 100 * (compact / full - 1));
+    }
+    std::string projection = "Projection kernel";
+    if (callbacks && !w.transpose && (w.inverse || w.product))
+      projection = w.product ? "Forward FFT store callback" : "Inverse FFT store callback";
+    std::vector<std::string> stages;
+    bool                     after_inverse = false;
+    for (auto v : offer.nodes) {
+      const auto &spec = g[v].spec;
+      auto       &note = stages.emplace_back();
+      if (spec.kind == "numpy.astype") {
+        const auto src = g[v].infer.input_descs.front().dtype == D::U8 ? "U8" : "U16";
+        note = std::format("{} -> F32 | {}", src,
+                           callbacks ? "Temporal FFT load callback" : "Conversion kernel");
+      } else if (spec.kind == "numpy.fft.fft") {
+        note = std::format("R2C | {} -> {} planes", n, n / 2 + 1);
+        if (v == offer.nodes.front())
+          note += callbacks ? "\nF32 sample load callback" : "\nF32 input kernel";
+      } else if (spec.kind == "numpy.fft.fft2") {
+        if (spec.settings.value("inverse", false)) {
+          note          = std::format("Inverse | {} transforms", expand_inverse ? count : unique);
+          after_inverse = true;
+        } else {
+          note =
+              std::format("Forward | {} transforms", w.spatial && !after_inverse ? unique : count);
+        }
+      } else if (spec.kind == "numpy.multiply") {
+        if (w.inverse && !after_inverse) {
+          note = expand_inverse ? expand : "Symmetry preserved";
+          note += callbacks ? "\nInverse FFT load callback" : "\nTransfer kernel";
+        } else {
+          note = expand;
+          if (!callbacks)
+            note += "\nProduct kernel";
+          else if (!w.paired)
+            note += "\nForward FFT load callback";
+          else
+            note += w.inverse ? "\nPaired products | Inverse FFT store callback"
+                              : "\nPaired products | Temporal FFT store callback";
+        }
+      } else if (spec.kind == "numpy.abs" || spec.kind == "numpy.square" ||
+                 spec.kind == "numpy.conj") {
+        note = projection;
+      }
+    }
+    auto &last = stages.back();
+    if (last != projection)
+      last += (last.empty() ? "" : "\n") + projection;
+    if (!expand_inverse && !w.product)
+      last += "\n" + expand + " at output";
+    auto path                = hermitian_path(callbacks, w.product, w.paired, expand_inverse);
+    notes[std::string(path)] = {{"summary", summary}, {"stages", stages}};
+  };
+  describe(false);
+  if (w.callbacks)
+    describe(true);
+  return notes;
 }
 
 void hermitian(const Graph &g, Vertex fft, std::vector<Offer> &offers) {
@@ -337,7 +424,8 @@ void hermitian(const Graph &g, Vertex fft, std::vector<Offer> &offers) {
   recipe["representatives"]  = e.unique.size();
   recipe["estimated_bytes"]  = {cost.full.bytes, cost.compact.bytes};
   offer.outputs[{cursor, 0}] = 0;
-  submit(g, std::move(offer), offers, "hermitian", callbacks, std::move(recipe));
+  auto notes                 = hermitian_notes(g, offer, x.shape[0], e, work, cost);
+  submit(g, std::move(offer), offers, "hermitian", callbacks, std::move(recipe), std::move(notes));
 }
 
 bool leading_sum(const Graph &g, Vertex v) {

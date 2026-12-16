@@ -434,13 +434,7 @@ struct Hermitian final : hc::ISyncTask, hc::fusion::ExecutionPath {
   bool             supports_cuda_graph() const noexcept override { return true; }
   void             record_cuda_graph(hc::CudaGraphCtx &c) override { enqueue(c); }
   std::string_view execution_path() const override {
-    if (!use_callbacks)
-      return "fft-hermitian-separate";
-    if (product)
-      return paired ? "cufft-hermitian-paired" : "cufft-hermitian-load";
-    if (inverse && !compact_inverse)
-      return "cufft-hermitian-inverse";
-    return "cufft-hermitian-compact";
+    return hermitian_path(use_callbacks, product, paired, inverse && !compact_inverse);
   }
 };
 } // namespace

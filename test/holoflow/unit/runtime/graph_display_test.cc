@@ -10,6 +10,7 @@
 
 #include <memory>
 
+#include "holoflow/core/cooperative_fusion.hh"
 #include "holoflow/runtime/compiler.hh"
 #include "holoflow/runtime/graph_display.hh"
 #include "support/math_tasks.hh"
@@ -148,6 +149,42 @@ TEST(CompiledGraphDisplayTest, RoutesHostExportsAndRepeatedMapArgumentsInsideFus
   const auto partial                                      = to_dot(output);
   EXPECT_EQ(partial.find("subgraph cluster_fusion_v3"), std::string::npos);
   EXPECT_NE(partial.find("v2_s1 -> v3 "), std::string::npos);
+}
+
+TEST(CompiledGraphDisplayTest, UsesInstantiatedBackendForCompilerAnnotations) {
+  using namespace holoflow::runtime;
+  struct Fallback : holoflow::core::ITask, holoflow::core::fusion::ExecutionPath {
+    std::string_view execution_path() const override { return "separate"; }
+  };
+  CompilerOutput output;
+  auto           recipe = nlohmann::json::parse(R"({
+    "absorbed":["scale"], "exports":[0], "stages":[{"kind":"multiply","args":[]}],
+    "annotations":{
+      "preferred":{"summary":"Estimate", "stages":["Load callback"]},
+      "separate":{"summary":"Standalone", "stages":["Scale kernel"]}
+    }
+  })");
+  auto           v      = add_vertex(NodePlan{.spec  = {"scale", "CooperativeFusion", recipe},
+                                              .infer = {.kind = holoflow::core::TaskKind::Sync}},
+                                     output.graph);
+  output.sections.push_back({.id = 0, .sync_topo = {v}});
+  EXPECT_EQ(to_dot(output).find("Backend:"), std::string::npos);
+  output.resources.tasks["scale"] = std::make_unique<Fallback>();
+  const auto snapshot             = make_graph_compiled_dump_snapshot(output);
+  const auto dot                  = to_dot(output);
+  EXPECT_NE(dot.find(R"(Backend: separate\nStandalone)"), std::string::npos);
+  EXPECT_NE(dot.find(R"(fontcolor="#0b4982")"), std::string::npos);
+  EXPECT_NE(dot.find(R"((multiply)\nExec: Scale kernel)"), std::string::npos);
+  EXPECT_EQ(dot.find("Exec: Load callback"), std::string::npos);
+  GraphCompiledDumpPreferences prefs;
+  prefs.layout = GraphCompiledDumpPreferences::Layout::Block;
+  EXPECT_NE(to_dot(output, prefs).find(R"(Backend: separate\nStandalone)"), std::string::npos);
+  prefs.dump_node_settings = false;
+  EXPECT_EQ(to_dot(output, prefs).find("Backend:"), std::string::npos);
+  output.graph[v].spec.settings["annotations"]["separate"] = 42;
+  EXPECT_NE(to_dot(output).find("Backend: separate"), std::string::npos);
+  output.resources.tasks.clear();
+  EXPECT_EQ(to_dot(*snapshot), dot);
 }
 
 TEST(CompiledGraphDisplayTest, RendersEmptyOutput) {

@@ -2,9 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "algebra.hh"
+#include <string_view>
 #include <vector>
 
 namespace numpy::opt {
+inline std::string_view hermitian_path(bool callbacks, bool product, bool paired,
+                                       bool expand_inverse) {
+  if (!callbacks)
+    return "fft-hermitian-separate";
+  if (product)
+    return paired ? "cufft-hermitian-paired" : "cufft-hermitian-load";
+  return expand_inverse ? "cufft-hermitian-inverse" : "cufft-hermitian-compact";
+}
+
 // Logical full values have partners under modular reflection on these axes.
 // Storage keeps only one member of a pair until an operation breaks the law.
 struct Symmetry {
