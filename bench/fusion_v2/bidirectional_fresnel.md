@@ -301,6 +301,40 @@ parallel execution, respectively. Column blocks used 2.5 KiB with one
 transform or 10 KiB with four. The reported counts cover top-level
 kernel nodes in a separate capture of the same operations.
 
+## RTX 5090 compiler comparison
+
+The automatic compiler path used `cufft-hermitian-load` and `cuda-weighted-sums`.
+It saved **39.30%** of the previous compiler's rotating packet time and
+**16.27%** versus B4, the fastest selected benchmark control. It won all
+seven matched rounds against every alternative. For this band, expanding
+on the spatial FFT load was faster than forming both products on R2C store.
+
+| Three-map packet | Rotating median µs | Round range µs | Same-buffer median µs |
+|---|---:|---:|---:|
+| Compiler with Hermitian lowering disabled | 63.69 | 63.62–64.47 | 58.26 |
+| B0 | 52.93 | 50.78–55.22 | 50.39 |
+| B4 | 46.17 | 45.19–46.40 | 44.61 |
+| D3 paired parallel g1 | 57.37 | 57.29–61.28 | 55.85 |
+| Automatic compiler | **38.66** | 37.85–40.25 | **35.74** |
+| Forced paired R2C store | 62.79 | 61.70–64.42 | 57.17 |
+
+Archive `v2/hermitian/20261216T130544Z/fresnel` used the compiler patch on
+`52ef0a1a`, CUDA 13.5, cuFFT 12.5 and driver 621.47. The archived
+`resident.py` called `bidirectional.measure` with these six packet candidates.
+All passed 72 recorded packets and four synthetic cases. The rotating ring
+used 28 slots alternating two inputs. The 89-second study timed GPU-resident
+32 × 320 × 512 uint8 packets through three packed maps. It excluded transfers,
+file I/O, display, the four-map workload and the rest of the schedule grid.
+The synthetic temporal diagnostics again exceeded tolerance at unused bin
+15 on both paths and bins 29 and 31 on C2C. All selected bins passed.
+
+Unprofiled HoloDoppler playback in the same archive looped 72 CPU-cached
+packets with downloads of all three float32 maps to the host. SVD, sliding
+averages, contrast and HDF5 were disabled. Each build ran separately with
+one second of warmup and three consecutive two-second measurements.
+Median throughput rose from **7,608.5 to 7,713.3 packets/s** (+1.38%).
+This small difference between separate runs is inconclusive.
+
 ## Reproduce
 
 Use the [study driver](bidirectional.py) from a configured MSVC developer
@@ -321,3 +355,9 @@ timing and chooses the faster validated R2C implementation for the packet
 measurements. The study saves its manifest, individual samples, repetition
 counts, backend evidence and errors under
 `%LOCALAPPDATA%/Holoflow/studies/v2/bidirectional/<run-id>`.
+
+Pass `--compare-hermitian` to also compare the compiler's automatic load
+callback (`auto`) with a paired R2C store callback (`paired`) in the three-map
+packet study. Both must report the expected Hermitian backend and retain
+the weighted reduction. The original `compiler` control keeps Hermitian
+lowering disabled. Earlier measurements above omit the two new candidates.

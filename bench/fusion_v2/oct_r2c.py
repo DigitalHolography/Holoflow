@@ -61,11 +61,12 @@ def cut_graph(src):
     return stages
 
 
-def compiler(program, source, lens, scope):
+def compiler(program, source, lens, scope, hermitian=False):
     stages, inputs, required = [], dict(input=source), set()
     if scope != "spatial":
+        overrides = {} if hermitian else dict(allow_hermitian=False)
         stages += [op("real", "astype", "input", target="F32", strategy="Real"),
-                   op("temporal", "fft.fft", "real", axis=0, inverse=False, norm="backward")]
+                   op("temporal", "fft.fft", "real", axis=0, inverse=False, norm="backward", **overrides)]
         required.add("cufft-sensor-load")
     if scope != "temporal":
         inputs["transfer"] = lens
@@ -77,6 +78,8 @@ def compiler(program, source, lens, scope):
         required.add("cufft2-load-store-callbacks")
     if scope == "complete":
         stages += cut_graph("magnitude")
+    if hermitian and scope in ("complete", "volume"):
+        required = {"cufft-hermitian-inverse"}
     out, evidence = program.compiled_graph(inputs, json.dumps(stages), True, set(inputs)-{"input"})
     info = json.loads(evidence)
     paths = {s.get("backend") for s in info["stages"]}
@@ -164,7 +167,7 @@ def validate(actual, expected, tag):
 def prepare(gpu, label, scope, lens, cases, raw, baseline):
     print("Validating", scope, label, flush=True)
     start = time.perf_counter()
-    depth = N if label == "A" else K
+    depth = N if label in ("A", "auto") else K
 
     def source_for(case):
         return case.spectrum[:depth] if scope == "spatial" else case.raw
@@ -178,8 +181,8 @@ def prepare(gpu, label, scope, lens, cases, raw, baseline):
 
     source = upload(gpu, source_for(cases[0]))
     program = gpu.Program()
-    if label == "A":
-        out, info = compiler(program, source, lens, scope)
+    if label in ("A", "auto"):
+        out, info = compiler(program, source, lens, scope, hermitian=label == "auto")
     else:
         cuts = json.dumps(cut_graph("input")) if scope == "complete" else ""
         native_scope = "complete" if scope == "volume" else scope
@@ -252,7 +255,11 @@ def measure(scope, programs):
                 raise RuntimeError(f"Invalid timing for {label} {row}")
             us = median(samples)
             row.update(median_us=us, volumes_s=1e6/us, frames_s=N*1e6/us, comparisons={})
-            for ref in ("A", "B") if label == "C" else ("A",) if label == "B" else ():
+            for ref in ("A", "B", "C", "auto"):
+                if ref == label:
+                    break
+                if ref not in rows:
+                    continue
                 base = rows[ref]["samples_us"]
                 wins = sum(x < y for x, y in zip(samples, base, strict=True))
                 row["comparisons"][ref] = dict(speedup=median(base)/us, saved=1-us/median(base),
@@ -267,6 +274,8 @@ def main():
     parser.add_argument("--binary-dir", type=Path, default=ROOT/"build/msvc-multi/bench/fusion/Release")
     parser.add_argument("--archive", type=Path, default=DEFAULT)
     parser.add_argument("--check", action="store_true", help="Run correctness gates without timing")
+    parser.add_argument("--compare-hermitian", action="store_true",
+                        help="Also validate and time the compiler's compact spectrum path")
     args = parser.parse_args()
     folder = args.archive/"v2/oct-r2c"/datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     with bench_lock(args.archive/"v2/benchmark.lock"):
@@ -283,7 +292,9 @@ def main():
         for name in ("bench/fusion_v2/oct_plans.hh", "bench/fusion_v2/oct.cu",
                      "bench/fusion_v2/bidirectional_plans.hh", "bench/fusion_v2/bidirectional.py",
                      "bench/fusion_v2/numpy_pca.py", "bench/fusion/CMakeLists.txt",
-                     "src/numpy/optimizer.cc", "src/numpy/spectral.cu", "src/holonp/src/fft2.cu"):
+                     "src/numpy/optimizer.cc", "src/numpy/spectral.cu", "src/holonp/src/fft2.cu",
+                     "src/numpy/region.hh", "src/numpy/hermitian.hh", "src/numpy/hermitian.cc",
+                     "src/numpy/hermitian_fft.cu", "src/numpy/algebra.cc"):
             env["sources"][name] = digest(ROOT/name)
         raw = packets(args.recording)
         h = transfer()
@@ -302,7 +313,10 @@ def main():
         lens = upload(gpu, h.astype(np.complex64))
         for scope in ("temporal", "spatial", "volume", "complete"):
             evidence, programs, baseline = {}, {}, []
-            for label in "AB" if scope == "temporal" else "ABC":
+            labels = list("AB" if scope == "temporal" else "ABC")
+            if args.compare_hermitian and scope in ("volume", "complete"):
+                labels.append("auto")
+            for label in labels:
                 guard()
                 programs[label], evidence[label] = prepare(gpu, label, scope, lens, cases, raw, baseline)
             guard()

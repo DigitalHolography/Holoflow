@@ -91,14 +91,17 @@ def upload(gpu, a):
     return gpu.upload(a.shape, kind[a.dtype], a.tobytes())
 
 
-def compiler(gpu, program, source, lens, raw, maps):
+def compiler(gpu, program, source, lens, raw, maps, hermitian=False):
     # Keep the actual example compiler path as a separate observation. Packing
     # maps into one visible buffer uses an extra concatenate in this harness.
     inputs = dict(input=source, lens=lens)
     stages = []
     if raw:
+        overrides = {} if hermitian else dict(allow_hermitian=False)
+        if hermitian == "paired":
+            overrides["pair_products"] = True
         stages += [op("converted", "astype", "input", target="F32", strategy="Real"),
-                   op("temporal", "fft.fft", "converted", axis=0, inverse=False, norm="backward")]
+                   op("temporal", "fft.fft", "converted", axis=0, inverse=False, norm="backward", **overrides)]
     src = "temporal" if raw else "input"
     stages += [op("positive", "slice", src, slices=[dict(start=7, stop=14), {}, {}]),
                op("negative", "slice", src, slices=[dict(start=19, stop=26), {}, {}]),
@@ -118,8 +121,14 @@ def compiler(gpu, program, source, lens, raw, maps):
     out, evidence = program.compiled_graph(inputs, json.dumps(stages), True, set(inputs)-{"input"})
     info = json.loads(evidence)
     paths = [s.get("backend") for s in info["stages"]]
-    if (raw and "cufft-sensor-load" not in paths or "cufft2-load-store-callbacks" not in paths
-            or maps == 3 and "cuda-weighted-sums" not in paths):
+    required = {"cufft2-load-store-callbacks"}
+    if raw:
+        required.add("cufft-sensor-load")
+    if hermitian:
+        required = {"cufft-hermitian-paired" if hermitian == "paired" else "cufft-hermitian-load"}
+    if maps == 3:
+        required.add("cuda-weighted-sums")
+    if not required.issubset(paths):
         raise RuntimeError(f"Unexpected compiler lowering {paths}")
     return out, info
 
@@ -165,12 +174,13 @@ def cancellation(source, lens, program, output, maps, full):
         lens.overwrite(LENS.astype(np.complex64).ravel())
 
 
-def measure(gpu, cases, scope, maps, front, check, excluded):
+def measure(gpu, cases, scope, maps, front, check, excluded, *, candidates=None):
     temporal = scope == "temporal"
     raw = scope != "spatial"
     lens = upload(gpu, LENS.astype(np.complex64))
     programs, evidence, failed = {}, {}, {}
-    candidates = ("cast", "r2c", "c2c") if temporal else (*METHODS, "compiler")
+    if candidates is None:
+        candidates = ("cast", "r2c", "c2c") if temporal else (*METHODS, "compiler")
     for label in candidates:
         if label in excluded:
             failed[label] = "Excluded after prerequisite validation failure"
@@ -189,8 +199,11 @@ def measure(gpu, cases, scope, maps, front, check, excluded):
         a, b = inputs(cases[0]), inputs(cases[2])
         source = upload(gpu, a)
         try:
-            if label == "compiler":
-                out, info = compiler(gpu, program, source, lens, raw, maps)
+            if label in ("compiler", "auto", "paired"):
+                if label != "compiler" and scope != "packet":
+                    raise ValueError("Hermitian schedules require raw packets")
+                out, info = compiler(gpu, program, source, lens, raw, maps,
+                                     "paired" if label == "paired" else label == "auto")
             else:
                 mode = label if temporal else ("c2c" if full else front) if raw else ""
                 method = (0 if full else 1) if temporal else METHODS[label]
@@ -272,6 +285,16 @@ def measure(gpu, cases, scope, maps, front, check, excluded):
                     row["saved"] = 1 - median(samples) / median(base)
                 row["packets_s"] = 1e6 / median(samples)
                 row["frames_s"] = T * row["packets_s"]
+                if key in ("auto", "paired"):
+                    row["comparisons"] = {}
+                    for other, control in rows.items():
+                        if key == other:
+                            continue
+                        base = control["samples_us"]
+                        wins = sum(x < y for x, y in zip(samples, base, strict=True))
+                        ratio = median(samples) / median(base)
+                        row["comparisons"][other] = dict(speedup=1/ratio, saved=1-ratio, wins=wins,
+                                                         meaningful=wins >= 6 and ratio <= 0.95)
             print(scope, maps, mode, {k: round(v["median_us"],2) for k,v in rows.items()}, flush=True)
     return dict(results=results, evidence=evidence, failed=failed, warmup_seconds=warmup_seconds)
 
@@ -282,6 +305,8 @@ def main():
     parser.add_argument("--binary-dir", type=Path, default=ROOT / "build/msvc-multi/bench/fusion/Release")
     parser.add_argument("--archive", type=Path, default=DEFAULT)
     parser.add_argument("--check", action="store_true", help="Three packets plus fixtures, no timings")
+    parser.add_argument("--compare-hermitian", action="store_true",
+                        help="Also compare compiler load and paired products on three-map packets")
     args = parser.parse_args()
     folder = args.archive / "v2/bidirectional" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     with bench_lock(args.archive / "v2/benchmark.lock"):
@@ -293,7 +318,11 @@ def main():
         env = identity(args.binary_dir, sys.modules[__name__])
         for path in [*Path(__file__).parent.glob("bidirectional*.cu"),
                      *Path(__file__).parent.glob("bidirectional*.hh"), volume.V1 / "CMakeLists.txt",
-                     ROOT / "src/numpy/spectral.cu", ROOT / "src/numpy/optimizer.cc"]:
+                     ROOT / "src/numpy/spectral.cu", ROOT / "src/numpy/optimizer.cc",
+                     ROOT / "src/numpy/region.hh", ROOT / "src/numpy/algebra.cc",
+                     ROOT / "src/numpy/hermitian.hh", ROOT / "src/numpy/hermitian.cc",
+                     ROOT / "src/numpy/hermitian_fft.cu", ROOT / "src/holonp/src/fft2.cu",
+                     volume.HERE / "numpy_pca.py"]:
             env["sources"][str(path.relative_to(ROOT))] = digest(path)
         gpu = load_gpu(args.binary_dir)
         raw = packets(args.recording, args.check)
@@ -312,7 +341,10 @@ def main():
                 excluded = failed.get(f"spatial-{maps}", []).copy()
                 if "c2c" in failed.get("temporal-0", []):
                     excluded.append("B0")
-            data = measure(gpu, cases, scope, maps, front, args.check, excluded)
+            candidates = None
+            if args.compare_hermitian and scope == "packet" and maps == 3:
+                candidates = (*METHODS, "compiler", "auto", "paired")
+            data = measure(gpu, cases, scope, maps, front, args.check, excluded, candidates=candidates)
             if ci_active() or worker_log(runner) != before:
                 raise RuntimeError("CI overlap, incomplete study")
             seal(folder / f"{label}.json", json.dumps(data, indent=2))

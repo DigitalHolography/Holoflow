@@ -16,7 +16,32 @@ The runner prints the local directory under `v2/oct-r2c`. Keep the manifest,
 per-scope JSON and summary together. A missing summary indicates an incomplete
 run. The script holds the benchmark lock and rejects overlap with the CI worker.
 
-## RTX 5090 results
+Pass `--compare-hermitian` to include the automatic compiler schedule
+(`auto`) in the raw-to-magnitude validation and the complete three-view
+comparison. The compiler must report `cufft-hermitian-inverse`. The control A
+keeps the previous cooperative optimizations with Hermitian lowering disabled.
+
+## RTX 5090 compiler comparison
+
+Run `20261216T132252Z` used the compiler patch on `52ef0a1a`. With two rotating
+GPU-resident inputs, `cufft-hermitian-inverse` took **4.488 ms per volume**
+through the three packed views (222.8 volumes/s, seven round means spanning
+4.485–4.553 ms). It saved **30.66%** versus A (6.472 ms) and 24.29% versus
+B (5.927 ms), winning every round against both. The 0.30% difference from
+the hand-paired C (4.501 ms) fell below the 5% threshold.
+
+All 26 windows passed the view comparison. The compiler reflects both
+spatial frequency coordinates and conjugates the source before applying
+the transfer, which also supports asymmetric filters. This run measured
+the even OCT transfer and excluded host transfers, display and file I/O.
+
+Unprofiled HoloDoppler playback in `v2/hermitian/20261216T130544Z` looped
+26 CPU-cached windows and downloaded all three float32 views to the host,
+with contrast and HDF5 disabled. Median throughput rose from **151.45 to
+213.91 volumes/s** (+41.24%). Each build ran separately with one second
+of warmup followed by three consecutive two-second measurements.
+
+## Original RTX 5090 benchmark
 
 Run `20261216T123535Z` used the benchmark patch on `d932734c`, CUDA 13.5,
 cuFFT 12.5 and driver 621.47. The rotating measurement includes resident
