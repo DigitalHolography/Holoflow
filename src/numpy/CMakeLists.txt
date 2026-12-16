@@ -13,6 +13,6 @@
 # limitations under the License.
 
 add_library(numpy STATIC nodes.cc arrays.cu elementwise.cu reduction.cu fft.cu linalg.cu
-    algebra.cc optimizer.cc map.cc u8_product.cu spectral.cu hermitian.cc hermitian_fft.cu)
+    algebra.cc planner.cc optimizer.cc map.cc u8_product.cu spectral.cu hermitian.cc hermitian_fft.cu)
 target_include_directories(numpy PUBLIC include)
 target_link_libraries(numpy PUBLIC holoflow PRIVATE curaii cuda)

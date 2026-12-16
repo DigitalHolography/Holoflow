@@ -247,13 +247,25 @@ std::unique_ptr<CompilerOutput> Compiler::Impl::run(const core::GraphSpec       
     run_pass("Type Inference", [&] { run_type_inference(); });
     run_pass("Const Deduction", [&] { deduce_const_tasks(); });
 
-    std::optional<core::GraphSpec> lowered;
-    const auto                     lower = [&](const auto &pass, const char *name) {
+    std::optional<core::GraphSpec>     lowered;
+    std::map<std::string, std::string> value_notes;
+    const auto lower = [&](const auto &pass, const char *name, bool algebra = false) {
       if (!pass)
         return;
       run_pass(name, [&] {
         if (auto replacement = pass(out_->graph, registry_)) {
-          lowered     = std::move(replacement);
+          lowered = std::move(replacement);
+          // Algebraic diagnostics must not affect primitive eligibility or kernel keys.
+          if (algebra) {
+            for (auto v : boost::make_iterator_range(vertices(*lowered))) {
+              auto &node = (*lowered)[v];
+              if (auto it = node.settings.find("_value");
+                  it != node.settings.end() && it->is_string()) {
+                value_notes.emplace(node.name, it->template get<std::string>());
+                node.settings.erase(it);
+              }
+            }
+          }
           gspec_      = &*lowered;
           out_->graph = {};
           validate_spec();
@@ -263,6 +275,7 @@ std::unique_ptr<CompilerOutput> Compiler::Impl::run(const core::GraphSpec       
         }
       });
     };
+    lower(config_.simplify_tasks, "Algebraic Simplification", true);
     lower(config_.lower_slope_tasks, "Fuse Slope Tasks");
     lower(config_.lower_tasks, "Fuse FFT Tasks");
     lower(config_.lower_matmul_tasks, "Specialize Matrix Multiplication");
@@ -291,6 +304,28 @@ std::unique_ptr<CompilerOutput> Compiler::Impl::run(const core::GraphSpec       
       refresh_section_cuda_graphs(out_->graph, out_->sections, out_->resources, false);
     });
 
+    // Resolve exported ports by their logical producer even when a fusion
+    // selected a different stage as the name of the replacement task.
+    if (!value_notes.empty()) {
+      for (auto v : boost::make_iterator_range(vertices(out_->graph))) {
+        auto &node = out_->graph[v].spec;
+        auto &s    = node.settings;
+        if (node.kind == "CooperativeFusion" && s.contains("absorbed") && s.contains("exports")) {
+          auto &names = s.at("absorbed");
+          for (size_t i = 0; i < names.size(); ++i)
+            if (auto it = value_notes.find(names[i].get<std::string>()); it != value_notes.end())
+              s["stages"][i]["value"] = it->second;
+          size_t p = 0;
+          for (auto &id : s.at("exports")) {
+            auto name = names.at(id.get<size_t>()).get<std::string>();
+            if (auto it = value_notes.find(name); it != value_notes.end())
+              s["_outputs"][p] = it->second;
+            ++p;
+          }
+        } else if (auto it = value_notes.find(node.name); it != value_notes.end() && s.is_object())
+          s["_outputs"][0] = it->second;
+      }
+    }
     if (config_.dump_dot_on_failure) {
       if (!config_.log_dir.empty())
         out_->resources.compilation_success_dot = config_.log_dir / "compilation_success.dot";
@@ -814,7 +849,7 @@ void Compiler::Impl::allocate_buffers() {
   // A view's first logical element can be near either end of that allocation.
   std::map<size_t, size_t> allocation_bytes;
   for (const auto &[sid, tid] : sid_to_rep_tid) {
-    const auto &root = res.tensor_descs.at(tid);
+    const auto &root      = res.tensor_descs.at(tid);
     allocation_bytes[sid] = std::max(root.num_bytes(), root.storage_end());
   }
   for (const auto &[tid, sid] : res.tid_to_sid)

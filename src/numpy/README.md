@@ -40,6 +40,19 @@ transformed = hnp.fft.fft2(hnp.copy(mirrored))
 
 Native clients must rebuild with the signed `TDesc::Strides` type. Strides are byte displacements of type `std::ptrdiff_t`. The nonnegative byte offset identifies the first logical element in the allocation. `TView::data()` already applies that offset. Use `logical_bytes()` for the element payload and `storage_end()` for the exclusive upper address relative to the allocation base. New factories must opt into signed strides and preserve signed arithmetic through indexing. Call `checked_infer` when dispatching native graph operations.
 
+## Algebraic simplification
+
+`Graph.compile(algebraic_simplification=True)` enables a NumPy pass after type and constant inference, before any fusion. The traced graph and public tensor shapes remain unchanged. Omitting the option or passing `None` follows `fuse_tasks and cooperative_fusion`. Use `fuse_specialized_tasks=False` to isolate these two passes.
+
+| Algebraic simplification | Cooperative fusion | Execution |
+|---|---|---|
+| Off | Off | Original primitives |
+| On | Off | Simplified graph with explicit operations for compact storage and expansion |
+| Off | On | Cooperative regions over the original expressions |
+| On | On | Cooperative regions over simplified values, including compatible cuFFT and cuBLAS implementations |
+
+The pass tracks facts by producer and output port. It composes adjacent private transposes and cancels conjugations through declared operations. A conjugation that supplies a required dense copy or a storage boundary for an owning or writable consumer stays in the graph. The compiled DOT and SVG show the known reflection axes and logical and physical shapes for spectral values. Within a fused region, `Virtual` describes the planned intermediate shape, which can be implemented by direct indexing without a separate buffer. A dense result can still have proven symmetry.
+
 ## Cooperative planning
 
 The NumPy registry opts into additional offers with `numpy::optimizer`. A map can combine up to 64 stages, including shared expressions, transposes, and broadcast operands. It reuses intermediate values at the same coordinates and leaves externally observed values available to other consumers. A float32 to uint8 cast truncates finite values toward zero and wraps modulo 256. Nonfinite values become zero.
@@ -73,7 +86,7 @@ The cuFFT store callback applies normalization before the unary operations, then
 
 ### Hermitian symmetry
 
-Cooperative fusion can keep a real input's temporal FFT in one-sided storage while preserving the public full shape. The optimizer starts at an axis-0 forward FFT of a contiguous float32 stack, optionally absorbing a private uint8 or uint16 conversion. It tracks modular frequency reflections and conjugation separately. This path accepts lengths 3 through 65,536, up to `INT_MAX` elements, and native frequency order. It retains the original normalization at each transform.
+Algebraic simplification can keep a real input's temporal FFT in one-sided storage while preserving the public full shape. The optimizer starts at an axis-0 forward FFT of a contiguous float32 stack, optionally absorbing a private uint8 or uint16 conversion. It tracks modular frequency reflections and conjugation separately. This path accepts lengths 3 through 65,536, up to `INT_MAX` elements, and native frequency order. It retains the original normalization at each transform.
 
 The compiler maps requested bins to `min(k, (-k) % N)`, including a single representative for DC and for Nyquist at even lengths. Contiguous plane slices followed by a copy or concatenation can select sparse bands in any order. The temporal R2C still produces all `N // 2 + 1` planes. Subsequent independent FFT2 operations can run on just the selected representatives.
 
@@ -83,13 +96,16 @@ A spatial multiplication *before* a forward FFT2 can break the symmetry. The com
 
 | Execution path | Operation |
 |---|---|
+| `cufft-r2c-load` / `fft-r2c-separate` | Read sensor samples through a callback or an explicit conversion and emit one-sided storage for downstream operations |
 | `cufft-hermitian-compact` | Keep representatives through compatible transforms and expand at output |
 | `cufft-hermitian-inverse` | Expand and multiply at inverse load |
 | `cufft-hermitian-load` | Reconstruct signed input on forward load |
 | `cufft-hermitian-paired` | Store both input products directly from the preceding transform |
 | `fft-hermitian-separate` | Use explicit conversion, product and projection kernels if callbacks are unavailable |
 
-Final conjugation, magnitude, squared magnitude and a materialized spatial-axis swap can be absorbed where supported. Other consumers get dense outputs. A published intermediate prevents absorption across its boundary. Compilation leaves unsupported graphs available to the ordinary offers. cuFFT algorithms can differ in float32 rounding.
+Final conjugation, magnitude, squared magnitude and a materialized spatial-axis swap can be absorbed where supported. cuFFT algorithms can differ in float32 rounding.
+
+A shared full-band spectrum can stay compact across multiple tasks and cooperative regions. The planner estimates the savings across compatible branches and charges one expansion per value needed in dense form. For example, an observer can collect all temporal bins while a downstream spatial FFT transforms only the representatives. A shared selection of sparse bands, unsupported layouts or an unfavorable estimate can leave the graph dense or require earlier expansion. Unsupported operations and public outputs always get all requested planes. The private tasks `numpy._r2c`, `numpy._representatives` and `numpy._expand` implement the same representation changes when fusion is disabled or a combined backend is unavailable.
 
 See the [OCT](../../bench/fusion_v2/oct_r2c.md) and [paired product](../../bench/fusion_v2/bidirectional_fresnel.md) comparisons for the GPU validation procedures.
 

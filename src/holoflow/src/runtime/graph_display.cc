@@ -310,6 +310,16 @@ static bool has_settings(const nlohmann::json &settings) {
   return !settings.is_null() && !(settings.is_object() && settings.empty());
 }
 
+static nlohmann::json display_settings(nlohmann::json settings) {
+  if (settings.is_object()) {
+    settings.erase("_alternative");
+    settings.erase("_outputs");
+    if (auto summary = settings.find("_display"); summary != settings.end() && summary->is_object())
+      return *summary;
+  }
+  return settings;
+}
+
 static void write_sync_node(std::ostringstream &ss, std::string_view id, const std::string &label,
                             bool failed = false, bool constant = false, bool annotated = false) {
   const auto fill = constant ? kConstantSyncFillColor : kSyncFillColor;
@@ -403,10 +413,12 @@ static std::optional<FusionView> fusion_view(const GraphPlan &g, size_t v,
     auto label = prefs.dump_node_name ? names[i].get<std::string>() : std::string{};
     if (values[i].empty())
       values[i] = label.empty() ? std::format("stage {}", i) : label;
-    if (stage.contains("settings") && has_settings(stage["settings"])) {
+    auto settings =
+        display_settings(stage.contains("settings") ? stage["settings"] : nlohmann::json{});
+    if (has_settings(settings)) {
       if (!label.empty())
         label += "\n";
-      label += replace_newlines_with_l(stage["settings"].dump(2)) + "\\l";
+      label += replace_newlines_with_l(settings.dump(2)) + "\\l";
     }
     label += "\n(" + stage["kind"].get<std::string>() + ")";
     bool annotated = false;
@@ -434,6 +446,15 @@ static std::optional<FusionView> fusion_view(const GraphPlan &g, size_t v,
       } else {
         inputs += values[ref];
         cluster << std::format("      {} -> {}", id(ref), id(i));
+        if (auto info = stages[ref].find("value");
+            info != stages[ref].end() && info->is_string() && prefs.dump_edge_descriptions) {
+          // A fused stage can index its producer directly without allocating a tensor.
+          auto                       description = info->get<std::string>();
+          constexpr std::string_view physical    = " | Physical ";
+          if (auto pos = description.find(physical); pos != std::string::npos)
+            description.replace(pos, physical.size(), " | Virtual ");
+          cluster << std::format(" [label=\"{}\"]", escape_for_label(description));
+        }
         if (prefs.dump_edge_indices)
           cluster << std::format(" [headlabel=\"{}\"]", port);
         cluster << ";\n";
@@ -508,9 +529,11 @@ static FusionViews write_compiled_nodes(std::ostringstream &ss, const runtime::G
       if (!label_base.str().empty()) {
         label_base << "\n";
       }
-      label_base << replace_newlines_with_l(dump_json_with_floating_point_precision(
-                        np.spec.settings, prefs.floating_point_precision))
-                 << "\\l";
+      auto settings = display_settings(np.spec.settings);
+      if (has_settings(settings))
+        label_base << replace_newlines_with_l(dump_json_with_floating_point_precision(
+                          settings, prefs.floating_point_precision))
+                   << "\\l";
     }
 
     if (prefs.dump_node_in_out_tids) {
@@ -682,6 +705,14 @@ static void write_compiled_edges(std::ostringstream &ss, const runtime::GraphPla
     }
     edge_lbl << "\\n" << format_tdesc(ep.desc);
 
+    const auto &producer = g[u].spec;
+    if (prefs.dump_node_settings && producer.debug) {
+      auto outputs = producer.settings.find("_outputs");
+      auto index   = static_cast<size_t>(ep.spec.out_idx);
+      if (outputs != producer.settings.end() && outputs->is_array() && index < outputs->size() &&
+          outputs->at(index).is_string())
+        edge_lbl << "\\n" << escape_for_label(outputs->at(index).get<std::string>());
+    }
     bool describe = prefs.dump_edge_descriptions;
     auto emit     = [&](const std::string &target_id, int input) {
       ss << std::format("  {} -> {} ", reverse_edge ? target_id : u_vis,

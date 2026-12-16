@@ -68,6 +68,21 @@ struct Matmul {
     };
   }
 };
+struct TransformedMatmul : Matmul {
+  static Result infer(Inputs in, const Json &j) {
+    auto     r    = Matmul::infer(in, j);
+    unsigned mask = j.at("conjugations");
+    require(mask < 4 && in.front().dtype == D::CF32, "Invalid transformed GEMM");
+    for (unsigned i = 0; i < 2; ++i)
+      require(!(mask & (1u << i)) || matrix(in[i]).op == CUBLAS_OP_T,
+              "GEMM conjugation needs a transposed operand");
+    return r;
+  }
+  static Launch prepare(const Result &r, const Json &j, cudaStream_t s) {
+    return Matmul::prepare(r, j, s, j.at("conjugations").get<unsigned>());
+  }
+};
+
 struct MatmulHost final : Factory<Matmul>, hc::fusion::Host, opt::ProductBackend {
   bool absorbs(const hc::TDesc &a) const override {
     return a.dtype == D::CF32 && matrix(a).op == CUBLAS_OP_T;
@@ -171,6 +186,7 @@ std::unique_ptr<hc::ISyncTaskFactory> make_padded_eigh_factory() {
 }
 
 void register_nodes(hc::Registry &r, HostPtr epilogue) {
+  bind<TransformedMatmul>(r, "numpy._matmul");
   r.register_sync("numpy.matmul", std::make_unique<MatmulHost>(std::move(epilogue)));
   r.register_sync("numpy.linalg.eigh", std::make_unique<EighFactory>());
 }

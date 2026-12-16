@@ -173,8 +173,10 @@ class MatmulReduction:
     def execution_evidence(self, key, shape, info):
         stages = info["stages"]
         fused = stages[-1].get("backend") == "cuda-matmul-transform-reduce"
-        if fused and (key != "cooperative" or
-                      stages[-1]["settings"]["absorbed"] != [s["name"] for s in self.STAGES[2:]]):
+        expected = [s["name"] for s in self.STAGES[2:]]
+        if info["algebraic_pass_calls"] and self.transforms[:2] == ("conj", "abs"):
+            expected.remove("conj")  # abs(conj(product)) simplifies before fusion.
+        if fused and (key != "cooperative" or stages[-1]["settings"]["absorbed"] != expected):
             raise RuntimeError("Unexpected fused matrix reduction boundary")
         if not fused and not any(s["kind"] == "numpy.matmul" for s in stages):
             raise RuntimeError("Missing matrix product")

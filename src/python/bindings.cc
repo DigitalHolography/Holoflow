@@ -160,7 +160,8 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
                      std::make_unique<holotask::syncs::FusedSpatialFlatfieldFactory>());
     r->register_sync("FusedPhaseCorrection",
                      std::make_unique<holotask::syncs::FusedPhaseCorrectionFactory>());
-    r->register_sync("CooperativeFusion", numpy::optimizer(*r, std::make_unique<holonp::fusion::Factory>(*r)));
+    r->register_sync("CooperativeFusion",
+                     numpy::optimizer(*r, std::make_unique<holonp::fusion::Factory>(*r)));
     r->register_sync("FusedFFT2", std::make_unique<holoflow::python::FusedFft2Factory>(*r));
     r->register_sync("FusedMatmul", std::make_unique<holotask::syncs::FusedMatmulFactory>());
     r->register_sync("FusedFilter2D", std::make_unique<holotask::syncs::Filter2DFactory>(true));
@@ -323,7 +324,8 @@ public:
   explicit Executable(const hc::GraphSpec &spec, const std::string &log_dir, bool capture,
                       std::unique_ptr<hr::CompilerOutput> previous = {}, bool fuse_tasks = true,
                       bool cooperative_fusion = false, bool fuse_specialized_fft = true,
-                      bool fuse_specialized_tasks = true)
+                      bool                fuse_specialized_tasks   = true,
+                      std::optional<bool> algebraic_simplification = {})
       : capture_(!log_dir.empty() && capture ? std::make_unique<ProfileCapture>(log_dir) : nullptr),
         log_dir_(log_dir), registry_(make_registry(true)),
         compiler_(std::make_unique<hr::Compiler>(
@@ -353,12 +355,22 @@ public:
                                                : nullptr,
                 .lower_cooperative_tasks = fuse_tasks && cooperative_fusion
                                                ? holoflow::runtime::cooperative::lower
-                                               : nullptr})) {
+                                               : nullptr,
+                .simplify_tasks =
+                    [enabled = algebraic_simplification.value_or(fuse_tasks && cooperative_fusion),
+                     cooperative = fuse_tasks && cooperative_fusion](
+                        const hr::GraphPlan &g,
+                        const hc::Registry  &registry) -> std::optional<hc::GraphSpec> {
+                  if (!enabled)
+                    return {};
+                  return numpy::simplify(g, registry, cooperative);
+                }})) {
     for (const auto v : boost::make_iterator_range(vertices(spec))) {
-      if (spec[v].kind == "CooperativeFusion" || spec[v].kind == "FusedFFT2" ||
-          spec[v].kind == "FusedMatmul" || spec[v].kind == "FusedPhaseCorrection" ||
-          spec[v].kind == "FusedSpatialFlatfield" || spec[v].kind == "FusedFilter2D" ||
-          spec[v].kind == "FusedShackHartmannSlopes" || spec[v].kind == "FusedZernikeFromSlopes")
+      if (spec[v].kind.starts_with("numpy._") || spec[v].kind == "CooperativeFusion" ||
+          spec[v].kind == "FusedFFT2" || spec[v].kind == "FusedMatmul" ||
+          spec[v].kind == "FusedPhaseCorrection" || spec[v].kind == "FusedSpatialFlatfield" ||
+          spec[v].kind == "FusedFilter2D" || spec[v].kind == "FusedShackHartmannSlopes" ||
+          spec[v].kind == "FusedZernikeFromSlopes")
         throw std::invalid_argument(spec[v].kind + " is an internal compiler task");
       node_ids_.insert(spec[v].name);
     }
@@ -712,11 +724,12 @@ public:
   std::unique_ptr<Executable> compile(const std::string &log_dir, bool capture,
                                       Executable *previous, bool fuse_tasks,
                                       bool cooperative_fusion, bool fuse_specialized_fft,
-                                      bool fuse_specialized_tasks) const {
+                                      bool                fuse_specialized_tasks,
+                                      std::optional<bool> algebraic_simplification) const {
     auto output = previous ? previous->take_compilation() : nullptr;
     return std::make_unique<Executable>(spec_, log_dir, capture, std::move(output), fuse_tasks,
                                         cooperative_fusion, fuse_specialized_fft,
-                                        fuse_specialized_tasks);
+                                        fuse_specialized_tasks, algebraic_simplification);
   }
 
 private:
@@ -812,10 +825,12 @@ PYBIND11_MODULE(_native, m) {
   m.doc()               = "Native Holoflow graph tracing and execution";
   m.attr("__version__") = HOLOFLOW_PYTHON_VERSION;
   py::register_exception<ExecutionError>(m, "ExecutionError");
-  m.def("_profiler_start", [] { CUDA_CHECK(cudaProfilerStart()); },
-        py::call_guard<py::gil_scoped_release>());
-  m.def("_profiler_stop", [] { CUDA_CHECK(cudaProfilerStop()); },
-        py::call_guard<py::gil_scoped_release>());
+  m.def(
+      "_profiler_start", [] { CUDA_CHECK(cudaProfilerStart()); },
+      py::call_guard<py::gil_scoped_release>());
+  m.def(
+      "_profiler_stop", [] { CUDA_CHECK(cudaProfilerStop()); },
+      py::call_guard<py::gil_scoped_release>());
   py::enum_<holoflow::core::DType>(m, "DType")
       .value("uint8", holoflow::core::DType::U8)
       .value("uint16", holoflow::core::DType::U16)
@@ -842,8 +857,8 @@ PYBIND11_MODULE(_native, m) {
           const auto &factory = registry->get_sync(kind);
           const auto  params  = Json::parse(settings);
           factory.validate_strides(kind, descs);
-          const auto  scalar  = factory.pointwise(descs, params);
-          py::dict    result;
+          const auto scalar = factory.pointwise(descs, params);
+          py::dict   result;
           if (!scalar) {
             // A primitive can supply a typed input to a downstream pointwise island.
             const auto inferred = factory.infer(descs, params);
@@ -868,7 +883,8 @@ PYBIND11_MODULE(_native, m) {
       .def("compile", &Graph::compile, py::arg("log_dir") = "", py::arg("capture") = true,
            py::arg("previous") = nullptr, py::arg("fuse_tasks") = true,
            py::arg("cooperative_fusion") = false, py::arg("fuse_specialized_fft") = true,
-           py::arg("fuse_specialized_tasks") = true,
+           py::arg("fuse_specialized_tasks")   = true,
+           py::arg("algebraic_simplification") = py::none(),
            py::call_guard<py::gil_scoped_release>());
   py::class_<Executable>(m, "Executable", py::release_gil_before_calling_cpp_dtor())
       .def_property_readonly("cooperative_stages", &Executable::cooperative_stages)

@@ -387,6 +387,7 @@ class FiniteTest(unittest.TestCase):
             ("selected-paired", 8, np.uint8, "forward", paired),
             ("selected-explicit", 8, np.uint8, "backward", "fft-hermitian-separate"),
             ("filtered-product", 7, np.uint8, "backward", paired),
+            ("shared-factor", 7, np.uint8, "backward", None),
             ("shared", 8, np.uint8, "backward", None),
             ("complex", 7, np.uint8, "backward", None),
             ("disabled", 8, np.uint8, "backward", None),
@@ -421,7 +422,7 @@ class FiniteTest(unittest.TestCase):
                         u = hn.concatenate((u[-2:], u[1:3]))
                     if negative:
                         u = hn.copy(u[-3:-1])
-                    if mode not in ("forward", "temporal", "filter"):
+                    if mode not in ("forward", "temporal", "filter", "shared-factor"):
                         q = x[0] * 0.01 if mode == "dynamic" else hn.asarray(phase)
                         if mode != "real-asymmetric":
                             q = hn.exp(q * 1j)
@@ -429,13 +430,13 @@ class FiniteTest(unittest.TestCase):
                         v = hn.abs(u)
                     elif mode == "forward":
                         v = hn.copy(hn.conj(hn.fft.fft2(u, norm=norm)).transpose(0, 2, 1))
-                    elif mode in ("filter", "filtered-product", "negative-filtered"):
+                    elif mode in ("filter", "filtered-product", "negative-filtered", "shared-factor"):
                         y = hn.fft.fftfreq(h, d=1/h).reshape((h, 1))
                         x = hn.fft.fftfreq(w, d=1/w)
                         mask = hn.clip(5.0 - (hn.square(y) + hn.square(x)), 0.0, 1.0)
                         v = hn.fft.ifft2(hn.fft.fft2(u) * mask)
                         if mode != "filter":
-                            v = hn.fft.fft2(v * q)
+                            v = hn.fft.fft2(v * (mask if mode == "shared-factor" else q))
                     elif mode in ("selected-product", "selected-paired", "selected-explicit"):
                         v = hn.square(hn.abs(hn.fft.fft2(u * q, norm=norm)))
                     else:
@@ -472,6 +473,8 @@ class FiniteTest(unittest.TestCase):
                         self.assertIn("Hermitian expansion 5 -> 8 planes at output", labels)
                     elif mode == "selected-product":
                         self.assertIn("4 selected planes, 2 representatives", labels)
+                        self.assertIn("Virtual [2,5,6]", labels)
+                        self.assertNotIn("Physical [2,5,6]", labels)
                         self.assertIn("Exec: Forward | 4 transforms", labels)
                         self.assertIn("Forward FFT load callback", labels)
                     elif path == paired:
@@ -495,11 +498,11 @@ class FiniteTest(unittest.TestCase):
                     expected = np.abs(u)
                 elif mode == "forward":
                     expected = np.fft.fft2(u, norm=norm).conj().swapaxes(-2, -1)
-                elif mode in ("filter", "filtered-product", "negative-filtered"):
+                elif mode in ("filter", "filtered-product", "negative-filtered", "shared-factor"):
                     r2 = np.fft.fftfreq(h, d=1/h)[:, None]**2 + np.fft.fftfreq(w, d=1/w)**2
                     expected = np.fft.ifft2(np.fft.fft2(u) * (r2 < 5))
                     if mode != "filter":
-                        expected = np.fft.fft2(expected * q)
+                        expected = np.fft.fft2(expected * ((r2 < 5) if mode == "shared-factor" else q))
                 elif mode in ("selected-product", "selected-paired", "selected-explicit"):
                     expected = abs(np.fft.fft2(u * q, norm=norm))**2
                 else:
@@ -514,6 +517,115 @@ class FiniteTest(unittest.TestCase):
                 self.assertEqual(actual.shape, (6*count, *expected.shape[2:]))
                 np.testing.assert_allclose(actual.reshape(expected.shape), expected,
                                            rtol=2e-5, atol=2e-6 * abs(expected).max())
+
+    def test_algebra_across_shared_spectrum(self):
+        import holoflow.numpy as hn
+
+        def pipeline():
+            raw = hf.sources.holofile(self.path, batch_size=16, loop=False).to("device")
+            x = hf.batch_queue(raw, 32, 16, 16).astype(hn.float32)
+            spectrum = hn.fft.fft(x, axis=0)
+            field = hn.fft.ifft2(hn.fft.fft2(spectrum) * hn.asarray(np.float32(0.5)))
+            power = hn.square(hn.abs(field))
+            return (hf.sinks.numpy(spectrum), hf.sinks.numpy(hn.copy(spectrum)), hf.sinks.numpy(power))
+
+        traced = hf.trace(pipeline)
+        reference = np.fft.fft(self.expected.reshape(6, 16, 3, 4).astype(np.float64), axis=1)
+        for algebra in (False, True):
+            for fusion in (False, True):
+                with self.subTest(algebra=algebra, fusion=fusion):
+                    with traced.compile(log_dir=self.directory.name, capture=False, fuse_tasks=fusion,
+                                        cooperative_fusion=fusion, fuse_specialized_tasks=False,
+                                        algebraic_simplification=algebra) as execution:
+                        execution.start()
+                        spectrum, second, power = execution.result()
+                        np.testing.assert_array_equal(second, spectrum)
+                    hf._native.flush_diagnostics()
+                    dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
+                    labels = "\n".join(line for line in dot.splitlines() if not line.lstrip().startswith("//"))
+                    self.assertEqual("Physical [9,3,4]" in labels, algebra)
+                    self.assertEqual(labels.count("(numpy._expand)"), 2 if algebra else 0)
+                    self.assertEqual(bool(execution.cooperative_paths), fusion)
+                    if fusion and algebra:
+                        self.assertTrue(set(execution.cooperative_paths.values()) &
+                                        {"cufft-r2c-load", "fft-r2c-separate"})
+                        self.assertEqual(labels.count("(numpy._r2c)"), 1)
+                        spatial = [name for name, backend in execution.cooperative_paths.items()
+                                   if backend in ("cufft2-store-callback", "fft2-separate-map")]
+                        self.assertEqual(len(spatial), 1)
+                        self.assertEqual(len(execution.cooperative_stages[spatial[0]]), 3)
+                    for actual, expected, dtype in ((spectrum, reference, np.complex64),
+                                                    (power, abs(reference * 0.5)**2, np.float32)):
+                        self.assertEqual(actual.dtype, dtype)
+                        self.assertEqual(actual.shape, (96, 3, 4))
+                        np.testing.assert_allclose(actual.reshape(expected.shape), expected,
+                                                   rtol=2e-5, atol=2e-6 * abs(expected).max())
+
+    def test_algebra_preserves_queue_ownership(self):
+        import holoflow.numpy as hn
+
+        def pipeline():
+            x = self.source().to("device").astype(hn.float32) * (1+2j)
+            first = hf.batch_queue(x, 16, 8, 8)
+            copied = hn.conj(hn.conj(first)).reshape((8, 12))
+            return hf.sinks.numpy(hf.batch_queue(copied, 16, 8, 8))
+
+        for fusion in (False, True):
+            with self.subTest(fusion=fusion):
+                with hf.trace(pipeline).compile(fuse_tasks=fusion, cooperative_fusion=fusion,
+                                                algebraic_simplification=True) as execution:
+                    execution.start()
+                    actual = execution.result()
+                np.testing.assert_array_equal(actual, self.expected.reshape(96, 12) * (1+2j))
+
+    def test_algebra_matmul_without_fusion(self):
+        import holoflow.numpy as hn
+
+        def pipeline():
+            x = self.source().to("device").astype(hn.float32).reshape((8, 12))
+            a, b = x * (1+2j), x * (2-1j)
+            return hf.sinks.numpy(hn.conj(a.transpose(1, 0)) @ b)
+
+        x = self.expected.reshape(12, 8, 12).astype(np.float64)
+        expected = (x * (1+2j)).swapaxes(-2, -1).conj() @ (x * (2-1j))
+        for algebra in (False, True):
+            with self.subTest(algebra=algebra):
+                with hf.trace(pipeline).compile(log_dir=self.directory.name, capture=False, fuse_tasks=False,
+                                                algebraic_simplification=algebra) as execution:
+                    execution.start()
+                    actual = execution.result()
+                hf._native.flush_diagnostics()
+                self.assertFalse(execution.cooperative_paths)
+                dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
+                self.assertEqual("(numpy._matmul)" in dot, algebra)
+                self.assertEqual("(numpy.conj)" in dot, not algebra)
+                np.testing.assert_allclose(actual.reshape(expected.shape), expected,
+                                           rtol=2e-5, atol=2e-6 * abs(expected).max())
+
+    def test_algebra_without_fusion(self):
+        import holoflow.numpy as hn
+
+        def pipeline():
+            x = self.source().to("device").astype(hn.float32)
+            spectrum = hn.fft.fft(x, axis=0, norm="ortho")
+            selected = hn.concatenate((spectrum[-2:], spectrum[1:3]))
+            transfer = hn.exp(hn.asarray(np.zeros((3, 4), np.float32)) * 1j)
+            result = hn.fft.fft2(hn.conj(hn.conj(selected)) * transfer)
+            return hf.sinks.numpy(result)
+
+        with hf.trace(pipeline).compile(log_dir=self.directory.name, capture=False, fuse_tasks=False,
+                                        algebraic_simplification=True) as execution:
+            execution.start()
+            actual = execution.result()
+        hf._native.flush_diagnostics()
+        self.assertFalse(execution.cooperative_paths)
+        dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
+        self.assertIn("(numpy._representatives)", dot)
+        self.assertNotIn("(numpy.conj)", dot)
+        ref = np.fft.fft(self.expected.reshape(12, 8, 3, 4).astype(np.float64), axis=1, norm="ortho")
+        expected = np.fft.fft2(ref[:, [-2, -1, 1, 2]])
+        np.testing.assert_allclose(actual.reshape(expected.shape), expected,
+                                   rtol=2e-5, atol=2e-6 * abs(expected).max())
 
     def test_weighted_sums_preserve_reduction_order(self):
         samples = np.ones((9, 1, 2), dtype=np.uint16)

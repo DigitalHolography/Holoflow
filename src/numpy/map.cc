@@ -36,12 +36,11 @@ std::string literal(float value) {
 
 struct Value {
   std::string code;
-  bool        pending = false;
-  std::string materialize() const { return pending ? "cuConjf(" + code + ")" : code; }
 };
 
-// Carry coordinates back through broadcasts and permutations, and algebraic
-// properties forward. The extrema pass consumes the very same scalar expression.
+// Carry coordinates back through broadcasts and permutations, and emit the
+// operations selected by the algebraic pass. The extrema pass consumes the very same scalar
+// expression.
 struct Generator {
   const Region                                &region;
   std::span<const std::optional<float>>        scalars;
@@ -102,18 +101,10 @@ struct Generator {
       return expression(stage.args.front(), prior, false);
     }
     std::vector<Value> args;
-    unsigned           complex = 0, pending = 0;
-    for (int arg : stage.args) {
-      unsigned bit = 1u << args.size();
-      if (region.desc(arg).dtype == hc::DType::CF32)
-        complex |= bit;
+    for (int arg : stage.args)
       args.push_back(expression(arg, coords, linear));
-      if (args.back().pending)
-        pending |= bit;
-    }
-    auto transform = propagate(stage.law, complex, pending);
     if (stage.law == Law::conjugate)
-      return {args.front().code, transform.pending};
+      return {"cuConjf(" + args.front().code + ")"};
     auto name = "op" + to_string(ref);
     if (defined.insert(ref).second)
       definitions << "namespace " << name << " { " << stage.scalar->device_source << " }\n";
@@ -121,9 +112,9 @@ struct Generator {
     for (size_t i = 0; i < args.size(); ++i) {
       if (i)
         call += ",";
-      call += (transform.apply & (1u << i)) ? args[i].materialize() : args[i].code;
+      call += args[i].code;
     }
-    return {call + ")", transform.pending};
+    return {call + ")"};
   }
 
   std::string source(bool grid) {
@@ -150,7 +141,7 @@ struct Generator {
         computed.emplace(std::pair{args.front(), coords}, Value{"saved[k]"});
     }
     auto               result = expression(static_cast<int>(region.stages.size()) - 1, coords);
-    auto               store  = locals.str() + "out[i]=" + result.materialize() + ";\n";
+    auto               store  = locals.str() + "out[i]=" + result.code + ";\n";
     std::ostringstream code;
     code << "#include <cuComplex.h>\n#include <math_constants.h>\n";
     // Grid synchronization needs no CUDA STL. Avoid pulling CCCL into NVRTC.

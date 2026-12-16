@@ -1,8 +1,8 @@
 // Copyright 2026 Digital Holography Foundation
 // SPDX-License-Identifier: Apache-2.0
 #include "numpy/optimizer.hh"
-#include "hermitian.hh"
 #include "holoflow/runtime/cooperative_fusion.hh"
+#include "planner.hh"
 #include "range.cuh"
 #include "region.hh"
 #include <format>
@@ -97,49 +97,29 @@ void sensor_fft(const Graph &g, Vertex fft, std::vector<Offer> &offers) {
   offer.nodes = {cast, fft};
   bind_input(g, offer, cast, 0);
   offer.outputs[{fft, 0}] = 0;
-  submit(g, std::move(offer), offers, "sensor", j.value("allow_load_callback", true));
+  if (g[fft].spec.kind == "numpy._r2c") {
+    if (j.contains("_alternative"))
+      return;
+    Json plan  = {{"compact_output", true},
+                  {"bins", Json::array()},
+                  {"temporal_norm", "backward"},
+                  {"paired", false}};
+    auto count = g[fft].infer.output_descs.front().shape[0];
+    auto r2c =
+        std::format("R2C | {} -> {} planes", g[fft].infer.input_descs.front().shape[0], count);
+    Json notes = {
+        {"cufft-r2c-load",
+         {{"summary", "Compact Hermitian output"},
+          {"stages", {"Temporal FFT load callback", r2c}}}},
+        {"fft-r2c-separate",
+         {{"summary", "Compact Hermitian output"}, {"stages", {"Conversion kernel", r2c}}}}};
+    submit(g, std::move(offer), offers, "hermitian", j.value("allow_load_callback", true),
+           std::move(plan), std::move(notes));
+  } else
+    submit(g, std::move(offer), offers, "sensor", j.value("allow_load_callback", true));
 }
 
 // ---- Hermitian expansion -----------------------------------------------------------------------
-
-// Prove modular evenness for real transfer expressions. A square of an exact
-// signed unit frequency grid is even, including the unpaired Nyquist sample.
-// Arbitrary arrays (even constant ones) carry no such guarantee.
-bool even_transfer(const Graph &g, Vertex v, unsigned depth = 0) {
-  const auto &node = g[v];
-  if (depth > 16 || node.infer.output_descs.size() != 1)
-    return false;
-  const auto &d = node.infer.output_descs[0];
-  if (d.dtype != D::F32)
-    return false;
-  if (d.num_elements() == 1)
-    return true;
-  const auto &kind = node.spec.kind;
-  if (kind == "numpy.square") {
-    auto grid = input(g, v, 0).first;
-    while (g[grid].spec.kind == "numpy.reshape")
-      grid = input(g, grid, 0).first;
-    if (g[grid].spec.kind == "numpy.concatenate" && in_degree(grid, g) == 2 &&
-        std::ranges::count_if(d.shape, [](auto n) { return n > 1; }) == 1) {
-      auto range = [&](int p, double start, size_t count) {
-        const auto &r = g[input(g, grid, p).first];
-        return r.spec.kind == "numpy.arange" && r.spec.settings.at("start") == start &&
-               r.spec.settings.at("step") == 1 &&
-               r.infer.output_descs[0].shape == std::vector<size_t>{count};
-      };
-      auto n = d.num_elements();
-      if (range(0, 0, (n + 1) / 2) && range(1, -double(n / 2), n / 2))
-        return true;
-    }
-  }
-  if (kind != "numpy.square" && kind != "numpy.clip" && kind != "numpy.multiply" &&
-      kind != "numpy.subtract" && kind != "numpy.add")
-    return false;
-  for (auto e : boost::make_iterator_range(in_edges(v, g)))
-    if (!even_transfer(g, source(e, g), depth + 1))
-      return false;
-  return true;
-}
 
 // Restrict expansion to the requested planes. Use inferred slice descriptors
 // so negative bounds and empty slice fields follow the original normalization.
@@ -261,13 +241,14 @@ Json hermitian_notes(const Graph &g, const Offer &offer, size_t n, const Expansi
   return notes;
 }
 
-void hermitian(const Graph &g, Vertex fft, std::vector<Offer> &offers) {
+void hermitian(const Graph &g, Vertex fft, const planning::Values &facts,
+               std::vector<Offer> &offers) {
   const auto &j    = g[fft].spec.settings;
   const auto &x    = g[fft].infer.input_descs.at(0);
   int         axis = j.at("axis");
   if (x.dtype != D::F32 || (axis != 0 && axis != -3) || j.value("inverse", false) ||
       !j.value("allow_hermitian", true) || x.shape[0] < 3 || x.shape[0] > 65536 ||
-      x.num_elements() > INT_MAX)
+      x.num_elements() > INT_MAX || x.offset % hc::size_of(D::F32))
     return;
   Offer offer;
   auto  cast = input(g, fft, 0).first;
@@ -319,7 +300,7 @@ void hermitian(const Graph &g, Vertex fft, std::vector<Offer> &offers) {
     recipe[key] = norm(v);
     take(v);
   };
-  Symmetry relation{1, true};
+  Symmetry relation = facts.at({fft, 0}).reflection.value();
   bool     spatial = false, inverse = false, preserved = true, chirp = false;
   if (auto forward = fft2(false)) {
     transform(*forward, "forward_norm");
@@ -334,7 +315,7 @@ void hermitian(const Graph &g, Vertex fft, std::vector<Offer> &offers) {
       if (back) {
         bind_input(g, offer, *m, 1);
         take(*m);
-        preserved = even_transfer(g, input(g, *m, 1).first);
+        preserved = facts.at(input(g, *m, 1)).even;
         inverse   = true;
         transform(*back, "inverse_norm");
         relation = preserved ? relation.fourier(6) : Symmetry{};
@@ -480,10 +461,8 @@ void propose(const Graph &g, std::span<const Vertex> order, std::vector<Offer> &
     if (constant(g, v) || outputs.size() != 1 || outputs.front().rank() != 3)
       continue;
     try {
-      if (g[v].spec.kind == "numpy.fft.fft") {
+      if (g[v].spec.kind == "numpy.fft.fft" || g[v].spec.kind == "numpy._r2c")
         sensor_fft(g, v, offers);
-        hermitian(g, v, offers);
-      }
       if (outputs.front().dtype == hc::DType::F32 && out_degree(v, g) == 3)
         sums(g, v, offers);
     } catch (const std::invalid_argument &) {
@@ -598,8 +577,9 @@ Cost map_cost(const Region &r, const Graph &g, const Offer &offer) {
   return cost;
 }
 
-void plan_product(Plan &plan, int product, const hc::Registry &registry, const Json &steps) {
-  const auto &gemm = plan.stages[product];
+void plan_product(Plan &plan, int product, const hc::Registry &registry, const Json &recipe) {
+  const auto &steps = recipe.at("stages");
+  const auto &gemm  = plan.stages[product];
   if (gemm.output.dtype == hc::DType::F32) {
     // The first external input is the U8 matrix X. Keep a transposed coefficient
     // slice as the second external input so the task sees its real offset and strides.
@@ -654,6 +634,12 @@ void plan_product(Plan &plan, int product, const hc::Registry &registry, const J
     check(!desc.has_negative_strides());
     if (plan.backend->absorbs(desc))
       plan.absorbable |= 1u << i;
+  }
+  if (recipe.contains("transforms")) {
+    unsigned selected = recipe.at("transforms");
+    check(selected == mask || selected == (mask ^ 7u));
+    plan.placement.transforms = selected;
+    return;
   }
   plan.placement = choose({{bytes(plan.operands[0]), bytes(plan.operands[1]), bytes(gemm.output)},
                            mask,
@@ -730,7 +716,7 @@ Plan resolve(const hc::Registry &registry, Inputs inputs, const Json &recipe) {
   check(std::all_of(used.begin(), used.end() - 1, [](bool b) { return b; }));
   check(plan.stages.back().law != Law::permutation);
   if (product >= 0)
-    plan_product(plan, product, registry, steps);
+    plan_product(plan, product, registry, recipe);
   else if (plan.reduction >= 0)
     check(plan.desc(plan.stages[plan.reduction].args.front()).shape ==
           plan.stages.back().output.shape);
@@ -830,9 +816,8 @@ public:
   void propose_regions(const Graph &, std::span<const Vertex>, std::vector<Offer> &) const override;
 };
 
-void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
-                                std::vector<Offer> &offers) const {
-  spectral::propose(g, order, offers);
+void regions(const Graph &g, const hc::Registry &registry, std::span<const Vertex> order,
+             std::vector<Offer> &offers, bool plan_products) {
   std::map<Vertex, Law>    laws;
   std::map<Vertex, size_t> rank;
   for (auto v : order) {
@@ -856,7 +841,9 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
       continue;
     bool product      = laws.at(root) == Law::product;
     bool real_product = product && g[root].infer.output_descs.front().dtype == hc::DType::F32;
-    auto can_absorb   = [&](Vertex v) {
+    if (plan_products != (product && !real_product))
+      continue;
+    auto can_absorb = [&](Vertex v) {
       auto law = laws.at(v);
       if (!product)
         return law != Law::product;
@@ -901,7 +888,7 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
         if (std::ranges::any_of(boost::make_iterator_range(out_edges(v, g)),
                                 [&](auto edge) { return !members.contains(target(edge, g)); }))
           continue;
-        if (law == Law::permutation) {
+        if (product && law == Law::permutation) {
           auto u = source(*in_edges(v, g).first, g);
           if (!laws.contains(u) || !can_absorb(u) || (!product && out_degree(u, g) != 1))
             continue;
@@ -960,6 +947,7 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
       auto plan = resolve(registry, inputs, recipe);
       if (product) {
         recipe["transforms"]        = plan.placement.transforms;
+        recipe["absorbable"]        = plan.absorbable;
         recipe["extra_bytes"]       = plan.placement.cost.bytes;
         recipe["extra_launches"]    = plan.placement.cost.launches;
         recipe["original_bytes"]    = plan.baseline.bytes;
@@ -999,7 +987,32 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
     }
   }
 }
+
+void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
+                                std::vector<Offer> &offers) const {
+  planning::recover(g, offers);
+  spectral::propose(g, order, offers);
+  regions(g, registry, order, offers, false);
+}
 } // namespace
+
+void planning::alternatives(const Graph &g, const hc::Registry &registry,
+                            std::span<const Vertex> order, const Values &facts,
+                            std::vector<Offer> &offers) {
+  for (auto v : order) {
+    if (g[v].spec.kind != "numpy.fft.fft" || spectral::constant(g, v) ||
+        !facts.at({v, 0}).reflection)
+      continue;
+    try {
+      spectral::hermitian(g, v, facts, offers);
+    } catch (const std::invalid_argument &) {
+      // The physical graph remains dense when the layout cannot be lowered.
+    } catch (const Json::exception &) {
+      // Unrecognized FFT settings.
+    }
+  }
+  regions(g, registry, order, offers, true);
+}
 } // namespace numpy::opt
 
 namespace numpy {

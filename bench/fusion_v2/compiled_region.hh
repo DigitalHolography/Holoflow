@@ -112,8 +112,9 @@ public:
     registry_.register_sync("Multiply", std::make_unique<holonp::MultiplyFactory>());
     registry_.register_sync("Exp", std::make_unique<holonp::ExpFactory>());
     registry_.register_sync("FFT2", std::make_unique<holonp::FFT2Factory>());
-    registry_.register_sync("CooperativeFusion",
-                            numpy::optimizer(registry_, std::make_unique<holonp::fusion::Factory>(registry_)));
+    registry_.register_sync(
+        "CooperativeFusion",
+        numpy::optimizer(registry_, std::make_unique<holonp::fusion::Factory>(registry_)));
     core::GraphSpec                                           graph;
     std::map<std::string, core::GraphSpec::vertex_descriptor> nodes;
     for (const auto &[name, desc] : descs)
@@ -127,7 +128,7 @@ public:
       auto name = stage.at("name").get<std::string>();
       auto v    = add_vertex(core::NodeSpec{name, stage.at("kind"), stage.at("settings")}, graph);
       auto sources = stage.value("inputs", std::vector<std::string>{previous});
-      auto ports = stage.value("source_ports", std::vector<int>(sources.size(), 0));
+      auto ports   = stage.value("source_ports", std::vector<int>(sources.size(), 0));
       if (ports.size() != sources.size())
         throw std::invalid_argument("Expected one output port per study input");
       for (size_t port = 0; port < sources.size(); ++port)
@@ -141,7 +142,13 @@ public:
     rt::Compiler::Config config{};
     config.dump_dot_on_failure = config.verbose_tracing = config.enable_profiling = false;
     config.max_section_cuda_graphs = 0; // The shared benchmark timer captures every candidate.
-    unsigned cooperative_calls     = 0;
+    unsigned algebraic_calls       = 0;
+    if (cooperative)
+      config.simplify_tasks = [&](const rt::GraphPlan &g, const core::Registry &registry) {
+        ++algebraic_calls;
+        return numpy::simplify(g, registry, true);
+      };
+    unsigned cooperative_calls = 0;
     if (cooperative)
       config.lower_cooperative_tasks = [&](const rt::GraphPlan  &plan,
                                            const core::Registry &registry) {
@@ -151,13 +158,15 @@ public:
     if (config.lower_tasks || config.lower_matmul_tasks || config.lower_phase_tasks ||
         config.lower_slope_tasks || config.lower_spatial_flatfield_tasks)
       throw std::logic_error("A specialized fusion hook was enabled in the study compiler");
-    evidence = {{"enabled_rewrites",
-                 config.lower_cooperative_tasks ? Json::array({"cooperative"}) : Json::array()},
+    evidence = {{"enabled_rewrites", config.lower_cooperative_tasks
+                                         ? Json::array({"algebraic_simplification", "cooperative"})
+                                         : Json::array()},
                 {"input_graph", stages},
                 {"constant_inputs", constants},
                 {"stages", Json::array()}};
     plan_    = rt::Compiler(registry_, config).compile(graph);
     evidence["cooperative_pass_calls"] = cooperative_calls;
+    evidence["algebraic_pass_calls"]   = algebraic_calls;
     if (plan_->sections.size() != 1)
       throw std::runtime_error("Expected one resident section");
     for (auto v : plan_->sections.front().const_sync_topo) {
@@ -178,7 +187,10 @@ public:
         output_tid_ = n.in_tids.at(0);
         continue;
       }
-      Json info = {{"kind", n.spec.kind}, {"name", n.spec.name}, {"settings", n.spec.settings}};
+      Json info = {{"kind", n.spec.kind},
+                   {"name", n.spec.name},
+                   {"settings", n.spec.settings},
+                   {"physical_outputs", n.infer.output_descs}};
       if (auto *path = dynamic_cast<holonp::fusion::ExecutionPath *>(
               plan_->resources.tasks.at(n.spec.name).get()))
         info["backend"] = path->execution_path();

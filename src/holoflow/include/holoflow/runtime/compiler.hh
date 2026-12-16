@@ -66,6 +66,8 @@ public:
         lower_slope_tasks;
     std::function<std::optional<core::GraphSpec>(const GraphPlan &, const core::Registry &)>
         lower_cooperative_tasks;
+    std::function<std::optional<core::GraphSpec>(const GraphPlan &, const core::Registry &)>
+        simplify_tasks;
   };
 
   explicit Compiler(core::Registry &registry, Config config = {});

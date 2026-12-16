@@ -700,7 +700,7 @@ class CompilerTest(unittest.TestCase):
             source = gpu.upload(x.shape, "CF32", x.tobytes())
             output, details = p.compiled_region(source, json.dumps(square_abs.STAGES), coop)
             info = json.loads(details)
-            self.assertEqual(info["enabled_rewrites"], ["cooperative"] if coop else [])
+            self.assertEqual(info["enabled_rewrites"], ["algebraic_simplification", "cooperative"] if coop else [])
             if not coop:
                 self.assertEqual([s["kind"] for s in info["stages"]], ["Abs", "Square"])
             self.assertEqual(tuple(output.shape), x.shape)
@@ -709,7 +709,7 @@ class CompilerTest(unittest.TestCase):
             p.sample(2)
             np.testing.assert_allclose(np.frombuffer(output.download(), np.float32).reshape(x.shape), expected)
 
-    def test_only_cooperative_or_no_rewrites(self):
+    def test_algebraic_then_cooperative_or_no_rewrites(self):
         x = np.arange(33 * 3 * 5, dtype=np.float32).reshape(33, 3, 5)
         x = (1j * x).astype(np.complex64)
         for coop in (False, True):
@@ -717,8 +717,9 @@ class CompilerTest(unittest.TestCase):
             source = gpu.upload(x.shape, "CF32", x.tobytes())
             output, encoded = p.compiled_region(source, json.dumps(mean_abs.STAGES), coop)
             info = json.loads(encoded)
-            self.assertEqual(info["enabled_rewrites"], ["cooperative"] if coop else [])
+            self.assertEqual(info["enabled_rewrites"], ["algebraic_simplification", "cooperative"] if coop else [])
             self.assertEqual(info["cooperative_pass_calls"], int(coop))
+            self.assertEqual(info["algebraic_pass_calls"], int(coop))
             self.assertEqual(info["input_graph"], mean_abs.STAGES)
             if info["cooperative_region_selected"]:
                 self.assertTrue(coop)

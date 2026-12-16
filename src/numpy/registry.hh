@@ -16,6 +16,9 @@
 #include "numpy/nodes.hh"
 
 namespace numpy {
+namespace opt::spectral {
+void register_compact(holoflow::core::Registry &);
+}
 void register_arrays(holoflow::core::Registry &);
 void register_elementwise(holoflow::core::Registry &);
 void register_reduction(holoflow::core::Registry &, HostPtr);
