@@ -50,11 +50,10 @@ int recording_batch_size(const Settings &settings) {
 int max_time_z_end(const Settings &settings) { return time_transform_depth(settings); }
 
 // Width and height of the image the 3D cuts are taken from, when the source size is known. Fresnel
-// output sizes are left to the graph builder.
+// diffraction keeps the source size, like Angular Spectrum without padding.
 std::optional<std::pair<int, int>> processed_image_extent(const Settings          &settings,
                                                           const ValidationContext &context) {
-  if (!context.source_width || !context.source_height ||
-      settings.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION) {
+  if (!context.source_width || !context.source_height) {
     return std::nullopt;
   }
   if (settings.spacial_method == SpacialMethod::ANGULAR_SPECTRUM && settings.asp_padding_enabled) {

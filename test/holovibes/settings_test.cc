@@ -141,6 +141,15 @@ TEST(View3DCutsSettingsTest, ValidationRejectsRangesOutsideTheProcessedImage) {
 
   EXPECT_TRUE(has_issue(validate_settings(settings, context), "view_3d_cuts_range_out_of_bounds"));
 
+  // Fresnel diffraction keeps the source size, so the same range is out of bounds.
+  settings.spacial_method = SpacialMethod::FRESNEL_DIFFRACTION;
+  EXPECT_TRUE(has_issue(validate_settings(settings, context), "view_3d_cuts_range_out_of_bounds"));
+  settings.time_x_begin = 0;
+  settings.time_x_end   = 512;
+  EXPECT_FALSE(has_issue(validate_settings(settings, context), "view_3d_cuts_range_out_of_bounds"));
+  settings.time_x_begin = 500;
+  settings.time_x_end   = 600;
+
   // Angular Spectrum padding enlarges the processed image the cuts are taken from.
   settings.spacial_method      = SpacialMethod::ANGULAR_SPECTRUM;
   settings.asp_padding_enabled = true;
