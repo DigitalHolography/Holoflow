@@ -96,7 +96,7 @@ void PipelineQueuesWidget::set_memory_estimates(
   constexpr double                                                mb = 1'000'000.0;
   constexpr double                                                gb = 1'000'000'000.0;
   static const std::array<bool, pipeline::kManualQueueDepthCount> device{
-      false, true, true, true, true, false, false, true, true, true, false, false, true};
+      false, true, true, true, true, false, false, true, true, true, false, true, true};
   qulonglong ram = 0, vram = 0;
   for (std::size_t i = 0; i < bytes.size(); ++i) {
     manual_queue_labels_[i]->setEnabled(active[i]);

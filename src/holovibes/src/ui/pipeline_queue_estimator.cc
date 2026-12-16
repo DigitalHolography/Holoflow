@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <numeric>
 
+// --- Pipeline queue memory estimation ------------------------------------------------------------
 namespace holovibes::ui {
 namespace {
 using U64 = std::uint64_t;
@@ -42,6 +43,7 @@ PipelineQueueEstimate PipelineQueueEstimator::estimate(const pipeline::Settings 
                                                        U64 height, U64 bytes_per_pixel) {
   using pipeline::ManualQueueIndex;
   using pipeline::RecordingMethod;
+  using pipeline::TimeMethod;
   using pipeline::ViewType;
   PipelineQueueEstimate result;
   const U64             pixels      = width * height;
@@ -69,11 +71,20 @@ PipelineQueueEstimate PipelineQueueEstimator::estimate(const pipeline::Settings 
     set(ManualQueueIndex::TimeFrequencyInput,
         batch_slots(U64{1}, U64{1}, queue_target(s, ManualQueueIndex::TimeFrequencyInput, U64{2})),
         f32_frame * static_cast<U64>((std::max)(1, s.time_window)));
+    // ---- Time-frequency output shape ----
+    const U64 selected_bins = static_cast<U64>((std::max)(1, s.time_z_end - s.time_z_begin));
+    const U64 timing_bins =
+        s.view_3d_cuts
+            ? (s.time_method == TimeMethod::RFFT
+                   ? static_cast<U64>((std::max)(1, s.time_window)) / U64{2} + U64{1}
+                   : window)
+            : selected_bins *
+                  (s.time_method == TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS ? U64{1} : U64{2});
     const U64 delay      = (window - U64{1}) / U64{2};
     const U64 dual_cap   = queue_target(s, ManualQueueIndex::TimingDualReader, U64{2});
     const U64 dual_slots = lcm_above(U64{1}, U64{1}, dual_cap + U64{1} + delay + U64{1});
-    set(ManualQueueIndex::TimingDualReader, dual_slots,
-        f32_frame * static_cast<U64>((std::max)(1, s.time_window)));
+    // DualReaderBatchQueue allocates one scratch element in addition to its ring buffer.
+    set(ManualQueueIndex::TimingDualReader, dual_slots + U64{1}, f32_frame * timing_bins);
     if (s.autofocus_enabled) {
       set(ManualQueueIndex::AberrationCorrection,
           batch_slots(U64{1}, U64{1},
@@ -110,7 +121,8 @@ PipelineQueueEstimate PipelineQueueEstimator::estimate(const pipeline::Settings 
   }
   if (!raw_early_return && !s.pp_local_pca && !s.pp_spatial_contrast) {
     const U64 avg_slots = queue_target(s, ManualQueueIndex::SlidingAverage, U64{8}) + window;
-    set(ManualQueueIndex::SlidingAverage, avg_slots, f32_frame);
+    // SlidingAverage also owns a one-element running-average buffer.
+    set(ManualQueueIndex::SlidingAverage, avg_slots + U64{1}, f32_frame);
     set(ManualQueueIndex::ProcessedDisplay,
         batch_slots(U64{1}, U64{1}, queue_target(s, ManualQueueIndex::ProcessedDisplay, U64{2})),
         pixels);
@@ -122,7 +134,7 @@ PipelineQueueEstimate PipelineQueueEstimator::estimate(const pipeline::Settings 
           pixels);
   } else if (!raw_early_return && (s.pp_local_pca || s.pp_spatial_contrast)) {
     set(ManualQueueIndex::SlidingAverage,
-        queue_target(s, ManualQueueIndex::SlidingAverage, U64{8}) + window, f32_frame);
+        queue_target(s, ManualQueueIndex::SlidingAverage, U64{8}) + window + U64{1}, f32_frame);
     set(ManualQueueIndex::ProcessedDisplay,
         batch_slots(U64{1}, U64{1}, queue_target(s, ManualQueueIndex::ProcessedDisplay, U64{2})),
         pixels);
