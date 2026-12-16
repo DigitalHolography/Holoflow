@@ -17,7 +17,7 @@ target_link_libraries(numpy_nodes_test PRIVATE numpy)
 add_test(NAME numpy::standalone COMMAND numpy_nodes_test)
 set_tests_properties(numpy::standalone PROPERTIES LABELS gpu)
 
-add_executable(numpy_optimizer_test optimizer_test.cc ../../src/numpy/algebra.cc)
+add_executable(numpy_optimizer_test optimizer_test.cc ../../src/numpy/algebra.cc ../../src/numpy/hermitian.cc)
 target_include_directories(numpy_optimizer_test PRIVATE ../../src/numpy)
 target_link_libraries(numpy_optimizer_test PRIVATE project_options GTest::gtest_main)
 add_test(NAME numpy::optimizer COMMAND numpy_optimizer_test)
