@@ -16,7 +16,20 @@
 #include "metadata.hh"
 #include <math_constants.h>
 namespace numpy {
-enum class Element { abs, square, conj, exp, add, multiply, divide, subtract, finite, floor, cast };
+enum class Element {
+  abs,
+  square,
+  conj,
+  exp,
+  add,
+  multiply,
+  divide,
+  subtract,
+  greater,
+  finite,
+  floor,
+  cast
+};
 __device__ cuFloatComplex load(const void *p, D t, std::ptrdiff_t i) {
   switch (t) {
   case D::CF32:
@@ -61,6 +74,11 @@ template <Element op, bool linear> struct ElementKernel {
     }
     if constexpr (op == Element::subtract)
       v = {x.x - load(b, bt, linear ? std::ptrdiff_t(i) : right.offset(i)).x, 0};
+    if constexpr (op == Element::greater) {
+      auto y                         = load(b, bt, linear ? std::ptrdiff_t(i) : right.offset(i));
+      static_cast<uint8_t *>(out)[i] = x.x > y.x;
+      return;
+    }
     if constexpr (op == Element::finite) {
       static_cast<uint8_t *>(out)[i] = isfinite(x.x) && isfinite(x.y);
       return;
@@ -95,10 +113,21 @@ template <Element op, bool linear> struct ElementKernel {
 };
 template <Element op> struct Elementwise {
   static constexpr bool signed_strides = true;
-  static constexpr bool                  binary = op == Element::add || op == Element::multiply ||
-                                                  op == Element::divide || op == Element::subtract;
+  static constexpr bool binary         = op == Element::add || op == Element::multiply ||
+                                         op == Element::divide || op == Element::subtract ||
+                                         op == Element::greater;
   static hc::ISyncTaskFactory::Pointwise pointwise(Inputs in, const Json &j) {
     using Scalar = hc::ISyncTaskFactory::ScalarFunction;
+    if constexpr (op == Element::divide) {
+      if (in.size() == 2 && j.empty() && in[0].dtype == D::CF32 && in[1].dtype == D::F32)
+        return Scalar{D::CF32, "eval",
+                      "__device__ cuFloatComplex eval(cuFloatComplex x,float y){return "
+                      "make_cuFloatComplex(x.x/y,x.y/y);}"};
+    }
+    if constexpr (op == Element::greater) {
+      if (in.size() == 2 && j.empty() && in[0].dtype == D::F32 && in[1].dtype == D::F32)
+        return Scalar{D::U8, "eval", "__device__ unsigned char eval(float x,float y){return x>y;}"};
+    }
     if (in.size() == 1 && j.empty() && in[0].dtype == D::F32) {
       if constexpr (op == Element::finite)
         return Scalar{D::U8, "eval", "__device__ unsigned char eval(float x){return isfinite(x);}"};
@@ -147,6 +176,13 @@ template <Element op> struct Elementwise {
     }
     if (in.size() != 1 || !j.empty())
       return std::nullopt;
+    if constexpr (op == Element::exp) {
+      if (in[0].dtype == D::CF32)
+        return Scalar{D::CF32, "eval",
+                      "__device__ cuFloatComplex eval(cuFloatComplex x){float m=expf(x.x);"
+                      "if(x.y==0.f)return make_cuFloatComplex(m,x.y);"
+                      "float s,c;sincosf(x.y,&s,&c);return make_cuFloatComplex(m*c,m*s);}"};
+    }
     if constexpr (op == Element::conj) {
       if (in[0].dtype == D::CF32)
         return Scalar{
@@ -179,10 +215,10 @@ template <Element op> struct Elementwise {
           a.dtype == D::CF32 || a.dtype == D::F32 ||
               (op == Element::cast && (a.dtype == D::U8 || a.dtype == D::U16 || a.dtype == D::U32)),
           "unsupported operand dtype");
-    if constexpr (op == Element::floor || op == Element::subtract)
+    if constexpr (op == Element::floor || op == Element::subtract || op == Element::greater)
       for (auto &a : in)
         require(a.dtype == D::F32, "expected float32 operands");
-    if constexpr (op == Element::finite)
+    if constexpr (op == Element::finite || op == Element::greater)
       t = D::U8;
     if constexpr (binary) {
       auto &b = in[1];
@@ -245,9 +281,15 @@ template <bool select> struct TernaryKernel {
   }
 };
 template <bool select> struct Ternary {
-  static constexpr bool signed_strides = true;
+  static constexpr bool              signed_strides = true;
   static hc::ITaskFactory::Pointwise pointwise(Inputs in, const Json &) {
     using Scalar = hc::ITaskFactory::ScalarFunction;
+    if constexpr (select) {
+      if (in.size() == 3 && in[1].dtype == D::CF32 && in[2].dtype == D::F32)
+        return Scalar{D::CF32, "eval",
+                      "__device__ cuFloatComplex eval(float cond,cuFloatComplex x,float y){"
+                      "return cond!=0.f?x:make_cuFloatComplex(y,0.f);}"};
+    }
     if (in.size() != 3 || in[1].dtype != D::F32 || in[2].dtype != D::F32)
       return std::nullopt;
     if constexpr (select)
@@ -297,6 +339,9 @@ template <bool select> struct Ternary {
   }
 };
 void register_elementwise(hc::Registry &r) {
+  r.register_sync(
+      "numpy.greater",
+      std::make_unique<opt::Declared<Factory<Elementwise<Element::greater>>, opt::Law::unknown>>());
   r.register_sync(
       "numpy.abs",
       std::make_unique<opt::Declared<Factory<Elementwise<Element::abs>>, opt::Law::invariant>>());

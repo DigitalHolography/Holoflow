@@ -26,12 +26,14 @@ class ProductWriter:
     def __init__(self, archive, config, packet_count, *, view_shapes=None):
         self.archive = archive
         self.streams = ProductStreams(config)
+        self.cao = getattr(config.pipeline, "cao", None)
+        packet_count = self.streams.corrected_count(packet_count)
         self.count = packet_count if self.streams.original else 0
         self.written = 0
         self.average = self.streams.average
         self.flatfield = self.streams.flatfield
         self.view_shapes = view_shapes
-        self.average_count = self.average.output_count(packet_count) if self.average else 0
+        self.average_count = self.average.output_count(packet_count) if self.streams.averaged else 0
         self.averages_written = 0
         if archive is None:
             return
@@ -39,7 +41,13 @@ class ProductWriter:
         rate = config.acquisition.sampling_frequency_hz
         archive.attrs.update(config_json=config.model_dump_json(), first_frame=config.input.first_frame,
                              output_frame_stride=size, sampling_hz=rate, output_fps=rate / size)
-        if view_shapes is not None:
+        if self.cao:
+            archive.attrs.update(cao_window_packets=self.streams.window,
+                                 cao_delay_packets=(self.streams.window - 1) // 2,
+                                 zernike_modes=self.cao.zernike_modes)
+            if view_shapes is not None:
+                self.create_datasets(view_shapes["cao_phase"])
+        elif view_shapes is not None:
             for name in self.streams.original:
                 archive.create_dataset(name, (self.count, *view_shapes[name]), dtype="float32")
 
@@ -50,11 +58,11 @@ class ProductWriter:
         names = self.streams.averaged if averaged else self.streams.original
         if end > count:
             raise RuntimeError("Product stream does not match the configured output shape")
-        if self.view_shapes is not None:
-            # Unpack the contiguous row in the same order used by pack_views on the device.
+        if self.view_shapes is not None and not averaged:
+            # Unpack heterogeneous products in their device row order.
             width = sum(prod(self.view_shapes[name]) for name in names)
             if batch.shape[1:] != (1, width):
-                raise RuntimeError("OCT stream does not match the configured view shapes")
+                raise RuntimeError("Packed stream does not match the configured view shapes")
             offset = 0
             for name in names:
                 shape = self.view_shapes[name]
@@ -65,7 +73,7 @@ class ProductWriter:
         elif batch.shape[1] != len(names):
             raise RuntimeError("Product stream does not match the configured output shape")
         elif self.archive is not None:
-            if self.written == self.averages_written == 0:
+            if self.view_shapes is None and self.written == self.averages_written == 0:
                 self.create_datasets(batch.shape[-2:])
             for index, name in enumerate(names):
                 self.archive[name][start:end] = batch[:, index]
@@ -78,7 +86,12 @@ class ProductWriter:
         for names, count, averaged in ((self.streams.original, self.count, False),
                                        (self.streams.averaged, self.average_count, True)):
             for name in names:
-                series = self.archive.create_dataset(name, (count, *shape), dtype="float32")
+                dims = self.view_shapes[name] if self.view_shapes and not averaged else shape
+                series = self.archive.create_dataset(name, (count, *dims), dtype="float32")
+                if name in ("cao_coefficients", "cao_phase"):
+                    series.attrs["units"] = "rad"
+                if name == "cao_shack_hartmann":
+                    series.attrs.update(grid_yx=dims[:2], tile_yx=dims[2:])
                 if name.endswith("_ff"):
                     source = name.removesuffix("_ff") + ("_avg" if averaged else "")
                     series.attrs.update(source=source, sigma_px=self.flatfield.sigma_px,
@@ -86,10 +99,10 @@ class ProductWriter:
                 if averaged:
                     series.attrs.update(window_size=self.average.window_size,
                                         discard_first=self.average.discard_first)
-                    if count:
-                        attrs = self.archive.attrs
-                        series.attrs["first_frame"] = (attrs["first_frame"] +
-                            self.average.discard_first * attrs["output_frame_stride"])
+                if count and (self.cao or averaged):
+                    attrs = self.archive.attrs
+                    skip = self.streams.window // 2 + (self.average.discard_first if averaged else 0)
+                    series.attrs["first_frame"] = attrs["first_frame"] + skip * attrs["output_frame_stride"]
 
 
 def _contrast(config):

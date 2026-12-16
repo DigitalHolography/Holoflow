@@ -7,6 +7,9 @@ Python traces use qualified NumPy factories by default for supported array opera
 | abs, conj | Float32 and complex64 inputs, including signed-stride views. Magnitude uses float32 hypot and returns positive zero at zero. Infinity dominates NaN for hypot. Conjugation negates the imaginary component, including signed zero. |
 | arange | Generates a nonempty float32 device range with an exclusive stop. Bounds and step must be finite and the step nonzero. |
 | isfinite, where | Finiteness returns a uint8 mask. Selection broadcasts its condition and both value arrays. Zero is false for float32 conditions. |
+| greater | Broadcast two float32 operands and return a uint8 mask. The pointwise compiler can combine the comparison with phase-correlation normalization. |
+| argmax | Last-axis reduction of a compact float32 matrix to uint32 indices. The first maximum wins, including ties across warp lanes. The first NaN wins when present. |
+| take, take_along_axis | Select with uint32 indices from float32, complex64 or uint32 arrays. Take supports axis 0 and flattened input. Take-along-axis indexes columns of matrices with matching row counts. Out-of-range indices return zero. |
 | subtract, clip, floor | Float32 arithmetic. Clip broadcasts the bounds and propagates NaNs. |
 | divide | Float32 or complex64 numerators with float32 denominators. Division by zero follows CUDA floating-point arithmetic. |
 | min, max | Float32 axis or global reductions. NaNs propagate. A broadcast uint8 mask requires an initial value, which participates in the reduction. |

@@ -156,6 +156,12 @@ def run(config, *, overwrite=False):
     view_shapes = None
     if isinstance(config.pipeline, OCTPipeline):
         view_shapes = config.pipeline.view_shapes(hf._native.file_frame_shape(str(source)))
+    elif config.pipeline.cao and any(name.startswith("cao_") for name in config.outputs.products):
+        shape = hf._native.file_frame_shape(str(source))
+        cao = config.pipeline.cao
+        view_shapes = dict.fromkeys(config.outputs.products, shape)
+        view_shapes.update(cao_phase=shape, cao_coefficients=(len(cao.zernike_modes),),
+                           cao_shack_hartmann=cao.sensor_shape(shape))
     if destination is not None and destination.is_dir():
         raise IsADirectoryError(destination)
     if destination is not None and destination.exists():
@@ -174,7 +180,7 @@ def run(config, *, overwrite=False):
     archive = nullcontext() if config.steady_state else product_archive(
         destination, config, count, overwrite=overwrite, view_shapes=view_shapes)
     with suppress(_DiscardPartialRecording), archive as writer:
-        if destination is not None and not writer.count and not writer.average_count:
+        if destination is not None and view_shapes is None and not writer.count and not writer.average_count:
             writer.create_datasets(hf._native.file_frame_shape(str(source)))
         with (perfetto_trace(hf, directory) if config.outputs.export_perfetto else nullcontext()):
             graph = hf.trace(build_pipeline, config, config.input.first_frame + count * size)

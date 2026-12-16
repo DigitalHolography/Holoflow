@@ -10,15 +10,35 @@ from math import prod
 from . import fft, linalg
 from ._graph import Tensor, operation, _NUMPY_OPERATIONS, _operation_names
 from ._native import DType
-from ._ops import (abs, add, arange, argmax, asarray, concatenate, conj, copy, divide, exp,
+from . import _ops
+from ._ops import (abs, add, arange, asarray, concatenate, conj, copy, divide, exp,
                    matmul, max, mean, meshgrid, min, multiply, real, remainder, roll, square,
-                   subtract, sum, take, take_along_axis, transpose, where)
+                   subtract, sum, transpose, where)
 
 float32 = DType.float32
 complex64 = DType.complex64
 uint8 = DType.uint8
 uint16 = DType.uint16
 uint32 = DType.uint32
+
+
+def greater(a, b):
+    return operation("numpy.greater", (asarray(a), asarray(b)), {})
+
+
+def argmax(x, axis, keepdims=False):
+    if (len(x.shape) == 2 and x.dtype == float32 and axis in (-1, 1)
+            and x.strides == (4 * x.shape[1], 4)):
+        return operation("numpy.argmax", (x,), {"axis": index(axis), "keepdims": keepdims})
+    return _ops.argmax(x, axis, keepdims)
+
+
+def take(x, indices, axis=0):
+    return operation("numpy.take", (x, indices), {"axis": axis})
+
+
+def take_along_axis(x, indices, axis):
+    return operation("numpy.take_along_axis", (x, indices), {"axis": index(axis)})
 
 
 def floor(x, *, node_id=None):

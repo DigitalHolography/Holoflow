@@ -68,6 +68,10 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
                                            "numpy.min",
                                            "numpy.max",
                                            "numpy.isfinite",
+                                           "numpy.greater",
+                                           "numpy.argmax",
+                                           "numpy.take",
+                                           "numpy.take_along_axis",
                                            "numpy.where",
                                            "numpy.clip",
                                            "numpy.floor",
@@ -242,7 +246,8 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
     // A CPU collector in the same section could read mapped storage before the SM stores finish.
     if (node.kind != "BatchQueue" && node.kind != "Void" &&
         std::ranges::any_of(upstream, [&](auto u) { return spec[u].kind == "study.SmDownload"; }))
-      throw std::invalid_argument("Insert a host BatchQueue before reading study.SmDownload output");
+      throw std::invalid_argument(
+          "Insert a host BatchQueue before reading study.SmDownload output");
 #endif
     const auto inferred = registry.get(node.kind).checked_infer(node.kind, inputs, node.settings);
     m.outputs           = inferred.output_descs;

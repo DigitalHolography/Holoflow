@@ -37,12 +37,13 @@ def measured_output(group, config, *, averaged=False):
     """Download and measure one stream, accounting for the averaging window."""
     size = config.pipeline.partitioning.window_size
     avg = config.pipeline.postprocessing.sliding_average if averaged else None
+    correction = getattr(config.pipeline, "correction_window", 1)
     group = group.to("host", node_id="download_products")
     group = hf.batch_queue(group, 2, 1, 1, node_id="host_products")
     group = hf.throughput(group, node_id="output_fps")
     return hf.latency_end(group, source_node_id="ingress", node_id="latency",
                           first_frame=avg.discard_first * size if averaged else 0,
-                          window_frames=avg.window_size * size if averaged else size,
+                          window_frames=(correction + (avg.window_size - 1 if avg else 0)) * size,
                           stride_frames=size)
 
 

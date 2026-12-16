@@ -181,7 +181,13 @@ __global__ void f32_update_avg_kernel(const float *write_data, float *avg_data, 
     return;
   }
 
-  int   idx         = y * nx + x;
+  int idx = y * nx + x;
+  // A one-sample window is also used to discard a stream prefix. Running-sum
+  // cancellation would corrupt small samples after a large one.
+  if (avg_size == 1) {
+    avg_data[idx] = write_data[idx];
+    return;
+  }
   float updated_avg = running_avg[idx];
   updated_avg += write_data[idx] / avg_size;
   updated_avg -= avg_data[idx] / avg_size;

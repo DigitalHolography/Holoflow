@@ -69,6 +69,8 @@ def render_model(model: BaseModel, indent=0) -> list[str]:
     props=type(model).model_json_schema().get('properties',{})
     for key in type(model).model_fields:
         value=getattr(model,key); s=props.get(key,{})
+        if key == "cao" and value is None:
+            continue
         for comment in comment_fields(s):
             result.extend(prefix+'# '+line for line in comment.splitlines())
         if isinstance(value,BaseModel):

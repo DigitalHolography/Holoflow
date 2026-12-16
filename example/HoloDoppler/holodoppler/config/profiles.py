@@ -65,4 +65,19 @@ def profiles() -> dict[str,RunConfig]:
         ),
         outputs=dict(directory=r"D:\holoflow_holodoppler_out", products=["oct_xy", "oct_xz", "oct_yz"]),
     )
-    return {"fast_fft": fft, "fast_pca": pca, "oct": oct_profile}
+    result = {"fast_fft": fft, "fast_pca": pca, "oct": oct_profile}
+    for name, base, products in (
+        ("fast_fft_cao", fft, fft.outputs.products),
+        ("fast_pca_cao", pca, ["pca_sum", "pca_sum_ff"]),
+    ):
+        result[name] = RunConfig(
+            provenance=dict(status="illustrative", description="32-frame packets with sliding adaptive optics."),
+            acquisition=acquisition, input=dict(load_kind="cpu_cached"),
+            pipeline=dict(partitioning=fft.pipeline.partitioning, propagation=fft.pipeline.propagation,
+                          temporal_analysis=base.pipeline.temporal_analysis, cao={},
+                          postprocessing=fft.pipeline.postprocessing),
+            cooperative_fusion=True,
+            outputs=dict(batch_size=8, products=[*products, "cao_coefficients", "cao_phase",
+                                                 "cao_shack_hartmann"]),
+        ).model_copy(deep=True)
+    return result

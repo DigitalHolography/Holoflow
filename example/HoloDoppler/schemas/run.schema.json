@@ -78,6 +78,53 @@
       "title": "Acquisition",
       "type": "object"
     },
+    "AdaptiveOptics": {
+      "additionalProperties": false,
+      "properties": {
+        "subapertures": {
+          "default": 5,
+          "description": "Subapertures per axis before edge cropping.",
+          "exclusiveMinimum": 0,
+          "minimum": 2,
+          "title": "Subapertures",
+          "type": "integer"
+        },
+        "slope_mode": {
+          "default": "single_reference",
+          "enum": [
+            "single_reference",
+            "full_pairwise"
+          ],
+          "title": "Slope Mode",
+          "type": "string"
+        },
+        "zernike_modes": {
+          "default": [
+            4,
+            5,
+            6
+          ],
+          "description": "Unique Noll indices in output order. Zero-mean slopes give zero tip and tilt.",
+          "items": {
+            "exclusiveMinimum": 0,
+            "maximum": 10,
+            "minimum": 2,
+            "type": "integer"
+          },
+          "minItems": 1,
+          "title": "Zernike Modes",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "skip_outside_pupil": {
+          "default": true,
+          "title": "Skip Outside Pupil",
+          "type": "boolean"
+        }
+      },
+      "title": "AdaptiveOptics",
+      "type": "object"
+    },
     "AngularSpectrum": {
       "additionalProperties": false,
       "properties": {
@@ -313,6 +360,18 @@
             }
           ],
           "title": "Temporal Analysis"
+        },
+        "cao": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdaptiveOptics"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional temporal-first adaptive optics."
         },
         "postprocessing": {
           "$ref": "#/$defs/Postprocessing"
@@ -925,7 +984,10 @@
               "pca_sum_ff",
               "oct_xy",
               "oct_xz",
-              "oct_yz"
+              "oct_yz",
+              "cao_coefficients",
+              "cao_phase",
+              "cao_shack_hartmann"
             ],
             "type": "string"
           },

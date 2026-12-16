@@ -212,8 +212,9 @@ struct Sum {
         CUDA_CHECK(cudaGetLastError());
       };
     }
-    bool planes = compact(a) && plan.reduced.rank == 1 && size_t(plan.reduced.stride[0]) == plan.rows;
-    bool rows   = compact(a) && plan.reduced.rank == 1 && plan.reduced.stride[0] == 1;
+    bool planes =
+        compact(a) && plan.reduced.rank == 1 && size_t(plan.reduced.stride[0]) == plan.rows;
+    bool rows = compact(a) && plan.reduced.rank == 1 && plan.reduced.stride[0] == 1;
     return [=](Context &c) {
       auto    *x    = ptr<float>(c.inputs[0]);
       auto    *y    = ptr<float>(c.outputs[0]);
@@ -238,7 +239,62 @@ struct SumHost final : Hosted<Sum>, hc::fusion::Reduction {
     return {j.value("axis", std::vector<int>{}), false, j.value("keepdims", false)};
   }
 };
+// One warp per row. Equal maxima and NaNs retain the first index, including
+// across lane boundaries and for correlation maps larger than 65536 pixels.
+__device__ bool earlier_peak(float x, uint32_t i, float y, uint32_t j) {
+  if (isnan(x) != isnan(y))
+    return isnan(x);
+  return x > y || ((x == y || isnan(x)) && i < j);
+}
+
+__global__ void row_argmax(const float *input, uint32_t *output, size_t rows, size_t width) {
+  unsigned lane = threadIdx.x % 32;
+  for (size_t row = blockIdx.x * 8 + threadIdx.x / 32; row < rows; row += gridDim.x * 8) {
+    float    best = input[row * width];
+    uint32_t peak = 0;
+    for (size_t col = lane; col < width; col += 32) {
+      float x = input[row * width + col];
+      if (earlier_peak(x, uint32_t(col), best, peak)) {
+        best = x;
+        peak = uint32_t(col);
+      }
+    }
+    for (int step = 16; step; step /= 2) {
+      auto x = __shfl_down_sync(0xffffffff, best, step);
+      auto i = __shfl_down_sync(0xffffffff, peak, step);
+      if (earlier_peak(x, i, best, peak)) {
+        best = x;
+        peak = i;
+      }
+    }
+    if (!lane)
+      output[row] = peak;
+  }
+}
+
+struct RowArgmax {
+  static Result infer(Inputs in, const Json &j) {
+    require(in.size() == 1 && in[0].rank() == 2 && in[0].dtype == D::F32 && compact(in[0]) &&
+                in[0].shape[1] - 1 <= UINT32_MAX && axis(j.at("axis").get<int>(), 2) == 1,
+            "row argmax expects a compact float32 matrix and axis 1");
+    Shape shape{in[0].shape[0]};
+    if (j.value("keepdims", false))
+      shape.push_back(1);
+    return pure_result(in, {dense(std::move(shape), D::U32)});
+  }
+  static Launch prepare(const Result &r, const Json &, cudaStream_t s) {
+    const auto rows = r.input_descs[0].shape[0], width = r.input_descs[0].shape[1];
+    unsigned   grid = static_cast<unsigned>(std::min<size_t>(65535, (rows + 7) / 8));
+    return [=](Context &c) {
+      row_argmax<<<grid, 256, 0, s>>>(ptr<float>(c.inputs[0]), ptr<uint32_t>(c.outputs[0]), rows,
+                                      width);
+      CUDA_CHECK(cudaGetLastError());
+    };
+  }
+};
+
 void register_reduction(hc::Registry &r, HostPtr host) {
+  bind<RowArgmax>(r, "numpy.argmax");
   r.register_sync("numpy.min",
                   std::make_unique<opt::Declared<Factory<Extremum<true>>, opt::Law::minimum>>());
   r.register_sync("numpy.max",

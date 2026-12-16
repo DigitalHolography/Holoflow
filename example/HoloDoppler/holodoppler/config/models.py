@@ -14,14 +14,39 @@
 
 import os
 import sys
-from typing import Literal
+from typing import Annotated, Literal, get_args
 from pydantic import Field, StrictBool, model_validator
 from typing_extensions import Self
 from .common import Config, Input, Acquisition, FastPartition, PositiveFloat, PositiveInt, NonnegativeInt, NonnegativeFloat
 from .oct import OCTPipeline
 from .propagation import Filter2D, Fresnel
 from .temporal import FastAnalysis, FastFFT, PCA, SignedCount, bin_spacing
-from .output import Outputs, ScalarFigure
+from .output import CAOProduct, Outputs, ScalarFigure
+
+
+class AdaptiveOptics(Config):
+    subapertures: PositiveInt = Field(5, ge=2, description="Subapertures per axis before edge cropping.")
+    slope_mode: Literal["single_reference", "full_pairwise"] = "single_reference"
+    zernike_modes: tuple[Annotated[PositiveInt, Field(ge=2, le=10)], ...] = Field(
+        (4, 5, 6), min_length=1, json_schema_extra={"uniqueItems": True},
+        description="Unique Noll indices in output order. Zero-mean slopes give zero tip and tilt.")
+    skip_outside_pupil: StrictBool = True
+
+    @model_validator(mode="after")
+    def check_modes(self):
+        if len(set(self.zernike_modes)) != len(self.zernike_modes):
+            raise ValueError("CAO requires unique Zernike modes")
+        return self
+
+    def sensor_shape(self, shape):
+        h, w = shape
+        y, x = h // self.subapertures, w // self.subapertures
+        if min(y, x) < 2:
+            raise ValueError("CAO needs at least two pixels per subaperture axis")
+        rows, cols = h // y, w // x
+        if self.slope_mode == "single_reference" and (rows % 2 == 0 or cols % 2 == 0):
+            raise ValueError("CAO single_reference requires an odd reconstructed grid")
+        return rows, cols, y, x
 
 class SlidingAverage(Config):
     window_size: PositiveInt = Field(description="Number of reconstructed images per full sliding mean.")
@@ -44,20 +69,32 @@ class FastPipeline(Config):
     filter2d: Filter2D | None = None
     propagation: Fresnel
     temporal_analysis: FastAnalysis
+    cao: AdaptiveOptics | None = Field(None, description="Optional temporal-first adaptive optics.")
     postprocessing: Postprocessing = Field(default_factory=Postprocessing)
     @model_validator(mode='after')
     def check_packet(self) -> Self:
         n = self.partitioning.window_size
         a = self.temporal_analysis
+        if self.cao:
+            if a.transform_order != "temporal_first":
+                raise ValueError("CAO requires temporal_first")
+            if self.propagation.distance_m <= 0:
+                raise ValueError("CAO requires a positive propagation distance")
         if isinstance(a, PCA) and a.components[1] > n:
             raise ValueError('PCA interval exceeds packet size')
         if isinstance(a, FastFFT) and isinstance(a.svd, SignedCount) and abs(a.svd.count) >= n:
             raise ValueError('absolute SVD count must be smaller than the packet size')
         return self
+    @property
+    def correction_window(self):
+        avg = self.postprocessing.sliding_average
+        return avg.window_size if self.cao and avg else 1
+
     def products(self) -> set[str]:
+        diagnostics = set(get_args(CAOProduct)) if self.cao else set()
         if isinstance(self.temporal_analysis, PCA):
-            return {'pca_sum', 'pca_sum_ff'}
-        return {'moment0', 'moment1', 'moment2', 'moment0_ff'}
+            return {'pca_sum', 'pca_sum_ff'} | diagnostics
+        return {'moment0', 'moment1', 'moment2', 'moment0_ff'} | diagnostics
 
 class Provenance(Config):
     reference_commit: Literal['9e63864c7f479426645af30f30ad92511ee40c36'] = '9e63864c7f479426645af30f30ad92511ee40c36'
@@ -107,6 +144,8 @@ class RunConfig(Config):
         if unavailable:
             raise ValueError(f'products not available from configured graph: {sorted(unavailable)}')
         ranges = self.outputs.uint8_ranges
+        if ranges and any(name.startswith("cao_") for name in self.outputs.products):
+            raise ValueError("CAO diagnostics require float32 output")
         if ranges and not self.steady_state:
             raise ValueError("uint8_ranges requires steady_state: true")
         if ranges and ranges != "auto":
@@ -148,6 +187,9 @@ class RunConfig(Config):
         out = {'effective_sampling_frequency_hz':fs,'packet_size':n}
         spacing = float(bin_spacing(n, fs))
         out.update(output_stride_raw_frames=n, output_frequency_hz=spacing)
+        if isinstance(p, FastPipeline) and p.cao:
+            out.update(cao_window_packets=p.correction_window,
+                       first_corrected_frame=self.input.first_frame + (p.correction_window // 2) * n)
         if isinstance(p, OCTPipeline):
             out.update(fft_length=n, bin_spacing_hz=spacing, depth_bins=n,
                        cuts=p.cuts.model_dump(), products=self.outputs.products)

@@ -2,7 +2,7 @@
 
 HoloDoppler reconstructs Doppler images and [orthogonal OCT views](#reconstruct-oct-views) from hologram recordings. Start with [`build_pipeline` in pipeline.py](holodoppler/pipeline.py) to follow a packet of sensor frames `(time, y, x)` from a `.holo` file through GPU reconstruction to the output streams.
 
-Each packet passes through spatial propagation once. Doppler profiles use Fresnel propagation. OCT supports angular spectrum and Fresnel propagation.
+Each packet passes through full-frame spatial propagation once. Doppler profiles use Fresnel propagation and can also estimate [computational adaptive optics](#computational-adaptive-optics) from subaperture images. OCT supports angular spectrum and Fresnel propagation.
 
 | Method | Before propagation | Propagated planes | After propagation | Data extraction |
 |---|---|---|---|---|
@@ -45,7 +45,7 @@ The Pydantic models in `holodoppler.config` define the interface and generate th
 
 By default, `input.load_kind: live` reads the file on demand. Queues before and after the host-to-device upload allow disk reads, uploads, and GPU processing to overlap. With `input.load_kind: cpu_cached`, the source preloads the selected frames into host memory and feeds the upload directly.
 
-Each complete packet produces one output. At 37 kHz, the 32-frame FFT profile produces 1,156.25 images/s per moment. A 64-frame packet gives 578.125 images/s. Enable `pipeline.propagation.apply_output_phase_offset` to request the unit-magnitude output phase factor. It defaults to false.
+Each complete packet produces one output after any CAO warmup. At 37 kHz, the 32-frame FFT profile produces 1,156.25 images/s per moment. A 64-frame packet gives 578.125 images/s. Enable `pipeline.propagation.apply_output_phase_offset` to request the unit-magnitude output phase factor. It defaults to false.
 
 Both fast profiles set `pipeline.propagation.normalization: backward` to leave the forward Fresnel FFT unscaled. Compared with the default `ortho`, the field and PCA magnitude sum gain a factor of √(height × width). The FFT moments gain a factor of height × width because they use power.
 
@@ -55,9 +55,77 @@ The temporal FFT has its own normalization. `fast_fft` sets `pipeline.temporal_a
 |---|---|---|
 | `fast_fft` | FFT with both signs of the 8–16 kHz band | `moment0`, `moment1`, `moment2`, `moment0_ff` |
 | `fast_pca` | Magnitude sum over the selected ascending eigenvalue indices, initially [0, 16) | `pca_sum`, `pca_sum_ff` |
+| `fast_fft_cao` | Temporal-first FFT with adaptive optics | FFT products and CAO diagnostics |
+| `fast_pca_cao` | Temporal-first PCA with adaptive optics | PCA products and CAO diagnostics |
 | `oct` | Full 512-frame temporal FFT in native order | `oct_xy`, `oct_xz`, `oct_yz` |
 
 Select the analysis through `pipeline.temporal_analysis.method`. Export products and scalar figure sources must be available from that analysis. The CLI checks cross-field constraints including packet bounds and product availability. The generated JSON Schema provides structural validation for editors.
+
+## Computational adaptive optics
+
+Copy [fast_fft_cao.yaml](configs/profiles/fast_fft_cao.yaml) or [fast_pca_cao.yaml](configs/profiles/fast_pca_cao.yaml)
+and supply the recording path and acquisition parameters. Both examples use 32-frame packets,
+0.490 m propagation and a sliding window of 64 packets. To enable one correction pass on
+another temporal-first FFT or PCA profile, add these settings under `pipeline`.
+
+```yaml
+cao:
+  subapertures: 5
+  slope_mode: single_reference
+  zernike_modes: [4, 5, 6]
+  skip_outside_pupil: true
+```
+
+Omit `cao` or set it to null to disable correction. CAO requires positive propagation
+distance. FFT can also use its optional SVD filter. Spatial-first processing and OCT
+do not accept CAO.
+
+The [sensor](holodoppler/computations/adaptive_optics/__init__.py) splits the selected
+frequency planes or modes after spatial filtering into non-overlapping tiles with a
+common Fresnel phase reference. Tile dimensions are the full height and width divided
+by `subapertures`, rounded down, with at least two pixels along each axis. Only complete
+tiles participate in the measurement. For 320 × 512 pixels, a 5 × 5 grid uses 64 × 102
+tiles and leaves two columns outside the measurement. The correction covers all pixels.
+
+Each tile image averages the magnitudes of its spatial FFTs over temporal planes.
+The sensor then averages successive packets and centers each image. The
+[slope fit](holodoppler/computations/adaptive_optics/slopes.py) uses tapered phase
+correlation with periodic subpixel peak refinement. `single_reference` compares each
+active tile with the center of an odd grid. `full_pairwise` compares every pair of
+active tiles and solves for zero-mean slopes on the complete graph. It accepts even
+grids. Each correlation FFT processes at most 256 pairs. The graph combines the
+two-component displacements with a table of incident edges and their signs, whose
+size grows quadratically with the active tile count. HoloVibes supplies the fixed pupil geometry
+and regularized projection. Choose unique Noll indices 2 through 10. Tip and tilt
+(2 and 3) are zero under the zero-mean convention.
+
+The fitted phase multiplies each delayed plane by `exp(-1j * phase)` before full-frame
+propagation. Sensor images receive no flat-field correction. The usual `_ff` correction
+applies to reconstructed images only.
+
+### CAO timing and diagnostics
+
+Let W be `postprocessing.sliding_average.window_size`, or 1 when averaging is disabled.
+The first complete estimate uses packets 0 through W−1 and corrects packet ⌊W/2⌋
+(the later center for even W). Each new packet advances the estimate by one.
+For N complete input packets there are max(0, N−W+1) corrected images.
+Image averaging discards the first D corrected images according to `discard_first`,
+then produces max(0, N−2W+2−D) complete means. With W = 64 and D = 0, 4,096 frames
+give 128 packets, 65 corrected images and two means. The first corrected packet starts
+1,024 frames after `input.first_frame`. The archive records the requested start and
+each nonempty dataset records its own `first_frame`.
+
+Select diagnostics through `outputs.products`. Both examples include all three.
+They use float32 at the corrected packet cadence, without a second average.
+
+| Product | Dimensions after time | Values |
+|---|---|---|
+| `cao_coefficients` | modes | Radians in archive `zernike_modes` order |
+| `cao_phase` | height, width | Unwrapped phase in radians |
+| `cao_shack_hartmann` | grid rows, grid columns, tile height, tile width | Centered sensor images |
+
+Omit diagnostics to reduce transfers or use `uint8_ranges` in continuous playback.
+Short recordings yield empty datasets for products without complete windows.
 
 ### Reconstruct OCT views
 

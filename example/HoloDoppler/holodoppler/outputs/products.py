@@ -14,21 +14,29 @@ class ProductStreams:
     """
 
     def __init__(self, config, *, end=None):
-        names = config.outputs.products
+        self.diagnostics = [name for name in config.outputs.products if name.startswith("cao_")]
+        names = [name for name in config.outputs.products if name not in self.diagnostics]
         self.sources = list(dict.fromkeys(name.removesuffix("_ff") for name in names))
         post = None if isinstance(config.pipeline, OCTPipeline) else config.pipeline.postprocessing
+        self.window = config.pipeline.correction_window if post else 1
         self.average = post.sliding_average if post else None
         self.flatfield = post.flatfield if post else None
         if self.average is None:
-            self.original = names
+            self.original = names + self.diagnostics
             self.averaged = []
             return
 
         # With averaging enabled, apply flat-field correction only to the mean.
-        self.original = [name for name in names if not name.endswith("_ff")]
+        self.original = [name for name in names if not name.endswith("_ff")] + self.diagnostics
         self.averaged = [name if name.endswith("_ff") else name + "_avg" for name in names]
         # A looping source can fill the window over multiple passes.
         if end is not None and not config.steady_state:
             packets = (end - config.input.first_frame) // config.pipeline.partitioning.window_size
-            if not self.average.output_count(packets):
+            valid = self.corrected_count(packets)
+            if not valid:
+                self.original = []
+            if not self.average.output_count(valid):
                 self.averaged = []
+
+    def corrected_count(self, packets):
+        return max(0, packets - self.window + 1)

@@ -44,7 +44,9 @@ class ScalarFigure(Config):
     formats: list[Literal['png','mp4','pdf']] = Field(default_factory=lambda:['png'], min_length=1)
 
 OCTProduct = Literal['oct_xy', 'oct_xz', 'oct_yz']
-ProductName = Literal['moment0', 'moment1', 'moment2', 'pca_sum', 'moment0_ff', 'pca_sum_ff', OCTProduct]
+CAOProduct = Literal['cao_coefficients', 'cao_phase', 'cao_shack_hartmann']
+ProductName = Literal['moment0', 'moment1', 'moment2', 'pca_sum', 'moment0_ff', 'pca_sum_ff',
+                      OCTProduct, CAOProduct]
 
 class Outputs(Config):
     directory: str | None = None

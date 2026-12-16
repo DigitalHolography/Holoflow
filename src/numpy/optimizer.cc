@@ -885,6 +885,11 @@ void regions(const Graph &g, const hc::Registry &registry, std::span<const Verte
         auto law = laws.at(v);
         if (!can_absorb(v))
           continue;
+        // A shared phase screen is evaluated once per pixel. Inlining the exponential
+        // across a broadcast would repeat its trigonometry for every plane.
+        if (g[v].spec.kind == "numpy.exp" && g[v].infer.output_descs[0].num_elements() <
+                                                 g[root].infer.output_descs[0].num_elements())
+          continue;
         if (std::ranges::any_of(boost::make_iterator_range(out_edges(v, g)),
                                 [&](auto edge) { return !members.contains(target(edge, g)); }))
           continue;

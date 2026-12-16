@@ -162,7 +162,7 @@ std::optional<hc::TDesc::Strides> reshape_strides(const hc::TDesc &a, const Shap
 enum class ArrayOp { reshape, transpose, slice, copy, concatenate };
 template <ArrayOp op> struct Array {
   static constexpr bool signed_strides = true;
-  static Result infer(Inputs in, const Json &j) {
+  static Result         infer(Inputs in, const Json &j) {
     require(!in.empty() && (op == ArrayOp::concatenate || in.size() == 1), "array operand count");
     auto a = in[0], o = a;
     bool alias = true;
@@ -195,7 +195,7 @@ template <ArrayOp op> struct Array {
       }
       if (alias) {
         o.strides = dims.empty() ? hc::TDesc::Strides{std::ptrdiff_t(hc::size_of(a.dtype))}
-                                         : std::move(*strides);
+                                 : std::move(*strides);
         o.offset  = a.offset;
       }
     }
@@ -221,7 +221,7 @@ template <ArrayOp op> struct Array {
       for (size_t d = 0; d < a.rank(); ++d) {
         const std::ptrdiff_t n     = narrow(a.shape[d]);
         std::ptrdiff_t       start = 0, step = 1, count = n;
-        bool drop = false;
+        bool                 drop = false;
         if (d < items.size()) {
           const auto &v = items[d];
           if (v.is_number_integer()) {
@@ -448,7 +448,66 @@ struct Pad {
   }
 };
 
+// -------------------------------------------------------------------------------------------------
+// Indexed selection
+// -------------------------------------------------------------------------------------------------
+
+template <class T, bool along> struct GatherKernel {
+  const T        *source;
+  const uint32_t *indices;
+  T              *dest;
+  Layout          input, index;
+  size_t          extent, width;
+
+  __device__ void operator()(size_t i) const {
+    const auto selected = indices[index.offset(along ? i : i / width)];
+    const auto pos      = along ? (i / width) * extent + selected : selected * width + i % width;
+    dest[i]             = selected < extent ? source[input.offset(pos)] : T{};
+  }
+};
+
+template <bool along> struct Gather {
+  static Result infer(Inputs in, const Json &j) {
+    require(in.size() == 2 && in[1].dtype == D::U32 && in[0].rank() > 0 &&
+                (in[0].dtype == D::F32 || in[0].dtype == D::CF32 || in[0].dtype == D::U32),
+            "expected float32, complex64 or uint32 array and uint32 indices");
+    auto shape = in[1].shape;
+    if constexpr (along) {
+      require(in[0].rank() == 2 && in[1].rank() == 2 && in[0].shape[0] == shape[0] &&
+                  axis(j.at("axis").get<int>(), 2) == 1,
+              "take_along_axis expects matrices with matching row counts and axis 1");
+    } else if (!j.at("axis").is_null()) {
+      require(j.at("axis") == 0, "take supports axis 0 or None");
+      shape.insert(shape.end(), in[0].shape.begin() + 1, in[0].shape.end());
+    }
+    require(shape.size() <= 12, "take result rank exceeds 12");
+    return pure_result(in, {dense(std::move(shape), in[0].dtype)});
+  }
+
+  static Launch prepare(const Result &r, const Json &j, cudaStream_t s) {
+    const auto &a = r.input_descs[0], &b = r.input_descs[1];
+    auto        input = layout(a), index = layout(b);
+    auto        count = r.output_descs[0].num_elements();
+    auto extent       = along ? a.shape[1] : j.at("axis").is_null() ? a.num_elements() : a.shape[0];
+    auto width        = along ? b.shape[1] : a.num_elements() / extent;
+    auto build        = [=]<class T>() -> Launch {
+      return [=](Context &c) {
+        map(count, s,
+            GatherKernel<T, along>{ptr<T>(c.inputs[0]), ptr<uint32_t>(c.inputs[1]),
+                                   ptr<T>(c.outputs[0]), input, index, extent, width});
+      };
+    };
+    if (a.dtype == D::CF32)
+      return build.template operator()<cuFloatComplex>();
+    if (a.dtype == D::U32)
+      return build.template operator()<uint32_t>();
+    return build.template operator()<float>();
+  }
+};
+
 void register_arrays(hc::Registry &r) {
+  bind<Gather<false>>(r, "numpy.take");
+  bind<Gather<true>>(r, "numpy.take_along_axis");
   bind<Arange>(r, "numpy.arange");
   bind<Constant<true>>(r, "numpy.scalar");
   bind<Constant<false>>(r, "numpy.array");

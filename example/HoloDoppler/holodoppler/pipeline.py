@@ -17,6 +17,7 @@
 Holoflow traces the NumPy-like operations in each stage into a graph for the GPU.
 """
 
+from .computations import adaptive_optics
 from .computations.oct import pack_views
 from .computations.postprocessing import output_planes, pack_products, sliding_average_outputs
 from .computations.spatial_propagation import angular_spectrum, filter2d, fresnel
@@ -88,6 +89,18 @@ def build_pipeline(config, end):
         planes = frames.astype(hnp.float32)
         planes = planes - planes[:1, :, :]
 
+    # ---- Computational adaptive optics ----------------------------------------------------------
+    diagnostics = None
+    if config.pipeline.cao:
+        if mask is not None:
+            planes = filter2d.apply(planes, mask)
+            mask = None
+        planes, diagnostics = adaptive_optics.correct(planes, config, measure_only=not products.sources)
+        if not products.sources:
+            original, _ = cao_branches(None, diagnostics, products, None)
+            output(original, None, config)
+            return
+
     # ---- Spatial propagation --------------------------------------------------------------------
     field = propagate(planes, config, mask)
 
@@ -103,13 +116,13 @@ def build_pipeline(config, end):
     images = extract_data(field, config, products.sources, bins, image_shape=frames.shape[-2:])
 
     # ---- Postprocessing -------------------------------------------------------------------------
-    original, averaged = postprocess(images, products, config)
+    original, averaged = postprocess(images, products, config, diagnostics)
 
     # ---- Output ---------------------------------------------------------------------------------
     output(original, averaged, config)
 
 
-def postprocess(images, products, config):
+def postprocess(images, products, config, diagnostics=None):
     """Prepare original and averaged products in the requested order."""
     post = config.pipeline.postprocessing
     ranges = config.outputs.uint8_ranges if config.steady_state else None
@@ -119,7 +132,11 @@ def postprocess(images, products, config):
     group = pack_products(centered, products.sources)
 
     # ---- Original images ------------------------------------------------------------------------
-    if not products.averaged:
+    if diagnostics is not None:
+        original, source = cao_branches(group, diagnostics, products, ranges)
+        if not products.averaged:
+            return original, None
+    elif not products.averaged:
         if not products.original:
             # Only averages were requested and the recording is shorter than one window.
             hf.sinks.void(group)
@@ -128,12 +145,17 @@ def postprocess(images, products, config):
         original = output_planes(group, products.sources, products.original, post.flatfield, ranges)
         return recording.queue_products(original), None
 
+    else:
+        original, source = recording.output_branches(group, products, config, ranges)
+
     # ---- Sliding average ------------------------------------------------------------------------
     # Average the float images before flat-field correction or uint8 conversion.
-    original, source = recording.output_branches(group, products, config, ranges)
+    settings = post.sliding_average
+    if products.window > 1:
+        settings = settings.model_copy(update={"discard_first": settings.discard_first + products.window - 1})
     averaged = sliding_average_outputs(
         source,
-        post.sliding_average,
+        settings,
         target_capacity=recording.queue_capacity(config, sliding_average=True),
     )
 
@@ -143,6 +165,38 @@ def postprocess(images, products, config):
         # Keep the host transfer outside the filter's CUDA graph.
         averaged = recording.queue_products(averaged, node_id="device_flatfield_products")
     return original, averaged
+
+
+def cao_branches(group, diagnostics, products, ranges):
+    """Keep diagnostics and original images on a single packet-aligned stream."""
+    source = None
+    if products.averaged:
+        source = recording.queue_products(hnp.copy(group), node_id="cao_average_input")
+    if not products.original:
+        if source is None:
+            hf.sinks.void(group if group is not None else diagnostics["cao_phase"])
+        return None, source
+
+    names = [name for name in products.original if name not in products.diagnostics]
+    original = None
+    if names:
+        original = output_planes(group, products.sources, names, products.flatfield,
+                                 ranges if products.window == 1 else None)
+    if products.diagnostics:
+        parts = [original] if original is not None else []
+        parts.extend(diagnostics[name] for name in products.diagnostics)
+        row = hnp.concatenate([part.reshape((-1,)) for part in parts]) if len(parts) > 1 else parts[0]
+        original = row.reshape((1, 1, -1))
+
+    # Suppress the sensor warmup on the GPU before download and latency measurement.
+    if products.window > 1:
+        flat = hnp.copy(original.reshape((1, -1, original.shape[-1])))
+        valid = hf.sliding_average(flat, 4, 1, discard_first=products.window - 1,
+                                   node_id="cao_complete_windows")
+        original = valid.reshape(original.shape)
+    if ranges and products.window > 1:
+        original = output_planes(original, names, names, products.flatfield, ranges)
+    return recording.queue_products(hnp.copy(original)), source
 
 
 def output(original, averaged, config):
