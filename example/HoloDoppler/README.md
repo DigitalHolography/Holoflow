@@ -204,6 +204,8 @@ Both switches default to false. For a steady-state PCA trace, set these top-leve
 steady_state: true
 nsight:
   enabled: true
+  cuda_graph_trace: node
+  cuda_trace: auto
   task_attribution: true
   warmup_seconds: 2.0
   capture_seconds: 5.0
@@ -227,18 +229,30 @@ The CLI looks for the executable in `NSYS_PATH`, then on `PATH`, then in the lat
 
 Warm-up starts after graph compilation, optional CUDA preparation and execution startup. It can be zero. Choose a positive capture duration and allow enough warm-up for any sliding window to fill. The runner reports elapsed time and rates from the change in probe counts during capture. Profiler shutdown time is separate and can be substantial on Windows. Start with a short capture such as 0.25 s to check trace size and overhead. If EOF or Ctrl+C arrives early, the runner reports an incomplete window.
 
-With profiling enabled, `nsight.task_attribution` defaults to `true`. Look for workers named
+For automatic launches, choose the CUDA graph detail and trace method independently.
+
+- `nsight.cuda_graph_trace: node` (default) shows individual graph nodes. Set it to `graph` to see
+  each graph launch as one timeline entry. Whole graphs have no individual kernels to label, so
+  HoloDoppler warns and sets `task_attribution` to `false` in `resolve` when it is true or omitted.
+  Set it to `false` explicitly to silence the warning.
+- `nsight.cuda_trace: auto` (default) requests `--trace=cuda`. Nsight prefers hardware tracing on
+  supported systems and can fall back to software. Set `software` to force `--trace=cuda-sw`.
+  Check **Diagnostics Summary** in the report for the [CUDA trace method](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#cuda-trace-methods)
+  actually used. Neither method enables GPU metrics.
+
+With node tracing, `nsight.task_attribution` defaults to `true`. Look for workers named
 `section-<id> | input -> output` and expand the GPU timeline to see projected ranges such as
 `graph: node_24 (CooperativeFusion)`. Match each projected task with the CUDA kernel at the
 same time on its stream. The **Cooperative regions** console output lists the original nodes in
 each fused task. Use the Perfetto export for graph construction and instantiation timing.
 
-The launcher uses `--trace=cuda,nvtx --cuda-graph-trace=node:nvtx-precapture` because graph
-construction precedes warm-up. Use the same options for an external timed session.
+Task attribution adds `nvtx` to the trace list and uses `--cuda-graph-trace=node:nvtx-precapture`
+because graph construction precedes warm-up. For an external timed session, use
+`--trace=cuda,nvtx` or `--trace=cuda-sw,nvtx` with that graph option.
 [NVTX precapture](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#cuda-graph-trace)
 is experimental and adds graph construction overhead and memory usage. Set
 `nsight.task_attribution: false` for CUDA-only node tracing on older Nsight versions or to reduce
-trace volume. Neither mode collects hardware metrics.
+trace volume.
 
 The automatic launcher flushes CUDA data at profiler stop. It sets `HOLOFLOW_NSYS_LIMIT_QUERIES=1` for the profiled child so idle workers wait at least 10 µs between unsuccessful CUDA event polls. This reduces trace volume. Queue acquisition and mandatory waits still run immediately. Use unprofiled runs to compare throughput.
 

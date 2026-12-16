@@ -13,14 +13,26 @@ from holodoppler.runtime import nsight
 
 
 @pytest.mark.parametrize("use_directory", [True, False])
-@pytest.mark.parametrize("attribution", [True, False])
-def test_automatic_capture(tmp_path, monkeypatch, use_directory, attribution):
+@pytest.mark.parametrize("cuda_trace,graph_trace,attribution,expected_trace,expected_graph", [
+    ("auto", "node", True, "cuda,nvtx", "node:nvtx-precapture"),
+    ("auto", "node", False, "cuda", "node"),
+    ("auto", "graph", True, "cuda", "graph"),
+    ("auto", "graph", False, "cuda", "graph"),
+    ("software", "node", True, "cuda-sw,nvtx", "node:nvtx-precapture"),
+    ("software", "node", False, "cuda-sw", "node"),
+    ("software", "graph", True, "cuda-sw", "graph"),
+    ("software", "graph", False, "cuda-sw", "graph"),
+])
+def test_automatic_capture(tmp_path, monkeypatch, use_directory, cuda_trace, graph_trace,
+                           attribution, expected_trace, expected_graph):
     monkeypatch.delenv("NSYS_PROFILING_SESSION_ID", raising=False)
     monkeypatch.delenv("_HOLODOPPLER_NSYS_CHILD", raising=False)
     monkeypatch.setenv("NSYS_PATH", sys.executable)
     cfg = profiles()["fast_pca"]
     cfg.input.path = str(tmp_path / "my recording.holo")
     cfg.nsight.enabled = True
+    cfg.nsight.cuda_trace = cuda_trace
+    cfg.nsight.cuda_graph_trace = graph_trace
     cfg.nsight.task_attribution = attribution
     directory = tmp_path / "my reports" if use_directory else tmp_path
     if use_directory:
@@ -34,10 +46,8 @@ def test_automatic_capture(tmp_path, monkeypatch, use_directory, attribution):
     command, = start.call_args.args
     assert directory.is_dir()
     assert command[:2] == [sys.executable, "profile"]
-    assert [arg for arg in command if arg.startswith("--trace=")] == [
-        "--trace=cuda,nvtx" if attribution else "--trace=cuda"]
-    assert [arg for arg in command if arg.startswith("--cuda-graph-trace=")] == [
-        "--cuda-graph-trace=node:nvtx-precapture" if attribution else "--cuda-graph-trace=node"]
+    assert [arg for arg in command if arg.startswith("--trace=")] == [f"--trace={expected_trace}"]
+    assert [arg for arg in command if arg.startswith("--cuda-graph-trace=")] == [f"--cuda-graph-trace={expected_graph}"]
     assert command[-5:] == [sys.executable, "-m", "holodoppler.cli", "run", str(settings)]
     assert command[command.index("--output") + 1] == str(directory / "my recording_pca_%n")
     assert "--capture-range=cudaProfilerApi" in command

@@ -64,9 +64,21 @@ class Provenance(Config):
 
 class Nsight(Config):
     enabled: StrictBool = Field(False, description="Launch Nsight Systems from the CLI and save one timed capture in the output directory.")
-    task_attribution: StrictBool = Field(True, description="Project NVTX task names onto CUDA graph kernels. Disable for CUDA-only tracing.")
+    cuda_graph_trace: Literal["node", "graph"] = Field(
+        "node", description="Trace individual CUDA graph nodes or each graph as a whole.")
+    cuda_trace: Literal["auto", "software"] = Field(
+        "auto", description="Prefer hardware tracing when available (auto) or force software tracing.")
+    task_attribution: StrictBool = Field(True, description="Project NVTX task names onto CUDA graph kernels. Automatically disabled for whole graphs.")
     warmup_seconds: NonnegativeFloat = Field(2.0, description="Seconds to run before starting capture.")
     capture_seconds: PositiveFloat = Field(5.0, description="Seconds to capture before stopping execution automatically.")
+
+    @model_validator(mode="after")
+    def resolve_task_attribution(self) -> Self:
+        if self.cuda_graph_trace == "graph" and self.task_attribution:
+            self.task_attribution = False
+            if not os.environ.get("_HOLODOPPLER_NSYS_CHILD"):
+                print("Warning: nsight.cuda_graph_trace is graph. Task attribution has been disabled.", file=sys.stderr)
+        return self
 
 class RunConfig(Config):
     """Versioned scientific configuration; no CUDA or graph execution code."""

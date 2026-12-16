@@ -537,9 +537,29 @@
           "title": "Enabled",
           "type": "boolean"
         },
+        "cuda_graph_trace": {
+          "default": "node",
+          "description": "Trace individual CUDA graph nodes or each graph as a whole.",
+          "enum": [
+            "node",
+            "graph"
+          ],
+          "title": "Cuda Graph Trace",
+          "type": "string"
+        },
+        "cuda_trace": {
+          "default": "auto",
+          "description": "Prefer hardware tracing when available (auto) or force software tracing.",
+          "enum": [
+            "auto",
+            "software"
+          ],
+          "title": "Cuda Trace",
+          "type": "string"
+        },
         "task_attribution": {
           "default": true,
-          "description": "Project NVTX task names onto CUDA graph kernels. Disable for CUDA-only tracing.",
+          "description": "Project NVTX task names onto CUDA graph kernels. Automatically disabled for whole graphs.",
           "title": "Task Attribution",
           "type": "boolean"
         },

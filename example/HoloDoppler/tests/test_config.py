@@ -127,13 +127,42 @@ def test_playback_defaults():
     del cfg['steady_state'], cfg['nsight']
     model = RunConfig.model_validate(cfg)
     assert not model.steady_state
-    assert model.nsight.model_dump() == dict(enabled=False, task_attribution=True,
-                                            warmup_seconds=2.0, capture_seconds=5.0)
+    assert model.nsight.model_dump() == dict(enabled=False, cuda_graph_trace="node", cuda_trace="auto",
+                                            task_attribution=True, warmup_seconds=2.0, capture_seconds=5.0)
     cfg.update(steady_state=True, nsight=dict(enabled=True, warmup_seconds=0, capture_seconds=0.25))
     cfg['outputs']['export_hdf5'] = False
     assert RunConfig.model_validate(cfg).nsight.enabled
     assert RunConfig.model_validate(cfg).nsight.task_attribution
     Draft202012Validator(schema()).validate(cfg)
+
+
+@pytest.mark.parametrize("field,value", [("cuda_graph_trace", "kernel"), ("cuda_trace", "hardware")])
+def test_invalid_nsight_mode(field, value):
+    cfg = data()
+    cfg["nsight"][field] = value
+    with pytest.raises(ValidationError, match=field):
+        RunConfig.model_validate(cfg)
+    assert not Draft202012Validator(schema()).is_valid(cfg)
+
+
+@pytest.mark.parametrize("attribution", [True, False, None])
+def test_resolve_whole_graph_trace(tmp_path, capsys, monkeypatch, attribution):
+    monkeypatch.delenv("_HOLODOPPLER_NSYS_CHILD", raising=False)
+    cfg = data()
+    cfg["nsight"] = dict(enabled=True, cuda_graph_trace="graph", cuda_trace="software")
+    if attribution is not None:
+        cfg["nsight"]["task_attribution"] = attribution
+    Draft202012Validator(schema()).validate(cfg)
+    settings = tmp_path / "graph.yaml"
+    settings.write_text(yaml.safe_dump(cfg))
+    assert main(["resolve", str(settings)]) == 0
+    result = capsys.readouterr()
+    assert yaml.safe_load(result.out)["nsight"]["task_attribution"] is False
+    warning = "Warning: nsight.cuda_graph_trace is graph. Task attribution has been disabled.\n"
+    assert result.err == (warning if attribution is not False else "")
+    monkeypatch.setenv("_HOLODOPPLER_NSYS_CHILD", "1")
+    assert not load(settings).nsight.task_attribution
+    assert not capsys.readouterr().err
 
 
 def test_uint8_download_ranges():

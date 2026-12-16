@@ -132,7 +132,15 @@ nsight:
   # Launch Nsight Systems from the CLI and save one timed capture in the output directory.
   # Default: false
   enabled: true
-  # Project NVTX task names onto CUDA graph kernels. Disable for CUDA-only tracing.
+  # Trace individual CUDA graph nodes or each graph as a whole.
+  # Allowed: node, graph
+  # Default: "node"
+  cuda_graph_trace: node
+  # Prefer hardware tracing when available (auto) or force software tracing.
+  # Allowed: auto, software
+  # Default: "auto"
+  cuda_trace: auto
+  # Project NVTX task names onto CUDA graph kernels. Automatically disabled for whole graphs.
   # Default: true
   task_attribution: true
   # Seconds to run before starting capture.

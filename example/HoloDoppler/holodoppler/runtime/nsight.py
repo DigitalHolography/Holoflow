@@ -40,11 +40,15 @@ def launch(config, settings):
     method = config.pipeline.temporal_analysis.method
     # Escape literal percent signs. Nsight assigns the first unused report number.
     prefix = str(directory / f"{source.stem}_{method}").replace("%", "%%")
-    # Graphs are built at execution startup, before the timed cudaProfilerStart window.
-    attribution = config.nsight.task_attribution
+    trace = "cuda-sw" if config.nsight.cuda_trace == "software" else "cuda"
+    graph_trace = config.nsight.cuda_graph_trace
+    if config.nsight.task_attribution:
+        # Graphs are built at execution startup, before the timed cudaProfilerStart window.
+        trace += ",nvtx"
+        graph_trace += ":nvtx-precapture"
     command = [
-        executable, "profile", "--trace=cuda,nvtx" if attribution else "--trace=cuda",
-        "--sample=none", "--cuda-graph-trace=node:nvtx-precapture" if attribution else "--cuda-graph-trace=node",
+        executable, "profile", f"--trace={trace}",
+        "--sample=none", f"--cuda-graph-trace={graph_trace}",
         "--capture-range=cudaProfilerApi", "--capture-range-end=stop",
         "--flush-on-cudaprofilerstop=true", "--output", prefix + "_%n",
         sys.executable, "-m", "holodoppler.cli", "run", str(settings.resolve()),
