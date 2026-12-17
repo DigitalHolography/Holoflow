@@ -352,13 +352,26 @@ QSpinBox  *ImageRenderingWidget::filter_2d_outer_spin() { return filter_2d_outer
 QComboBox *ImageRenderingWidget::space_transform_combo() { return space_transform_combo_; }
 QComboBox *ImageRenderingWidget::time_transform_combo() { return time_transform_combo_; }
 QSpinBox  *ImageRenderingWidget::time_window_spin() { return time_window_spin_; }
-QSpinBox  *ImageRenderingWidget::lambda_spin() { return lambda_spin_; }
-QSpinBox  *ImageRenderingWidget::focus_spin() { return focus_spin_; }
-QSlider   *ImageRenderingWidget::focus_slider() { return focus_slider_; }
-QCheckBox *ImageRenderingWidget::asp_padding_check() { return asp_padding_check_; }
-QSpinBox  *ImageRenderingWidget::asp_padded_width_spin() { return asp_padded_width_spin_; }
-QSpinBox  *ImageRenderingWidget::asp_padded_height_spin() { return asp_padded_height_spin_; }
-QComboBox *ImageRenderingWidget::convolution_combo() { return convolution_combo_; }
+QSpinBox  *ImageRenderingWidget::local_pca_kernel_width_spin() {
+  return is_local_pca_rectangular() ? local_pca_kernel_width_ : local_pca_square_kernel_;
+}
+QSpinBox *ImageRenderingWidget::local_pca_kernel_height_spin() {
+  return is_local_pca_rectangular() ? local_pca_kernel_height_ : nullptr;
+}
+QSpinBox *ImageRenderingWidget::local_pca_step_width_spin() {
+  return is_local_pca_rectangular() ? local_pca_step_width_ : local_pca_square_stride_;
+}
+QSpinBox *ImageRenderingWidget::local_pca_step_height_spin() {
+  return is_local_pca_rectangular() ? local_pca_step_height_ : nullptr;
+}
+QDoubleSpinBox *ImageRenderingWidget::local_pca_rank_factor_spin() { return local_pca_rank_; }
+QSpinBox       *ImageRenderingWidget::lambda_spin() { return lambda_spin_; }
+QSpinBox       *ImageRenderingWidget::focus_spin() { return focus_spin_; }
+QSlider        *ImageRenderingWidget::focus_slider() { return focus_slider_; }
+QCheckBox      *ImageRenderingWidget::asp_padding_check() { return asp_padding_check_; }
+QSpinBox       *ImageRenderingWidget::asp_padded_width_spin() { return asp_padded_width_spin_; }
+QSpinBox       *ImageRenderingWidget::asp_padded_height_spin() { return asp_padded_height_spin_; }
+QComboBox      *ImageRenderingWidget::convolution_combo() { return convolution_combo_; }
 QCheckBox *ImageRenderingWidget::convolution_divide_check() { return convolution_divide_check_; }
 QSpinBox  *ImageRenderingWidget::spatial_contrast_window_size() {
   return spatial_contrast_window_size_;
@@ -705,6 +718,13 @@ void ImageRenderingWidget::clear_validation_styles() {
   clear_validation_error(filter_2d_inner_spin_);
   clear_validation_error(filter_2d_outer_spin_);
   clear_validation_error(time_window_spin_);
+  clear_validation_error(local_pca_square_kernel_);
+  clear_validation_error(local_pca_square_stride_);
+  clear_validation_error(local_pca_kernel_width_);
+  clear_validation_error(local_pca_kernel_height_);
+  clear_validation_error(local_pca_step_width_);
+  clear_validation_error(local_pca_step_height_);
+  clear_validation_error(local_pca_rank_);
   clear_validation_error(space_transform_combo_);
   clear_validation_error(asp_padding_check_);
   clear_validation_error(asp_padded_width_spin_);
