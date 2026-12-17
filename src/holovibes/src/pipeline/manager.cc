@@ -680,6 +680,7 @@ void Manager::update_focus(float z) {
     return;
 
   std::vector<std::string> nodes;
+  bool                     has_focus_method = false;
   {
     std::lock_guard lock(mtx_);
     s_.spacial_z = z;
@@ -687,7 +688,8 @@ void Manager::update_focus(float z) {
         s_.spacial_method == SpacialMethod::ANGULAR_SPECTRUM      ? "AngularSpectrum"
         : s_.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION ? "FresnelDiffraction"
                                                                   : "";
-    if (!kind.empty()) {
+    has_focus_method = !kind.empty();
+    if (has_focus_method) {
       const auto [begin, end] = boost::vertices(spec_);
       for (auto vertex = begin; vertex != end; ++vertex) {
         const auto &node = spec_[*vertex];
@@ -698,7 +700,8 @@ void Manager::update_focus(float z) {
   }
 
   if (nodes.empty()) {
-    logger()->warn("[Manager::update_focus] no focus node found for the current spatial method");
+    if (has_focus_method)
+      logger()->warn("[Manager::update_focus] no focus node found for the current spatial method");
     return;
   }
 
