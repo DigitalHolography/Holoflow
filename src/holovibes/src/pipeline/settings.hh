@@ -17,7 +17,9 @@
 #include <array>
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <variant>
+#include <vector>
 
 namespace holovibes::pipeline {
 
@@ -201,6 +203,15 @@ struct Settings {
     return recording_format == "holo" && recording_method == RecordingMethod::RAW &&
            (import_source != ImportSource::HOLOFILE);
   }
+
+  bool operator==(const Settings &) const = default;
 };
+
+/// True when `before` and `after` differ only in the X, Y and Z ranges of the cuts.
+bool only_cut_ranges_changed(const Settings &before, const Settings &after);
+
+/// Number of planes along the time transform output axis, which is the depth axis of the 3D cuts:
+/// the frequency bins of an FFT or RFFT, or the components of a Global PCA.
+int time_transform_depth(const Settings &settings);
 
 } // namespace holovibes::pipeline

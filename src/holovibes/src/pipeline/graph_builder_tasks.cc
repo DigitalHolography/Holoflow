@@ -267,6 +267,30 @@ std::vector<GraphBuilderTasks::TDesc> GraphBuilderTasks::meshgrid(std::span<cons
   return make_nary_sync_node("meshgrid", "Meshgrid", "Meshgrid", Xs, s);
 }
 
+std::vector<GraphBuilderTasks::TDesc>
+GraphBuilderTasks::spectral_cuts(const TDesc &X, std::string_view node_name,
+                                 holotask::syncs::SpectralCutsSettings s) {
+  // Fixed node name, without the unique suffix, so the Manager can send it events.
+  constexpr auto kind = "SpectralCuts";
+  HOLOVIBES_CHECK(X.producer.has_value());
+  HOLOVIBES_CHECK(reg_.is_sync_registered(kind));
+
+  holoflow::core::NodeSpec node_spec{
+      .name     = std::string{node_name},
+      .kind     = kind,
+      .settings = nlohmann::json(s),
+      .debug    = false,
+  };
+  auto v = boost::add_vertex(node_spec, g_);
+  boost::add_edge(X.producer->vertex, v, {X.producer->out_idx, 0}, g_);
+
+  auto      &factory     = reg_.get_sync(kind);
+  const auto core_inputs = to_core_descs(std::span{&X, 1});
+  const auto infer       = infer_node(v, std::span{&X, 1},
+                                      [&] { return factory.infer(core_inputs, nlohmann::json(s)); });
+  return wrap_infer_outputs(node_name, v, infer);
+}
+
 GraphBuilderTasks::TDesc
 GraphBuilderTasks::cross_correlation2(const TDesc &Moving, const TDesc &Reference,
                                       holotask::syncs::CrossCorrelation2Settings s) {

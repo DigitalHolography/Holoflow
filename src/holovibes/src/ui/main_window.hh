@@ -32,6 +32,7 @@
 #include <optional>
 
 #include "pipeline/manager.hh"
+#include "pipeline/cut_geometry.hh"
 #include "pipeline/settings.hh"
 #include "pipeline/validation.hh"
 #include "ui/source_info_reader.hh"
@@ -139,6 +140,16 @@ private:
   void    refresh_command_bar();
   void    set_status_label(QLabel *label, const QString &text, const char *tone);
 
+  // 3D cut navigation
+  /// Take the cut volume extents from the running pipeline's settings and processed dims.
+  void refresh_cut_geometry(const pipeline::Settings &settings, QSize processed_dims);
+  /// Centre the View bands on the clicked normalized positions; absent axes keep their band.
+  void move_cut_slices(std::optional<double> x, std::optional<double> y, std::optional<double> z);
+  /// Grow (positive) or shrink the X and Y bands, or the Z band, by `steps` planes.
+  void resize_cut_slices(bool xy, int steps);
+  void clear_cut_geometry();
+  void refresh_cut_guides();
+
   std::filesystem::path makeRecordingPath(const QString &userText);
   QStringList           load_available_camera_configs();
   std::string           get_selected_camera_config_path();
@@ -173,6 +184,12 @@ private:
   QString               session_date_;
   int                   next_acquisition_id_ = 1;
   std::optional<int>    pending_recording_acquisition_id_;
+
+  // 3D cut navigation: set while a running pipeline computes the cuts.
+  bool                                 cut_update_pending_ = false;
+  std::optional<pipeline::CutGeometry> cut_geometry_;
+  /// Settings last sent to the Manager, to tell cut-only updates from the others.
+  std::optional<pipeline::Settings> applied_settings_;
 
   // Workers
   pipeline::Manager *pipeline_manager_        = nullptr;

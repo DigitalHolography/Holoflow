@@ -19,7 +19,9 @@
 #include <filesystem>
 #include <format>
 #include <limits>
+#include <optional>
 #include <system_error>
+#include <utility>
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -48,12 +50,19 @@ int recording_batch_size(const Settings &settings) {
   return settings.recording_method == RecordingMethod::RAW ? settings.load_batch : 1;
 }
 
-int max_time_z_end(const Settings &settings) {
-  if (settings.time_method == TimeMethod::RFFT) {
-    return settings.time_window / 2 + 1;
-  }
+int max_time_z_end(const Settings &settings) { return time_transform_depth(settings); }
 
-  return settings.time_window;
+// Width and height of the image the 3D cuts are taken from, when the source size is known. Fresnel
+// diffraction keeps the source size, like Angular Spectrum without padding.
+std::optional<std::pair<int, int>> processed_image_extent(const Settings          &settings,
+                                                          const ValidationContext &context) {
+  if (!context.source_width || !context.source_height) {
+    return std::nullopt;
+  }
+  if (settings.spacial_method == SpacialMethod::ANGULAR_SPECTRUM && settings.asp_padding_enabled) {
+    return std::pair{settings.asp_padded_width, settings.asp_padded_height};
+  }
+  return std::pair{*context.source_width, *context.source_height};
 }
 
 } // namespace
@@ -295,12 +304,6 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
                 {SettingsField::TimeWindow});
     }
 
-    if (settings.view_3d_cuts && !settings.pp_spatial_contrast) {
-      add_issue(result, ValidationSeverity::Error, "view_3d_cuts_unsupported",
-                "3D cuts are not currently supported by the pipeline.",
-                {SettingsField::View3DCuts});
-    }
-
     if (settings.pp_flatfield && settings.pp_flatfield_cutoff_period_m <= 0.0f) {
       add_issue(result, ValidationSeverity::Error, "pp_flatfield_cutoff_period_non_positive",
                 "Flatfield cutoff period must be strictly positive.",
@@ -370,6 +373,27 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
                 std::format("Z range end ({}) exceeds the maximum supported value ({}).",
                             settings.time_z_end, max_time_z_end(settings)),
                 {SettingsField::TimeWindow, SettingsField::TimeZBegin, SettingsField::TimeZEnd});
+    }
+
+    const bool invalid_cut_range =
+        settings.time_x_begin < 0 || settings.time_x_end <= settings.time_x_begin ||
+        settings.time_y_begin < 0 || settings.time_y_end <= settings.time_y_begin;
+    if (settings.view_3d_cuts && invalid_cut_range) {
+      add_issue(result, ValidationSeverity::Error, "view_3d_cuts_range_invalid",
+                "3D cut X and Y ranges must start at zero or above and have a strictly positive "
+                "width.",
+                {SettingsField::View3DCuts});
+    }
+
+    const auto extent = processed_image_extent(settings, context);
+    if (settings.view_3d_cuts && !invalid_cut_range && extent &&
+        (settings.time_x_end > extent->first || settings.time_y_end > extent->second)) {
+      add_issue(result, ValidationSeverity::Error, "view_3d_cuts_range_out_of_bounds",
+                std::format("3D cut X and Y range ends ({}, {}) must not exceed the processed "
+                            "image size ({} x {}).",
+                            settings.time_x_end, settings.time_y_end, extent->first,
+                            extent->second),
+                {SettingsField::View3DCuts});
     }
   }
 

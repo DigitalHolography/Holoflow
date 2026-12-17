@@ -20,6 +20,10 @@
 #include <string_view>
 #include <utility>
 
+#include <stdexcept>
+#include <vector>
+
+#include "graph_builder_fakes.hh"
 #include "pipeline/graph_builder.hh"
 #include "pipeline/graph_builder_tasks.hh"
 #include "pipeline/settings.hh"
@@ -39,64 +43,10 @@ void to_json(nlohmann::json &j, const DisplayZernikeCoefficientsSettings &) {
 namespace holovibes::pipeline {
 namespace {
 
-// Only the file reader and UI display are replaced; all processing inference is real.
-class SourceFactory final : public holoflow::core::ISyncTaskFactory {
-public:
-  explicit SourceFactory(holoflow::core::DType dtype, std::size_t width = 4, std::size_t height = 4)
-      : dtype_(dtype), width_(width), height_(height) {}
-
-  holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc>,
-                                    const nlohmann::json &settings) const override {
-    using namespace holoflow::core;
-    const auto source = settings.get<holotask::sources::HolofileSettings>();
-    const auto location =
-        source.load_kind == holotask::sources::HolofileSettings::LoadKind::GPUCached
-            ? MemLoc::Device
-            : MemLoc::Host;
-    return {.input_descs   = {},
-            .output_descs  = {TDesc({static_cast<size_t>(source.batch_size), height_, width_},
-                                    dtype_, location)},
-            .in_place      = {},
-            .owned_inputs  = {},
-            .owned_outputs = {false},
-            .kind          = TaskKind::Sync};
-  }
-  std::unique_ptr<holoflow::core::ISyncTask>
-  create(std::span<const holoflow::core::TDesc>, const nlohmann::json &,
-         const holoflow::core::SyncCreateCtx &) const override {
-    return nullptr;
-  }
-
-private:
-  holoflow::core::DType dtype_;
-  std::size_t           width_;
-  std::size_t           height_;
-};
-
-class DiscardDisplay final : public holoflow::core::ISyncTask {
-public:
-  holoflow::core::OpResult execute(holoflow::core::SyncCtx &) override {
-    return holoflow::core::OpResult::Ok;
-  }
-};
-
-class DisplayFactory final : public holoflow::core::ISyncTaskFactory {
-public:
-  holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc> inputs,
-                                    const nlohmann::json &) const override {
-    return {.input_descs   = {inputs.begin(), inputs.end()},
-            .output_descs  = {},
-            .in_place      = {},
-            .owned_inputs  = {false},
-            .owned_outputs = {},
-            .kind          = holoflow::core::TaskKind::Sync};
-  }
-  std::unique_ptr<holoflow::core::ISyncTask>
-  create(std::span<const holoflow::core::TDesc>, const nlohmann::json &,
-         const holoflow::core::SyncCreateCtx &) const override {
-    return std::make_unique<DiscardDisplay>();
-  }
-};
+using test_support::DisplayFactory;
+using test_support::kFrameSize;
+using test_support::register_processing_tasks;
+using test_support::SourceFactory;
 
 using Graph  = holoflow::core::GraphSpec;
 using Vertex = Graph::vertex_descriptor;
@@ -402,6 +352,132 @@ TEST(GraphBuilderTimingTest, MatchesProcessingStrideAndExportRateForEveryLoadMet
       EXPECT_TRUE(found_recording);
     }
   }
+}
+
+// ---- 3D cuts ------------------------------------------------------------------------------------
+
+constexpr int kCutsTimeWindow = 32;
+
+Settings cuts_settings() {
+  Settings settings{};
+  settings.import_source               = ImportSource::HOLOFILE;
+  settings.load_method                 = LoadMethod::READ_LIVE;
+  settings.load_batch                  = kCutsTimeWindow;
+  settings.time_window                 = kCutsTimeWindow;
+  settings.time_stride                 = kCutsTimeWindow;
+  settings.time_method                 = TimeMethod::FFT;
+  settings.time_z_begin                = 1;
+  settings.time_z_end                  = 2;
+  settings.time_x_begin                = 0;
+  settings.time_x_end                  = static_cast<int>(kFrameSize);
+  settings.time_y_begin                = 1;
+  settings.time_y_end                  = 2;
+  settings.view_3d_cuts                = true;
+  settings.spacial_method              = SpacialMethod::FRESNEL_DIFFRACTION;
+  settings.spacial_lambda              = 850e-9f;
+  settings.spacial_pixel_size          = 20e-6f;
+  settings.spacial_z                   = 0.1f;
+  settings.pp_accumulation             = 1;
+  settings.pp_pctclip                  = true;
+  settings.pp_pctclip_lower            = 0.5f;
+  settings.pp_pctclip_upper            = 99.5f;
+  settings.pp_pctclip_radius           = 0.9f;
+  settings.input_sampling_frequency_hz = 32000.0;
+  return settings;
+}
+
+TEST(GraphBuilder3DCutsTest, ShowsTheWholeSpectrumAsDepthInBothCuts) {
+  std::vector<size_t>      xy_shape;
+  std::vector<size_t>      xz_shape;
+  std::vector<size_t>      yz_shape;
+  holoflow::core::Registry registry;
+  registry.register_sync("Holofile", std::make_unique<SourceFactory>());
+  registry.register_sync("DisplayTensorXY", std::make_unique<DisplayFactory>(&xy_shape));
+  registry.register_sync("DisplayTensorXZ", std::make_unique<DisplayFactory>(&xz_shape));
+  registry.register_sync("DisplayTensorYZ", std::make_unique<DisplayFactory>(&yz_shape));
+  register_processing_tasks(registry);
+
+  const auto settings = cuts_settings();
+  GraphBuilder(settings, registry).build();
+
+  const auto depth = static_cast<size_t>(time_transform_depth(settings));
+  EXPECT_EQ(depth, static_cast<size_t>(kCutsTimeWindow));
+  EXPECT_EQ(xy_shape, (std::vector<size_t>{1, kFrameSize, kFrameSize}));
+  EXPECT_EQ(xz_shape, (std::vector<size_t>{1, depth, kFrameSize}));
+  EXPECT_EQ(yz_shape, (std::vector<size_t>{1, kFrameSize, depth}));
+}
+
+TEST(GraphBuilder3DCutsTest, ComputesEveryBandInOneLiveCutsNode) {
+  holoflow::core::Registry registry;
+  registry.register_sync("Holofile", std::make_unique<SourceFactory>());
+  registry.register_sync("DisplayTensorXY", std::make_unique<DisplayFactory>());
+  registry.register_sync("DisplayTensorXZ", std::make_unique<DisplayFactory>());
+  registry.register_sync("DisplayTensorYZ", std::make_unique<DisplayFactory>());
+  register_processing_tasks(registry);
+
+  const auto settings   = cuts_settings();
+  const auto graph      = GraphBuilder(settings, registry).build();
+  int        cuts_nodes = 0;
+  for (auto [vertex, end] = boost::vertices(graph); vertex != end; ++vertex) {
+    const auto &node = graph[*vertex];
+    if (node.kind != "SpectralCuts") {
+      continue;
+    }
+    ++cuts_nodes;
+    // The Manager sends the live bands to this exact name.
+    EXPECT_EQ(node.name, kCutsNodeName);
+    const auto &ranges = node.settings.at("ranges");
+    EXPECT_EQ(ranges.at("z_begin"), settings.time_z_begin);
+    EXPECT_EQ(ranges.at("z_end"), settings.time_z_end);
+    EXPECT_EQ(ranges.at("y_begin"), settings.time_y_begin);
+    EXPECT_EQ(ranges.at("x_end"), settings.time_x_end);
+    EXPECT_TRUE(node.settings.at("mirror_z_band").get<bool>());
+  }
+  EXPECT_EQ(cuts_nodes, 1);
+}
+
+TEST(GraphBuilderTimingTest, CopiesCameraSamplesBetweenTheInputAndTimeFrequencyQueues) {
+  // The FFT reads the U8 samples, so no conversion separates the two queues. A view reshape would
+  // make both queues own the same buffer and the graph would not compile.
+  holoflow::core::Registry registry;
+  registry.register_sync("Holofile", std::make_unique<SourceFactory>());
+  registry.register_sync("DisplayTensorXY", std::make_unique<DisplayFactory>());
+  registry.register_sync("DisplayTensorXZ", std::make_unique<DisplayFactory>());
+  registry.register_sync("DisplayTensorYZ", std::make_unique<DisplayFactory>());
+  register_processing_tasks(registry);
+
+  const auto graph       = GraphBuilder(cuts_settings(), registry).build();
+  int        conversions = 0;
+  int        reshapes    = 0;
+  for (auto [vertex, end] = boost::vertices(graph); vertex != end; ++vertex) {
+    const auto &node = graph[*vertex];
+    if (node.kind == "Conversion" && node.settings.at("target") == "F32" &&
+        node.settings.at("strategy") == "Real") {
+      ++conversions;
+    }
+    // The [1, T, Hy, Hx] reshape in front of the time-frequency queue.
+    if (node.kind == "Reshape" && node.settings.at("shape").size() == 4 &&
+        node.settings.at("shape").at(1) == kCutsTimeWindow) {
+      ++reshapes;
+      EXPECT_TRUE(node.settings.at("copy").get<bool>());
+    }
+  }
+  EXPECT_EQ(conversions, 0);
+  EXPECT_EQ(reshapes, 1);
+}
+
+TEST(GraphBuilder3DCutsTest, RejectsCutRangesOutsideTheImage) {
+  holoflow::core::Registry registry;
+  registry.register_sync("Holofile", std::make_unique<SourceFactory>());
+  registry.register_sync("DisplayTensorXY", std::make_unique<DisplayFactory>());
+  registry.register_sync("DisplayTensorXZ", std::make_unique<DisplayFactory>());
+  registry.register_sync("DisplayTensorYZ", std::make_unique<DisplayFactory>());
+  register_processing_tasks(registry);
+
+  auto settings       = cuts_settings();
+  settings.time_x_end = static_cast<int>(kFrameSize) + 1;
+
+  EXPECT_THROW(GraphBuilder(settings, registry).build(), std::invalid_argument);
 }
 
 } // namespace

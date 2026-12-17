@@ -19,6 +19,7 @@ set(SOURCES
     average_image_test.cc
     graph_builder_failure_test.cc
     graph_builder_timing_test.cc
+    cut_geometry_test.cc
     logger_test.cc
     ../../src/holovibes/src/logger.cc
     signal_history_test.cc
@@ -34,6 +35,7 @@ set(SOURCES
     ../../src/holovibes/src/pipeline/graph_builder_tracer.cc
     ../../src/holovibes/src/pipeline/graph_builder.cc
     ../../src/holovibes/src/pipeline/graph_builder_tasks.cc
+    ../../src/holovibes/src/pipeline/cut_geometry.cc
     ../../src/holovibes/src/settings_loader.cc
     ../../src/holovibes/src/ui/settings_browser_widget.cc
     ../../src/holovibes/src/ui/recording_name.cc
@@ -59,6 +61,8 @@ target_include_directories(${TARGET}
 target_link_libraries(${TARGET}
     PRIVATE
     project_options
+    curaii
+    holofile
     holoflow
     holotask
     holofile

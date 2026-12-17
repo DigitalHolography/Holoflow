@@ -53,6 +53,8 @@ void from_json(const nlohmann::json &j, RFFTSettings &s);
 // Factory
 // -------------------------------------------------------------------------------------------------
 
+/// Real-to-complex FFT along one axis. The input is F32, or U8/U16 samples that a cuFFT load
+/// callback converts while reading, so no separate conversion pass is needed.
 class RFFTFactory : public holoflow::core::ISyncTaskFactory {
 public:
   holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc> input_descs,

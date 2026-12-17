@@ -51,6 +51,10 @@ public:
 
   // Setters
   void set_xy_extent(int width, int height);
+  void set_x_origin(int value);
+  void set_x_width(int value);
+  void set_y_origin(int value);
+  void set_y_width(int value);
   void set_z_origin(int value);
   void set_z_width(int value);
   void set_flatfield_enabled(bool enabled);
