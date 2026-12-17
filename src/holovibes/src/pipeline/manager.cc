@@ -124,12 +124,12 @@
 #include "holotask/syncs/normalize.hh"
 #include "holotask/syncs/pca.hh"
 #include "holotask/syncs/pct_clip.hh"
-#include "holotask/syncs/spectral_cuts.hh"
 #include "holotask/syncs/registration.hh"
 #include "holotask/syncs/resize.hh"
 #include "holotask/syncs/shack_hartmann_slopes.hh"
 #include "holotask/syncs/short_time_fresnel_diffraction.hh"
 #include "holotask/syncs/spatial_contrast.hh"
+#include "holotask/syncs/spectral_cuts.hh"
 #include "holotask/syncs/unfold2d.hh"
 #include "holotask/syncs/wrap2pi.hh"
 #include "holotask/syncs/zernike_defocus_z_prop.hh"
@@ -660,7 +660,7 @@ void Manager::update_cut_ranges(const Settings &settings) {
     return;
   }
 
-  auto payload = nlohmann::json(holotask::syncs::SpectralCutsRanges{
+  auto payload    = nlohmann::json(holotask::syncs::SpectralCutsRanges{
       settings.time_x_begin, settings.time_x_end, settings.time_y_begin, settings.time_y_end,
       settings.time_z_begin, settings.time_z_end});
   payload["type"] = "set_cut_ranges";
@@ -673,6 +673,40 @@ void Manager::update_cut_ranges(const Settings &settings) {
   // The running graph now holds these bands: later rebuilds and resumes must keep them.
   std::lock_guard lock(mtx_);
   s_ = settings;
+}
+
+void Manager::update_focus(float z) {
+  if (!scheduler_ || !scheduler_->is_running())
+    return;
+
+  std::vector<std::string> nodes;
+  {
+    std::lock_guard lock(mtx_);
+    s_.spacial_z = z;
+    const std::string_view kind =
+        s_.spacial_method == SpacialMethod::ANGULAR_SPECTRUM      ? "AngularSpectrum"
+        : s_.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION ? "FresnelDiffraction"
+                                                                  : "";
+    if (!kind.empty()) {
+      const auto [begin, end] = boost::vertices(spec_);
+      for (auto vertex = begin; vertex != end; ++vertex) {
+        const auto &node = spec_[*vertex];
+        if (node.kind == kind)
+          nodes.push_back(node.name);
+      }
+    }
+  }
+
+  if (nodes.empty()) {
+    logger()->warn("[Manager::update_focus] no focus node found for the current spatial method");
+    return;
+  }
+
+  for (const auto &node : nodes) {
+    auto payload = nlohmann::json{{"type", "focus_update"}, {"z", z}};
+    if (!scheduler_->ui_try_send(node, std::move(payload)))
+      logger()->warn("[Manager::update_focus] focus node '{}' unreachable", node);
+  }
 }
 
 void Manager::update_pipeline(const Settings &settings) {
@@ -969,8 +1003,7 @@ void Manager::poll_events() {
 
       if (s_.recording_motion_compensation &&
           !scheduler_->ui_try_send("registration", nlohmann::json{{"type", "stop_recording"}})) {
-        logger()->error(
-            "[Manager::poll_events] Failed to enqueue registration stop after failure");
+        logger()->error("[Manager::poll_events] Failed to enqueue registration stop after failure");
       }
       emit raw_record_stopped_failure(QString::fromStdString(message), id);
     }

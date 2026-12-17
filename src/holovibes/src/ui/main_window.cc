@@ -394,6 +394,8 @@ MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent), session_date_(QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss")) {
   setup_main_layout();
   initialize_display_widgets();
+  render_widget_->set_focus_slider_max(
+      QSettings().value("preferences/image_rendering/focus_slider_max", 1000).toInt());
   save_persistent_state(true, QString::fromLatin1(kDefaultUiGroup));
   restore_persistent_state();
   configure_unsupported_features();
@@ -610,7 +612,7 @@ void MainWindow::refresh_visualization_availability() {
       autofocus->is_z8_enabled() || autofocus->is_z9_enabled() || autofocus->is_z10_enabled();
   const bool single_reference_slopes = !autofocus->use_graph_laplacian();
   const bool registration_enabled    = view_widget_->is_registration_enabled();
-  const bool cuts_supported           = render_widget_->is_3d_cuts_supported();
+  const bool cuts_supported          = render_widget_->is_3d_cuts_supported();
 
   const auto autofocus_message = tr("Enable Auto Focus to generate this visualization.");
   const auto zernike_order_message =
@@ -1916,10 +1918,13 @@ void MainWindow::reload_settings_file() {
 }
 
 void MainWindow::show_preferences() {
-  show_preferences_dialog(this, *pipeline_manager_, [this]() {
-    update_processed_recording_frame_count();
-    update_if_running();
-  });
+  show_preferences_dialog(
+      this, *pipeline_manager_,
+      [this]() {
+        update_processed_recording_frame_count();
+        update_if_running();
+      },
+      [this](int value) { render_widget_->set_focus_slider_max(value); });
 }
 
 void MainWindow::update_processed_recording_frame_count() {
@@ -2409,7 +2414,7 @@ void MainWindow::on_import_start_clicked() {
   refresh_command_bar();
   pipeline::Settings settings = get_pipeline_settings();
   applied_settings_           = settings;
-  auto               update   = [=]() { pipeline_manager_->update_pipeline(settings); };
+  auto update                 = [=]() { pipeline_manager_->update_pipeline(settings); };
 
   HOLOVIBES_CHECK(QMetaObject::invokeMethod(pipeline_manager_, update, Qt::QueuedConnection));
 
@@ -2670,6 +2675,13 @@ void MainWindow::setup_validation_connections() {
   connect(import_widget_, &ImportWidget::settings_changed, this, cb);
   connect(export_widget_, &ExportWidget::settings_changed, this, cb);
   connect(render_widget_, &ImageRenderingWidget::settings_changed, this, cb);
+  connect(render_widget_, &ImageRenderingWidget::focus_update, this, [this](int value) {
+    auto update = [manager = pipeline_manager_, value]() {
+      manager->update_focus(static_cast<float>(value) * 1e-3f);
+    };
+    HOLOVIBES_CHECK(
+        QMetaObject::invokeMethod(pipeline_manager_, std::move(update), Qt::QueuedConnection));
+  });
   connect(pipeline_queues_widget_, &PipelineQueuesWidget::settings_changed, this, cb);
   connect(view_widget_, &ViewWidget::settings_changed, this, cb);
   connect(display_workspace_, &VisualizationWorkspace::visualization_preferences_changed, this, cb);

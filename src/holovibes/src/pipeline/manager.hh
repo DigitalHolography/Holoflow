@@ -114,6 +114,9 @@ public:
   /// are open. Falls back to update_pipeline() when the graph cannot take the new bands.
   void update_cut_ranges(const Settings &settings);
 
+  /// @brief Updates propagation distance without rebuilding the running pipeline.
+  void update_focus(float z);
+
 signals:
   // Lifecycle signals
   void start_pipeline_success();

@@ -76,6 +76,7 @@ public:
   void set_time_window(int value);
   void set_lambda(int value);
   void set_focus(int value);
+  void set_focus_slider_max(int value);
   void set_asp_padding_enabled(bool enabled);
   void set_asp_padded_width(int value);
   void set_asp_padded_height(int value);
@@ -135,6 +136,7 @@ public:
 
 signals:
   void settings_changed();
+  void focus_update(int value);
   void spatial_contrast_enabled_changed(bool enabled);
   void spatial_contrast_display_range_changed(float minimum, float maximum);
 

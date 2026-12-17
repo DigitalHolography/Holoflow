@@ -416,8 +416,6 @@ public:
   bool                                graph_capture_enabled = true;
 
   // -- ISyncTask interface ------------------------------------------------------------------------
-  bool supports_cuda_graph() const noexcept override { return true; }
-
   void record_cuda_graph(holoflow::core::CudaGraphCtx &ctx) override {
     std::atomic<bool>       cancelled{false};
     holoflow::core::SyncCtx execution{ctx.inputs, ctx.outputs, &cancelled, nullptr, nullptr};
@@ -425,6 +423,17 @@ public:
   }
 
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
+    while (ctx.event_reader) {
+      auto event = ctx.event_reader->try_pop();
+      if (!event)
+        break;
+      if (event->direction == holoflow_event::EventDirection::ToNode &&
+          event->data.value("type", std::string{}) == "focus_update") {
+        auto updated = settings;
+        updated.z    = event->data.at("z").get<float>();
+        update_propagation_distance(updated, stream);
+      }
+    }
     if (stream == nullptr)
       return enqueue(ctx);
 
