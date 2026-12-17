@@ -191,10 +191,10 @@ void ExportWidget::setup_ui() {
 
   layout->addWidget(new QLabel("File name", content_container_), row, 0);
   file_name_template_edit_ = new QLineEdit(content_container_);
-  file_name_template_edit_->setText("{patient}_{eye}_{date}");
+  file_name_template_edit_->setText("{date}");
   file_name_template_edit_->setToolTip(
-      "File name template (without extension). Available placeholders, case insensitive:\n"
-      "{patient}: patient field\n{eye}: eye field\n{date}: YYYYMMDD_HHMMSS.\n"
+      "File name template (without extension). Available placeholder, case insensitive:\n"
+      "{date}: YYYYMMDD_HHMMSS.\n"
       "An acquisition number (AQ001, AQ002, ...) is added; existing names are skipped.");
   layout->addWidget(file_name_template_edit_, row, 1);
   ++row;
