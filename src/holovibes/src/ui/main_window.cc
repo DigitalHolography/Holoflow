@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "ui/main_window.hh"
+#include "ui/pipeline_queue_estimator.hh"
 
 #include <QAction>
 #include <QCheckBox>
@@ -2164,9 +2165,8 @@ void MainWindow::reset_pipeline_ui_after_stop() {
 }
 
 void MainWindow::update_queue_memory_estimate() {
-  QSize         dims(0, 0);
-  constexpr int kBitsPerByte = 8;
-  int           bits         = kDefaultSourceBitsPerPixel;
+  QSize dims(0, 0);
+  int   bits = kDefaultSourceBitsPerPixel;
   try {
     dims = guess_source_dims();
     bits = import_widget_->is_camera_mode()
@@ -2177,60 +2177,11 @@ void MainWindow::update_queue_memory_estimate() {
                      .bits_per_pixel;
   } catch (...) {
   }
-  const auto       pixels          = static_cast<qulonglong>((std::max)(0, dims.width())) *
-                                     static_cast<qulonglong>((std::max)(0, dims.height()));
-  const int        bytes_per_pixel = (std::max)(1, (bits + kBitsPerByte - 1) / kBitsPerByte);
-  const auto       frame           = pixels * static_cast<qulonglong>(bytes_per_pixel);
-  const auto       f32_frame       = pixels * sizeof(float);
-  const auto       depths          = pipeline_queues_widget_->manual_queue_depths();
-  const auto       settings        = get_pipeline_settings();
-  const qulonglong input_batch     = static_cast<qulonglong>((std::max)(1, settings.load_batch));
-  std::array<qulonglong, pipeline::kManualQueueDepthCount> estimates{};
-  const auto bytes_per_frame = static_cast<qulonglong>(frame);
-  const auto time_window =
-      static_cast<qulonglong>((std::max)(1, render_widget_->get_time_window()));
-  const auto time_stride =
-      static_cast<qulonglong>((std::max)(1, render_widget_->get_time_stride()));
-  const auto target = [&depths](std::size_t i) {
-    return static_cast<qulonglong>((std::max)(1, depths[i]));
-  };
-  const auto gcd = [](qulonglong a, qulonglong b) {
-    while (b != 0) {
-      const auto remainder = a % b;
-      a                    = b;
-      b                    = remainder;
-    }
-    return a;
-  };
-  const auto batch_queue_bytes = [&gcd](qulonglong input, qulonglong stride, qulonglong capacity,
-                                        qulonglong bytes_per_slot) {
-    const auto alignment  = input / gcd(input, stride) * stride;
-    const auto threshold  = (std::max)(capacity, stride) + input;
-    const auto slot_count = ((threshold + alignment - 1) / alignment) * alignment;
-    return slot_count * bytes_per_slot;
-  };
-  // BatchQueueFactory stores slots=LCM(input batch, stride, max(target, stride)+input batch).
-  estimates[static_cast<std::size_t>(pipeline::ManualQueueIndex::RawDisplay)] =
-      batch_queue_bytes(input_batch, 1, target(0), bytes_per_frame);
-  estimates[static_cast<std::size_t>(pipeline::ManualQueueIndex::GpuInput)] =
-      batch_queue_bytes(input_batch, time_stride, target(1), bytes_per_frame);
-  estimates[static_cast<std::size_t>(pipeline::ManualQueueIndex::TimeFrequencyInput)] =
-      batch_queue_bytes(1, 1, target(2), f32_frame * time_window);
-  const auto delay = (time_window - 1) / 2;
-  // DualReaderBatchQueueFactory aligns to the one-item transformed input batch, then
-  // includes the requested capacity, input batch, startup delay, and one guard slot.
-  const auto dual_slots = target(3) + 1 + delay + 1;
-  estimates[static_cast<std::size_t>(pipeline::ManualQueueIndex::TimingDualReader)] =
-      dual_slots * f32_frame * time_window;
-  for (std::size_t i = 4; i < estimates.size(); ++i)
-    estimates[i] = target(i) * bytes_per_frame;
-  estimates[static_cast<std::size_t>(pipeline::ManualQueueIndex::ProcessedRecording)] =
-      target(10) * bytes_per_frame;
-  estimates[static_cast<std::size_t>(pipeline::ManualQueueIndex::ProcessedDisplay)] =
-      target(11) * bytes_per_frame;
-  estimates[static_cast<std::size_t>(pipeline::ManualQueueIndex::SlidingAverage)] =
-      (target(12) + static_cast<qulonglong>((std::max)(1, settings.pp_accumulation))) *
-      bytes_per_frame;
+  const auto settings = get_pipeline_settings();
+  const auto estimate = PipelineQueueEstimator::estimate(
+      settings, static_cast<qulonglong>((std::max)(0, dims.width())),
+      static_cast<qulonglong>((std::max)(0, dims.height())),
+      static_cast<qulonglong>((std::max)(1, (bits + 7) / 8)));
   qulonglong     ram_total = 0, vram_total = 0;
   MEMORYSTATUSEX mem{};
   mem.dwLength = static_cast<DWORD>(sizeof(mem));
@@ -2239,7 +2190,10 @@ void MainWindow::update_queue_memory_estimate() {
   std::size_t free_bytes = 0, total_bytes = 0;
   if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess)
     vram_total = total_bytes;
-  pipeline_queues_widget_->set_memory_estimates(estimates, ram_total, vram_total);
+  std::array<qulonglong, pipeline::kManualQueueDepthCount> bytes{};
+  for (std::size_t i = 0; i < bytes.size(); ++i)
+    bytes[i] = estimate.bytes[i];
+  pipeline_queues_widget_->set_memory_estimates(bytes, estimate.active, ram_total, vram_total);
 }
 
 void MainWindow::on_memory_metrics_updated(qulonglong used_vram, qulonglong total_vram,
