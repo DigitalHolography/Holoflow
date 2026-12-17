@@ -22,12 +22,14 @@
 #include <QDir>
 #include <QDoubleSpinBox>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QMessageBox>
 #include <QSpinBox>
 #include <QStackedLayout>
 #include <QStandardPaths>
@@ -204,6 +206,8 @@ void ImportWidget::connect_signals() {
   connect(start_button_, &QPushButton::clicked, this, &ImportWidget::start_clicked);
   connect(stop_button_, &QPushButton::clicked, this, &ImportWidget::stop_clicked);
   connect(browse_button_, &QPushButton::clicked, this, &ImportWidget::browse_clicked);
+  connect(camera_config_browse_button_, &QPushButton::clicked, this,
+          &ImportWidget::browse_camera_config);
 
   // Emit settings_changed for all control changes
   connect(file_line_edit_, &QLineEdit::editingFinished, this, &ImportWidget::update_source);
@@ -287,13 +291,70 @@ QWidget *ImportWidget::create_camera_page() {
   ++row;
 
   grid->addWidget(new QLabel("Config File", page), row, 0);
-  camera_config_combo_ = create_combo_box(page, load_available_camera_configs());
-  grid->addWidget(camera_config_combo_, row, 1);
+  auto *config_row    = new QWidget(page);
+  auto *config_layout = new QHBoxLayout(config_row);
+  config_layout->setContentsMargins(0, 0, 0, 0);
+  config_layout->setSpacing(4);
+  camera_config_combo_ = create_combo_box(config_row, load_available_camera_configs());
+  config_layout->addWidget(camera_config_combo_, 1);
+  camera_config_browse_button_ = new QPushButton("...", config_row);
+  camera_config_browse_button_->setFixedWidth(30);
+  camera_config_browse_button_->setToolTip("Browse for a camera configuration JSON file");
+  config_layout->addWidget(camera_config_browse_button_);
+  grid->addWidget(config_row, row, 1);
   ++row;
 
   grid->setRowStretch(row, 1);
 
   return page;
+}
+
+void ImportWidget::browse_camera_config() {
+  const QString app_data_base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+  const QString config_directory =
+      QDir(app_data_base)
+          .filePath(QCoreApplication::applicationVersion() + QStringLiteral("/camera_configs"));
+  QDir().mkpath(config_directory);
+  const QString source_path = QFileDialog::getOpenFileName(
+      this, tr("Select Camera Configuration"), config_directory, tr("JSON files (*.json)"));
+  if (source_path.isEmpty()) {
+    return;
+  }
+
+  const QFileInfo source_info(source_path);
+  const QString   target_path =
+      QDir(config_directory).filePath(source_info.completeBaseName() + QStringLiteral(".json"));
+  const QString source_canonical = source_info.canonicalFilePath();
+  const QString target_canonical = QFileInfo(target_path).canonicalFilePath();
+  const bool    same_file = !source_canonical.isEmpty() && source_canonical == target_canonical;
+  if (!same_file) {
+    if (QFileInfo::exists(target_path)) {
+      const auto answer =
+          QMessageBox::question(this, tr("Replace Camera Configuration"),
+                                tr("A camera configuration named '%1' already exists. Replace it?")
+                                    .arg(QFileInfo(target_path).fileName()),
+                                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+      if (answer != QMessageBox::Yes) {
+        return;
+      }
+      if (!QFile::remove(target_path)) {
+        QMessageBox::warning(this, tr("Camera Configuration"),
+                             tr("Could not replace the existing camera configuration."));
+        return;
+      }
+    }
+    if (!QFile::copy(source_path, target_path)) {
+      QMessageBox::warning(this, tr("Camera Configuration"),
+                           tr("Could not copy the selected camera configuration."));
+      return;
+    }
+  }
+
+  const QString config_name = QFileInfo(target_path).completeBaseName();
+  if (camera_config_combo_->findText(config_name) < 0) {
+    camera_config_combo_->addItem(config_name);
+  }
+  camera_config_combo_->setCurrentText(config_name);
 }
 
 QStringList ImportWidget::load_available_camera_configs() {
