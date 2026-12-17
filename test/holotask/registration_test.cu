@@ -362,4 +362,123 @@ TEST(RegistrationTest, RejectsUncorrelatedAndExcessiveMotion) {
   EXPECT_FALSE(registration.valid());
 }
 
+// ---- Live registration robustness ---------------------------------------------------------------
+
+std::vector<float> add_noise(const std::vector<float> &image, uint32_t seed, float amplitude) {
+  std::vector<float> noisy(image.size());
+  uint32_t           state = seed * 2654435761u + 1u;
+  for (size_t i = 0; i < image.size(); ++i) {
+    state    = state * 1664525u + 1013904223u;
+    noisy[i] = image[i] + amplitude * (static_cast<float>(state >> 8) / 16777216.0f - 0.5f);
+  }
+  return noisy;
+}
+
+TEST(RegistrationTest, LiveTracksNoisyMotionWithoutDrift) {
+  constexpr size_t height    = 80;
+  constexpr size_t width     = 96;
+  const auto       reference = make_reference(height, width);
+  RegistrationHarness registration(height, width, true);
+  (void)registration.execute(add_noise(reference, 0, 40.0f));
+
+  // Integer motion keeps the expected output exact, so any residual is noise or a wrong shift.
+  const std::array<std::pair<int, int>, 12> track{{{1, 0},
+                                                   {2, -1},
+                                                   {4, -2},
+                                                   {6, -3},
+                                                   {5, -5},
+                                                   {3, -6},
+                                                   {0, -4},
+                                                   {-3, -2},
+                                                   {-5, 0},
+                                                   {-4, 3},
+                                                   {-1, 2},
+                                                   {0, 0}}};
+  uint32_t seed = 1;
+  for (const auto [dx, dy] : track) {
+    const auto moved   = translate_bilinear(reference, height, width, static_cast<float>(dx),
+                                            static_cast<float>(dy));
+    const auto noisy   = add_noise(moved, seed++, 40.0f);
+    const auto aligned = registration.execute(noisy);
+    const auto expected = translate_bilinear(noisy, height, width, static_cast<float>(-dx),
+                                             static_cast<float>(-dy));
+    EXPECT_EQ(aligned, expected) << "dx=" << dx << " dy=" << dy;
+  }
+}
+
+TEST(RegistrationTest, LiveCorrectsSuddenJumpOnTheSameFrame) {
+  constexpr size_t height    = 80;
+  constexpr size_t width     = 96;
+  const auto       reference = make_reference(height, width);
+  RegistrationHarness registration(height, width, true);
+  for (int i = 0; i < 4; ++i)
+    EXPECT_EQ(registration.execute(reference), reference);
+
+  // A temporally smoothed correlation map would still report the old position here.
+  const auto jumped = translate_bilinear(reference, height, width, 12.0f, -9.0f);
+  EXPECT_EQ(registration.execute(jumped), reference);
+}
+
+TEST(RegistrationTest, LiveOutlierFrameKeepsShiftAndReference) {
+  constexpr size_t height    = 80;
+  constexpr size_t width     = 96;
+  const auto       reference = make_reference(height, width);
+  const auto       moved     = translate_bilinear(reference, height, width, 6.0f, 3.0f);
+  RegistrationHarness registration(height, width, true);
+  (void)registration.execute(reference);
+  EXPECT_EQ(registration.execute(moved), reference);
+
+  // An unrelated frame must not move the display to a random peak or replace the reference.
+  std::vector<float> outlier(reference.size());
+  for (size_t i = 0; i < outlier.size(); ++i)
+    outlier[i] = static_cast<float>((i * 7919 + 104729) % 1009) - 504.0f;
+  EXPECT_EQ(registration.execute(outlier),
+            translate_bilinear(outlier, height, width, -6.0f, -3.0f));
+  const std::vector<float> blank(reference.size(), 0.0f);
+  for (const auto value : registration.execute(blank))
+    EXPECT_EQ(value, 0.0f);
+
+  const auto moved_again = translate_bilinear(reference, height, width, -5.0f, 7.0f);
+  EXPECT_EQ(registration.execute(moved_again), reference);
+}
+
+TEST(RegistrationTest, LiveWaitsForUsableReference) {
+  constexpr size_t height    = 80;
+  constexpr size_t width     = 96;
+  const auto       reference = make_reference(height, width);
+  RegistrationHarness registration(height, width, true);
+  const std::vector<float> flat(reference.size(), 7.5f);
+  EXPECT_EQ(registration.execute(flat), flat);
+  EXPECT_EQ(registration.execute(reference), reference);
+
+  const auto moved = translate_bilinear(reference, height, width, -4.0f, 5.0f);
+  EXPECT_EQ(registration.execute(moved), reference);
+}
+
+// ---- Reference averaging ------------------------------------------------------------------------
+
+TEST(RegistrationTest, ExportAveragedReferenceAlignsNoisyFrames) {
+  constexpr size_t height    = 80;
+  constexpr size_t width     = 96;
+  const auto       reference = make_reference(height, width);
+  RegistrationHarness registration(height, width);
+  registration.start_recording();
+
+  uint32_t seed = 100;
+  // The first frames build the averaged reference; later ones are registered against it.
+  for (int i = 0; i < 16; ++i) {
+    const float dx      = static_cast<float>((i * 5) % 9) - 4.0f + 0.5f * static_cast<float>(i % 2);
+    const float dy      = static_cast<float>((i * 3) % 7) - 3.0f;
+    const auto  moved   = translate_bilinear(reference, height, width, dx, dy);
+    const auto  noisy   = add_noise(moved, seed++, 40.0f);
+    const auto  aligned = registration.execute(noisy);
+    EXPECT_TRUE(registration.valid()) << "frame " << i;
+    if (i == 0)
+      continue;
+    // Alignment is relative to the first frame, which was moved by (-4, -3).
+    const auto expected = translate_bilinear(reference, height, width, -4.0f, -3.0f);
+    EXPECT_LT(mse(aligned, expected), 0.5 * mse(noisy, expected)) << "frame " << i;
+  }
+}
+
 } // namespace
