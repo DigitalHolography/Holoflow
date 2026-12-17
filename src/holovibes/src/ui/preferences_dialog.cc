@@ -34,6 +34,8 @@
 #include <QStringList>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <limits>
+#include <utility>
 
 #include "pipeline/manager.hh"
 #include "ui/settings_browser_widget.hh"
@@ -46,6 +48,18 @@ namespace {
 constexpr auto kKeepCurrentConfigKey        = "preferences/always_keep_current_config";
 constexpr auto kAutoProcessedRecordCountKey = "preferences/auto_processed_record_count";
 constexpr auto kSaveControlsLayoutKey       = "preferences/save_controls_layout_on_exit";
+constexpr auto kFocusSliderMinKey           = "preferences/image_rendering/focus_slider_min";
+constexpr auto kFocusSliderMaxKey           = "preferences/image_rendering/focus_slider_max";
+constexpr int  kDefaultFocusSliderMin       = 1;
+constexpr int  kDefaultFocusSliderMax       = 1000;
+
+std::pair<int, int> focus_slider_range(const QSettings &settings) {
+  const int minimum = settings.value(kFocusSliderMinKey, kDefaultFocusSliderMin).toInt();
+  const int maximum = settings.value(kFocusSliderMaxKey, kDefaultFocusSliderMax).toInt();
+  if (minimum <= 0 || minimum >= maximum)
+    return {kDefaultFocusSliderMin, kDefaultFocusSliderMax};
+  return {minimum, maximum};
+}
 
 void save_graph_preferences(QSettings                                             &settings,
                             const holoflow::core::GraphSpecDumpPreferences        &spec,
@@ -175,9 +189,11 @@ public:
   using GraphCompiledDumpPreferences = holoflow::runtime::GraphCompiledDumpPreferences;
 
   PreferencesDialog(QWidget *parent, holovibes::pipeline::Manager &manager,
-                    std::function<void()> on_auto_count_changed)
+                    std::function<void()>         on_auto_count_changed,
+                    std::function<void(int, int)> on_focus_slider_range_changed)
       : QDialog(parent), manager_(manager),
-        on_auto_count_changed_(std::move(on_auto_count_changed)) {
+        on_auto_count_changed_(std::move(on_auto_count_changed)),
+        on_focus_slider_range_changed_(std::move(on_focus_slider_range_changed)) {
     setWindowTitle(tr("Preferences"));
     setMinimumSize(640, 420);
     resize(900, 620);
@@ -208,6 +224,17 @@ public:
     add_checkbox_row(import_form, keep_current_config_checkbox_, tr("Always keep current config"));
     import_group_box->setLayout(import_form);
     add_category(import_group_box);
+
+    auto *image_rendering_group_box                 = new QGroupBox(tr("Image rendering"), this);
+    auto *image_rendering_form                      = new QFormLayout();
+    const auto [focus_slider_min, focus_slider_max] = focus_slider_range(QSettings());
+    focus_slider_min_spin_ = create_spin_box(this, 1, focus_slider_max - 1, focus_slider_min);
+    focus_slider_max_spin_ = create_spin_box(this, focus_slider_min + 1,
+                                             std::numeric_limits<int>::max(), focus_slider_max);
+    add_control_row(image_rendering_form, focus_slider_min_spin_, tr("Focus slider's min"));
+    add_control_row(image_rendering_form, focus_slider_max_spin_, tr("Focus slider's max"));
+    image_rendering_group_box->setLayout(image_rendering_form);
+    add_category(image_rendering_group_box);
 
     auto *recording_group_box = new QGroupBox(tr("Recording"), this);
     auto *recording_form      = new QFormLayout();
@@ -557,6 +584,11 @@ private:
     settings.setValue(kAutoProcessedRecordCountKey,
                       auto_processed_record_count_checkbox_->isChecked());
     settings.setValue(kSaveControlsLayoutKey, save_controls_layout_checkbox_->isChecked());
+    const auto [old_focus_slider_min, old_focus_slider_max] = focus_slider_range(settings);
+    const int focus_slider_min                              = focus_slider_min_spin_->value();
+    const int focus_slider_max                              = focus_slider_max_spin_->value();
+    settings.setValue(kFocusSliderMinKey, focus_slider_min);
+    settings.setValue(kFocusSliderMaxKey, focus_slider_max);
     const QString theme_id = theme_combo_->currentData().toString();
     save_theme_id(settings, theme_id);
     save_graph_preferences(settings, graph_spec_dump_preferences, graph_compiled_dump_preferences);
@@ -564,6 +596,8 @@ private:
     apply_saved_theme(*qApp, settings);
     if (auto_count_changed)
       on_auto_count_changed_();
+    if (old_focus_slider_min != focus_slider_min || old_focus_slider_max != focus_slider_max)
+      on_focus_slider_range_changed_(focus_slider_min, focus_slider_max);
   }
 
   void connect_signals() {
@@ -614,6 +648,16 @@ private:
             &QCheckBox::toggled, this, [this](bool) { apply_button_->setEnabled(true); });
     connect(runtime_failure_graph_checkbox_, &QCheckBox::toggled, this,
             [this](bool) { apply_button_->setEnabled(true); });
+    connect(focus_slider_min_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
+            [this](int value) {
+              focus_slider_max_spin_->setMinimum(value + 1);
+              apply_button_->setEnabled(true);
+            });
+    connect(focus_slider_max_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
+            [this](int value) {
+              focus_slider_min_spin_->setMaximum(value - 1);
+              apply_button_->setEnabled(true);
+            });
     connect(keep_current_config_checkbox_, &QCheckBox::toggled, this,
             [this](bool) { apply_button_->setEnabled(true); });
     connect(auto_processed_record_count_checkbox_, &QCheckBox::toggled, this,
@@ -629,6 +673,7 @@ private:
 
   holovibes::pipeline::Manager &manager_;
   std::function<void()>         on_auto_count_changed_;
+  std::function<void(int, int)> on_focus_slider_range_changed_;
 
   QPushButton *apply_button_ = nullptr;
 
@@ -672,6 +717,8 @@ private:
   QCheckBox                          *keep_current_config_checkbox_         = nullptr;
   QCheckBox                          *auto_processed_record_count_checkbox_ = nullptr;
   QCheckBox                          *save_controls_layout_checkbox_        = nullptr;
+  QSpinBox                           *focus_slider_min_spin_                = nullptr;
+  QSpinBox                           *focus_slider_max_spin_                = nullptr;
   QComboBox                          *theme_combo_                          = nullptr;
   QPushButton                        *delete_theme_button_                  = nullptr;
 };
@@ -679,8 +726,10 @@ private:
 } // namespace
 
 void show_preferences_dialog(QWidget *parent, pipeline::Manager &manager,
-                             std::function<void()> on_auto_count_changed) {
-  PreferencesDialog dialog(parent, manager, std::move(on_auto_count_changed));
+                             std::function<void()>         on_auto_count_changed,
+                             std::function<void(int, int)> on_focus_slider_range_changed) {
+  PreferencesDialog dialog(parent, manager, std::move(on_auto_count_changed),
+                           std::move(on_focus_slider_range_changed));
   dialog.exec();
 }
 

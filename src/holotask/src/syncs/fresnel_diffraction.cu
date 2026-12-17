@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <list>
+#include <mutex>
 #include <ranges>
 #include <string>
 #include <vector>
@@ -414,9 +415,14 @@ public:
   static constexpr size_t             graph_cache_capacity = 128;
   std::list<detail::FresnelCudaGraph> graphs;
   bool                                graph_capture_enabled = true;
+  std::mutex                          focus_mutex;
 
   // -- ISyncTask interface ------------------------------------------------------------------------
   bool supports_cuda_graph() const noexcept override { return true; }
+
+  void prepare_cuda_graph_launch(holoflow::core::SyncCtx &ctx) override {
+    process_focus_updates(ctx);
+  }
 
   void record_cuda_graph(holoflow::core::CudaGraphCtx &ctx) override {
     std::atomic<bool>       cancelled{false};
@@ -425,6 +431,7 @@ public:
   }
 
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
+    process_focus_updates(ctx);
     if (stream == nullptr)
       return enqueue(ctx);
 
@@ -490,6 +497,27 @@ public:
   }
 
   // -- Update utilities ---------------------------------------------------------------------------
+  void process_focus_updates(holoflow::core::SyncCtx &ctx) {
+    if (!ctx.event_reader)
+      return;
+
+    std::unique_lock lock(focus_mutex, std::try_to_lock);
+    if (!lock.owns_lock())
+      return;
+
+    bool updated = false;
+    while (auto event = ctx.event_reader->try_pop()) {
+      if (event->direction == holoflow_event::EventDirection::ToNode &&
+          event->data.value("type", std::string{}) == "focus_update") {
+        settings.z = event->data.at("z").get<float>();
+        updated    = true;
+      }
+    }
+
+    if (updated)
+      update_quadratic_lens(d_lens.get(), width, height, settings, stream);
+  }
+
   void update_stream(cudaStream_t new_stream) {
     if (stream != new_stream) {
       stream = new_stream;
@@ -500,6 +528,7 @@ public:
 
   void update_propagation_distance(const FresnelDiffractionSettings &new_settings,
                                    cudaStream_t                      new_stream) {
+    std::lock_guard lock(focus_mutex);
     update_stream(new_stream);
     update_quadratic_lens(d_lens.get(), width, height, new_settings, stream);
     settings = new_settings;

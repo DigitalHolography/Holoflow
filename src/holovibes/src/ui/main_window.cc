@@ -105,6 +105,10 @@ constexpr float kPctClipUpperPercent         = 99.98f;
 constexpr auto  kKeepCurrentConfigKey        = "preferences/always_keep_current_config";
 constexpr auto  kSaveControlsLayoutKey       = "preferences/save_controls_layout_on_exit";
 constexpr auto  kAutoProcessedRecordCountKey = "preferences/auto_processed_record_count";
+constexpr auto  kFocusSliderMinKey           = "preferences/image_rendering/focus_slider_min";
+constexpr auto  kFocusSliderMaxKey           = "preferences/image_rendering/focus_slider_max";
+constexpr int   kDefaultFocusSliderMin       = 1;
+constexpr int   kDefaultFocusSliderMax       = 1000;
 constexpr auto  kLastSettingsFileKey         = "settings/last_file";
 constexpr auto  kLastLoadedSettingsFileKey   = "settings/last_loaded_file";
 constexpr auto  kCurrentUiGroup              = "ui/current";
@@ -395,6 +399,14 @@ MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent), session_date_(QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss")) {
   setup_main_layout();
   initialize_display_widgets();
+  const QSettings settings;
+  int             minimum = settings.value(kFocusSliderMinKey, kDefaultFocusSliderMin).toInt();
+  int             maximum = settings.value(kFocusSliderMaxKey, kDefaultFocusSliderMax).toInt();
+  if (minimum <= 0 || minimum >= maximum) {
+    minimum = kDefaultFocusSliderMin;
+    maximum = kDefaultFocusSliderMax;
+  }
+  render_widget_->set_focus_slider_range(minimum, maximum);
   save_persistent_state(true, QString::fromLatin1(kDefaultUiGroup));
   restore_persistent_state();
   configure_unsupported_features();
@@ -1917,10 +1929,15 @@ void MainWindow::reload_settings_file() {
 }
 
 void MainWindow::show_preferences() {
-  show_preferences_dialog(this, *pipeline_manager_, [this]() {
-    update_processed_recording_frame_count();
-    update_if_running();
-  });
+  show_preferences_dialog(
+      this, *pipeline_manager_,
+      [this]() {
+        update_processed_recording_frame_count();
+        update_if_running();
+      },
+      [this](int minimum, int maximum) {
+        render_widget_->set_focus_slider_range(minimum, maximum);
+      });
 }
 
 void MainWindow::update_processed_recording_frame_count() {
@@ -2634,6 +2651,13 @@ void MainWindow::setup_validation_connections() {
   connect(import_widget_, &ImportWidget::settings_changed, this, cb);
   connect(export_widget_, &ExportWidget::settings_changed, this, cb);
   connect(render_widget_, &ImageRenderingWidget::settings_changed, this, cb);
+  connect(render_widget_, &ImageRenderingWidget::focus_update, this, [this](int value) {
+    auto update = [manager = pipeline_manager_, value]() {
+      manager->update_focus(static_cast<float>(value) * 1e-3f);
+    };
+    HOLOVIBES_CHECK(
+        QMetaObject::invokeMethod(pipeline_manager_, std::move(update), Qt::QueuedConnection));
+  });
   connect(pipeline_queues_widget_, &PipelineQueuesWidget::settings_changed, this, cb);
   connect(view_widget_, &ViewWidget::settings_changed, this, cb);
   connect(display_workspace_, &VisualizationWorkspace::visualization_preferences_changed, this, cb);

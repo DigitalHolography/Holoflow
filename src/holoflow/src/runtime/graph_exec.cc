@@ -955,6 +955,13 @@ void Scheduler::Impl::run_section(int section_id) {
             auto      &graphs  = *graph_it->second;
             const auto variant = graphs.variant(res_.storages);
             if (variant) {
+              for (const auto vertex : sec.sync_topo) {
+                const auto idx = boost::get(boost::vertex_index, graph_, vertex);
+                auto      &nrt = node_rts_.at(idx);
+                HOLOFLOW_CHECK(std::holds_alternative<SyncRt>(nrt));
+                auto &srt = std::get<SyncRt>(nrt);
+                srt.task->prepare_cuda_graph_launch(srt.ctx);
+              }
               const auto started = std::chrono::steady_clock::now();
               {
                 nvtx3::scoped_range launch_range{"CUDA graph launch"};

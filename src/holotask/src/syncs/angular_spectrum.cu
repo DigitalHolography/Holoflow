@@ -403,9 +403,29 @@ public:
   DevPtr<void>           d_caller_info;
   std::vector<char>      load_lto;
   std::vector<char>      transfer_function_lto;
+  cudaStream_t           stream_ = nullptr;
 
   // -- ISyncTask interface ------------------------------------------------------------------------
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
+    while (ctx.event_reader) {
+      auto event = ctx.event_reader->try_pop();
+      if (!event)
+        break;
+      if (event->direction == holoflow_event::EventDirection::ToNode &&
+          event->data.value("type", std::string{}) == "focus_update") {
+        settings.z   = event->data.at("z").get<float>();
+        auto updated = make_transfer_function(
+            settings.padding.has_value() ? settings.padding->width
+                                         : static_cast<int>(idesc.shape[idesc.rank() - 1]),
+            settings.padding.has_value() ? settings.padding->height
+                                         : static_cast<int>(idesc.shape[idesc.rank() - 2]),
+            settings);
+        d_transfer_function = std::move(updated);
+        ApplyTransferFunctionCallerInfo info{.transfer_function = d_transfer_function.get()};
+        CUDA_CHECK(cudaMemcpyAsync(d_caller_info.get(), &info, sizeof(info), cudaMemcpyHostToDevice,
+                                   stream_));
+      }
+    }
     auto *odata = reinterpret_cast<cuFloatComplex *>(ctx.outputs[0].data());
 
     if (settings.padding.has_value()) {
@@ -432,6 +452,7 @@ public:
 
   // -- Update utilities ---------------------------------------------------------------------------
   void update_stream(cudaStream_t new_stream) {
+    stream_ = new_stream;
     CUFFT_CHECK(cufftSetStream(fwd_plan.get(), new_stream));
     CUFFT_CHECK(cufftSetStream(inv_plan.get(), new_stream));
   }
@@ -575,6 +596,7 @@ AngularSpectrumFactory::create(std::span<const holoflow::core::TDesc> input_desc
   task->d_caller_info         = std::move(d_info);
   task->load_lto              = std::move(load_lto);
   task->transfer_function_lto = std::move(transfer_function_lto);
+  task->stream_               = ctx.stream;
 
   return task;
 }

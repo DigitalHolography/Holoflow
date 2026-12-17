@@ -27,7 +27,8 @@ class Manager;
 namespace holovibes::ui {
 
 void show_preferences_dialog(QWidget *parent, pipeline::Manager &manager,
-                             std::function<void()> on_auto_count_changed);
+                             std::function<void()>         on_auto_count_changed,
+                             std::function<void(int, int)> on_focus_slider_range_changed);
 void restore_graph_preferences(QSettings &settings, holoflow::core::GraphSpecDumpPreferences &spec,
                                holoflow::runtime::GraphCompiledDumpPreferences &compiled);
 

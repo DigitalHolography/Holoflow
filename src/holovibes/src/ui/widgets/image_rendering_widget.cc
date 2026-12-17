@@ -158,6 +158,20 @@ void ImageRenderingWidget::set_time_transform(const QString &method) {
 void ImageRenderingWidget::set_time_window(int value) { time_window_spin_->setValue(value); }
 void ImageRenderingWidget::set_lambda(int value) { lambda_spin_->setValue(value); }
 void ImageRenderingWidget::set_focus(int value) { focus_spin_->setValue(value); }
+void ImageRenderingWidget::set_focus_slider_range(int minimum, int maximum) {
+  const int current_focus = focus_spin_->value();
+  const int clamped_focus = (std::clamp)(current_focus, minimum, maximum);
+  {
+    const QSignalBlocker spin_blocker(focus_spin_);
+    const QSignalBlocker slider_blocker(focus_slider_);
+    focus_spin_->setRange(minimum, maximum);
+    focus_slider_->setRange(minimum, maximum);
+    focus_spin_->setValue(clamped_focus);
+    focus_slider_->setValue(clamped_focus);
+  }
+  if (clamped_focus != current_focus)
+    emit focus_update(clamped_focus);
+}
 void ImageRenderingWidget::set_asp_padding_enabled(bool enabled) {
   asp_padding_check_->setChecked(enabled);
 }
@@ -533,7 +547,7 @@ void ImageRenderingWidget::setup_ui() {
   add_spin_row("Focus (mm):", focus_spin_, 1, kLargeSpinMax, 380);
 
   focus_slider_ = new QSlider(Qt::Horizontal, this);
-  focus_slider_->setRange(0, 1000);
+  focus_slider_->setRange(1, 1000);
   focus_slider_->setValue(focus_spin_->value());
   layout->addWidget(focus_slider_, row, 0, 1, 2);
   ++row;
@@ -562,7 +576,7 @@ void ImageRenderingWidget::connect_signals() {
       focus_slider_->setValue(value);
       focus_slider_->blockSignals(false);
     }
-    emit settings_changed();
+    emit focus_update(value);
   });
 
   connect(focus_slider_, &QSlider::valueChanged, this, [this](int value) {
@@ -571,7 +585,7 @@ void ImageRenderingWidget::connect_signals() {
       focus_spin_->setValue(value);
       focus_spin_->blockSignals(false);
     }
-    emit settings_changed();
+    emit focus_update(value);
   });
 
   // Emit settings_changed for all control changes
