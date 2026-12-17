@@ -15,7 +15,8 @@ input:
   # Recording path; null in reusable profiles. Required for run.
   # Default: null
   # path: null
-  path: "C:\\Users\\guill\\Documents\\holofiles_data\\260108_test.holo"
+  # path: "C:\\Users\\guill\\Documents\\holofiles_data\\260108_test.holo"
+  path: "D:\\260312_GUJ_1.holo"
   # Raw recording format.
   # Allowed: auto, holo
   # Default: "auto"
@@ -111,19 +112,19 @@ cooperative_fusion: true
 algebraic_simplification: null
 # Loop complete packets until Ctrl+C or the end of Nsight capture. Automatically disables HDF5 output.
 # Default: false
-steady_state: false
+steady_state: true
 nsight:
   # Launch Nsight Systems from the CLI and save one timed capture in the output directory.
   # Default: false
-  enabled: false
+  enabled: true
   # Trace individual CUDA graph nodes or each graph as a whole.
   # Allowed: node, graph
   # Default: "node"
-  cuda_graph_trace: node
+  cuda_graph_trace: graph
   # Prefer hardware tracing when available (auto) or force software tracing.
   # Allowed: auto, software
   # Default: "auto"
-  cuda_trace: auto
+  cuda_trace: software
   # Project NVTX task names onto CUDA graph kernels. Automatically disabled for whole graphs.
   # Default: true
   task_attribution: true
@@ -134,11 +135,12 @@ nsight:
   # Seconds to capture before stopping execution automatically.
   # Default: 5.0
   # Constraints: exclusiveMinimum=0
-  capture_seconds: 1.5
+  capture_seconds: 0.5
 outputs:
   # Default: null
   # directory: null
-  directory: "C:\\Users\\guill\\Documents\\holofiles_data\\holoflow_holodoppler_out"
+  # directory: "C:\\Users\\guill\\Documents\\holofiles_data\\holoflow_holodoppler_out"
+  directory: "D:\\holoflow_holodoppler_out"
   # Reconstructed time points per batch delivered by each output stream.
   # Default: 1
   # Constraints: exclusiveMinimum=0

@@ -120,13 +120,13 @@ pipeline:
 prepare_cuda: false
 # Enable cooperative compiler fusion. Specialized fusion passes are always disabled in HoloDoppler.
 # Default: false
-cooperative_fusion: false
+cooperative_fusion: true
 # Simplify tensor algebra before fusion. Null follows cooperative_fusion.
 # Default: null
 algebraic_simplification: null
 # Loop complete packets until Ctrl+C or the end of Nsight capture. Automatically disables HDF5 output.
 # Default: false
-steady_state: false
+steady_state: true
 nsight:
   # Launch Nsight Systems from the CLI and save one timed capture in the output directory.
   # Default: false
@@ -138,18 +138,18 @@ nsight:
   # Prefer hardware tracing when available (auto) or force software tracing.
   # Allowed: auto, software
   # Default: "auto"
-  cuda_trace: auto
+  cuda_trace: software
   # Project NVTX task names onto CUDA graph kernels. Automatically disabled for whole graphs.
   # Default: true
   task_attribution: true
   # Seconds to run before starting capture.
   # Default: 2.0
   # Constraints: minimum=0
-  warmup_seconds: 2.0
+  warmup_seconds: 5.0
   # Seconds to capture before stopping execution automatically.
   # Default: 5.0
   # Constraints: exclusiveMinimum=0
-  capture_seconds: 5.0
+  capture_seconds: 1.0
 outputs:
   # Default: null
   directory: D:\holoflow_holodoppler_out
@@ -162,10 +162,10 @@ outputs:
   export_hdf5: true
   # Export descriptor and compiled graphs as DOT and SVG beside the recording output.
   # Default: false
-  export_graphs: false
+  export_graphs: true
   # Save the Holoflow runtime trace beside the recording output.
   # Default: false
-  export_perfetto: false
+  export_perfetto: true
   # Fixed: hdf5
   # Default: "hdf5"
   format: hdf5
