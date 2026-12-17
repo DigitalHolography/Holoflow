@@ -3,16 +3,16 @@
 
 |||
 |:---|:---|
-| Generated on: | 12/17/2026 - 12:55:15 PM |
+| Generated on: | 12/17/2026 - 2:12:33 PM |
 | Parser: | Cobertura |
 | Assemblies: | 7 |
 | Classes: | 12 |
 | Files: | 162 |
-| **Line coverage:** | 44.4% (7685 of 17287) |
-| Covered lines: | 7685 |
-| Uncovered lines: | 9602 |
-| Coverable lines: | 17287 |
-| Total lines: | 38604 |
+| **Line coverage:** | 44.2% (7692 of 17371) |
+| Covered lines: | 7692 |
+| Uncovered lines: | 9679 |
+| Coverable lines: | 17371 |
+| Total lines: | 38742 |
 | Covered branches: | 0 |
 | Total branches: | 0 |
 | **Method coverage:** | [Feature is only available for sponsors](https://reportgenerator.io/pro) |
@@ -42,7 +42,7 @@
 |**Name**|**Line**|**Branch**|
 |:---|---:|---:|
 |**holoflow**|**90.3%**|****|
-|include|75%||
+|include|73.7%||
 |src|90.6%||
 
 </details>
@@ -73,11 +73,11 @@
 |src|74.8%||
 
 </details>
-<details><summary>holovibes - 17.7%</summary>
+<details><summary>holovibes - 17.5%</summary>
 
 |**Name**|**Line**|**Branch**|
 |:---|---:|---:|
-|**holovibes**|**17.7%**|****|
-|src|17.7%||
+|**holovibes**|**17.5%**|****|
+|src|17.5%||
 
 </details>
