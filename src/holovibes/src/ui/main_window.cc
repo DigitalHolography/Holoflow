@@ -2466,6 +2466,14 @@ void MainWindow::on_export_record_clicked() {
   refresh_command_bar();
 
   std::filesystem::path record_path = makeRecordingPath(export_widget_->get_file_path());
+  // A filename collision can change the preview path after the first validation.
+  if (!validate_inputs()) {
+    pending_recording_acquisition_id_.reset();
+    export_widget_->set_record_enabled(export_widget_->isChecked());
+    export_widget_->set_stop_enabled(false);
+    refresh_command_bar();
+    return;
+  }
   refresh_command_bar();
   std::optional<size_t> frame_count;
   if (export_widget_->is_frame_count_enabled()) {
@@ -2719,13 +2727,12 @@ void MainWindow::setup_update_connections() {
 }
 
 void MainWindow::recording_file_path_changed() {
-  if (!pipeline_running_ ||
-      get_pipeline_settings().recording_method == pipeline::RecordingMethod::NONE ||
-      !validate_inputs())
+  const bool valid = validate_inputs();
+  if (!pipeline_running_ || !export_widget_->isChecked() || !valid)
     return;
 
-  const auto path   = export_widget_->get_file_path().toStdString();
-  auto       update = [=]() { pipeline_manager_->update_recording_path(path); };
+  const auto path = export_widget_->get_file_path().toStdString();
+  auto update     = [manager = pipeline_manager_, path]() { manager->update_recording_path(path); };
   HOLOVIBES_CHECK(QMetaObject::invokeMethod(pipeline_manager_, update, Qt::QueuedConnection));
 }
 
