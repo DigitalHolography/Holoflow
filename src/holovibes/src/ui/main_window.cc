@@ -2480,10 +2480,11 @@ MainWindow::build_validation_context(const pipeline::Settings &settings) const {
 
     if (context.load_path_exists) {
       try {
-        const auto info            = source_info_cache_.holofile(settings.load_path);
-        context.source_width       = info.width;
-        context.source_height      = info.height;
-        context.source_frame_count = info.frame_count;
+        const auto info               = source_info_cache_.holofile(settings.load_path);
+        context.source_width          = info.width;
+        context.source_height         = info.height;
+        context.source_frame_count    = info.frame_count;
+        context.source_bits_per_pixel = info.bits_per_pixel;
       } catch (...) {
         context.load_path_exists = false;
       }
@@ -2494,11 +2495,12 @@ MainWindow::build_validation_context(const pipeline::Settings &settings) const {
 
     if (context.camera_config_exists) {
       try {
-        const auto info             = source_info_cache_.camera(settings.camera_config_path,
-                                                                import_widget_->get_camera_type());
-        context.source_width        = info.width;
-        context.source_height       = info.height;
-        context.camera_config_valid = true;
+        const auto info       = source_info_cache_.camera(settings.camera_config_path,
+                                                          import_widget_->get_camera_type());
+        context.source_width  = info.width;
+        context.source_height = info.height;
+        context.source_bits_per_pixel = info.bits_per_pixel;
+        context.camera_config_valid   = true;
       } catch (...) {
         context.camera_config_valid = false;
       }
@@ -2574,10 +2576,13 @@ void MainWindow::setup_update_connections() {
 }
 
 void MainWindow::recording_file_path_changed() {
-  auto update = [=]() {
-    if (pipeline_running_)
-      pipeline_manager_->update_recording_path(export_widget_->get_file_path().toStdString());
-  };
+  if (!pipeline_running_ ||
+      get_pipeline_settings().recording_method == pipeline::RecordingMethod::NONE ||
+      !validate_inputs())
+    return;
+
+  const auto path   = export_widget_->get_file_path().toStdString();
+  auto       update = [=]() { pipeline_manager_->update_recording_path(path); };
   HOLOVIBES_CHECK(QMetaObject::invokeMethod(pipeline_manager_, update, Qt::QueuedConnection));
 }
 

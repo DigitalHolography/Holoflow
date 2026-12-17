@@ -14,8 +14,14 @@
 
 #include "pipeline/validation.hh"
 
+#include "holoflow/core/tensor.hh"
+#include "holotask/sinks/ffmpeg.hh"
+#include "holotask/sinks/ffmpeg_formats.hh"
+
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <limits>
@@ -43,6 +49,12 @@ void add_issue(ValidationResult &result, ValidationSeverity severity, std::strin
 bool requires_processed_pipeline(const Settings &settings) {
   return settings.view_type != ViewType::RAW;
 }
+
+constexpr int          kMono8BitsPerPixel    = 8;
+constexpr int          kMono16BitsPerPixel   = 16;
+constexpr int          kLocalPcaMaxDimension = std::numeric_limits<std::uint16_t>::max();
+constexpr int          kMaxMotionCompensatedSmallDimension = 11;
+constexpr std::int64_t kMaxLscsiFftExtent                  = std::int64_t{1} << 30;
 
 int recording_batch_size(const Settings &settings) {
   return settings.recording_method == RecordingMethod::RAW ? settings.load_batch : 1;
@@ -152,6 +164,18 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
       add_issue(result, ValidationSeverity::Error, "load_range_invalid",
                 "End frame must be strictly greater than start frame.",
                 {SettingsField::LoadBegin, SettingsField::LoadEnd});
+    } else if (settings.load_batch > settings.load_end - settings.load_begin) {
+      add_issue(result, ValidationSeverity::Error, "load_batch_exceeds_range",
+                "Input batch size must not exceed the selected holofile range.",
+                {SettingsField::LoadBegin, SettingsField::LoadEnd, SettingsField::LoadBatch});
+    }
+
+    if (context.source_bits_per_pixel.has_value() &&
+        *context.source_bits_per_pixel != kMono8BitsPerPixel &&
+        *context.source_bits_per_pixel != kMono16BitsPerPixel) {
+      add_issue(result, ValidationSeverity::Error, "load_bits_per_pixel_unsupported",
+                "Holofile input must use 8-bit or 16-bit monochrome frames.",
+                {SettingsField::LoadPath});
     }
 
     if (context.source_frame_count.has_value() && settings.load_end > *context.source_frame_count) {
@@ -196,6 +220,14 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
   if (settings.time_stride <= 0) {
     add_issue(result, ValidationSeverity::Error, "time_stride_non_positive",
               "Time stride must be strictly positive.", {SettingsField::TimeStride});
+  }
+
+  if (requires_processed_pipeline(settings) && !settings.pp_local_pca &&
+      !settings.pp_spatial_contrast && settings.time_window >= 2 && settings.time_stride > 0 &&
+      settings.time_stride % settings.time_window != 0) {
+    add_issue(result, ValidationSeverity::Error, "time_stride_not_multiple",
+              "Time stride must be a multiple of time window for this processing mode.",
+              {SettingsField::TimeWindow, SettingsField::TimeStride});
   }
 
   if (!std::isfinite(settings.signal_plot_time_window_seconds) ||
@@ -280,19 +312,89 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
       }
     }
 
-    if (settings.pp_local_pca &&
-        (settings.time_window < 2 || settings.local_pca_width_x < 1 ||
-         settings.local_pca_width_y < 1 || settings.local_pca_stride_x < 1 ||
-         settings.local_pca_stride_y < 1 ||
-         settings.local_pca_stride_x > settings.local_pca_width_x ||
-         settings.local_pca_stride_y > settings.local_pca_width_y ||
-         !std::isfinite(settings.local_pca_rank_factor) || settings.local_pca_rank_factor < 0.f ||
-         settings.time_z_begin < 0 || settings.time_z_begin >= settings.time_z_end ||
-         settings.time_z_end > settings.time_window)) {
-      add_issue(result, ValidationSeverity::Error, "local_pca_invalid",
-                "Local PCA needs at least two frames, positive kernel and step dimensions, and a "
-                "nonnegative rank factor.",
-                {SettingsField::TimeWindow});
+    if (settings.pp_local_pca) {
+      if (settings.time_window < 2) {
+        add_issue(result, ValidationSeverity::Error, "local_pca_invalid",
+                  "Local PCA needs at least two frames per window.", {SettingsField::TimeWindow});
+      }
+      if (settings.local_pca_width_x < 1 || settings.local_pca_width_y < 1) {
+        add_issue(result, ValidationSeverity::Error, "local_pca_invalid",
+                  "Local PCA kernel dimensions must be positive.",
+                  {SettingsField::LocalPcaKernelWidth, SettingsField::LocalPcaKernelHeight});
+      }
+      if (settings.local_pca_stride_x < 1 ||
+          settings.local_pca_stride_x > settings.local_pca_width_x ||
+          settings.local_pca_stride_y < 1 ||
+          settings.local_pca_stride_y > settings.local_pca_width_y) {
+        add_issue(result, ValidationSeverity::Error, "local_pca_invalid",
+                  "Local PCA steps must be positive and no larger than their kernel sides.",
+                  {SettingsField::LocalPcaStepWidth, SettingsField::LocalPcaStepHeight});
+      }
+      if (!std::isfinite(settings.local_pca_rank_factor) || settings.local_pca_rank_factor < 0.f) {
+        add_issue(result, ValidationSeverity::Error, "local_pca_invalid",
+                  "Local PCA rank factor must be finite and non-negative.",
+                  {SettingsField::LocalPcaRankFactor});
+      }
+      if (settings.time_z_begin < 0 || settings.time_z_begin >= settings.time_z_end ||
+          settings.time_z_end > settings.time_window) {
+        add_issue(result, ValidationSeverity::Error, "local_pca_invalid",
+                  "Local PCA Z range must lie within the time window.",
+                  {SettingsField::TimeZBegin, SettingsField::TimeZEnd, SettingsField::TimeWindow});
+      }
+      if (settings.time_window > kLocalPcaMaxDimension) {
+        add_issue(
+            result, ValidationSeverity::Error, "local_pca_time_window_too_large",
+            std::format("Local PCA supports at most {} frames per window.", kLocalPcaMaxDimension),
+            {SettingsField::TimeWindow});
+      }
+
+      const auto kernel_width  = static_cast<std::int64_t>(settings.local_pca_width_x);
+      const auto kernel_height = static_cast<std::int64_t>(settings.local_pca_width_y);
+      if (kernel_width > kLocalPcaMaxDimension || kernel_height > kLocalPcaMaxDimension ||
+          (kernel_width > 0 && kernel_height > 0 &&
+           kernel_width * kernel_height > std::numeric_limits<int>::max())) {
+        add_issue(result, ValidationSeverity::Error, "local_pca_kernel_too_large",
+                  "Local PCA kernel sides must be at most 65535 pixels, and their area must fit "
+                  "in a signed integer.",
+                  {SettingsField::LocalPcaKernelWidth, SettingsField::LocalPcaKernelHeight});
+      }
+
+      if (settings.import_source == ImportSource::HOLOFILE && settings.load_batch > 0 &&
+          settings.load_end > settings.load_begin) {
+        const int selected_frames = settings.load_end - settings.load_begin;
+        const int cycle_frames    = selected_frames / settings.load_batch * settings.load_batch;
+        if (cycle_frames > 0 && settings.time_window > cycle_frames) {
+          add_issue(result, ValidationSeverity::Error, "local_pca_time_window_insufficient",
+                    std::format("The selected holofile range provides {} frames per replay; "
+                                "Local PCA needs at least {}.",
+                                cycle_frames, settings.time_window),
+                    {SettingsField::TimeWindow, SettingsField::LoadBegin, SettingsField::LoadEnd,
+                     SettingsField::LoadBatch});
+        }
+      }
+
+      const int pca_width =
+          settings.spacial_method == SpacialMethod::ANGULAR_SPECTRUM && settings.asp_padding_enabled
+              ? settings.asp_padded_width
+              : context.source_width.value_or(0);
+      const int pca_height =
+          settings.spacial_method == SpacialMethod::ANGULAR_SPECTRUM && settings.asp_padding_enabled
+              ? settings.asp_padded_height
+              : context.source_height.value_or(0);
+      if (pca_width > 0 && pca_height > 0 && settings.local_pca_stride_x > 0 &&
+          settings.local_pca_stride_y > 0) {
+        const auto tile_columns =
+            (static_cast<std::int64_t>(pca_width) + settings.local_pca_stride_x - 1) /
+            settings.local_pca_stride_x;
+        const auto tile_rows =
+            (static_cast<std::int64_t>(pca_height) + settings.local_pca_stride_y - 1) /
+            settings.local_pca_stride_y;
+        if (tile_columns * tile_rows > std::numeric_limits<int>::max()) {
+          add_issue(result, ValidationSeverity::Error, "local_pca_tile_count_too_large",
+                    "Local PCA tile count exceeds the cuBLAS batch limit.",
+                    {SettingsField::LocalPcaStepWidth, SettingsField::LocalPcaStepHeight});
+        }
+      }
     }
 
     if (settings.view_3d_cuts && !settings.pp_spatial_contrast) {
@@ -352,6 +454,35 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
                 {SettingsField::PpSpatialContrastMethod});
     }
 
+    if (settings.pp_spatial_contrast && settings.pp_spatial_contrast_method == 1 &&
+        context.source_width.has_value() && context.source_height.has_value() &&
+        *context.source_width > 0 && *context.source_height > 0 &&
+        settings.pp_spatial_contrast_window_size >= 3 &&
+        settings.pp_spatial_contrast_window_size <= 255) {
+      const auto fft_width     = static_cast<std::int64_t>(*context.source_width) +
+                                 2LL * settings.pp_spatial_contrast_window_size - 2;
+      const auto fft_height    = static_cast<std::int64_t>(*context.source_height) +
+                                 2LL * settings.pp_spatial_contrast_window_size - 2;
+      const auto input_planes  = settings.pp_spatial_contrast_dimensions == 3
+                                     ? static_cast<std::int64_t>(settings.time_window)
+                                     : std::int64_t{1};
+      bool       fft_too_large = fft_width > kMaxLscsiFftExtent || fft_height > kMaxLscsiFftExtent;
+      if (!fft_too_large && input_planes > 0) {
+        const auto plane_size = std::bit_ceil(static_cast<std::uint64_t>(fft_width)) *
+                                std::bit_ceil(static_cast<std::uint64_t>(fft_height));
+        fft_too_large         = plane_size > std::numeric_limits<int>::max() ||
+                                input_planes > std::numeric_limits<int>::max() / 2 ||
+                                static_cast<std::uint64_t>(input_planes) >
+                                    std::numeric_limits<std::uint64_t>::max() / 2 / plane_size;
+      }
+      if (fft_too_large) {
+        add_issue(result, ValidationSeverity::Error, "spatial_contrast_fft_too_large",
+                  "The source dimensions, time window, and LSCI window exceed FFT limits.",
+                  {SettingsField::PpSpatialContrastMethod,
+                   SettingsField::PpSpatialContrastWindowSize, SettingsField::TimeWindow});
+      }
+    }
+
     if (settings.pp_convolution) {
       add_issue(result, ValidationSeverity::Error, "pp_convolution_unsupported",
                 "Convolution is not currently supported by the pipeline.",
@@ -374,6 +505,78 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
   }
 
   if (settings.recording_method != RecordingMethod::NONE) {
+    const bool processed_recording  = settings.recording_method == RecordingMethod::PROCESSED;
+    const bool recording_path_built = !processed_recording || requires_processed_pipeline(settings);
+    int        recording_width      = context.source_width.value_or(0);
+    int        recording_height     = context.source_height.value_or(0);
+    if (processed_recording && !settings.pp_spatial_contrast &&
+        settings.spacial_method == SpacialMethod::ANGULAR_SPECTRUM &&
+        settings.asp_padding_enabled) {
+      recording_width  = settings.asp_padded_width;
+      recording_height = settings.asp_padded_height;
+    }
+
+    if (recording_path_built && settings.recording_motion_compensation &&
+        (settings.recording_format == "png" || settings.recording_format == "jpg") &&
+        recording_width > 0 && recording_height > 0 &&
+        recording_width <= kMaxMotionCompensatedSmallDimension &&
+        recording_height <= kMaxMotionCompensatedSmallDimension) {
+      add_issue(result, ValidationSeverity::Error, "recording_motion_compensation_image_too_small",
+                "Motion compensation needs at least one image dimension greater than 11 pixels.",
+                {SettingsField::RecordingMotionCompensation});
+    }
+
+    const auto *format = holotask::sinks::ffmpeg_format(settings.recording_format);
+    if (recording_path_built && format == nullptr) {
+      add_issue(result, ValidationSeverity::Error, "recording_format_unsupported",
+                "The selected recording format is not supported.",
+                {SettingsField::RecordingFormat});
+    }
+    const bool video_format     = format != nullptr && !format->codecs.empty();
+    const int  video_batch_size = processed_recording ? 1 : settings.load_batch;
+    const int  video_bits_per_pixel =
+        processed_recording ? kMono8BitsPerPixel : context.source_bits_per_pixel.value_or(0);
+    if (recording_path_built && video_format && recording_width > 0 && recording_height > 0 &&
+        (video_bits_per_pixel == kMono8BitsPerPixel ||
+         video_bits_per_pixel == kMono16BitsPerPixel) &&
+        video_batch_size > 0 && settings.recording_count > 0 &&
+        settings.recording_count % video_batch_size == 0 &&
+        std::isfinite(settings.input_sampling_frequency_hz) &&
+        settings.input_sampling_frequency_hz > 0.0 &&
+        (!processed_recording || settings.time_stride > 0)) {
+      const auto dtype = video_bits_per_pixel == kMono8BitsPerPixel ? holoflow::core::DType::U8
+                                                                    : holoflow::core::DType::U16;
+      const holotask::sinks::FfmpegSettings video_settings{
+          .path  = settings.recording_path.string(),
+          .count = settings.recording_count,
+          .fps   = processed_recording ? settings.input_sampling_frequency_hz / settings.time_stride
+                                       : settings.input_sampling_frequency_hz,
+          .format = settings.recording_format,
+          .codec  = settings.recording_codec,
+          .resize_to_square =
+              !processed_recording || settings.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION,
+          .resize_algorithm = settings.recording_resize_algorithm};
+      try {
+        const holoflow::core::TDesc input({static_cast<size_t>(video_batch_size),
+                                           static_cast<size_t>(recording_height),
+                                           static_cast<size_t>(recording_width)},
+                                          dtype, holoflow::core::MemLoc::Host);
+        holotask::sinks::FfmpegFactory{}.infer(std::span{&input, 1},
+                                               nlohmann::json(video_settings));
+      } catch (const std::exception &error) {
+        const std::string message = error.what();
+        std::vector       fields{SettingsField::RecordingFormat, SettingsField::RecordingCodec};
+        if (message.find("fps") != std::string::npos ||
+            message.find("frame rate") != std::string::npos) {
+          fields.push_back(SettingsField::InputSamplingFrequency);
+          if (processed_recording)
+            fields.push_back(SettingsField::TimeStride);
+        }
+        add_issue(result, ValidationSeverity::Error, "recording_video_incompatible", message,
+                  std::move(fields));
+      }
+    }
+
     if (settings.recording_motion_compensation && settings.recording_format != "png" &&
         settings.recording_format != "jpg") {
       add_issue(result, ValidationSeverity::Error, "recording_motion_compensation_invalid",

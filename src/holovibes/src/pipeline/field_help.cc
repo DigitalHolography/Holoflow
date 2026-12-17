@@ -22,115 +22,132 @@ namespace holovibes::pipeline {
 
 namespace {
 
-constexpr auto kLoadPathConstraints                  = std::to_array<const char *>({
+constexpr auto kLoadPathConstraints                    = std::to_array<const char *>({
     "Select an existing holofile when import source is file-based.",
+    "Supported holofile frame depths are 8 and 16 bits.",
 });
-constexpr auto kCameraConfigConstraints              = std::to_array<const char *>({
+constexpr auto kCameraConfigConstraints                = std::to_array<const char *>({
     "Select a readable JSON camera configuration file.",
 });
-constexpr auto kInputSamplingFrequencyConstraints    = std::to_array<const char *>({
+constexpr auto kInputSamplingFrequencyConstraints      = std::to_array<const char *>({
     "Must be strictly positive.",
     "Represents physical acquisition timing, not processing or playback throughput.",
 });
-constexpr auto kLoadBeginConstraints                 = std::to_array<const char *>({
+constexpr auto kLoadBeginConstraints                   = std::to_array<const char *>({
     "Must be strictly smaller than End Index.",
 });
-constexpr auto kLoadEndConstraints                   = std::to_array<const char *>({
+constexpr auto kLoadEndConstraints                     = std::to_array<const char *>({
     "Must be strictly greater than Start Index.",
     "Must not exceed the number of frames in the holofile.",
 });
-constexpr auto kLoadBatchConstraints                 = std::to_array<const char *>({
+constexpr auto kLoadBatchConstraints                   = std::to_array<const char *>({
     "Must be strictly positive.",
+    "For a holofile, must not exceed the selected frame range.",
     "Used as the recording batch size for raw recording.",
 });
-constexpr auto kFilter2DConstraints                  = std::to_array<const char *>({
+constexpr auto kFilter2DConstraints                    = std::to_array<const char *>({
     "Angular Spectrum folds this filter into its propagation transfer function.",
     "Other propagation methods use a separate frequency-domain filtering stage.",
     "Uses the inner and outer radii as pixel distances in the spatial-frequency plane.",
 });
-constexpr auto kFilter2DInnerConstraints             = std::to_array<const char *>({
+constexpr auto kFilter2DInnerConstraints               = std::to_array<const char *>({
     "Must be non-negative.",
     "Must not exceed the outer radius when Filter 2D is enabled.",
 });
-constexpr auto kFilter2DOuterConstraints             = std::to_array<const char *>({
+constexpr auto kFilter2DOuterConstraints               = std::to_array<const char *>({
     "Must be non-negative.",
     "Must be greater than or equal to the inner radius when Filter 2D is enabled.",
 });
-constexpr auto kSpacialMethodConstraints             = std::to_array<const char *>({
+constexpr auto kSpacialMethodConstraints               = std::to_array<const char *>({
     "Processed reconstruction supports Fresnel Diffraction and Angular Spectrum; LSCI (2D) "
     "calculates spatial contrast per frame.",
     "Angular Spectrum is disabled when Auto Focus is enabled.",
 });
-constexpr auto kAspPaddingConstraints                = std::to_array<const char *>({
+constexpr auto kAspPaddingConstraints                  = std::to_array<const char *>({
     "Available only for Angular Spectrum propagation.",
     "Width and height must be at least the source dimensions.",
     "The number of pixels added on each axis must be even.",
 });
-constexpr auto kTimeMethodConstraints                = std::to_array<const char *>({
+constexpr auto kTimeMethodConstraints                  = std::to_array<const char *>({
     "Processed reconstruction requires a time transform; LSCI (3D) calculates spatial-temporal "
     "contrast.",
 });
-constexpr auto kTimeWindowConstraints                = std::to_array<const char *>({
+constexpr auto kTimeWindowConstraints                  = std::to_array<const char *>({
     "Must be at least 2 frames.",
+    "Local PCA needs a full window in each holofile replay cycle.",
 });
-constexpr auto kTimeStrideConstraints                = std::to_array<const char *>({
+constexpr auto kTimeStrideConstraints                  = std::to_array<const char *>({
     "Must be strictly positive.",
+    "For FFT, RFFT, and Global PCA, must be a multiple of Time Window.",
 });
-constexpr auto kTimeZBeginConstraints                = std::to_array<const char *>({
+constexpr auto kLocalPcaKernelConstraints              = std::to_array<const char *>({
+    "Must be positive and within the Local PCA task's size limits.",
+});
+constexpr auto kLocalPcaStepConstraints                = std::to_array<const char *>({
+    "Must be positive and no larger than the corresponding kernel dimension.",
+});
+constexpr auto kLocalPcaRankConstraints                = std::to_array<const char *>({
+    "Must be finite and non-negative.",
+});
+constexpr auto kTimeZBeginConstraints                  = std::to_array<const char *>({
     "Defines the start of the selected temporal-frequency range.",
     "Must stay within the current time transform output.",
 });
-constexpr auto kTimeZEndConstraints                  = std::to_array<const char *>({
+constexpr auto kTimeZEndConstraints                    = std::to_array<const char *>({
     "Defines the end of the selected temporal-frequency range.",
     "Must be strictly greater than Z start and within the current time transform output.",
 });
-constexpr auto kView3DCutsConstraints                = std::to_array<const char *>({
+constexpr auto kView3DCutsConstraints                  = std::to_array<const char *>({
     "Not currently supported by the pipeline.",
 });
-constexpr auto kAccumulationConstraints              = std::to_array<const char *>({
+constexpr auto kAccumulationConstraints                = std::to_array<const char *>({
     "Must be strictly positive.",
     "Controls both reconstruction and Shack-Hartmann sliding windows.",
     "Values above one require a single auto-focus iteration.",
 });
-constexpr auto kFlatfieldCutoffConstraints           = std::to_array<const char *>({
+constexpr auto kFlatfieldCutoffConstraints             = std::to_array<const char *>({
     "Must be strictly positive.",
     "Physical period of the 50% amplitude transition convention, not a hard cutoff.",
     "Converted to anisotropic Gaussian sigmas using the current image pitch.",
 });
-constexpr auto kSpatialContrastWindowConstraints     = std::to_array<const char *>({
+constexpr auto kSpatialContrastWindowConstraints       = std::to_array<const char *>({
     "Must be odd and between 3 and 255 pixels for LSCI.",
 });
-constexpr auto kSpatialContrastDimensionsConstraints = std::to_array<const char *>({
+constexpr auto kSpatialContrastDimensionsConstraints   = std::to_array<const char *>({
     "Choose LSCI (2D) in Space Transform or LSCI (3D) in Time Transform.",
 });
-constexpr auto kSpatialContrastMethodConstraints     = std::to_array<const char *>({
+constexpr auto kSpatialContrastMethodConstraints       = std::to_array<const char *>({
     "Kernel evaluates the sliding window directly; FFT performs linear convolution with a box "
     "kernel.",
 });
-constexpr auto kConvolutionConstraints               = std::to_array<const char *>({
+constexpr auto kConvolutionConstraints                 = std::to_array<const char *>({
     "Not currently supported by the pipeline.",
 });
-constexpr auto kRegistrationConstraints              = std::to_array<const char *>({
+constexpr auto kRegistrationConstraints                = std::to_array<const char *>({
     "Aligns processed frames to a reference and provides the correlation display.",
 });
-constexpr auto kRecordingPathConstraints             = std::to_array<const char *>({
+constexpr auto kRecordingPathConstraints               = std::to_array<const char *>({
     "Required when recording is enabled.",
     "The parent directory must exist and be writable.",
 });
-constexpr auto kRecordingCountConstraints            = std::to_array<const char *>({
+constexpr auto kRecordingCountConstraints              = std::to_array<const char *>({
     "Must be strictly positive.",
     "Must be divisible by the effective pipeline batch size.",
+});
+constexpr auto kRecordingVideoConstraints              = std::to_array<const char *>({
+    "Video format, codec, frame rate, source depth, and output dimensions must be compatible.",
 });
 constexpr auto kRecordingMotionCompensationConstraints = std::to_array<const char *>({
     "Available only for PNG and JPG image exports.",
     "Aligns translation and small rotations before averaging.",
+    "Needs at least one image dimension greater than 11 pixels.",
 });
-constexpr auto kAutofocusNbSubapsConstraints         = std::to_array<const char *>({
+constexpr auto kAutofocusNbSubapsConstraints           = std::to_array<const char *>({
     "Must be strictly positive.",
     "Must be odd.",
     "Must fit within the source dimensions.",
 });
-constexpr auto kAutofocusNbIterConstraints           = std::to_array<const char *>({
+constexpr auto kAutofocusNbIterConstraints             = std::to_array<const char *>({
     "Must be strictly positive.",
     "Each pass applies one Shack-Hartmann phase correction.",
 });
@@ -175,8 +192,18 @@ const FieldHelp kFieldHelp[] = {
      kTimeWindowConstraints},
     {SettingsField::TimeStride, "Time Stride",
      "For temporal LSCI (3D), frames to advance between windows. 2D LSCI processes each input "
-     "frame. The regular processing pipeline does not currently apply this setting.",
+     "frame. The regular processing pipeline uses it to advance between batches.",
      kTimeStrideConstraints},
+    {SettingsField::LocalPcaKernelWidth, "Local PCA Kernel Width",
+     "Width of the Local PCA spatial kernel.", kLocalPcaKernelConstraints},
+    {SettingsField::LocalPcaKernelHeight, "Local PCA Kernel Height",
+     "Height of the Local PCA spatial kernel.", kLocalPcaKernelConstraints},
+    {SettingsField::LocalPcaStepWidth, "Local PCA Step Width",
+     "Horizontal advance between Local PCA tiles.", kLocalPcaStepConstraints},
+    {SettingsField::LocalPcaStepHeight, "Local PCA Step Height",
+     "Vertical advance between Local PCA tiles.", kLocalPcaStepConstraints},
+    {SettingsField::LocalPcaRankFactor, "Local PCA Rank Factor",
+     "Fraction of PCA components retained by the local decomposition.", kLocalPcaRankConstraints},
     {SettingsField::TimeZBegin, "Z Start",
      "Start of the selected temporal-frequency range displayed or processed.",
      kTimeZBeginConstraints},
@@ -212,6 +239,10 @@ const FieldHelp kFieldHelp[] = {
     {SettingsField::RecordingCount, "Recording Count",
      "Number of frames to record before the writer stops automatically.",
      kRecordingCountConstraints},
+    {SettingsField::RecordingFormat, "Recording Format",
+     "Output container or image format used for recording.", kRecordingVideoConstraints},
+    {SettingsField::RecordingCodec, "Recording Codec",
+     "Video encoder used for the selected recording format.", kRecordingVideoConstraints},
     {SettingsField::RecordingMotionCompensation, "Motion Compensation",
      "Aligns captured image frames before producing the average export.",
      kRecordingMotionCompensationConstraints},

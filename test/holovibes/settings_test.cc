@@ -190,6 +190,28 @@ TEST(SignalPlotSettingsTest, DerivesSampleTimeFromFrequencyStride) {
   EXPECT_DOUBLE_EQ(settings.signal_plot_sample_time_seconds(), 64.0 / 40'000.0);
 }
 
+TEST(TimeStrideSettingsTest, RejectsIncompatibleProcessingWindowBeforeCompilation) {
+  Settings settings{};
+  settings.view_type   = ViewType::PROCESSED;
+  settings.time_window = 32;
+  settings.time_stride = 3;
+
+  const auto invalid_stride = validate_settings(settings, {});
+  EXPECT_TRUE(has_issue(invalid_stride, "time_stride_not_multiple"));
+  EXPECT_FALSE(invalid_stride.ok());
+  EXPECT_FALSE(invalid_stride.issues_for(SettingsField::TimeWindow).empty());
+  EXPECT_FALSE(invalid_stride.issues_for(SettingsField::TimeStride).empty());
+
+  settings.time_stride = 32;
+  EXPECT_FALSE(has_issue(validate_settings(settings, {}), "time_stride_not_multiple"));
+
+  settings.time_window = 12;
+  EXPECT_TRUE(has_issue(validate_settings(settings, {}), "time_stride_not_multiple"));
+
+  settings.view_type = ViewType::RAW;
+  EXPECT_FALSE(has_issue(validate_settings(settings, {}), "time_stride_not_multiple"));
+}
+
 TEST(LocalPcaSettingsTest, AllowsOverlappingTimeWindows) {
   Settings settings{};
   settings.view_type    = ViewType::PROCESSED;
@@ -206,6 +228,128 @@ TEST(LocalPcaSettingsTest, AllowsOverlappingTimeWindows) {
   EXPECT_TRUE(has_issue(validate_settings(settings, {}), "local_pca_invalid"));
   settings.time_window = 32;
   settings.time_z_end  = 32;
+}
+
+TEST(HolofileSettingsTest, RejectsBatchBeyondRangeAndUnsupportedDepth) {
+  Settings settings{};
+  settings.import_source = ImportSource::HOLOFILE;
+  settings.load_begin    = 0;
+  settings.load_end      = 16;
+  settings.load_batch    = 32;
+  ValidationContext context{.source_bits_per_pixel = 12};
+
+  const auto invalid = validate_settings(settings, context);
+  EXPECT_TRUE(has_issue(invalid, "load_batch_exceeds_range"));
+  EXPECT_FALSE(invalid.issues_for(SettingsField::LoadBatch).empty());
+  EXPECT_TRUE(has_issue(invalid, "load_bits_per_pixel_unsupported"));
+  EXPECT_FALSE(invalid.issues_for(SettingsField::LoadPath).empty());
+
+  settings.load_batch           = 16;
+  context.source_bits_per_pixel = 16;
+  const auto valid              = validate_settings(settings, context);
+  EXPECT_FALSE(has_issue(valid, "load_batch_exceeds_range"));
+  EXPECT_FALSE(has_issue(valid, "load_bits_per_pixel_unsupported"));
+}
+
+TEST(LocalPcaSettingsTest, RejectsReplayAndTaskSizeLimits) {
+  Settings settings{};
+  settings.import_source = ImportSource::HOLOFILE;
+  settings.view_type     = ViewType::PROCESSED;
+  settings.pp_local_pca  = true;
+  settings.time_window   = 32;
+  settings.time_z_begin  = 0;
+  settings.time_z_end    = 32;
+  settings.load_begin    = 0;
+  settings.load_end      = 20;
+  settings.load_batch    = 8;
+  ValidationContext context{.source_width = 640, .source_height = 480};
+
+  const auto short_replay = validate_settings(settings, context);
+  EXPECT_TRUE(has_issue(short_replay, "local_pca_time_window_insufficient"));
+  EXPECT_FALSE(short_replay.issues_for(SettingsField::TimeWindow).empty());
+
+  settings.load_end          = 64;
+  settings.local_pca_width_x = 65536;
+  const auto large_kernel    = validate_settings(settings, context);
+  EXPECT_TRUE(has_issue(large_kernel, "local_pca_kernel_too_large"));
+  EXPECT_FALSE(large_kernel.issues_for(SettingsField::LocalPcaKernelWidth).empty());
+
+  settings.local_pca_width_x  = 32;
+  context.source_width        = 50000;
+  context.source_height       = 50000;
+  settings.local_pca_stride_x = 1;
+  settings.local_pca_stride_y = 1;
+  const auto excessive_tiles  = validate_settings(settings, context);
+  EXPECT_TRUE(has_issue(excessive_tiles, "local_pca_tile_count_too_large"));
+  EXPECT_FALSE(excessive_tiles.issues_for(SettingsField::LocalPcaStepWidth).empty());
+}
+
+TEST(SpatialContrastSettingsTest, RejectsOversizedFftBeforeCompilation) {
+  Settings settings{};
+  settings.view_type                       = ViewType::PROCESSED;
+  settings.pp_spatial_contrast             = true;
+  settings.pp_spatial_contrast_method      = 1;
+  settings.pp_spatial_contrast_window_size = 7;
+  ValidationContext context{.source_width = 50000, .source_height = 50000};
+
+  const auto invalid = validate_settings(settings, context);
+  EXPECT_TRUE(has_issue(invalid, "spatial_contrast_fft_too_large"));
+  EXPECT_FALSE(invalid.issues_for(SettingsField::PpSpatialContrastMethod).empty());
+
+  context.source_width  = 640;
+  context.source_height = 480;
+  EXPECT_FALSE(has_issue(validate_settings(settings, context), "spatial_contrast_fft_too_large"));
+}
+
+TEST(RecordingSettingsTest, RejectsSmallMotionCompensationAndInvalidVideoRate) {
+  Settings settings{};
+  settings.recording_method              = RecordingMethod::RAW;
+  settings.recording_path                = "recording.png";
+  settings.recording_count               = 1;
+  settings.load_batch                    = 1;
+  settings.recording_format              = "png";
+  settings.recording_motion_compensation = true;
+  ValidationContext context{.source_width = 11, .source_height = 11, .source_bits_per_pixel = 8};
+
+  const auto small_image = validate_settings(settings, context);
+  EXPECT_TRUE(has_issue(small_image, "recording_motion_compensation_image_too_small"));
+  EXPECT_FALSE(small_image.issues_for(SettingsField::RecordingMotionCompensation).empty());
+
+  context.source_width = 12;
+  EXPECT_FALSE(has_issue(validate_settings(settings, context),
+                         "recording_motion_compensation_image_too_small"));
+
+  settings.recording_format              = "avi";
+  settings.recording_path                = "recording.avi";
+  settings.recording_motion_compensation = false;
+  settings.input_sampling_frequency_hz   = 100000.0;
+  const auto invalid_rate                = validate_settings(settings, context);
+  EXPECT_TRUE(has_issue(invalid_rate, "recording_video_incompatible"));
+  EXPECT_FALSE(invalid_rate.issues_for(SettingsField::InputSamplingFrequency).empty());
+
+  settings.input_sampling_frequency_hz = 30.0;
+  EXPECT_FALSE(has_issue(validate_settings(settings, context), "recording_video_incompatible"));
+}
+
+TEST(RecordingSettingsTest, RejectsIncompatibleProcessedVideoDimensions) {
+  Settings settings{};
+  settings.view_type                   = ViewType::PROCESSED;
+  settings.spacial_method              = SpacialMethod::ANGULAR_SPECTRUM;
+  settings.recording_method            = RecordingMethod::PROCESSED;
+  settings.recording_path              = "recording.mp4";
+  settings.recording_count             = 1;
+  settings.recording_format            = "mp4";
+  settings.recording_codec             = "mpeg4";
+  settings.input_sampling_frequency_hz = 30.0;
+  settings.time_stride                 = 1;
+  ValidationContext context{.source_width = 641, .source_height = 480, .source_bits_per_pixel = 8};
+
+  const auto invalid = validate_settings(settings, context);
+  EXPECT_TRUE(has_issue(invalid, "recording_video_incompatible"));
+  EXPECT_FALSE(invalid.issues_for(SettingsField::RecordingCodec).empty());
+
+  context.source_width = 640;
+  EXPECT_FALSE(has_issue(validate_settings(settings, context), "recording_video_incompatible"));
 }
 
 TEST(RecordingSettingsTest, ProcessedCountDoesNotNeedToMatchQueueCapacity) {
@@ -225,8 +369,8 @@ TEST(RecordingSettingsTest, ProcessedCountDoesNotNeedToMatchQueueCapacity) {
 TEST(RecordingSettingsTest, SingleRawImageCanUsePartOfASourceBatch) {
   Settings settings{};
   settings.recording_method = RecordingMethod::RAW;
-  settings.recording_count = 1;
-  settings.load_batch = 32;
+  settings.recording_count  = 1;
+  settings.load_batch       = 32;
   for (const auto *format : {"png", "jpg"}) {
     settings.recording_format = format;
     EXPECT_FALSE(has_issue(validate_settings(settings, {}), "recording_count_batch_mismatch"));
@@ -266,9 +410,12 @@ TEST(LocalPcaSettingsTest, ValidatesKernelAndComponentRange) {
 
   settings.time_z_end = 17;
   EXPECT_TRUE(has_issue(validate_settings(settings, {}), "local_pca_invalid"));
+  EXPECT_FALSE(validate_settings(settings, {}).issues_for(SettingsField::TimeZEnd).empty());
   settings.time_z_end         = 15;
   settings.local_pca_stride_x = settings.local_pca_width_x + 1;
   EXPECT_TRUE(has_issue(validate_settings(settings, {}), "local_pca_invalid"));
+  EXPECT_FALSE(
+      validate_settings(settings, {}).issues_for(SettingsField::LocalPcaStepWidth).empty());
 }
 
 TEST(LocalPcaSettingsTest, JsonRoundTripPreservesComplexMode) {
