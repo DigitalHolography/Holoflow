@@ -19,8 +19,7 @@
 namespace holovibes::ui {
 
 QString acquisition_label(int acquisition_id);
-QString recording_file_name(const QString &name_template, const QString &patient,
-                            const QString &eye, const QString &session_date, const QString &format,
-                            int acquisition_id);
+QString recording_file_name(const QString &name_template, const QString &session_date,
+                            const QString &format, int acquisition_id);
 
 } // namespace holovibes::ui

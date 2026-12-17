@@ -440,63 +440,7 @@ void MainWindow::setup_main_layout() {
   main_layout->setContentsMargins(8, 6, 8, 8);
   main_layout->setSpacing(4);
 
-  auto *session_bar = new QFrame(central_widget);
-  session_bar->setObjectName("sessionBar");
-  session_bar->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-  session_bar->setFixedHeight(kTopBarHeight);
-  auto *session_layout = new QHBoxLayout(session_bar);
-  session_layout->setContentsMargins(8, 2, 8, 2);
-  session_layout->setSpacing(6);
-
-  auto *patient_label = new QLabel("Patient", session_bar);
-  patient_line_edit_  = new QLineEdit(session_bar);
-  patient_line_edit_->setObjectName("patientField");
-  patient_line_edit_->setText("PATIENT");
-  patient_line_edit_->setPlaceholderText("PATIENT");
-  patient_line_edit_->setMinimumWidth(180);
-  patient_line_edit_->setMaximumWidth(260);
-
-  auto *eye_label = new QLabel("Eye", session_bar);
-  eye_side_combo_ = create_combo_box(session_bar, QStringList{"NA", "OD", "OS", "OU"});
-  eye_side_combo_->setObjectName("eyeSideField");
-  eye_side_combo_->setToolTip(
-      "Eye side used in recording file names. OD: right eye, OS: left eye, OU: both eyes, NA: not "
-      "specified.");
-
-  auto *session_label  = new QLabel("Session", session_bar);
-  session_value_label_ = new QLabel(session_date_, session_bar);
-  session_value_label_->setObjectName("sessionValue");
-
-  auto *next_acquisition_label = new QLabel("Next Acquisition", session_bar);
-  acquisition_value_label_     = new QLabel(acquisition_label(next_acquisition_id_), session_bar);
-  acquisition_value_label_->setObjectName("sessionValue");
-
-  session_layout->addWidget(patient_label);
-  session_layout->addWidget(patient_line_edit_);
-  session_layout->addSpacing(8);
-  session_layout->addWidget(eye_label);
-  session_layout->addWidget(eye_side_combo_);
-  session_layout->addSpacing(16);
-  session_layout->addWidget(session_label);
-  session_layout->addWidget(session_value_label_);
-  session_layout->addSpacing(16);
-  session_layout->addWidget(next_acquisition_label);
-  session_layout->addWidget(acquisition_value_label_);
-  session_layout->addStretch(1);
-
-  update_indicator_ = new QToolButton(session_bar);
-  update_indicator_->setObjectName("updateIndicator");
-  update_indicator_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-  update_indicator_->setIcon(
-      QIcon(QStringLiteral(":/resources/holovibes/assets/download_update.svg")));
-  update_indicator_->setIconSize(QSize(14, 14));
-  update_indicator_->setCursor(Qt::PointingHandCursor);
-  update_indicator_->setVisible(false);
-  update_indicator_->setToolTip(tr("Open the Holoflow release page"));
-  session_layout->addWidget(update_indicator_);
-  main_layout->addWidget(session_bar, 0);
-
-  render_widget_          = new ImageRenderingWidget(this);
+  render_widget_         = new ImageRenderingWidget(this);
   pipeline_queues_widget_ = new PipelineQueuesWidget(this);
   view_widget_            = new ViewWidget(this);
   import_widget_          = new ImportWidget(this);
@@ -545,6 +489,17 @@ void MainWindow::setup_main_layout() {
   add_status_field("FPS", fps_status_label_);
   add_status_field("Recording", recording_status_label_);
   command_layout->addStretch(1);
+
+  update_indicator_ = new QToolButton(command_bar);
+  update_indicator_->setObjectName("updateIndicator");
+  update_indicator_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+  update_indicator_->setIcon(
+      QIcon(QStringLiteral(":/resources/holovibes/assets/download_update.svg")));
+  update_indicator_->setIconSize(QSize(14, 14));
+  update_indicator_->setCursor(Qt::PointingHandCursor);
+  update_indicator_->setVisible(false);
+  update_indicator_->setToolTip(tr("Open the Holoflow release page"));
+  command_layout->addWidget(update_indicator_);
   main_layout->addWidget(command_bar, 0);
 
   connect(start_command_button_, &QPushButton::clicked, this, &MainWindow::on_import_start_clicked);
@@ -603,11 +558,6 @@ void MainWindow::setup_main_layout() {
   content_splitter->setSizes({controls_width, 1000, right_sidebar_width});
   connect(content_splitter, &QSplitter::splitterMoved, this,
           [this](int, int) { splitter_manually_resized_ = true; });
-
-  connect(patient_line_edit_, &QLineEdit::textChanged, this,
-          &MainWindow::update_recording_path_preview);
-  connect(eye_side_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
-          [this](int) { update_recording_path_preview(); });
 }
 
 void MainWindow::refresh_visualization_availability() {
@@ -792,14 +742,8 @@ void MainWindow::on_selected_visualization_changed(const QString &visualization_
 
 QString MainWindow::recording_file_name(int acquisition_id) const {
   return holovibes::ui::recording_file_name(
-      export_widget_->get_file_name_template(), patient_line_edit_->text(),
-      eye_side_combo_->currentText(), session_date_, export_widget_->get_format(), acquisition_id);
-}
-
-void MainWindow::update_acquisition_label() {
-  if (acquisition_value_label_ != nullptr) {
-    acquisition_value_label_->setText(acquisition_label(next_acquisition_id_));
-  }
+      export_widget_->get_file_name_template(), session_date_, export_widget_->get_format(),
+      acquisition_id);
 }
 
 void MainWindow::update_recording_path_preview() {
@@ -817,7 +761,6 @@ void MainWindow::update_recording_path_preview() {
     ++next_acquisition_id_;
   export_widget_->set_file_path(
       QDir(directory).filePath(recording_file_name(next_acquisition_id_)));
-  update_acquisition_label();
   refresh_command_bar();
 }
 
@@ -936,11 +879,6 @@ void MainWindow::save_persistent_state(bool controls_only, const QString &group)
     settings.endGroup();
   }
   settings.beginGroup(group);
-
-  settings.beginGroup("session");
-  settings.setValue("patient", patient_line_edit_->text());
-  settings.setValue("eye_side", eye_side_combo_->currentText());
-  settings.endGroup();
 
   settings.beginGroup("import");
   settings.setValue("camera_mode", import_widget_->is_camera_mode());
@@ -1105,11 +1043,6 @@ void MainWindow::restore_persistent_state(bool controls_only) {
   }
   settings.beginGroup(QString::fromLatin1(kCurrentUiGroup));
   display_workspace_->restore_persistent_state(settings);
-
-  settings.beginGroup("session");
-  patient_line_edit_->setText(settings.value("patient", patient_line_edit_->text()).toString());
-  restore_combo_text(settings, "eye_side", eye_side_combo_);
-  settings.endGroup();
 
   settings.beginGroup("import");
   import_widget_->set_camera_mode(

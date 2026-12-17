@@ -18,9 +18,8 @@
 
 TEST(RecordingName, ExpandsTokensAndKeepsOnlyFileName) {
   const QString name = holovibes::ui::recording_file_name(
-      QStringLiteral("../{PATIENT}_{eye}_{date}"), QStringLiteral("A B"), QStringLiteral("OD"),
-      QStringLiteral("20261207"), QStringLiteral("holo"), 2);
-  EXPECT_EQ(name, QStringLiteral("A_B_OD_20261207_AQ002.holo"));
+      QStringLiteral("../scan_{DATE}"), QStringLiteral("20261207"), QStringLiteral("holo"), 2);
+  EXPECT_EQ(name, QStringLiteral("scan_20261207_AQ002.holo"));
 }
 
 TEST(RecordingName, ClampsAcquisitionNumberToOne) {
