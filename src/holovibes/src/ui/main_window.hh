@@ -134,7 +134,6 @@ private:
                                 const QString &group         = QStringLiteral("ui/current"));
   void    restore_persistent_state(bool controls_only = false);
   QString recording_file_name(int acquisition_id) const;
-  void    update_acquisition_label();
   void    update_recording_path_preview();
   void    update_processed_recording_frame_count();
   void    refresh_command_bar();
@@ -208,10 +207,6 @@ private:
   TensorDisplayWidget  *zernike_phase_widget_;
   ZernikeHistoryWidget *zernike_history_widget_;
   // Application columns and central visualization workspace
-  QLineEdit              *patient_line_edit_          = nullptr;
-  QComboBox              *eye_side_combo_             = nullptr;
-  QLabel                 *session_value_label_        = nullptr;
-  QLabel                 *acquisition_value_label_    = nullptr;
   QPushButton            *start_command_button_       = nullptr;
   QPushButton            *stop_command_button_        = nullptr;
   QPushButton            *record_command_button_      = nullptr;

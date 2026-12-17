@@ -17,24 +17,12 @@
 #include "holotask/sinks/ffmpeg_formats.hh"
 
 #include <QFileInfo>
-#include <QRegularExpression>
 #include <algorithm>
 
 namespace holovibes::ui {
 namespace {
 
-constexpr int kMaxRecordingTokenLength = 64;
-constexpr int kAcquisitionDigits       = 3;
-
-QString sanitize_token(const QString &value) {
-  QString token = value.trimmed();
-  if (token.isEmpty())
-    token = QStringLiteral("PATIENT");
-  token.replace(QRegularExpression(R"(\s+)"), QStringLiteral("_"));
-  token.remove(QRegularExpression(R"([^A-Za-z0-9_-])"));
-  token = token.left(kMaxRecordingTokenLength);
-  return token.isEmpty() ? QStringLiteral("PATIENT") : token;
-}
+constexpr int kAcquisitionDigits = 3;
 
 } // namespace
 
@@ -43,13 +31,10 @@ QString acquisition_label(int acquisition_id) {
                                     QChar('0'));
 }
 
-QString recording_file_name(const QString &name_template, const QString &patient,
-                            const QString &eye, const QString &session_date, const QString &format,
-                            int acquisition_id) {
+QString recording_file_name(const QString &name_template, const QString &session_date,
+                            const QString &format, int acquisition_id) {
   QString name = name_template;
-  name.replace(QStringLiteral("{patient}"), sanitize_token(patient), Qt::CaseInsensitive);
   name.replace(QStringLiteral("{date}"), session_date, Qt::CaseInsensitive);
-  name.replace(QStringLiteral("{eye}"), sanitize_token(eye), Qt::CaseInsensitive);
   name = QFileInfo(name).fileName();
   if (name.isEmpty())
     name = QStringLiteral("recording");
