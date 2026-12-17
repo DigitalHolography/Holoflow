@@ -6,6 +6,35 @@ The `v0.1.0-dev.6` through `v0.1.0-dev.8` releases were produced from the former
 `refactor` branch. The current `main` release line diverged after
 `v0.1.0-dev.5`; `v0.2.0-dev.1` establishes the new common release baseline.
 
+## v0.2.0-dev.11 (2026-12-17)
+
+### Feat
+
+- **merge**: main into this branch
+- **ui**: invalidate change of parameters instead of launching wrong pipeline
+- **queue_estimator**: add queue estimator
+- **preferences**: add minimum spin for focus slider
+- **image_rendering**: focus slider and spin now use event to bypass pipeline update. (slider range can be edited in preferences > image rendering)
+- **oct**: run OCT in the main pipeline with live 3D cut navigation
+- open OCT slice views and lock slice navigation behind Space
+- add offline OCT viewer mode and live 3D cuts
+
+### Fix
+
+- **fresnel_diffraction**: I opted in back cuda graph for fresnel diffraction. The event is treated in prepare_cuda_graph_launch  which is a hook called before launching the graph each frames
+- **main_window**: refresh and validate export paths before pipeline updates
+- **queue_estimator**: estimation is now better
+- **manager**: removed warning when changing focus in LSCI
+- **oct**: removed the useless bar display on each view
+- **oct**: address review comments on session errors, memory limit and cut ranges
+- **graph_builder**: effective source batch (used in fps calculation) is now correctly set in camera mode
+
+### Perf
+
+- **oct**: fuse input conversion into FFT and abs/fftshift into 3D cuts, add wheel slice resize, validate Fresnel cut ranges
+- **oct**: fuse input conversion into FFT, abs/fftshift into 3D cuts, wheel to resize slices
+- run OCT playback as one continuous graph
+
 ## v0.2.0-dev.10 (2026-12-15)
 
 ### Feat
