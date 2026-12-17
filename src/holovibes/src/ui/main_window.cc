@@ -611,7 +611,7 @@ void MainWindow::refresh_visualization_availability() {
       autofocus->is_z8_enabled() || autofocus->is_z9_enabled() || autofocus->is_z10_enabled();
   const bool single_reference_slopes = !autofocus->use_graph_laplacian();
   const bool registration_enabled    = view_widget_->is_registration_enabled();
-  const bool cuts_supported           = render_widget_->is_3d_cuts_supported();
+  const bool cuts_supported          = render_widget_->is_3d_cuts_supported();
 
   const auto autofocus_message = tr("Enable Auto Focus to generate this visualization.");
   const auto zernike_order_message =
@@ -2363,7 +2363,7 @@ void MainWindow::on_import_start_clicked() {
   refresh_command_bar();
   pipeline::Settings settings = get_pipeline_settings();
   applied_settings_           = settings;
-  auto               update   = [=]() { pipeline_manager_->update_pipeline(settings); };
+  auto update                 = [=]() { pipeline_manager_->update_pipeline(settings); };
 
   HOLOVIBES_CHECK(QMetaObject::invokeMethod(pipeline_manager_, update, Qt::QueuedConnection));
 
@@ -2420,6 +2420,14 @@ void MainWindow::on_export_record_clicked() {
   refresh_command_bar();
 
   std::filesystem::path record_path = makeRecordingPath(export_widget_->get_file_path());
+  // A filename collision can change the preview path after the first validation.
+  if (!validate_inputs()) {
+    pending_recording_acquisition_id_.reset();
+    export_widget_->set_record_enabled(export_widget_->isChecked());
+    export_widget_->set_stop_enabled(false);
+    refresh_command_bar();
+    return;
+  }
   refresh_command_bar();
   std::optional<size_t> frame_count;
   if (export_widget_->is_frame_count_enabled()) {
@@ -2577,10 +2585,11 @@ MainWindow::build_validation_context(const pipeline::Settings &settings) const {
 
     if (context.load_path_exists) {
       try {
-        const auto info            = source_info_cache_.holofile(settings.load_path);
-        context.source_width       = info.width;
-        context.source_height      = info.height;
-        context.source_frame_count = info.frame_count;
+        const auto info               = source_info_cache_.holofile(settings.load_path);
+        context.source_width          = info.width;
+        context.source_height         = info.height;
+        context.source_frame_count    = info.frame_count;
+        context.source_bits_per_pixel = info.bits_per_pixel;
       } catch (...) {
         context.load_path_exists = false;
       }
@@ -2591,11 +2600,12 @@ MainWindow::build_validation_context(const pipeline::Settings &settings) const {
 
     if (context.camera_config_exists) {
       try {
-        const auto info             = source_info_cache_.camera(settings.camera_config_path,
-                                                                import_widget_->get_camera_type());
-        context.source_width        = info.width;
-        context.source_height       = info.height;
-        context.camera_config_valid = true;
+        const auto info       = source_info_cache_.camera(settings.camera_config_path,
+                                                          import_widget_->get_camera_type());
+        context.source_width  = info.width;
+        context.source_height = info.height;
+        context.source_bits_per_pixel = info.bits_per_pixel;
+        context.camera_config_valid   = true;
       } catch (...) {
         context.camera_config_valid = false;
       }
@@ -2671,10 +2681,12 @@ void MainWindow::setup_update_connections() {
 }
 
 void MainWindow::recording_file_path_changed() {
-  auto update = [=]() {
-    if (pipeline_running_)
-      pipeline_manager_->update_recording_path(export_widget_->get_file_path().toStdString());
-  };
+  const bool valid = validate_inputs();
+  if (!pipeline_running_ || !export_widget_->isChecked() || !valid)
+    return;
+
+  const auto path = export_widget_->get_file_path().toStdString();
+  auto update     = [manager = pipeline_manager_, path]() { manager->update_recording_path(path); };
   HOLOVIBES_CHECK(QMetaObject::invokeMethod(pipeline_manager_, update, Qt::QueuedConnection));
 }
 

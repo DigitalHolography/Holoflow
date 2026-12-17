@@ -120,6 +120,11 @@ public:
   QComboBox       *space_transform_combo();
   QComboBox       *time_transform_combo();
   QSpinBox        *time_window_spin();
+  QSpinBox        *local_pca_kernel_width_spin();
+  QSpinBox        *local_pca_kernel_height_spin();
+  QSpinBox        *local_pca_step_width_spin();
+  QSpinBox        *local_pca_step_height_spin();
+  QDoubleSpinBox  *local_pca_rank_factor_spin();
   QSpinBox        *lambda_spin();
   QSpinBox        *focus_spin();
   QSlider         *focus_slider();

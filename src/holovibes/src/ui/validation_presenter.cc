@@ -90,6 +90,16 @@ void present_validation(const pipeline::ValidationResult &result,
       FieldBinding{SettingsField::TimeMethod, widgets.rendering->time_transform_combo()},
       FieldBinding{SettingsField::TimeWindow, widgets.rendering->time_window_spin()},
       FieldBinding{SettingsField::TimeStride, widgets.rendering->time_stride_spin()},
+      FieldBinding{SettingsField::LocalPcaKernelWidth,
+                   widgets.rendering->local_pca_kernel_width_spin()},
+      FieldBinding{SettingsField::LocalPcaKernelHeight,
+                   widgets.rendering->local_pca_kernel_height_spin()},
+      FieldBinding{SettingsField::LocalPcaStepWidth,
+                   widgets.rendering->local_pca_step_width_spin()},
+      FieldBinding{SettingsField::LocalPcaStepHeight,
+                   widgets.rendering->local_pca_step_height_spin()},
+      FieldBinding{SettingsField::LocalPcaRankFactor,
+                   widgets.rendering->local_pca_rank_factor_spin()},
       FieldBinding{SettingsField::TimeZBegin, widgets.view->z_spin()},
       FieldBinding{SettingsField::TimeZEnd, widgets.view->z_width_spin()},
       FieldBinding{SettingsField::PpAccumulation, widgets.view->accumulation_spin()},
@@ -107,6 +117,8 @@ void present_validation(const pipeline::ValidationResult &result,
       FieldBinding{SettingsField::PpRegistration, widgets.view->registration_check()},
       FieldBinding{SettingsField::RecordingPath, widgets.export_widget->file_line_edit()},
       FieldBinding{SettingsField::RecordingCount, widgets.export_widget->frames_spin()},
+      FieldBinding{SettingsField::RecordingFormat, widgets.export_widget->format_combo()},
+      FieldBinding{SettingsField::RecordingCodec, widgets.export_widget->codec_combo()},
       FieldBinding{SettingsField::RecordingMotionCompensation,
                    widgets.export_widget->motion_compensation_check()},
       FieldBinding{SettingsField::AutofocusNbSubaps,
@@ -116,6 +128,8 @@ void present_validation(const pipeline::ValidationResult &result,
   };
 
   for (const auto &binding : bindings) {
+    if (binding.widget == nullptr)
+      continue;
     const auto  issues = result.issues_for(binding.field);
     const auto &help   = pipeline::get_field_help(binding.field);
     binding.widget->setToolTip(field_tooltip(help, std::span{issues}));

@@ -59,7 +59,7 @@ QString ExportWidget::get_resize_algorithm() const {
 QString ExportWidget::get_file_path() const { return file_line_edit_->text(); }
 QString ExportWidget::get_file_name_template() const { return file_name_template_edit_->text(); }
 QString ExportWidget::get_tag() const { return tag_combo_->currentText(); }
-bool ExportWidget::is_motion_compensation_enabled() const {
+bool    ExportWidget::is_motion_compensation_enabled() const {
   return motion_compensation_check_->isChecked();
 }
 double ExportWidget::get_motion_compensation_radius() const {
@@ -106,10 +106,10 @@ void ExportWidget::set_stop_enabled(bool enabled) { stop_button_->setEnabled(ena
 void ExportWidget::mark_file_invalid() { mark_validation_error(file_line_edit_); }
 void ExportWidget::mark_frames_invalid() { mark_validation_error(frames_spin_); }
 
-QComboBox   *ExportWidget::image_type_combo() { return image_type_combo_; }
-QComboBox   *ExportWidget::format_combo() { return format_combo_; }
-QComboBox   *ExportWidget::codec_combo() { return codec_combo_; }
-QCheckBox   *ExportWidget::motion_compensation_check() { return motion_compensation_check_; }
+QComboBox      *ExportWidget::image_type_combo() { return image_type_combo_; }
+QComboBox      *ExportWidget::format_combo() { return format_combo_; }
+QComboBox      *ExportWidget::codec_combo() { return codec_combo_; }
+QCheckBox      *ExportWidget::motion_compensation_check() { return motion_compensation_check_; }
 QDoubleSpinBox *ExportWidget::motion_compensation_radius_spin() {
   return motion_compensation_radius_spin_;
 }
@@ -320,6 +320,9 @@ void ExportWidget::connect_signals() {
 void ExportWidget::clear_validation_styles() {
   clear_validation_error(file_line_edit_);
   clear_validation_error(frames_spin_);
+  clear_validation_error(format_combo_);
+  clear_validation_error(codec_combo_);
+  clear_validation_error(motion_compensation_check_);
 }
 
 void ExportWidget::set_export_controls_enabled(bool enabled) {
