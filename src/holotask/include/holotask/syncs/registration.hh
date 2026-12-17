@@ -29,7 +29,14 @@ struct RegistrationSettings {
   // Maximum absolute displacement as a fraction of the image dimensions.
   // Keep the search below half the image size to avoid ambiguity in the periodic correlation map;
   // a quarter-image bound still permits substantial motion while leaving a clear peak neighborhood.
+  // The bound applies to both axes and is a fraction of the smaller image dimension.
   float max_shift_fraction = 0.25f;
+  // Number of frames averaged into the reference before it is frozen, as Holovibes builds its
+  // reference from the accumulated (averaged) image. A single frame is too noisy a reference.
+  int reference_frames = 8;
+  // Minimum normalized cross-correlation (in [0, 1]) for a shift to be trusted. Rejected frames
+  // keep the last accepted shift (live) or are marked invalid (export).
+  float min_score = 0.2f;
 
   bool operator==(const RegistrationSettings &) const = default;
 };
