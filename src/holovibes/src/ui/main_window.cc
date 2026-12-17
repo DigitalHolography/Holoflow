@@ -947,8 +947,6 @@ void MainWindow::save_persistent_state(bool controls_only, const QString &group)
   settings.setValue("file_path", import_widget_->get_file_path());
   settings.setValue("fps_limit", import_widget_->get_fps_limit().value_or(0));
   settings.setValue("sampling_frequency_hz", import_widget_->get_sampling_frequency_hz());
-  settings.remove("start_index");
-  settings.remove("end_index");
   settings.setValue("load_method", import_widget_->get_load_method());
   settings.setValue("camera_type", import_widget_->get_camera_type());
   settings.setValue("camera_config", import_widget_->get_camera_config());
