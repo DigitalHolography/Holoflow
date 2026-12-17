@@ -51,6 +51,7 @@ public:
   bool    is_convolution_divide() const;
   bool    is_spatial_contrast_enabled() const;
   bool    is_local_pca_enabled() const;
+  bool    is_3d_cuts_supported() const;
   int     get_local_pca_kernel() const;
   int     get_local_pca_stride() const;
   double  get_local_pca_rank_factor() const;

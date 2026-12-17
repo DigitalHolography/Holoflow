@@ -16,6 +16,7 @@
 
 #include <QObject>
 #include <QStringList>
+#include <atomic>
 #include <concepts>
 #include <filesystem>
 #include <memory>
@@ -107,6 +108,12 @@ public:
 
   void update_recording_path(const std::string &new_path);
 
+  /// @brief Moves the 3D cut bands of the running graph without rebuilding it.
+  ///
+  /// Only valid when `settings` differs from the running ones by its cut ranges and the 3D cuts
+  /// are open. Falls back to update_pipeline() when the graph cannot take the new bands.
+  void update_cut_ranges(const Settings &settings);
+
 signals:
   // Lifecycle signals
   void start_pipeline_success();
@@ -175,6 +182,9 @@ private:
 #endif
 
   const std::string &get_record_node_name();
+
+  /// Stop the running live graph and its polling; the compiled graph is kept for a resume.
+  void stop_live_pipeline();
 
   // --- UI Elements ---
   ui::AutoFocusWidget                                 *autofocus_widget_;

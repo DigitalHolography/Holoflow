@@ -124,6 +124,7 @@
 #include "holotask/syncs/normalize.hh"
 #include "holotask/syncs/pca.hh"
 #include "holotask/syncs/pct_clip.hh"
+#include "holotask/syncs/spectral_cuts.hh"
 #include "holotask/syncs/registration.hh"
 #include "holotask/syncs/resize.hh"
 #include "holotask/syncs/shack_hartmann_slopes.hh"
@@ -142,6 +143,7 @@
 #include "tasks/sinks/display_tensor.hh"
 #include "tasks/sinks/display_zernike_coefficients.hh"
 #include "ui/widgets/auto_focus_widget.hh"
+#include "ui/widgets/tensor_display_widget.hh"
 #include "ui/widgets/zernike_history_widget.hh"
 #include <QPointer>
 
@@ -288,6 +290,7 @@ void Manager::register_components() {
   reg_sync<syncs::MemcpyFactory>(registry_, "Memcpy");
   reg_sync<syncs::PcaFactory>(registry_, "Pca");
   reg_sync<syncs::PctClipFactory>(registry_, "PctClip");
+  reg_sync<syncs::SpectralCutsFactory>(registry_, "SpectralCuts");
   reg_sync<syncs::CorrectPhaseFactory>(registry_, "CorrectPhase");
   reg_sync<syncs::ConvolutionFactory>(registry_, "Convolution");
   reg_sync<syncs::FlatfieldFactory>(registry_, "Flatfield");
@@ -499,27 +502,7 @@ void Manager::stop_pipeline() {
 
   try {
     // Retain the compiled graph and pending operations so the UI can resume without rebuilding.
-    {
-      ScopedTrace scope("Request Scheduler Pause");
-      scheduler_->request_stop();
-    }
-    {
-      ScopedTrace scope("Wait for Scheduler Pause");
-      scheduler_->wait();
-    }
-#if defined(_WIN32)
-    uninstall_windows_crash_handler();
-#endif
-    stop_zernike_history();
-
-    {
-      ScopedTrace scope("Stop Metrics Updates");
-      stop_metrics_updates();
-    }
-    {
-      ScopedTrace scope("Stop Event Polling");
-      stop_event_polling();
-    }
+    stop_live_pipeline();
 
     logger()->info("[Manager::stop_pipeline] Pipeline stopped successfully");
     operation.set_outcome(holoflow::runtime::tracing::Outcome::Success);
@@ -530,6 +513,30 @@ void Manager::stop_pipeline() {
     logger()->error("[Manager::stop_pipeline] {}", msg.toStdString());
     operation.set_outcome(holoflow::runtime::tracing::Outcome::Failure);
     emit stop_pipeline_failure(msg);
+  }
+}
+
+void Manager::stop_live_pipeline() {
+  {
+    ScopedTrace scope("Request Scheduler Pause");
+    scheduler_->request_stop();
+  }
+  {
+    ScopedTrace scope("Wait for Scheduler Pause");
+    scheduler_->wait();
+  }
+#if defined(_WIN32)
+  uninstall_windows_crash_handler();
+#endif
+  stop_zernike_history();
+
+  {
+    ScopedTrace scope("Stop Metrics Updates");
+    stop_metrics_updates();
+  }
+  {
+    ScopedTrace scope("Stop Event Polling");
+    stop_event_polling();
   }
 }
 
@@ -635,12 +642,37 @@ void Manager::update_recording_path(const std::string &new_path) {
       {"record_path", new_path},
   };
 
+  if (!scheduler_ || !scheduler_->is_running()) {
+    return;
+  }
   if (!scheduler_->ui_try_send(get_record_node_name(), std::move(payload))) {
     logger()->error("[Manager::update_recording_path] Failed to update recording path");
     // TODO change event type
     emit raw_record_started_failure("Failed to update recording path");
     return;
   }
+}
+
+void Manager::update_cut_ranges(const Settings &settings) {
+  if (!scheduler_ || !scheduler_->is_running() || !s_.view_3d_cuts ||
+      !only_cut_ranges_changed(s_, settings)) {
+    update_pipeline(settings);
+    return;
+  }
+
+  auto payload = nlohmann::json(holotask::syncs::SpectralCutsRanges{
+      settings.time_x_begin, settings.time_x_end, settings.time_y_begin, settings.time_y_end,
+      settings.time_z_begin, settings.time_z_end});
+  payload["type"] = "set_cut_ranges";
+  if (!scheduler_->ui_try_send(kCutsNodeName, std::move(payload))) {
+    logger()->warn("[Manager::update_cut_ranges] cuts node unreachable, rebuilding the graph");
+    update_pipeline(settings);
+    return;
+  }
+
+  // The running graph now holds these bands: later rebuilds and resumes must keep them.
+  std::lock_guard lock(mtx_);
+  s_ = settings;
 }
 
 void Manager::update_pipeline(const Settings &settings) {

@@ -39,6 +39,9 @@ constexpr auto kLscsi2D      = "LSCI (2D)";
 constexpr auto kLscsi3D      = "LSCI (3D)";
 constexpr auto kLocalPca     = "Local PCA";
 constexpr auto kPrincipalPca = "Global PCA";
+constexpr auto kRfft         = "RFFT";
+constexpr auto kFft          = "FFT";
+constexpr auto kRawImage     = "Raw";
 
 QSpinBox *create_spin_box(QWidget *parent, int minimum, int maximum, int value) {
   auto *spin_box = new QSpinBox(parent);
@@ -89,6 +92,13 @@ bool ImageRenderingWidget::is_spatial_contrast_enabled() const {
 }
 bool ImageRenderingWidget::is_local_pca_enabled() const {
   return get_time_transform() == kLocalPca;
+}
+
+bool ImageRenderingWidget::is_3d_cuts_supported() const {
+  // Cuts slice the frequency volume produced by the processed time transforms.
+  const auto time_transform = get_time_transform();
+  return get_image_mode() != kRawImage && !is_spatial_contrast_enabled() &&
+         (time_transform == kRfft || time_transform == kFft || time_transform == kPrincipalPca);
 }
 int ImageRenderingWidget::get_local_pca_kernel() const { return local_pca_square_kernel_->value(); }
 int ImageRenderingWidget::get_local_pca_stride() const { return local_pca_square_stride_->value(); }
@@ -381,7 +391,7 @@ void ImageRenderingWidget::setup_ui() {
     ++row;
   };
 
-  add_combo_row("Image:", image_combo_, QStringList{"Raw", "Processed"});
+  add_combo_row("Image:", image_combo_, QStringList{kRawImage, "Processed"});
   add_spin_row("Time Stride:", time_stride_spin_, 1, kLargeSpinMax, 32);
   image_combo_->setCurrentText("Processed");
 
@@ -419,7 +429,7 @@ void ImageRenderingWidget::setup_ui() {
   layout->addWidget(asp_padding_controls_, row, 1);
   ++row;
 
-  auto time_transforms = QStringList{"None", "RFFT", "FFT", kLscsi3D, kLocalPca};
+  auto time_transforms = QStringList{"None", kRfft, kFft, kLscsi3D, kLocalPca};
   add_combo_row("Time Transform:", time_transform_combo_, time_transforms);
   time_transform_combo_->setToolTip(
       tr("Select a temporal transform, or LSCI (3D) to calculate local contrast across a sliding "

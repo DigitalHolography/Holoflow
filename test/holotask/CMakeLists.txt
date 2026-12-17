@@ -36,6 +36,8 @@ set(SOURCES
     local_pca_test.cu
     section_cuda_graph_reference_test.cu
     zernike_defocus_z_prop_test.cc
+    spectral_cuts_test.cu
+    volume_slice_test.cu
     zernike_phase_test.cu
     ../holonp/support/tensor_test_buffer.cc
     ../holonp/support/sync_task_runner.cc
