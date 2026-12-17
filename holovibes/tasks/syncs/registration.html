@@ -2593,15 +2593,19 @@
 
 
 <h1 id="registration-sync-task">Registration Sync Task<a class="headerlink" href="#registration-sync-task" title="Permanent link">&para;</a></h1>
-<p>The <strong>Registration</strong> sync task computes a translational alignment between frames using frequency-domain cross-correlation and applies the computed subpixel shift to reproject the input frame. The task uses a masked, mean-centered cross-correlation pipeline implemented with FFTs:</p>
+<p>The <strong>Registration</strong> sync task computes a translational alignment between each frame and a reference and shifts the frame onto it. It follows the registration of the original Holovibes:</p>
 <ol>
-<li>center the mean of the input (optionally restricted by an ellipse mask derived from <code>radius</code>),  </li>
-<li>compute forward FFTs (R2C) of the input and stored reference,  </li>
-<li>form the normalized cross-power spectrum (conjugate × product, normalize magnitude),  </li>
-<li>inverse <abbr title="Fast Fourier transform">FFT</abbr> to obtain the cross-correlation surface,  </li>
-<li>find the integer peak and refine it with a 3×3 subpixel estimator,  </li>
-<li>apply the computed subpixel shifts to the input using bilinear interpolation (wrap-around).</li>
+<li>mean-center the input inside an ellipse derived from <code>radius</code>, with a cosine taper towards its edge,</li>
+<li>compute forward FFTs (R2C) of the input and of the reference,</li>
+<li>form the plain cross-power spectrum (input × conjugate of reference); it is <em>not</em> normalized to unit magnitude, so the large image structures dominate over speckle,</li>
+<li>inverse <abbr title="Fast Fourier transform">FFT</abbr> to obtain the cross-correlation surface,</li>
+<li>find the peak, refine it with a 3-point parabolic fit, and compute a normalized score (1 for identical frames, about 0 for unrelated frames),</li>
+<li>accept the shift only if the score is at least <code>min_score</code> and the displacement is within <code>max_shift_fraction</code> of the smaller image dimension. A rejected frame keeps the last accepted shift,</li>
+<li>apply the shift rounded to whole pixels (an exact pixel copy, with wrap-around).</li>
 </ol>
+<p>The reference is the first usable (non-blank, finite) frame. The next <code>reference_frames - 1</code> accepted, registered frames are averaged into it, and it is then frozen. It is rebuilt when the source stream restarts or loops.</p>
+<p>The second output exposes the raw cross-correlation surface for debugging.</p>
+<p>The <strong>ExportRegistration</strong> task used for motion-compensated average-image recordings uses the same steps and reference averaging, restarted at each recording. It also estimates a small rotation, keeps subpixel precision, and flags rejected frames as invalid so they are left out of the recording.</p>
 <p>Typical uses include translational registration of single-frame images, subpixel alignment prior to averaging, and motion correction pipelines.</p>
 <div class="admonition warning">
 <p class="admonition-title">Warning</p>
@@ -2617,7 +2621,7 @@
 <li>The task expects a single frame (batch size 1) for proper operation; non-unit batches are not processed by the algorithm.</li>
 </ul>
 <h2 id="outputs">Outputs<a class="headerlink" href="#outputs" title="Permanent link">&para;</a></h2>
-<p>This task produces one output tensor with the same shape and dtype as the input (the pipeline computes shifts and writes the shifted frame).</p>
+<p>This task produces two output tensors with the same shape and dtype as the input: the registered frame and the raw cross-correlation surface.</p>
 <p>The memory location of the output tensor is device memory.</p>
 <h2 id="inplace">Inplace<a class="headerlink" href="#inplace" title="Permanent link">&para;</a></h2>
 <p>This task does not support inplace operation.</p>
