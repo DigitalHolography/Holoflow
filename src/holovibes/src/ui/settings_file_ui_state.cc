@@ -31,6 +31,8 @@ namespace {
 bool transferable(const QString &key) {
   if (key.startsWith(QStringLiteral("pipeline_queues/")))
     return key == QStringLiteral("pipeline_queues/manual_depths");
+  if (key == QStringLiteral("import/start_index") || key == QStringLiteral("import/end_index"))
+    return false;
   if (key == QStringLiteral("import/file_path") || key == QStringLiteral("import/camera_config") ||
       key == QStringLiteral("export/file_path")) {
     return false;
@@ -137,6 +139,9 @@ SettingsFileUiState read_settings_file_ui_state(const QString &group) {
 nlohmann::json serialize_settings_file_ui_state(const SettingsFileUiState &state) {
   nlohmann::json result = nlohmann::json::object();
   for (auto it = state.cbegin(); it != state.cend(); ++it) {
+    if (it.key() == QStringLiteral("import/start_index") ||
+        it.key() == QStringLiteral("import/end_index"))
+      continue;
     const auto value = it.key() == QStringLiteral("pipeline_queues/manual_depths")
                            ? manual_depths_to_json(it.value())
                            : to_json(it.value());
