@@ -76,7 +76,7 @@ public:
   void set_time_window(int value);
   void set_lambda(int value);
   void set_focus(int value);
-  void set_focus_slider_max(int value);
+  void set_focus_slider_range(int minimum, int maximum);
   void set_asp_padding_enabled(bool enabled);
   void set_asp_padded_width(int value);
   void set_asp_padded_height(int value);

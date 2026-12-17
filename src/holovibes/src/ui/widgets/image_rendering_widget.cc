@@ -158,10 +158,19 @@ void ImageRenderingWidget::set_time_transform(const QString &method) {
 void ImageRenderingWidget::set_time_window(int value) { time_window_spin_->setValue(value); }
 void ImageRenderingWidget::set_lambda(int value) { lambda_spin_->setValue(value); }
 void ImageRenderingWidget::set_focus(int value) { focus_spin_->setValue(value); }
-void ImageRenderingWidget::set_focus_slider_max(int value) {
-  const int maximum = (std::max)(1, value);
-  focus_spin_->setMaximum(maximum);
-  focus_slider_->setRange(1, maximum);
+void ImageRenderingWidget::set_focus_slider_range(int minimum, int maximum) {
+  const int current_focus = focus_spin_->value();
+  const int clamped_focus = (std::clamp)(current_focus, minimum, maximum);
+  {
+    const QSignalBlocker spin_blocker(focus_spin_);
+    const QSignalBlocker slider_blocker(focus_slider_);
+    focus_spin_->setRange(minimum, maximum);
+    focus_slider_->setRange(minimum, maximum);
+    focus_spin_->setValue(clamped_focus);
+    focus_slider_->setValue(clamped_focus);
+  }
+  if (clamped_focus != current_focus)
+    emit focus_update(clamped_focus);
 }
 void ImageRenderingWidget::set_asp_padding_enabled(bool enabled) {
   asp_padding_check_->setChecked(enabled);
