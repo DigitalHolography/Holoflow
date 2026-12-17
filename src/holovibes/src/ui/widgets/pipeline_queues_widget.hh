@@ -40,6 +40,7 @@ public:
   std::array<int, pipeline::kManualQueueDepthCount> manual_queue_depths() const;
   void set_manual_queue_depths(const std::array<int, pipeline::kManualQueueDepthCount> &depths);
   void set_memory_estimates(const std::array<qulonglong, pipeline::kManualQueueDepthCount> &bytes,
+                            const std::array<bool, pipeline::kManualQueueDepthCount>       &active,
                             qulonglong total_ram, qulonglong total_vram);
 signals:
   void settings_changed();
@@ -49,6 +50,7 @@ private:
   QSpinBox                                                *input_batch_spin_;
   std::array<QLabel *, pipeline::kManualQueueDepthCount>   manual_queue_labels_{};
   std::array<QSpinBox *, pipeline::kManualQueueDepthCount> manual_queue_spins_{};
+  std::array<QString, pipeline::kManualQueueDepthCount>    manual_queue_names_{};
   QLabel                                                  *total_ram_label_;
   QLabel                                                  *total_vram_label_;
   bool                                                     input_batch_available_    = true;
