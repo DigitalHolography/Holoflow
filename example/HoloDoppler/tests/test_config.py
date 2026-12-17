@@ -36,7 +36,7 @@ def test_profile(name):
 
 def test_generated_files():
     Draft202012Validator.check_schema(schema())
-    assert generate(ROOT,check=True)==7
+    assert generate(ROOT,check=True)==9
 
 def data(name='fast_fft'):
     return profiles()[name].model_dump(mode='json')
@@ -372,7 +372,7 @@ def test_removed_products(name, product):
 
 def test_supported_profiles_and_formats():
     assert {path.stem for path in (ROOT / 'configs/profiles').glob('*.yaml')} == {
-        'fast_fft', 'fast_pca', 'fast_fft_cao', 'fast_pca_cao', 'oct', 'oct_cao'}
+        'fast_fft', 'fast_pca', 'fast_fft_cao', 'fast_pca_cao', 'oct', 'oct_cao', 'oct_cao_depth', 'oct_cao_depth_8'}
     for fmt in ('auto', 'holo'):
         config = data()
         config['input']['format'] = fmt

@@ -225,6 +225,58 @@
       "title": "Cuts",
       "type": "object"
     },
+    "DepthScan": {
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "description": "First native FFT bin, inclusive.",
+          "minimum": 0,
+          "title": "Start",
+          "type": "integer"
+        },
+        "stop": {
+          "description": "Last native FFT bin, exclusive.",
+          "exclusiveMinimum": 0,
+          "title": "Stop",
+          "type": "integer"
+        },
+        "window_size": {
+          "description": "Number of bins per independent phase estimate.",
+          "exclusiveMinimum": 0,
+          "title": "Window Size",
+          "type": "integer"
+        },
+        "min_feature_fraction": {
+          "default": 0.25,
+          "description": "Minimum fraction of distinct tile pairs with strong correlation. Zero disables this check.",
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Min Feature Fraction",
+          "type": "number"
+        },
+        "min_retained_fraction": {
+          "default": 0.5,
+          "description": "Minimum fraction of distinct tile pairs retained by TranSync. Zero disables this check.",
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Min Retained Fraction",
+          "type": "number"
+        },
+        "report_html": {
+          "default": false,
+          "description": "Render an offline depth report from the finished HDF5 archive.",
+          "title": "Report Html",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "start",
+        "stop",
+        "window_size"
+      ],
+      "title": "DepthScan",
+      "type": "object"
+    },
     "FastFFT": {
       "additionalProperties": false,
       "properties": {
@@ -895,7 +947,15 @@
           "title": "Propagation"
         },
         "cuts": {
-          "$ref": "#/$defs/Cuts"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Cuts"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "cao": {
           "anyOf": [
@@ -908,6 +968,18 @@
           ],
           "default": null
         },
+        "depth_scan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DepthScan"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Replace the three orthogonal cuts with non-overlapping XY windows."
+        },
         "postprocessing": {
           "$ref": "#/$defs/OCTPostprocessing"
         }
@@ -915,8 +987,7 @@
       "required": [
         "partitioning",
         "temporal_analysis",
-        "propagation",
-        "cuts"
+        "propagation"
       ],
       "title": "OCTPipeline",
       "type": "object"
@@ -1031,6 +1102,8 @@
               "oct_xy",
               "oct_xz",
               "oct_yz",
+              "oct_xy_raw",
+              "cao_coefficients_measured",
               "cao_coefficients",
               "cao_phase",
               "cao_shack_hartmann",

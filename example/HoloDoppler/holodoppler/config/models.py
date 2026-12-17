@@ -121,6 +121,13 @@ class RunConfig(Config):
         if unavailable:
             raise ValueError(f'products not available from configured graph: {sorted(unavailable)}')
         ranges = self.outputs.uint8_ranges
+        if isinstance(p, OCTPipeline) and p.depth_scan:
+            if ranges:
+                raise ValueError("depth_scan requires float32 output")
+            if p.depth_scan.report_html:
+                required = {"oct_xy", "oct_xy_raw", "cao_phase", "cao_coefficients"}
+                if self.steady_state or not self.outputs.export_hdf5 or not required.issubset(self.outputs.products):
+                    raise ValueError("report_html requires finite HDF5 output with oct_xy, oct_xy_raw, cao_phase and cao_coefficients")
         if ranges and any(name.startswith("cao_") for name in self.outputs.products):
             raise ValueError("CAO diagnostics require float32 output")
         if ranges and not self.steady_state:
@@ -169,7 +176,11 @@ class RunConfig(Config):
                        first_corrected_frame=self.input.first_frame + (p.correction_window // 2) * n)
         if isinstance(p, OCTPipeline):
             out.update(fft_length=n, bin_spacing_hz=spacing, depth_bins=n,
-                       cuts=p.cuts.model_dump(), products=self.outputs.products)
+                       products=self.outputs.products)
+            if p.depth_scan:
+                out["depth_windows"] = p.depth_scan.intervals()
+            else:
+                out["cuts"] = p.cuts.model_dump()
         selected = self.fft_bins()
         if selected:
             out.update(fft_length=n, bin_spacing_hz=spacing, selected_bins=list(selected),

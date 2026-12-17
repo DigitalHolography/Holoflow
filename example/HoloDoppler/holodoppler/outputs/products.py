@@ -15,6 +15,9 @@ class ProductStreams:
 
     def __init__(self, config, *, end=None):
         self.diagnostics = [name for name in config.outputs.products if name.startswith("cao_")]
+        if isinstance(config.pipeline, OCTPipeline) and config.pipeline.depth_scan:
+            # Always distinguish rejected windows from genuine zero aberration.
+            self.diagnostics.extend(("cao_valid", "cao_feature_fraction", "cao_retained_fraction"))
         names = [name for name in config.outputs.products if name not in self.diagnostics]
         self.sources = list(dict.fromkeys(name.removesuffix("_ff") for name in names))
         post = None if isinstance(config.pipeline, OCTPipeline) else config.pipeline.postprocessing

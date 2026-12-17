@@ -48,7 +48,7 @@ CAOProduct = Literal['cao_coefficients', 'cao_phase', 'cao_shack_hartmann']
 OCTDiagnostic = Literal["cao_coefficients_unfiltered", "cao_shifts", "cao_correlation_peaks",
                         "cao_pair_residuals", "cao_pair_retained"]
 ProductName = Literal['moment0', 'moment1', 'moment2', 'pca_sum', 'moment0_ff', 'pca_sum_ff',
-                      OCTProduct, CAOProduct, OCTDiagnostic]
+                      OCTProduct, 'oct_xy_raw', 'cao_coefficients_measured', CAOProduct, OCTDiagnostic]
 
 class Outputs(Config):
     directory: str | None = None

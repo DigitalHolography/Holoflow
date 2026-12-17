@@ -39,11 +39,16 @@ def main(argv=None):
     parser=argparse.ArgumentParser(description='Configure and run HoloDoppler.')
     subs=parser.add_subparsers(dest='command',required=True)
     p=subs.add_parser('generate'); p.add_argument('--root',type=Path,default=Path.cwd()); p.add_argument('--check',action='store_true')
+    p=subs.add_parser("depth-report", help="Render an offline HTML report from a depth scan HDF5 archive.")
+    p.add_argument("archive", type=Path)
     for cmd in ('validate','resolve','inspect','run'):
         p=subs.add_parser(cmd); p.add_argument('path',type=Path)
     args=parser.parse_args(argv)
     try:
-        if args.command=='generate':
+        if args.command == "depth-report":
+            from .outputs.depth_report import render_depth_report
+            print(render_depth_report(args.archive))
+        elif args.command=='generate':
             print(f'{generate(args.root,args.check)} generated artifacts '+('checked' if args.check else 'written'))
         else:
             cfg=load(args.path)

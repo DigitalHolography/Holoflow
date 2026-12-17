@@ -94,4 +94,16 @@ def profiles() -> dict[str,RunConfig]:
         "cao_shifts", "cao_correlation_peaks", "cao_pair_residuals", "cao_pair_retained",
     ])
     result["oct_cao"] = RunConfig.model_validate(oct_cao)
+    scan = result["oct_cao"].model_dump()
+    scan["provenance"]["description"] = "Depth-resolved OCT with independent angular-spectrum pupil estimates."
+    del scan["pipeline"]["cuts"]
+    scan["pipeline"]["depth_scan"] = dict(start=0, stop=512, window_size=16, report_html=True)
+    scan["outputs"]["products"] = [
+        "oct_xy_raw", "oct_xy", "cao_coefficients", "cao_coefficients_measured", "cao_coefficients_unfiltered", "cao_phase",
+        "cao_shifts", "cao_correlation_peaks", "cao_pair_residuals", "cao_pair_retained",
+    ]
+    result["oct_cao_depth"] = RunConfig.model_validate(scan)
+    scan["pipeline"]["depth_scan"]["window_size"] = 8
+    scan["outputs"]["directory"] += r"\OCT_20201023_155140_8b_oct_cao_depth_experiments\w8_d2"
+    result["oct_cao_depth_8"] = RunConfig.model_validate(scan)
     return result

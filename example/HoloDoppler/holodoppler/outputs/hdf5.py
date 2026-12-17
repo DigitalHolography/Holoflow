@@ -33,6 +33,7 @@ class ProductWriter:
         self.average = self.streams.average
         self.flatfield = self.streams.flatfield
         self.view_shapes = view_shapes
+        self.scan = config.pipeline.depth_scan if isinstance(config.pipeline, OCTPipeline) else None
         self.average_count = self.average.output_count(packet_count) if self.streams.averaged else 0
         self.averages_written = 0
         if archive is None:
@@ -52,6 +53,9 @@ class ProductWriter:
                 archive.create_dataset(name, (self.count, *view_shapes[name]), dtype="float32")
 
     def write_oct_cao_metadata(self, cut, pairs):
+        if self.scan:
+            table = self.archive.create_dataset("cao_depth_windows", data=cut.intervals())
+            table.attrs["columns"] = "start (inclusive), stop (exclusive), native FFT bins"
         self.archive.attrs.update(cao_z_start=cut.start, cao_z_stop=cut.stop,
                                   cao_phase_domain="centered spatial-frequency pupil",
                                   cao_correction_gain=self.cao.correction_gain)
@@ -71,14 +75,16 @@ class ProductWriter:
         if self.view_shapes is not None and not averaged:
             # Unpack heterogeneous products in their device row order.
             width = sum(prod(self.view_shapes[name]) for name in names)
-            if batch.shape[1:] != (1, width):
+            windows = self.scan.count if self.scan else 1
+            if batch.shape[1:] != (windows, width):
                 raise RuntimeError("Packed stream does not match the configured view shapes")
             offset = 0
             for name in names:
                 shape = self.view_shapes[name]
                 stop = offset + prod(shape)
                 if self.archive is not None:
-                    self.archive[name][start:end] = batch[:, 0, offset:stop].reshape(len(batch), *shape)
+                    dataset = self.archive[name]
+                    dataset[start:end] = batch[:, :, offset:stop].reshape(len(batch), *dataset.shape[1:])
                 offset = stop
         elif batch.shape[1] != len(names):
             raise RuntimeError("Product stream does not match the configured output shape")
@@ -97,12 +103,13 @@ class ProductWriter:
                                        (self.streams.averaged, self.average_count, True)):
             for name in names:
                 dims = self.view_shapes[name] if self.view_shapes and not averaged else shape
-                series = self.archive.create_dataset(name, (count, *dims), dtype="float32")
+                prefix = (count, self.scan.count) if self.scan else (count,)
+                series = self.archive.create_dataset(name, (*prefix, *dims), dtype="float32")
                 if name in ("cao_shifts", "cao_pair_residuals"):
                     series.attrs["units"] = "tile pixels"
                 if name == "cao_shifts":
                     series.attrs["components"] = "x,y"
-                if name in ("cao_coefficients", "cao_coefficients_unfiltered", "cao_phase"):
+                if name in ("cao_coefficients", "cao_coefficients_unfiltered", "cao_coefficients_measured", "cao_phase"):
                     series.attrs["units"] = "rad"
                 if name == "cao_shack_hartmann":
                     series.attrs.update(grid_yx=dims[:2], tile_yx=dims[2:])
@@ -151,7 +158,7 @@ def output_path(config):
     source = Path(config.input.path)
     suffix = "_display.h5" if _contrast(config) else ".h5"
     if isinstance(config.pipeline, OCTPipeline) and config.pipeline.cao:
-        suffix = "_oct_cao" + suffix
+        suffix = ("_oct_cao_depth" if config.pipeline.depth_scan else "_oct_cao") + suffix
     return Path(config.outputs.directory or source.parent) / (source.stem + suffix)
 
 

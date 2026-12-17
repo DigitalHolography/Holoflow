@@ -180,7 +180,7 @@ def run(config, *, overwrite=False):
     dot = graphviz_executable() if config.outputs.export_graphs else None
     directory = Path(config.outputs.directory or source.parent)
     if oct_cao:
-        directory /= source.stem + "_oct_cao"
+        directory /= source.stem + ("_oct_cao_depth" if config.pipeline.depth_scan else "_oct_cao")
     if dot or config.outputs.export_perfetto:
         directory.mkdir(parents=True, exist_ok=True)
     graph_dir = directory / (source.stem + "_graphs") if dot else None
@@ -190,7 +190,7 @@ def run(config, *, overwrite=False):
         destination, config, count, overwrite=overwrite, view_shapes=view_shapes)
     with suppress(_DiscardPartialRecording), archive as writer:
         if destination is not None and pairs is not None:
-            writer.write_oct_cao_metadata(config.pipeline.cuts.z.interval("z", size), pairs)
+            writer.write_oct_cao_metadata(config.pipeline.depth_scan or config.pipeline.cuts.z.interval("z", size), pairs)
         if destination is not None and view_shapes is None and not writer.count and not writer.average_count:
             writer.create_datasets(hf._native.file_frame_shape(str(source)))
         with (perfetto_trace(hf, directory) if config.outputs.export_perfetto else nullcontext()):
@@ -234,4 +234,7 @@ def run(config, *, overwrite=False):
         print(f"CUDA preparation: {preparation_ms:.3f} ms")
     if writer is not None and writer.average:
         print(f"Averaged images per product: {writer.averages_written:,}")
+    if destination is not None and oct_cao and config.pipeline.depth_scan and config.pipeline.depth_scan.report_html:
+        from ..outputs.depth_report import render_depth_report
+        print(f"Depth report written to {render_depth_report(destination)}")
     return destination

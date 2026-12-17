@@ -72,8 +72,11 @@ def render_model(model: BaseModel, indent=0) -> list[str]:
         # Older CAO profiles inherit the original correlation and correction settings.
         if key in {"correlation_roi", "transync", "correction_gain"} and key not in model.model_fields_set:
             continue
-        if key == "cao" and value is None:
+        if key in {"cao", "cuts", "depth_scan"} and value is None:
             continue
+        if key == "cuts":
+            # Cuts are required unless a depth scan supplies the sampling instead.
+            s.pop("default", None)
         for comment in comment_fields(s):
             result.extend(prefix+'# '+line for line in comment.splitlines())
         if isinstance(value,BaseModel):

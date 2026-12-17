@@ -1,0 +1,186 @@
+<!doctype html>
+<!-- Copyright 2026 Digital Holography Foundation -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OCT · Defocus and depth</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;padding:18px 3vw 32px;max-width:1450px;background:#09121b;color:#eff6fc;font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+h1,h2,p,figure{margin:0}
+h1{font-size:clamp(22px,3vw,30px);letter-spacing:-.03em;font-weight:550}
+h2{font-size:16px;font-weight:600}
+p,small,footer,aside{color:#aac0d3;font-size:13px}
+aside{letter-spacing:.13em;color:#66dec9;font-weight:650;font-size:11px}
+section,.card{background:#101e2b;border:1px solid #253747;border-radius:12px;padding:14px 18px}
+section,main,.grid,footer{margin-top:14px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+main,section,.grid{display:grid;gap:14px;grid-template-columns:repeat(4,minmax(0,1fr))}
+section{grid-template-columns:.75fr 1.1fr 1.5fr 1fr;gap:24px}
+.grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+input{accent-color:#66dec9;cursor:pointer}
+input[type=range]{width:100%;margin:12px 0 0}
+input[type=checkbox]{vertical-align:middle}
+label b{color:#66dec9;font-weight:600}
+select{background:#1c3245;color:inherit;padding:5px 12px;border-radius:4px;border:1px solid #31516b;font-size:inherit}
+figure img{display:block;width:100%;margin:6px 0;border-radius:5px;aspect-ratio:1}
+.warn{color:#ffb46e}
+.note{margin-top:10px}
+canvas{display:block;width:100%;height:220px;cursor:crosshair}
+.card{overflow:auto}
+table{width:100%;border-collapse:collapse;font-size:13px;text-align:right}
+th,td{font-weight:400;border-bottom:1px solid #253747;padding:6px 4px;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+th{color:#aac0d3}
+tr:last-child td{color:#66dec9}
+footer{padding-top:10px;border-top:1px solid #253747}
+@media(max-width:850px){section,main{grid-template-columns:1fr 1fr;gap:12px}.grid{grid-template-columns:1fr}}
+@media(max-width:460px){section{grid-template-columns:1fr}}
+</style>
+<header class="row"><div><aside>OCT &nbsp; / &nbsp; COMPUTATIONAL ADAPTIVE OPTICS</aside>
+<h1>Defocus and depth</h1></div><p>OCT_20201023_155140_8b · 512 native FFT bins · 2 mm reference</p></header>
+<section>
+<label>Window &nbsp; <select id="width"><option value="8">8 bins</option><option value="16">16 bins</option></select></label>
+<label><span class="row">Volume <b id="frame"></b></span><input id="volume" type="range" min="0" max="25" value="1"></label>
+<label><span class="row">Depth <b id="range"></b></span><input id="depth" type="range" min="0" max="63" value="9"></label>
+<label><span class="row">Offset <b id="offset"></b></span><input id="distance" type="range" min="0" max="4" value="4"></label>
+</section>
+<main>
+<figure><div class="row">Reference XY <small>2 mm</small></div><img id="reference" alt="Uncorrected nominal mean magnitude"><p id="stretch"></p></figure>
+<figure><div class="row">Uncorrected XY <small id="plane"></small></div><img id="raw" alt="Mean magnitude at selected distance"><p id="before"></p></figure>
+<figure><div class="row">Differential XY <small>Measured Δ</small></div><img id="restored" alt="Restoration using coefficient differences"><p id="after"></p></figure>
+<figure><div class="row">Calibrated XY <small id="policy"></small></div><img id="calibrated" alt="Independent correction using frozen gains"><p id="score"></p></figure>
+</main>
+<div class="row note"><p id="quality"></p><p id="gains"></p></div>
+<div class="grid">
+<div class="card">
+<div class="row"><h2>Measured and applied · rad</h2><div id="legend"></div></div>
+<canvas id="chart" aria-label="Measured modes in solid lines and selected correction in dashed lines by depth"></canvas>
+<p id="values"></p><p>Solid lines show fits. Dashed lines show calibrated coefficients subtracted from the pupil phase.</p>
+</div>
+<div class="card">
+<div class="row"><h2>Response to defocus · rad</h2><span><span style="color:#66dec9">ΔZ4</span> &nbsp; <span style="color:#ffbd6d">Expected</span></span></div>
+<canvas id="response" aria-label="Measured change in Z4 compared with transfer projection"></canvas>
+<p id="delta"></p><p id="oracle"></p>
+</div>
+</div>
+<div class="row note"><p>Click either plot to select a depth. Amber bands mark rejected windows. Response requires both measurements.</p>
+<label><input id="zoom" type="checkbox"> Zoom around cursor</label></div>
+<div class="grid">
+<div class="card">
+<h2>Held-out focus · selected width and distance</h2><p id="accepted"></p>
+<table><thead><tr><th>Policy</th><th>Contrast</th><th>Gradient</th><th>Smoothed</th></tr></thead><tbody id="focus"></tbody></table>
+<p class="note">Median change per accepted window relative to uncorrected XY at this distance. Higher gradient energy can include noise.</p>
+<p id="stability"></p>
+</div>
+<div class="card">
+<h2>Matched 16-bin views · selected distance</h2><p id="support"></p>
+<table><thead><tr><th>Smoothed</th><th>2 × 8 bins</th><th>16 bins</th><th>2 × 8 vs 16</th></tr></thead><tbody id="matched"></tbody></table>
+<p class="note" id="adjacent"></p><p id="difference"></p>
+</div>
+</div>
+<footer>All summaries use 18 volumes held out of gain fitting. Volume 20, a duplicate of 19, contributed to earlier sensor selection.
+Slopes use all paired offsets through zero.
+Differential XY uses the nominal fit. Calibrated XY uses only the current fit and frozen gains. Rejections keep the original view.
+Previews average 2 × 2 pixels on one linear scale per volume and window. Metrics use full resolution. <a style="color:#66dec9" href="summary.json">Summary data</a></footer>
+<script>
+const data=/*DATA*/;
+const get=id=>document.getElementById(id);
+const set=(id,text)=>get(id).textContent=text;
+const width=get('width'), volume=get('volume'), depth=get('depth'), distance=get('distance');
+const colors=['#66dec9','#ffbd6d','#86adff'];
+const fmt=x=>x==null?'—':x.toFixed(3);
+const pct=x=>x==null?'—':(x>0?'+':'')+x.toFixed(2)+'%';
+const vector=row=>row?row.map(fmt).join(' / '):'—';
+const checks=colors.map((color,i)=>{
+  const box=document.createElement('input'), label=document.createElement('label');
+  label.style.color=color; box.type='checkbox'; box.checked=true; box.onchange=update;
+  label.append(box,'Z'+(4+i)+' '); get('legend').append(label);
+  return box;
+});
+function plot(id,valid,curves,w,z){
+  const canvas=get(id), ctx=canvas.getContext('2d'), dpi=devicePixelRatio||1;
+  const W=canvas.clientWidth,H=canvas.clientHeight;
+  canvas.width=W*dpi; canvas.height=H*dpi; ctx.scale(dpi,dpi); ctx.font='12px system-ui';
+  const n=get('zoom').checked?7:valid.length;
+  const start=Math.max(0,Math.min(valid.length-n,z-Math.floor(n/2)));
+  const indices=Array.from({length:n},(_,i)=>start+i);
+  const step=(W-65)/n, x=i=>48+step*(i-start+.5);
+  const max=Math.max(.1,...curves.flatMap(c=>indices.map(i=>valid[i]||c.expected?Math.abs(c.row[i]):0)))*1.1;
+  const y=a=>12+(1-a/max)*(H-55)/2;
+  for(const i of indices){
+    if(!valid[i]){ctx.fillStyle='#ffac4e20';ctx.fillRect(x(i)-step/2,12,step,H-55);}
+    if((i-start)%Math.ceil(43/step)===0){
+      ctx.fillStyle='#aac0d3';ctx.textAlign='center';ctx.fillText(String((i+.5)*w-.5),x(i),H-25);
+    }
+  }
+  ctx.fillStyle='#aac0d3';ctx.textAlign='center';ctx.fillText('Native FFT bin',W/2,H-6);
+  for(let j=-2;j<=2;j++){
+    const a=max*j/2;ctx.textAlign='right';ctx.fillStyle='#aac0d3';ctx.fillText(a.toFixed(2),41,y(a)+4,40);
+    ctx.fillStyle=j===0?'#486074':'#263c4b';ctx.fillRect(48,y(a),step*n,1);
+  }
+  ctx.fillStyle='#aac0d3';ctx.fillRect(x(z),12,1,H-55);
+  for(const c of curves){
+    ctx.fillStyle=ctx.strokeStyle=c.color;ctx.setLineDash(c.dashed?[5,4]:[]);ctx.lineWidth=1.8;
+    ctx.beginPath();let linked=false;
+    for(const i of indices){
+      if(!valid[i]&&!c.expected){linked=false;continue;}
+      const a=x(i),b=y(c.row[i]);
+      if(linked)ctx.lineTo(a,b);else ctx.moveTo(a,b);
+      if(!c.expected){const r=i===z?3:1.5;ctx.fillRect(a-r,b-r,2*r,2*r);}
+      linked=true;
+    }
+    ctx.stroke();
+  }
+  canvas.onclick=e=>{const i=Math.floor((e.offsetX-48)/step);if(i>=0&&i<n){depth.value=start+i;update();}};
+}
+function table(id,rows){
+  const body=get(id);body.replaceChildren();
+  rows.forEach((values,j)=>{
+    const row=body.insertRow();row.insertCell().textContent=data.policies[j];
+    values.forEach(a=>row.insertCell().textContent=pct(a));
+  });
+}
+function update(){
+  const w=+width.value,v=+volume.value,z=+depth.value,d=+distance.value,offset=d-2;
+  const scan=data[w],valid=scan.valid[d][v],pair=scan.paired[d][v];
+  const measured=scan.coefficients_measured[d][v],command=scan.selected[d][v],baseline=scan.coefficients_measured[2][v];
+  const change=measured.map((row,i)=>row[0]-baseline[i][0]),expected=data.expected[0]*offset;
+  set('frame',v+' · '+(data.train.includes(v)?'training':'held out'));
+  set('range','Bins '+z*w+'–'+((z+1)*w-1)+' · '+(z+1)+'/'+valid.length);
+  set('offset',(offset>0?'+':'')+offset+' mm');set('plane',d+' mm');
+  const prefix='study_previews/'+[w,v,z].join('-')+'-';
+  get('reference').src=prefix+'2-0.png';get('raw').src=prefix+d+'-0.png';
+  get('restored').src=prefix+d+(offset?'-2.png':'-0.png');get('calibrated').src=prefix+d+'-1.png';
+  const [before,after,exact]=scan.nrmse[d][v][z],cal=data.calibration[w],policy=valid[z]?cal.selected[z]:0;
+  set('stretch','Scale '+scan.stretch[v][z].map(x=>x.toFixed(1)).join(' – '));
+  set('before','NRMSE '+fmt(before));
+  set('after',pair[z]?'NRMSE '+fmt(after)+(before?' · '+pct(100*(1-after/before))+' recovery':''):'Rejected pair · raw retained');
+  set('policy',data.policies[policy]);set('score','Smoothed gradient '+pct(scan.change[d][v][z][2]));
+  set('gains','Gain Z4 / Z5–6   '+(policy?cal.gains_z4_z56[z][policy-2].join(' / '):'0 / 0')+' · '+cal.support[z]+' accepted in training');
+  const quality=(valid[z]?'Accepted':'Rejected · raw retained')+' · '+(100*scan.feature_fraction[d][v][z]).toFixed(1)+'% strong · '+
+    (100*scan.retained_fraction[d][v][z]).toFixed(1)+'% retained · '+fmt(scan.residual_px[d][v][z])+' px median residual';
+  set('quality',quality);get('quality').classList.toggle('warn',!valid[z]);
+  const curves=[];
+  checks.forEach((box,i)=>{if(box.checked)[measured,command].forEach((a,j)=>curves.push({row:a.map(c=>c[i]),color:colors[i],dashed:j}));});
+  plot('chart',valid,curves,w,z);
+  plot('response',pair,[{row:change,color:colors[0]},{row:change.map(()=>expected),color:colors[1],dashed:true,expected:true}],w,z);
+  set('values',valid[z]?'Fit '+vector(measured[z])+' · Applied '+vector(command[z]):'Rejected window');
+  set('delta','ΔZ4 '+fmt(pair[z]?change[z]:null)+' · Expected '+fmt(expected)+' · Exact inverse NRMSE '+exact.toExponential(2));
+  const stats=data.summary[w],summary=stats.distances[d],matched=data.summary.matched[d];
+  set('oracle','Held-out Z4 slope '+fmt(stats.slope_rad_per_mm?.[0])+' vs '+fmt(data.expected[0])+' rad/mm · '+summary.paired+' pairs here');
+  set('accepted',summary.valid+' / '+summary.total+' accepted · Median recovery '+pct(summary.recovery==null?null:100*summary.recovery));
+  set('stability','Median temporal SD, Z4 / Z5 / Z6   '+vector(summary.temporal_std_rad)+' rad');
+  set('support',matched.valid+' / '+matched.total+' accepted in both halves and the wide view');
+  set('adjacent','Median |first half − second half|   '+vector(matched.adjacent_rad)+' rad');
+  set('difference','Median |mean of halves − wide|   '+vector(matched.difference_rad)+' rad');
+  table('focus',data.policies.map((_,j)=>summary.focus_pct?.[j].slice(0,3)??[null,null,null]));
+  table('matched',data.policies.map((_,j)=>[matched.recombined_pct,matched.direct_pct,matched.relative_pct].map(a=>a?.[j][2])));
+}
+let previous=+width.value;
+width.onchange=()=>{const bin=depth.value*previous;previous=+width.value;depth.max=512/previous-1;depth.value=Math.floor(bin/previous);update();};
+depth.oninput=volume.oninput=distance.oninput=get('zoom').onchange=window.onresize=update;
+update();
+</script>
+</html>

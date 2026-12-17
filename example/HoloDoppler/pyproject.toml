@@ -20,3 +20,6 @@ holodoppler = "holodoppler.cli:main"
 [tool.setuptools.packages.find]
 include = ["holodoppler", "holodoppler.*"]
 namespaces = false
+
+[tool.setuptools.package-data]
+"holodoppler.outputs" = ["depth_report.html", "depth_study.html"]

@@ -1,0 +1,200 @@
+<!doctype html>
+<!-- Copyright 2026 Digital Holography Foundation -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OCT · Depth-resolved phase</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;max-width:1330px;padding:24px 4vw;background:#09121b;color:#eff6fc;font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header,.row,.controls,figure div,#legend{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.row,figure div{justify-content:space-between}
+header{margin-bottom:20px}
+h1,h2,p,figure{margin:0}
+h1{font-size:clamp(22px,3vw,30px);font-weight:550;letter-spacing:-.03em}
+h2{font-size:17px;font-weight:550}
+p,small,footer,aside{color:#a1b7ca;font-size:13px}
+aside{letter-spacing:.13em;color:#66dec9;font-weight:650;font-size:11px}
+section{padding:15px 20px;margin-top:16px;background:#101e2b;border:1px solid #253747;border-radius:12px}
+.controls{display:grid;grid-template-columns:1fr 1.4fr;gap:32px}
+label b{color:#66dec9;font-weight:600}
+input{accent-color:#66dec9;cursor:pointer}
+input[type=range]{width:100%;margin:12px 0 0}
+input[type=checkbox]{vertical-align:middle}
+#legend{gap:6px;margin:12px 0 0}
+#legend label{display:flex;align-items:center;gap:6px;border-radius:5px;background:#1a2c3d;padding:4px 10px 4px 4px;cursor:pointer}
+#legend input{accent-color:currentColor}
+#legend span{font-size:14px;min-width:58px;text-align:right}
+canvas{display:block;width:100%;height:220px;cursor:crosshair;touch-action:pan-y}
+.hint{font-size:12px;color:#a1b7ca;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.warn{color:#ffb46e}
+main{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-top:16px}
+figure img{display:block;width:100%;margin:8px 0;border-radius:6px}
+figure img[hidden]{display:none}
+#rejected{margin:8px 0;border-radius:6px;background:#1a2934;text-align:center;align-content:center}
+figure b{font-weight:550}
+#scale{flex:1;height:7px;border-radius:5px;background:linear-gradient(to right,#3676db,#ecf1ee,#d84f31)}
+footer{margin-top:16px;border-top:1px solid #253747;padding:12px 0}
+@media(max-width:720px){
+  .controls{grid-template-columns:1fr;gap:8px}
+  section{padding:12px}
+  main{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  figure:last-child{grid-column:span 2;width:70%;margin:auto}
+}
+</style>
+<header>
+  <div><aside>OCT &nbsp; / &nbsp; COMPUTATIONAL ADAPTIVE OPTICS</aside><h1>Depth-resolved phase</h1></div>
+  <p id="context"></p>
+</header>
+<section class="controls">
+  <label><span class="row">Volume <b id="frame"></b></span><input id="volume" type="range" min="0" value="0"></label>
+  <label><span class="row">Depth <b id="range"></b></span><input id="depth" type="range" min="0" value="0"></label>
+</section>
+<section>
+  <div class="row">
+    <h2>Zernike coefficients along depth <small>· radians</small></h2>
+    <div><label><input id="local" type="checkbox"> Zoom around cursor</label> &nbsp;
+      <label><input id="median" type="checkbox"> Median across volumes</label></div>
+  </div>
+  <div id="legend"></div>
+  <canvas id="chart" aria-label="Measured Zernike coefficients versus unshifted FFT bin. Use the depth slider to inspect each interval."></canvas>
+  <div class="hint"><span>Click the plot to select a depth. Dashed lines show the median of accepted volumes at each depth.</span>
+  <span class="warn">Amber shading marks rejected windows in this volume.</span></div>
+</section>
+<main>
+  <figure><div><b>Original XY</b><small>Magnitude</small></div><img id="raw" alt="Uncorrected mean magnitude"><p id="stretch"></p></figure>
+  <figure><div><b id="state"></b><small id="gain"></small></div><img id="corrected" alt="Output mean magnitude"><p id="quality"></p></figure>
+  <figure><div><b>Recovered phase</b><small>Before gain</small></div><img id="phase" alt="Centered spatial-frequency phase">
+  <p id="rejected" class="warn" hidden>Rejected window<br>No phase applied</p>
+  <div><small id="negative"></small><span id="scale"></span><small id="positive"></small></div></figure>
+</main>
+<footer>Depth intervals show inclusive, unshifted FFT bin indices. Each point is one independent estimate at the interval center.
+Both XY previews share a linear stretch per window. Phase colors use the symmetric range shown below the image.</footer>
+<script>
+const data = /*DATA*/;
+const get = id => document.getElementById(id);
+const {modes, windows, coefficients} = data;
+const depth = get('depth'), volume = get('volume'), chart = get('chart');
+get('rejected').style.aspectRatio=data.aspect;
+const colors = ['#62e3c2','#ffbd6d','#86adff','#e89dff','#ffe55f','#ff8181','#69d9ff','#aade81','#f39bc5'];
+const fmt = x => Math.abs(x) >= 1000 ? x.toExponential(2) : x.toFixed(3);
+const ticks = windows.map(([lo,hi])=>(lo+hi-1)/2);
+const middle = windows.findIndex(([lo,hi])=>lo<=74 && 74<hi);
+volume.max = coefficients.length-1;
+depth.max = windows.length-1;
+depth.value = middle >= 0 ? middle : Math.floor(windows.length/2);
+get('context').textContent = coefficients.length+' volumes  ·  '+windows.length+' windows  ·  '+(windows[0][1]-windows[0][0])+' bins per window';
+const median = windows.map((_,z)=>modes.map((_,m)=>{
+  const values = coefficients.filter((_,t)=>data.valid[t][z]).map(row=>row[z][m]).sort((a,b)=>a-b);
+  if(!values.length) return null;
+  return (values[Math.floor(values.length/2)]+values[Math.floor((values.length-1)/2)])/2;
+}));
+const checks = modes.map((mode,i)=>{
+  const label = document.createElement('label'), box = document.createElement('input'), value = document.createElement('span');
+  label.style.color = colors[i];
+  box.type = 'checkbox';
+  box.checked = true;
+  box.onchange = draw;
+  value.id = 'value'+i;
+  label.append(box,'Z'+mode,value);
+  get('legend').append(label);
+  return box;
+});
+function draw(){
+  const v = +volume.value, z = +depth.value;
+  const width = chart.clientWidth, height = chart.clientHeight, dpi = window.devicePixelRatio || 1;
+  chart.width = width*dpi; chart.height = height*dpi;
+  const ctx = chart.getContext('2d');
+  ctx.scale(dpi,dpi);
+  ctx.font = '12px system-ui';
+  const size = get('local').checked ? Math.min(7,windows.length) : windows.length;
+  const first = Math.max(0,Math.min(windows.length-size,z-Math.floor(size/2)));
+  const last = first + size;
+  const left = 60, right = width-14, top = 18, bottom = height-43, step = (right-left)/size;
+  const x = j => left+(j-first+0.5)*step;
+  const curves = [coefficients[v].map((row,j)=>data.valid[v][j] ? row : null)];
+  if(get('median').checked) curves.push(median.map(row=>row[0]===null ? null : row));
+  let extent=0;
+  for(const rows of curves) for(let j=first;j<last;j++) modes.forEach((_,i)=>{
+    if(checks[i].checked && rows[j]) extent=Math.max(extent,Math.abs(rows[j][i]));
+  });
+  extent = extent > 0 ? extent*1.08 : 1;
+  const y = val => (top+bottom)/2-val*(bottom-top)/(2*extent);
+  for(let j=first;j<last;j++){
+    if(!data.valid[v][j]){
+      ctx.fillStyle='rgba(255,172,78,.10)';
+      ctx.fillRect(x(j)-step/2,top,step,bottom-top);
+    }
+  }
+  ctx.textAlign='right';
+  for(let j=-2;j<=2;j++){
+    const val=extent*j/2, pos=y(val);
+    ctx.fillStyle='#9bb2c8';
+    ctx.fillText(String(+val.toPrecision(3)),left-9,pos+4,50);
+    ctx.fillStyle=j===0?'#486074':'#263c4b';
+    ctx.fillRect(left,pos,right-left,1);
+  }
+  ctx.textAlign='center';
+  ctx.fillStyle='#9bb2c8';
+  for(let j=first;j<last;j+=Math.max(1,Math.ceil(50/step))) ctx.fillText(ticks[j],x(j),bottom+16);
+  ctx.fillText('Native FFT bin', (left+right)/2,height-5);
+  ctx.fillStyle='#bfd2df';
+  ctx.fillRect(x(z),top,1,bottom-top);
+  modes.forEach((_,i)=>{
+    if(!checks[i].checked) return;
+    ctx.fillStyle=ctx.strokeStyle=colors[i];
+    curves.forEach((rows,c)=>{
+      ctx.lineWidth=c?1.4:2;
+      ctx.setLineDash(c?[5,4]:[]);
+      ctx.beginPath();
+      let linked=false;
+      for(let j=first;j<last;j++){
+        if(!rows[j]){ linked=false; continue; }
+        const px=x(j), py=y(rows[j][i]);
+        if(linked) ctx.lineTo(px,py);
+        else ctx.moveTo(px,py);
+        if(c) ctx.strokeRect(px-2,py-2,4,4);
+        else ctx.fillRect(px-1.5,py-1.5,3,3);
+        linked=true;
+      }
+      ctx.stroke();
+    });
+    if(data.valid[v][z]){
+      ctx.beginPath(); ctx.arc(x(z),y(coefficients[v][z][i]),4,0,Math.PI*2); ctx.fill();
+    }
+  });
+  chart.onclick = event=>{
+    const j = first+Math.floor((event.offsetX-left)/step);
+    if(j>=first && j<last){ depth.value=j; update(); }
+  };
+}
+function update(){
+  const v=+volume.value, z=+depth.value;
+  const start=data.first+v*data.stride;
+  get('frame').textContent=v+' / '+volume.max+'   ·   frames '+start+'–'+(start+data.stride-1);
+  get('range').textContent='Bins '+windows[z][0]+'–'+(windows[z][1]-1);
+  const accepted=Boolean(data.valid[v][z]);
+  modes.forEach((_,i)=>get('value'+i).textContent=accepted?fmt(coefficients[v][z][i]):'—');
+  get('state').textContent=accepted && data.gain ? 'Corrected XY' : 'Uncorrected XY';
+  get('gain').textContent=accepted ? 'Gain '+data.gain : 'Rejected';
+  get('gain').classList.toggle('warn',!accepted);
+  get('phase').hidden=!accepted;
+  get('rejected').hidden=accepted;
+  get('scale').parentElement.style.visibility=accepted?'visible':'hidden';
+  for(const key of ['raw','corrected','phase']) get(key).src='previews/'+v+'-'+z+'-'+key+'.png';
+  const [lo,hi,limit]=data.scales[v][z];
+  get('stretch').textContent='XY range '+lo.toFixed(1)+' – '+hi.toFixed(1);
+  get('negative').textContent=fmt(-limit);
+  get('positive').textContent=fmt(limit)+' rad';
+  const quality=[(100*data.features[v][z]).toFixed(1)+'% strong', (100*data.retained[v][z]).toFixed(1)+'% retained'];
+  if(data.residual) quality.push(fmt(data.residual[v][z])+' px median residual');
+  get('quality').textContent=quality.join('  ·  ');
+  get('quality').classList.toggle('warn',!accepted);
+  draw();
+}
+depth.oninput=volume.oninput=update;
+get('local').onchange=get('median').onchange=window.onresize=draw;
+update();
+</script>
+</html>

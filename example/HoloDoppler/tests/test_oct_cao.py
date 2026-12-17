@@ -89,11 +89,12 @@ def test_transync(tmp_path, hf, monkeypatch, fusion):
         np.testing.assert_allclose(fit[k], expected.slopes, atol=1e-4, rtol=2e-5)
 
 
-def test_pupil_defocus(tmp_path, hf):
+@pytest.mark.parametrize("profile", ["oct_cao", "oct_cao_depth"])
+def test_pupil_defocus(tmp_path, hf, profile):
     from holodoppler.computations.adaptive_optics.pupil import measure
 
     # A quadratic phase with exactly one pixel of shift per adjacent tile.
-    config = profiles()["oct_cao"]
+    config = profiles()[profile]
     config.pipeline.cao = AdaptiveOptics(slope_mode="full_pairwise", correlation_roi=dict(pattern="box", radius=0.5))
     side = 100
     path = recording(tmp_path, np.broadcast_to(np.array([0, 1, 2], np.uint16)[:, None, None], (3, side, side)))
@@ -179,3 +180,127 @@ def test_oct_cao_diagnostics_only(tmp_path, hf):
         assert archive["cao_phase"].shape == (2, 24, 24)
         np.testing.assert_array_equal(archive["cao_phase"][:], 0)
         np.testing.assert_array_equal(archive["cao_coefficients"][:], 0)
+
+
+def test_depth_scan_configuration():
+    data = profiles()["oct_cao_depth"].model_dump()
+    pipeline = data["pipeline"]
+    assert pipeline["cuts"] is None
+    windows = RunConfig.model_validate(data).derived()["depth_windows"]
+    assert len(windows) == 32 and windows[0] == (0, 16) and windows[-1] == (496, 512)
+    for change in (dict(window_size=0), dict(start=1), dict(stop=528),
+                   dict(min_feature_fraction=-0.1), dict(min_retained_fraction=1.1)):
+        with pytest.raises(ValidationError):
+            RunConfig.model_validate(dict(data, pipeline=dict(pipeline, depth_scan={**pipeline["depth_scan"], **change})))
+    for change in (dict(cao=None), dict(depth_scan=None)):
+        with pytest.raises(ValidationError):
+            RunConfig.model_validate(dict(data, pipeline={**pipeline, **change}))
+    for change in (dict(products=["oct_xz"]), dict(products=["cao_phase"]), dict(export_hdf5=False)):
+        with pytest.raises(ValidationError):
+            RunConfig.model_validate(dict(data, outputs={**data["outputs"], **change}))
+
+
+@pytest.mark.parametrize("fusion,screen", [(True, True), (False, False)])
+def test_depth_scan_recording(tmp_path, hf, fusion, screen):
+    from holodoppler.pipeline import build_pipeline
+    from holodoppler.runtime.runner import run
+
+    # A complete flat packet between two distinct recordings checks for stale
+    # estimates when reusing the GPU estimator and crossing download boundaries.
+    data = profiles()["oct_cao_depth"].model_dump()
+    raw = np.random.default_rng(59).integers(0, 1024, (26, 25, 28), dtype=np.uint16)
+    raw[9:17] = 0
+    data["input"].update(path=recording(tmp_path, raw), first_frame=1)
+    data["outputs"].update(directory=str(tmp_path), batch_size=2, export_graphs=False, export_perfetto=False)
+    data["cooperative_fusion"] = fusion
+    data["pipeline"].update(
+        partitioning=dict(window_size=8), filter2d=None,
+        depth_scan=dict(start=1, stop=7, window_size=2, min_feature_fraction=float(screen),
+                        min_retained_fraction=0.0, report_html=screen),
+        cao=dict(slope_mode="full_pairwise", subapertures=3, correction_gain=-1.0,
+                 correlation_roi=dict(pattern="box", radius=0.5), transync=dict(enabled=True, max_iterations=2)))
+    config = RunConfig.model_validate(data)
+    kinds = [node["type"] for node in hf.trace(build_pipeline, config, 25).to_json()["nodes"].values()]
+    assert kinds.count("numpy.argmax") == 1
+    path = run(config)
+    assert path.name == "test_oct_cao_depth.h5"
+    page = path.with_suffix("") / "comparison.html"
+    assert page.exists() == screen
+    if screen:
+        html = page.read_text(encoding="utf-8")
+        assert "/*DATA*/" not in html and 'id="depth"' in html and 'id="chart"' in html
+        assert len(list((page.parent / "previews").glob("*.png"))) == 27
+    fy, fx = np.fft.fftfreq(25, 12e-6)[:, None], np.fft.fftfreq(28, 12e-6)
+    transfer = np.exp(2j*np.pi*0.002*np.sqrt((852e-9)**-2 - fy**2 - fx**2))
+    with h5py.File(path) as output:
+        intervals = output["cao_depth_windows"][:]
+        np.testing.assert_array_equal(intervals, [(1, 3), (3, 5), (5, 7)])
+        assert output["cao_phase"].shape == (3, 3, 25, 28)
+        assert output["cao_coefficients"].shape == (3, 3, 3)
+        assert output["oct_xy"].attrs["first_frame"] == 1
+        assert output.attrs["output_frame_stride"] == 8
+        measured = output["cao_coefficients_measured"][:]
+        assert np.any(measured[0])
+        valid = output["cao_valid"][:].astype(bool)
+        features = (output["cao_correlation_peaks"][:] > 4.5 / np.sqrt(8 * 9)).mean(axis=-1)
+        np.testing.assert_allclose(output["cao_feature_fraction"][:], features, atol=1e-6)
+        np.testing.assert_allclose(output["cao_retained_fraction"][:], output["cao_pair_retained"][:].mean(-1), atol=1e-6)
+        np.testing.assert_array_equal(valid, features >= float(screen))
+        np.testing.assert_array_equal(valid[1], not screen)
+        np.testing.assert_array_equal(output["cao_coefficients"][:], np.where(valid[..., None], measured, 0))
+        np.testing.assert_array_equal(output["cao_phase"][:][~valid], 0)
+        np.testing.assert_array_equal(output["oct_xy"][:][~valid], output["oct_xy_raw"][:][~valid])
+        for t in range(3):
+            spectrum = np.fft.fft(raw[1+8*t:9+8*t].astype(float), axis=0)
+            for z, (start, stop) in enumerate(intervals):
+                pupil = np.fft.fft2(spectrum[start:stop]) * transfer
+                phase = np.fft.ifftshift(output["cao_phase"][t, z])
+                for name, field in (("oct_xy_raw", pupil), ("oct_xy", pupil*np.exp(1j*phase))):
+                    expected = np.abs(np.fft.ifft2(field)).mean(axis=0)
+                    np.testing.assert_allclose(output[name][t, z], expected, rtol=2e-4, atol=1e-5*expected.max())
+
+
+def test_depth_scan_center_reference(tmp_path, hf):
+    from holodoppler.runtime.runner import run
+
+    data = profiles()["oct_cao_depth"].model_dump()
+    raw = np.random.default_rng(42).integers(0, 256, (8, 24, 24), dtype=np.uint16)
+    data["input"].update(path=recording(tmp_path, raw))
+    data["outputs"] = dict(directory=str(tmp_path), products=["cao_coefficients", "cao_correlation_peaks"])
+    data["pipeline"].update(
+        partitioning=dict(window_size=4), filter2d=None,
+        depth_scan=dict(start=0, stop=4, window_size=2),
+        cao=dict(slope_mode="single_reference", subapertures=3, zernike_modes=[6]))
+    with h5py.File(run(RunConfig.model_validate(data))) as archive:
+        assert archive["cao_coefficients"].shape == (2, 2, 1)
+        pairs = archive["cao_pair_indices"][:]
+        distinct = pairs[:, 0] != pairs[:, 1]
+        assert distinct.sum() == 8
+        peaks = archive["cao_correlation_peaks"][:]
+        expected = (peaks[:, :, distinct] > 4.5 / 8).mean(-1)
+        np.testing.assert_array_equal(archive["cao_feature_fraction"][:], expected)
+        np.testing.assert_array_equal(archive["cao_retained_fraction"][:], 1)
+        np.testing.assert_array_equal(archive["cao_valid"][:], expected >= 0.25)
+
+
+def test_depth_report_rejects_partial_regeneration(tmp_path):
+    from holodoppler.outputs.depth_report import render_depth_report
+
+    source = tmp_path / "scan.h5"
+    with h5py.File(source, "w") as archive:
+        archive.attrs.update(zernike_modes=[4], first_frame=0, output_frame_stride=4, cao_correction_gain=1.0)
+        archive["cao_depth_windows"] = [[0, 2], [2, 4]]
+        archive["cao_coefficients"] = np.zeros((1, 2, 1))
+        for key in ("cao_valid", "cao_feature_fraction", "cao_retained_fraction"):
+            archive[key] = np.ones((1, 2))
+        for key in ("oct_xy_raw", "oct_xy", "cao_phase"):
+            archive[key] = np.zeros((1, 2, 4, 4))
+    page = render_depth_report(source)
+    preview = page.parent / "previews" / "0-0-raw.png"
+    before = page.read_bytes(), preview.read_bytes()
+    with h5py.File(source, "r+") as archive:
+        archive["oct_xy_raw"][0, 0] = 1
+        archive["cao_phase"][0, 1] = np.nan
+    with pytest.raises(ValueError, match="depth window 1"):
+        render_depth_report(source)
+    assert (page.read_bytes(), preview.read_bytes()) == before

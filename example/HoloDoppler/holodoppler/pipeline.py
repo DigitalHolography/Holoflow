@@ -18,7 +18,7 @@ Holoflow traces the NumPy-like operations in each stage into a graph for the GPU
 """
 
 from .computations import adaptive_optics
-from .computations.adaptive_optics.pupil import correct_depths
+from .computations.adaptive_optics.pupil import correct_depths, scan_depths
 from .computations.oct import pack_views
 from .computations.postprocessing import output_planes, pack_products, sliding_average_outputs
 from .computations.spatial_propagation import angular_spectrum, filter2d, fresnel
@@ -62,6 +62,9 @@ def build_pipeline(config, end):
     if isinstance(config.pipeline, OCTPipeline):
         # Depth is the complete, unshifted temporal FFT. Extract cuts only after propagation.
         spectrum = temporal_fft(frames, norm=analysis.normalization)
+        if config.pipeline.depth_scan:
+            output(scan_depths(spectrum, config, mask, products.original), None, config)
+            return
         diagnostics = None
         if config.pipeline.cao:
             field, diagnostics = correct_depths(spectrum, config, mask, measure_only=not products.sources)

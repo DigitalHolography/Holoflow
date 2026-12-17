@@ -59,6 +59,8 @@ The temporal FFT has its own normalization. `fast_fft` sets `pipeline.temporal_a
 | `fast_pca_cao` | Temporal-first PCA with adaptive optics | PCA products and CAO diagnostics |
 | `oct` | Full 512-frame temporal FFT in native order | `oct_xy`, `oct_xz`, `oct_yz` |
 | `oct_cao` | Angular-spectrum OCT with selected-depth adaptive optics | OCT views and pupil diagnostics |
+| `oct_cao_depth` | Angular-spectrum OCT with an independent fit per depth window | XY stacks, phase cubes and interactive report |
+| `oct_cao_depth_8` | Same OCT scan in 64 independent 8-bin windows | Same products in a separate directory |
 
 Select the analysis through `pipeline.temporal_analysis.method`. Export products and scalar figure sources must be available from that analysis. The CLI checks cross-field constraints including packet bounds and product availability. The generated JSON Schema provides structural validation for editors.
 
@@ -214,6 +216,173 @@ geometry and gain gave +0.77% and -0.99% for the two gradient metrics. TranSync 
 90.3% of pairs and reduced the median residual from 1.22 to 0.41 tile pixels.
 This sign is specific to the experiment. Higher gradient energy can include noise,
 so validate optical quality and gain on each recording.
+
+### Estimate phase along depth
+
+Run [oct_cao_depth.yaml](configs/profiles/oct_cao_depth.yaml) from this directory.
+
+```powershell
+uv run holodoppler run configs/profiles/oct_cao_depth.yaml
+```
+
+The profile keeps the selected-cut experiment's pupil, TranSync and gain settings.
+Its `pipeline.depth_scan` replaces `cuts` and uses the entire unshifted temporal FFT.
+
+```yaml
+depth_scan:
+  start: 0
+  stop: 512
+  window_size: 16
+  min_feature_fraction: 0.25
+  min_retained_fraction: 0.5
+  report_html: true
+```
+
+The half-open interval `[start, stop)` must contain whole windows. The GPU splits
+each volume into consecutive groups of `window_size` bins (0–15, 16–31, …, 496–511)
+and replays the same estimator on each group. It reassembles the results before
+download, preserving the original volume and frame indices. Depth is in FFT bins.
+Converting these to physical distances requires recording-specific calibration.
+
+The archive `<recording-stem>_oct_cao_depth.h5` stores `cao_depth_windows` as
+inclusive starts and exclusive stops. Each measured product gains a window axis
+after the volume axis. The phase cube uses `[volume, window, y, x]` and coefficients
+use `[volume, window, mode]` in the configured Noll order. Each XY image averages
+the field magnitudes within one window. Use the single-cut profile for XZ and YZ.
+
+#### Screen weak windows
+
+Each scan always exports three values for every volume and depth window.
+
+* `cao_feature_fraction` is the fraction of correlation peaks above
+  `min(0.9, 4.5 / sqrt(tile_height * tile_width))`. The heuristic compares
+  peaks with a random-phase noise scale and caps the cutoff for small tiles.
+* `cao_retained_fraction` is the fraction of pairs retained by TranSync, or 1
+  when it is off. Both fractions exclude any self-correlation.
+* `cao_valid` is 1 when both fractions meet their configured minima. Setting
+  either minimum to 0 disables that check.
+
+For rejected windows `oct_xy` equals `oct_xy_raw`, and `cao_phase` and
+`cao_coefficients` are zero. The archive preserves `cao_coefficients_measured`
+before rejection and `cao_coefficients_unfiltered` before TranSync. Keep these
+alongside the pair diagnostics when tuning the thresholds. Passing the screen
+indicates consistent measurements and does not guarantee image improvement.
+
+#### Inspect the report
+
+Open `<recording-stem>_oct_cao_depth/comparison.html` locally. Keep its
+`previews` directory alongside the HTML. Move the volume and depth sliders,
+or click a coefficient curve to inspect the corresponding XY images and
+centered pupil phase. Toggle modes, zoom near the selected depth or overlay
+the per-depth median of accepted volumes. Amber intervals mark rejected
+windows for the selected volume. XY previews share a scale for each comparison.
+
+Automatic reporting requires finite HDF5 output with `oct_xy_raw`, `oct_xy`,
+`cao_phase` and `cao_coefficients`. To regenerate the report without another GPU run,
+pass the existing archive to `uv run holodoppler depth-report recording_oct_cao_depth.h5`.
+
+### Compare window width, gain and defocus
+
+The [8-bin profile](configs/profiles/oct_cao_depth_8.yaml) halves the averaging
+interval and keeps the full 512-bin scan. Run it on its own with
+`uv run holodoppler run configs/profiles/oct_cao_depth_8.yaml`.
+The [offline study](holodoppler/outputs/depth_study.py) compares both widths
+on the 26 complete volumes of `D:\OCT_20201023_155140_8b.holo`.
+From this directory, run the stages in order.
+
+```powershell
+uv run python -m holodoppler.outputs.depth_study acquire
+uv run python -m holodoppler.outputs.depth_study train
+uv run python -m holodoppler.outputs.depth_study evaluate
+uv run python -m holodoppler.outputs.depth_study render
+```
+
+By default the study writes under
+`D:\holoflow_holodoppler_out\OCT_20201023_155140_8b_oct_cao_depth_experiments`.
+Pass the same `--root PATH` at each stage to change this directory. Only
+`acquire` needs the Holoflow bindings and GPU. It runs the existing estimator
+at 0, 1, 2, 3 and 4 mm, saving each archive under `w<bins>_d<mm>`. It reuses
+compatible archives, including the original 16-bin reference one level up
+when `w16_d2` is absent. Only the two nominal runs need XY and phase stacks.
+Allow about 8 GB for all ten archives and additional space for previews.
+The NumPy training and evaluation passes recompute many inverse FFTs and can
+take substantially longer than acquisition. Rerunning these stages replaces
+the corresponding study products. Use a fresh directory to preserve an earlier fit.
+
+Open `study.html` beside `study_previews` and `summary.json`. The sliders select
+volume, native depth interval and distance relative to 2 mm. All four XY panels
+use a common linear scale from the nominal raw view for that volume and interval.
+The previews average 2 × 2 pixels. Measurements use the full 512 × 512 images.
+Amber gaps indicate failed reliability checks. The measured fits remain available
+in `metrics.h5`, with zero correction and raw XY for rejected windows.
+
+#### Compare the estimates
+
+At each distance, compare two consecutive 8-bin fits to the corresponding
+16-bin fit only where all three pass screening. Recombine the two corrected
+mean magnitudes with equal weights **before** scoring. The matched table shows
+the median paired percentage changes relative to raw and the direct change
+from the wide view to the recombined view. Temporal stability is the median
+across depths of the population standard deviation of each fitted mode over
+accepted evaluation volumes, requiring two or more observations per depth.
+
+#### Fit gains at 2 mm
+
+Training uses only volumes 0, 3, 6, 9, 12, 16, 21 and 25. The other 18 are held
+out of gain fitting. Volume 20, a duplicate of 19, contributed to the earlier
+selected-cut choice of the 7 × 7 sensor and box ROI. This split measures gain
+transfer within this recording. It cannot establish independent sensor selection
+or transfer to new recordings. A second summary under `excluding_19_20` in
+`summary.json` omits both duplicates from evaluation with the same frozen fit.
+
+For each depth with at least three accepted training volumes, sweep gains from
+−2 to +2 in steps of 0.25. The objective is the mean log ratio of smoothed
+gradient energy to raw, with a penalty of 0.005 times the squared gain change
+between adjacent supported depths. Dynamic programming stops at unsupported
+depths. There is no interpolation across gaps.
+
+* `raw` and `legacy` use gains 0 and −1.
+* `scalar` learns one gain for all three modes.
+* `split` first fits a Z4 gain with Z5 and Z6 disabled, then holds it fixed
+  while fitting a shared Z5 and Z6 gain.
+* `debiased` repeats that search after subtracting the projected **nominal**
+  2 mm Z4 coefficient at every distance.
+* `selected` chooses the best of the three learned candidates per depth using
+  training scores. Every learned candidate falls back to raw without a positive
+  training improvement or sufficient support.
+
+`calibration.yaml` stores the gains separately from the measurements. In each
+width table, rows follow native window order. `selected` indexes `policies`
+and `gains_z4_z56` follows `candidates`. Evaluation freezes this calibration,
+uses each current fit independently and embeds the calibration in `metrics.h5`.
+The online pipeline and original archives remain unchanged.
+
+#### Recover a known offset
+
+The exact angular-spectrum phase per millimetre projects to about −1.33665 rad
+of Z4 on the illuminated unit disk. The fit includes piston, tip, tilt, Z4,
+Z5 and Z6, using the 511-sample pupil center and radius. The differential view
+subtracts the measured change in all three modes with
+`exp(-1j * phase(measured_d - measured_2mm))`. It needs both measurements
+to pass. The independent calibrated view uses only the fit at the selected
+distance. The nominal image is a reference for recovery of an injected offset.
+Its own optical quality is unknown.
+
+`summary.json` reports slopes through zero over paired offsets, median absolute
+mode residuals, and XY error relative to nominal as the L2 norm of the
+difference divided by the nominal L2 norm. Recovery is `1 - after / before`
+when the initial error is positive. A separate exact inverse transfer checks
+the reconstruction. Its error, nominal archive agreement and raw recombination
+error must each stay below 1e-4.
+
+The `w8` and `w16` groups in `metrics.h5` index scores by distance, volume,
+window, policy and metric. The first three metrics are standard deviation
+divided by mean, mean squared gradient magnitude, and the same gradient
+after Gaussian smoothing (σ 1.25 pixels, radius 5). Differences and smoothing
+use periodic boundaries. Two additional columns divide the gradient energies
+by squared mean intensity. The summary includes paired median changes on
+valid support and changes including raw fallbacks. A higher focus score may
+also reflect noise.
 
 ### Adjust OCT contrast
 
