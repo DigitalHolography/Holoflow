@@ -71,24 +71,7 @@ QMenu QPushButton#browseSettingsFileButton:hover {
   border-color: @BORDER_HOVER@;
 }
 
-QFrame#sessionBar {
-  background-color: @PANEL_DARK@;
-  border: none;
-  border-bottom: 1px solid @BORDER@;
-  border-radius: 0;
-}
-
-QFrame#sessionBar QLabel {
-  color: @TEXT_MUTED@;
-  font-size: 12px;
-}
-
-QFrame#sessionBar QLabel#sessionValue {
-  color: @TEXT@;
-  font-weight: 600;
-}
-
-QFrame#sessionBar QToolButton#updateIndicator {
+QFrame#commandBar QToolButton#updateIndicator {
   background-color: @ACCENT_DARK@;
   color: @ACCENT_HOVER@;
   border: 1px solid @ACCENT@;
@@ -98,24 +81,13 @@ QFrame#sessionBar QToolButton#updateIndicator {
   font-weight: 600;
 }
 
-QFrame#sessionBar QToolButton#updateIndicator:hover {
+QFrame#commandBar QToolButton#updateIndicator:hover {
   background-color: @SURFACE_ALT@;
   border-color: @ACCENT_HOVER@;
 }
 
-QFrame#sessionBar QToolButton#updateIndicator:pressed {
+QFrame#commandBar QToolButton#updateIndicator:pressed {
   background-color: @PANEL@;
-}
-
-QLineEdit#patientField {
-  background-color: @FIELD@;
-  font-weight: 600;
-}
-
-QComboBox#eyeSideField {
-  background-color: @FIELD@;
-  font-weight: 600;
-  min-width: 64px;
 }
 
 QFrame#commandBar {
@@ -371,12 +343,6 @@ QComboBox:focus {
 QLineEdit:read-only {
   color: @TEXT_MUTED@;
   background-color: @FIELD_READONLY@;
-}
-
-QFrame#sessionBar QLineEdit,
-QFrame#sessionBar QComboBox {
-  min-height: 20px;
-  padding: 1px 6px;
 }
 
 QLineEdit[validationState="error"],

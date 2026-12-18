@@ -31,11 +31,37 @@ TEST(SettingsFileService, RestoresUiValuesWithoutMode) {
   source.image_mode = QStringLiteral("Complex");
   source.ui_settings.emplace();
   source.ui_settings->insert(QStringLiteral("pipeline_queues/automatic"), false);
+  source.ui_settings->insert(QStringLiteral("import/camera_mode"), true);
 
   const auto restored = parse_settings_file(serialize_settings_file(source), source.processing);
   EXPECT_EQ(restored.image_mode, source.image_mode);
   ASSERT_TRUE(restored.ui_settings);
   EXPECT_FALSE(restored.ui_settings->value(QStringLiteral("pipeline_queues/automatic")).toBool());
+  EXPECT_TRUE(restored.ui_settings->value(QStringLiteral("import/camera_mode")).toBool());
+}
+
+TEST(SettingsFileService, DoesNotSaveOrRestoreImportIndices) {
+  SettingsFileData source;
+  source.ui_settings.emplace();
+  source.ui_settings->insert(QStringLiteral("import/start_index"), 4);
+  source.ui_settings->insert(QStringLiteral("import/end_index"), 40);
+  source.ui_settings->insert(QStringLiteral("import/fps_limit"), 30);
+
+  const auto  saved       = nlohmann::json::parse(serialize_settings_file(source).toStdString());
+  const auto &ui_settings = saved.at("holoflow_settings_file").at("ui_settings");
+  EXPECT_FALSE(ui_settings.contains("import/start_index"));
+  EXPECT_FALSE(ui_settings.contains("import/end_index"));
+  EXPECT_EQ(ui_settings.at("import/fps_limit"), 30);
+
+  auto legacy                                                           = saved;
+  legacy["holoflow_settings_file"]["ui_settings"]["import/start_index"] = 4;
+  legacy["holoflow_settings_file"]["ui_settings"]["import/end_index"]   = 40;
+  const auto restored =
+      parse_settings_file(QByteArray::fromStdString(legacy.dump()), source.processing);
+  ASSERT_TRUE(restored.ui_settings);
+  EXPECT_FALSE(restored.ui_settings->contains(QStringLiteral("import/start_index")));
+  EXPECT_FALSE(restored.ui_settings->contains(QStringLiteral("import/end_index")));
+  EXPECT_EQ(restored.ui_settings->value(QStringLiteral("import/fps_limit")).toInt(), 30);
 }
 
 TEST(SettingsFileService, LoadsUnmarkedLegacyFile) {
@@ -87,6 +113,8 @@ TEST(SettingsFileService, LoadingKeepsCurrentSourceAndDestination) {
   imported.processing.recording_path = "old-output.holo";
   imported.ui_settings.emplace();
   imported.ui_settings->insert(QStringLiteral("import/camera_mode"), true);
+  imported.ui_settings->insert(QStringLiteral("import/camera_type"),
+                               QStringLiteral("Ametek S711 Euresys Coaxlink QSFP+"));
   imported.ui_settings->insert(QStringLiteral("rendering/batch_size"), 64);
 
   holovibes::pipeline::Settings current;
@@ -97,7 +125,9 @@ TEST(SettingsFileService, LoadingKeepsCurrentSourceAndDestination) {
   EXPECT_EQ(imported.processing.load_path, current.load_path);
   EXPECT_EQ(imported.processing.recording_path, current.recording_path);
   ASSERT_TRUE(imported.ui_settings);
-  EXPECT_FALSE(imported.ui_settings->contains(QStringLiteral("import/camera_mode")));
+  EXPECT_TRUE(imported.ui_settings->value(QStringLiteral("import/camera_mode")).toBool());
+  EXPECT_EQ(imported.ui_settings->value(QStringLiteral("import/camera_type")).toString(),
+            QStringLiteral("Ametek S711 Euresys Coaxlink QSFP+"));
   EXPECT_TRUE(imported.ui_settings->contains(QStringLiteral("rendering/batch_size")));
 }
 

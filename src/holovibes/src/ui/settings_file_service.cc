@@ -100,10 +100,6 @@ void retain_session_paths(SettingsFileData &data, const pipeline::Settings &curr
   data.processing.load_path          = current.load_path;
   data.processing.camera_config_path = current.camera_config_path;
   data.processing.recording_path     = current.recording_path;
-  if (data.ui_settings) {
-    data.ui_settings->remove(QStringLiteral("import/camera_mode"));
-    data.ui_settings->remove(QStringLiteral("import/camera_type"));
-  }
 }
 
 void write_settings_file(const QString &path, const SettingsFileData &data) {

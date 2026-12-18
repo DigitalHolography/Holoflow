@@ -10,6 +10,26 @@
       "minimum": 0.0,
       "maximum": 1.0,
       "description": "Normalized radius of the circular mask applied to the region of interest. Defines the elliptical area used for cross-correlation computation. Must satisfy:\n- 0.0 ≤ radius ≤ 1.0\n- Radius is normalized relative to the smallest image dimension"
+    },
+    "max_shift_fraction": {
+      "type": "number",
+      "exclusiveMinimum": 0.0,
+      "exclusiveMaximum": 0.5,
+      "default": 0.25,
+      "description": "Maximum accepted displacement, on both axes, as a fraction of the smaller image dimension. A match beyond this bound is rejected."
+    },
+    "reference_frames": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 8,
+      "description": "Number of registered frames averaged into the reference before it is frozen. Averaging gives a less noisy reference than a single frame, as in the original Holovibes registration."
+    },
+    "min_score": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "default": 0.2,
+      "description": "Minimum normalized cross-correlation at the peak for a shift to be trusted. The live preview keeps its last accepted shift on a rejected frame; recordings mark the frame invalid."
     }
   },
   "required": [
