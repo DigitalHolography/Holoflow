@@ -6,6 +6,23 @@ The `v0.1.0-dev.6` through `v0.1.0-dev.8` releases were produced from the former
 `refactor` branch. The current `main` release line diverged after
 `v0.1.0-dev.5`; `v0.2.0-dev.1` establishes the new common release baseline.
 
+## v0.3.0-dev.0 (2026-12-18)
+
+### Feat
+
+- **ui**: remove patient, eye, session and next acquisition from the top bar
+- **main_window**: install default parameters
+- **camera_config**: browse button for camera config
+- **presets**: added presets in the repo
+
+### Fix
+
+- **config**: camera config saved
+- doppler now use camera mode
+- **registration**: use plain cross-correlation with averaged frozen reference and score gating, as in Holovibes
+- **configuration**: no need to update old config files
+- **settings**: start index and end index fixed + camera mode is loaded.
+
 ## v0.2.0-dev.11 (2026-12-17)
 
 ### Feat
