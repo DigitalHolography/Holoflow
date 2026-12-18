@@ -33,8 +33,7 @@ bool transferable(const QString &key) {
     return key == QStringLiteral("pipeline_queues/manual_depths");
   if (key == QStringLiteral("import/start_index") || key == QStringLiteral("import/end_index"))
     return false;
-  if (key == QStringLiteral("import/file_path") || key == QStringLiteral("import/camera_config") ||
-      key == QStringLiteral("export/file_path")) {
+  if (key == QStringLiteral("import/file_path") || key == QStringLiteral("export/file_path")) {
     return false;
   }
   for (const QString &group :
