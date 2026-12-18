@@ -99,6 +99,7 @@ private:
   void        connect_signals();
   QWidget    *create_file_page();
   QWidget    *create_camera_page();
+  void        browse_camera_config();
   QStringList load_available_camera_configs();
   void        update_sampling_frequency_from_camera_config();
 
@@ -116,9 +117,10 @@ private:
   QComboBox   *load_method_combo_;
 
   // Camera mode widgets
-  QCheckBox *cam_check_;
-  QComboBox *camera_combo_;
-  QComboBox *camera_config_combo_;
+  QCheckBox   *cam_check_;
+  QComboBox   *camera_combo_;
+  QComboBox   *camera_config_combo_;
+  QPushButton *camera_config_browse_button_;
 
   // Control buttons
   QPushButton *start_button_;
