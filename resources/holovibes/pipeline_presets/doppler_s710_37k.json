@@ -22,8 +22,7 @@
         "high": 1,
         "low": 0
       },
-      "input_fps_limit": 37000,
-      "input_sampling_frequency_hz": 37000.0,
+      "input_sampling_frequency_hz": 37037.037037,
       "nb_frames_to_record": 163840
     },
     "export": {
@@ -48,7 +47,7 @@
         "skip_subapertures_outside_pupil": true,
         "slope_mode": "single_reference"
       },
-      "batch_size": 32,
+      "batch_size": 64,
       "convolution": {
         "divide": false,
         "type": ""
@@ -159,13 +158,11 @@
       "export/motion_compensation_radius": "0.9",
       "export/resize_algorithm": "CpuBilinear",
       "export/tag": "None",
-      "import/camera_mode": "false",
-      "import/camera_type": "Ametek S991 Euresys Coaxlink QSFP+",
-      "import/end_index": 163840,
+      "import/camera_mode": "true",
+      "import/camera_type": "Ametek S710 Euresys Coaxlink Octo",
       "import/fps_limit": 37000,
       "import/load_method": "Load in CPU RAM",
-      "import/sampling_frequency_hz": "37000",
-      "import/start_index": 0,
+      "import/sampling_frequency_hz": "37037.037037",
       "pipeline_queues/manual_depths": [
         8,
         64,
@@ -184,7 +181,7 @@
       "rendering/asp_padded_height": 1024,
       "rendering/asp_padded_width": 1024,
       "rendering/asp_padding_enabled": "false",
-      "rendering/batch_size": 32,
+      "rendering/batch_size": 64,
       "rendering/convolution": "None",
       "rendering/convolution_divide": "false",
       "rendering/filter_2d": "true",

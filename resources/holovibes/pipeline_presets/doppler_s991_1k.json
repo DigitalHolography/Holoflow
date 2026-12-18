@@ -23,7 +23,7 @@
         "low": 0
       },
       "input_sampling_frequency_hz": 1000.0,
-      "nb_frames_to_record": 163840
+      "nb_frames_to_record": 4096
     },
     "export": {
       "motion_compensation": false,
@@ -151,7 +151,7 @@
       "export/enabled": "true",
       "export/file_name_template": "",
       "export/format": "holo",
-      "export/frame_count": 163840,
+      "export/frame_count": 4096,
       "export/frame_count_enabled": "true",
       "export/image_type": "Raw Image",
       "export/motion_compensation": "false",
@@ -160,11 +160,9 @@
       "export/tag": "None",
       "import/camera_mode": "true",
       "import/camera_type": "Ametek S991 Euresys Coaxlink QSFP+",
-      "import/end_index": 4096,
       "import/fps_limit": 37000,
       "import/load_method": "Load in CPU RAM",
       "import/sampling_frequency_hz": "1000",
-      "import/start_index": 0,
       "pipeline_queues/manual_depths": [
         8,
         64,
