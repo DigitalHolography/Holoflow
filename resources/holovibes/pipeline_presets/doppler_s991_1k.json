@@ -158,6 +158,7 @@
       "export/motion_compensation_radius": "0.9",
       "export/resize_algorithm": "CpuBilinear",
       "export/tag": "None",
+      "import/camera_config": "ametek_s991_euresys_coaxlink_qsfp+",
       "import/camera_mode": "true",
       "import/camera_type": "Ametek S991 Euresys Coaxlink QSFP+",
       "import/fps_limit": 37000,

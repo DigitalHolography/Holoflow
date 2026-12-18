@@ -32,12 +32,16 @@ TEST(SettingsFileService, RestoresUiValuesWithoutMode) {
   source.ui_settings.emplace();
   source.ui_settings->insert(QStringLiteral("pipeline_queues/automatic"), false);
   source.ui_settings->insert(QStringLiteral("import/camera_mode"), true);
+  source.ui_settings->insert(QStringLiteral("import/camera_config"),
+                             QStringLiteral("ametek_s710_euresys_coaxlink_octo"));
 
   const auto restored = parse_settings_file(serialize_settings_file(source), source.processing);
   EXPECT_EQ(restored.image_mode, source.image_mode);
   ASSERT_TRUE(restored.ui_settings);
   EXPECT_FALSE(restored.ui_settings->value(QStringLiteral("pipeline_queues/automatic")).toBool());
   EXPECT_TRUE(restored.ui_settings->value(QStringLiteral("import/camera_mode")).toBool());
+  EXPECT_EQ(restored.ui_settings->value(QStringLiteral("import/camera_config")).toString(),
+            QStringLiteral("ametek_s710_euresys_coaxlink_octo"));
 }
 
 TEST(SettingsFileService, DoesNotSaveOrRestoreImportIndices) {

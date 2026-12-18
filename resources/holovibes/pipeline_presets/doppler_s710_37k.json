@@ -158,6 +158,7 @@
       "export/motion_compensation_radius": "0.9",
       "export/resize_algorithm": "CpuBilinear",
       "export/tag": "None",
+      "import/camera_config": "ametek_s710_euresys_coaxlink_octo",
       "import/camera_mode": "true",
       "import/camera_type": "Ametek S710 Euresys Coaxlink Octo",
       "import/fps_limit": 37000,
