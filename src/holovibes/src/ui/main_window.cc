@@ -19,6 +19,7 @@
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDialog>
@@ -117,6 +118,38 @@ constexpr auto  kDefaultUiGroup              = "ui/defaults";
 QString settings_directory() {
   return QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation))
       .filePath(QCoreApplication::applicationVersion() + QStringLiteral("/saved_settings"));
+}
+
+void install_default_presets() {
+
+  using namespace holovibes;
+  const QString preset_directory = settings_directory();
+  if (!QDir().mkpath(preset_directory)) {
+    logger()->warn("Could not create default preset directory '{}'",
+                   preset_directory.toStdString());
+    return;
+  }
+
+  const QString resource_directory = QStringLiteral(":/resources/holovibes/pipeline_presets");
+  QDirIterator  presets(resource_directory, QDir::Files);
+  while (presets.hasNext()) {
+    const QString source_path = presets.next();
+    const QString target_path = QDir(preset_directory).filePath(QFileInfo(source_path).fileName());
+    if (QFileInfo::exists(target_path)) {
+      logger()->info("Skipping existing default preset '{}'", target_path.toStdString());
+      continue;
+    }
+    if (!QFile::copy(source_path, target_path)) {
+      logger()->warn("Could not install default preset '{}'", target_path.toStdString());
+      continue;
+    }
+
+    if (!QFile::setPermissions(target_path,
+                               QFile::permissions(target_path) | QFileDevice::WriteOwner)) {
+      logger()->warn("Could not make default preset writable '{}'", target_path.toStdString());
+    }
+    logger()->info("Installed default preset '{}'", target_path.toStdString());
+  }
 }
 
 QSpinBox *create_spin_box(QWidget *parent, int minimum, int maximum, int value) {
@@ -397,6 +430,7 @@ namespace holovibes::ui {
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent), session_date_(QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss")) {
+  install_default_presets();
   setup_main_layout();
   initialize_display_widgets();
   const QSettings settings;
