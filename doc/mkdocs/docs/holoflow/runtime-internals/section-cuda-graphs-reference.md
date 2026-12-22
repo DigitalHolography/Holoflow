@@ -27,8 +27,16 @@ holoflow::runtime::Compiler compiler(registry, config);
 ```cpp
 // ISyncTask interface; opt-in defaults to false.
 virtual bool supports_cuda_graph() const noexcept;
+virtual size_t cuda_graph_mode_count() const noexcept;
+virtual size_t cuda_graph_mode() const noexcept;
 virtual void record_cuda_graph(CudaGraphCtx &ctx);
 ```
+
+The default mode count is one and the default mode is zero. A task with multiple modes
+declares a fixed positive count and selects its local mode in `prepare_parameters()` from
+its [semi-constant inputs](semi-constant-parameters.md). During capture, record the mode
+requested by `ctx.mode` without changing the live selection. During replay, return the
+prepared index from `cuda_graph_mode()`. It must be smaller than the declared count.
 
 For a task whose GPU submission is isolated in an `enqueue` helper:
 
@@ -252,6 +260,8 @@ An abbreviated, illustrative snapshot for a section with 14 prepared variants:
 | --- | --- |
 | `status` | `planned`: inspected, not instantiated; `ready`: prepared; `fallback`: ordinary execution; `error`: invalid contract or unrecoverable failure. |
 | `raw_cartesian_count`, `pruned_count`, `variants` | Unpruned product, required tuples, installed executables. Read associated status fields; unknown/skipped values are not zero. |
+| `address_tuples`, `modes_per_address` | Planned address groups and the number of mode combinations per group. |
+| `mode_launches` | Replay counts by combined mode index across address groups, available for enabled multi-mode sections. |
 | `domains`, `blockers`, `failure_stage`, `recording_task` | Ownership/alias/count/sequence information and failure context. Enumeration may be skipped to avoid huge domains. |
 | `reused`, `created`, `discarded` | Counts for the latest preparation pass. |
 | `inspection_reused`, `compiled_inspection_ms` | First-start plan reuse; current `inspection_ms` is zero when reused. |

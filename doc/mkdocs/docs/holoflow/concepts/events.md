@@ -1,5 +1,8 @@
 # Events
 
+Use events for commands and status messages. When a numerical value must stay paired with
+queued frames across sections, use a [semi-constant parameter](../runtime-internals/semi-constant-parameters.md).
+
 Holoflow events carry control and status messages independently of tensor data. This page builds on the synchronous execution context introduced in the [Holoflow task model](task-model.md). An event contains a direction, a destination or originating node ID, a JSON payload, and a monotonic timestamp. The router moves events between bounded mailboxes; every send and receive operation is non-blocking, and mailbox counters expose successful and dropped traffic.
 
 Event handles currently belong to `SyncCtx`, so only synchronous tasks can consume or emit events directly. The scheduler binds each synchronous node's reader and writer before execution, while a dedicated router loop calls `tick()` to move queued events between the UI and node mailboxes.

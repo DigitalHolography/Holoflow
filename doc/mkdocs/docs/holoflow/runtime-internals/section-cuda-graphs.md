@@ -43,8 +43,11 @@ chooses how to run the synchronous compute.
 
 *Blue nodes describe the graph path. The surrounding host operations are shared by both paths.*
 
-The lookup key is the ordered tuple of current `Storage::ptr` addresses. A hit selects one
-prepared executable. A miss disables graph execution for that section and runs the ordinary
+The ordered tuple of current `Storage::ptr` addresses selects a group of executables.
+Most groups contain one executable. For tasks with several algorithm modes, the scheduler
+prepares the packet's [semi-constant parameters](semi-constant-parameters.md) and uses the
+resulting modes to select one executable within the group.
+An address miss disables graph execution for that section and runs the ordinary
 task loop **before any graph submission**. Unknown individual addresses are pointer misses;
 known addresses in an unprepared combination are tuple misses. Other sections can keep using graphs.
 
@@ -68,7 +71,7 @@ repeating inspection. For each eligible section, preparation compares the desire
 with the cached ones: retain matches, destroy obsolete variants, then construct missing variants.
 An unchanged enabled set can be retained in place, even if enumeration order changed.
 
-For each missing tuple, the runtime creates **private recording bindings**, captures every
+For each missing combination of addresses and modes, the runtime creates **private recording bindings**, captures every
 synchronous task's GPU work in topological order, validates the graph, and instantiates an executable.
 Recording must not acquire buffers, publish storage, consume events, or advance task state.
 The temporary graph description is destroyed; the executable stays in the cache.
@@ -88,8 +91,8 @@ that argument.
 
 Passing a pointer-to-pointer would require kernels to accept a device-side address table and
 dereference it. Holoflow does not control every task's or CUDA library's kernel interface, so it
-cannot impose that convention. It records one executable for each needed combination of concrete
-addresses and chooses the matching executable at runtime.
+cannot impose that convention. It records a group of executables for each needed combination
+of concrete addresses and chooses the matching executable at runtime.
 
 A **pointer domain** is the finite list of addresses a storage may expose. A **tuple** chooses
 one address from each domain, in storage-ID order. Only storage used by synchronous tasks contributes
@@ -141,7 +144,8 @@ For an additional unordered storage C with two addresses, each of the 14 pairs n
 **28 variants**. A missing sequence means conservative expansion, not exclusion.
 
 If the horizon exceeds the **1,000,000-step planning budget**, all domains use Cartesian expansion.
-The graph cap is separate: it limits the final variant count, including unordered expansion.
+The graph cap limits the final variant count, including unordered expansion and the
+[product of task mode counts](semi-constant-parameters.md#cuda-graph-capacity).
 The default is **4,096 per section**; zero disables graphs. The planner rejects excessive counts
 before allocating a large graph set. Counts add across sections and do not directly measure memory.
 
@@ -164,8 +168,9 @@ producer and consumer sections.
 | Captured operation/resource changes | Invalidate dependent executables before changing or releasing captured resources. |
 | Cache destruction | Destroy executable handles before tasks, streams, and buffers. |
 
-Reuse requires compatible section structure, bindings, descriptors, streams, and captured operations
-and resources. Keeping the same task object alone is insufficient. Conversely, device-data updates
+Reuse requires compatible section structure, bindings, descriptors, streams, captured operations,
+and resources. The ordered task mode domains must also match, even if their products are equal.
+Keeping the same task object alone is insufficient. Conversely, device-data updates
 can preserve an executable when its captured arguments and allocations remain valid.
 
 The default factory update policy invalidates before `update()`. An audited factory can use explicit
