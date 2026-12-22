@@ -1,7 +1,7 @@
 # Pilot — Does a specialized magnitude reduction earn its cost?
 
 Exercise the [development policy](../../AGENTS.md) on an existing
-[Holoflow fusion study](../../bench/fusion_v2/README.md#check-one-edit).
+[Holoflow fusion study](../../bench/fusion/README.md#check-one-edit).
 Evaluate whether agents can reach a defensible decision with existing evidence
 and minimal human intervention. A recommendation to keep the current path is
 a successful outcome when supported by the evidence.
@@ -29,9 +29,9 @@ The lead supplies the following inputs and each role's assignment. Do not
 fork the lead's conversation into the agents. If a specialist sees the
 reference section before reporting, mark that assessment as a rehearsal.
 
-- [Experiment and schedules](../../bench/fusion_v2/mean_abs.py),
-  [validation](../../bench/fusion_v2/volume.py) and
-  [runner](../../bench/fusion_v2/run.py).
+- [Experiment and schedules](../../bench/fusion/mean_abs.py),
+  [validation](../../bench/fusion/volume.py) and
+  [runner](../../bench/fusion/run.py).
 - Local archive under
   `%LOCALAPPDATA%/Holoflow/studies/v2/runs/20261213T180556Z-80b72fa4/`.
   Read `manifest.json` and `cells/f32-320x512-rotating.jsonl`. If missing,
@@ -72,11 +72,11 @@ From the repository root, validate the odd tail first. Then screen the aligned
 case against both baselines. The commands can compile kernels with NVRTC.
 
 ```powershell
-.venv/Scripts/python bench/fusion_v2/run.py check `
+.venv/Scripts/python bench/fusion/run.py check `
   --experiment mean-abs-frequency --candidate pair-z4 --shape 8 63 65
 if ($LASTEXITCODE -ne 0) { throw 'Odd-tail validation failed' }
 
-.venv/Scripts/python bench/fusion_v2/run.py check `
+.venv/Scripts/python bench/fusion/run.py check `
   --experiment mean-abs-frequency --candidate pair-z4 `
   --shape 32 320 512 --compare --mode rotating
 ```

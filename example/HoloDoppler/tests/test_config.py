@@ -27,16 +27,39 @@ from holodoppler.outputs.hdf5 import output_path
 
 ROOT=Path(__file__).resolve().parents[1]
 
+@pytest.fixture(scope='module')
+def generated(tmp_path_factory):
+    root = tmp_path_factory.mktemp('generated')
+    assert generate(root) == 9
+    return root
+
 @pytest.mark.parametrize('name',profiles())
-def test_profile(name):
+def test_profile(name, generated):
     p=profiles()[name]
-    actual=load(ROOT/'configs/profiles'/f'{name}.yaml')
+    actual=load(generated/'configs/profiles'/f'{name}.yaml')
     assert actual==p
     Draft202012Validator(schema()).validate(actual.model_dump(mode='json'))
 
-def test_generated_files():
-    Draft202012Validator.check_schema(schema())
-    assert generate(ROOT,check=True)==9
+def test_generated_files(generated):
+    stored = json.loads((generated / 'schemas/run.schema.json').read_text(encoding='utf-8'))
+    assert stored == schema()
+    Draft202012Validator.check_schema(stored)
+    assert generate(generated, check=True) == 9
+
+def test_generate_check_rejects_missing_and_stale_files(tmp_path):
+    with pytest.raises(ValueError, match='run.schema.json'):
+        generate(tmp_path, check=True)
+    generate(tmp_path)
+    (tmp_path / 'configs/profiles/fast_fft.yaml').write_text('# stale\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='fast_fft.yaml'):
+        generate(tmp_path, check=True)
+
+@pytest.mark.parametrize('name', ['fast_fft', 'fast_pca', 'fast_pca_cao', 'oct'])
+def test_recording_config(name):
+    path = ROOT / 'configs/recordings' / f'{name}.yaml'
+    config = load(path)
+    assert config.input.path and config.outputs.directory
+    Draft202012Validator(schema()).validate(yaml.safe_load(path.read_text(encoding='utf-8')))
 
 def data(name='fast_fft'):
     return profiles()[name].model_dump(mode='json')
@@ -370,8 +393,8 @@ def test_removed_products(name, product):
         RunConfig.model_validate(config)
 
 
-def test_supported_profiles_and_formats():
-    assert {path.stem for path in (ROOT / 'configs/profiles').glob('*.yaml')} == {
+def test_supported_profiles_and_formats(generated):
+    assert {path.stem for path in (generated / 'configs/profiles').glob('*.yaml')} == {
         'fast_fft', 'fast_pca', 'fast_fft_cao', 'fast_pca_cao', 'oct', 'oct_cao', 'oct_cao_depth', 'oct_cao_depth_8'}
     for fmt in ('auto', 'holo'):
         config = data()

@@ -100,13 +100,13 @@ def reference(raw, cfg):
 
 
 def _study_control(monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "bench/fusion_v2"))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "bench/fusion"))
     import svd_control
     return svd_control
 
 
 def test_linear_spectra_replay(tmp_path, hf, monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "bench/fusion_v2"))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "bench/fusion"))
     from linear_examples import check_spectra
 
     cases = {"delay", "residual", "cascade", "gain", "broadcast", "cancellation",

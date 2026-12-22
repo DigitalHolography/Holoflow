@@ -23,12 +23,19 @@ Each packet passes through full-frame spatial propagation once. Doppler profiles
 
 The `fast_fft` profile exports graphs and a runtime trace. It needs Graphviz (`dot` on PATH) and a Holoflow build with `ENABLE_PERFETTO=ON`. To run without these tools, set `outputs.export_graphs` and `outputs.export_perfetto` to `false`.
 
-Copy a reference profile to `recording.yaml` and set `input.path` and your acquisition parameters. From `example/HoloDoppler`, run:
+From `example/HoloDoppler`, generate the editor schema and eight reference profiles, then copy one for your recording.
 
 ```powershell
 uv sync
-uv run holodoppler run recording.yaml
+uv run holodoppler generate
+Copy-Item configs/profiles/fast_fft.yaml recording.yaml
 ```
+
+Set `input.path` and the acquisition parameters in `recording.yaml`. For editor validation, change the first line of this copy to `# yaml-language-server: $schema=schemas/run.schema.json`. Run `uv run holodoppler run recording.yaml`.
+
+The [reference definitions](holodoppler/config/profiles.py) produce `configs/profiles/*.yaml` and the models produce `schemas/run.schema.json`. Git ignores these outputs. Regenerating overwrites them, so keep local changes in a separate file.
+
+The [recording configurations](configs/recordings) preserve the settings used for the fusion studies. They include local drive paths. The FFT and PCA recordings enable Nsight capture, and the OCT recording enables continuous playback. Generation leaves these files intact. Check input and output paths before using them.
 
 The example pins Python 3.14 to match the native extension. The CLI uses the installed Holoflow bindings or discovers the repository's Release build. If the bindings have not been built yet, run these commands once from the repository root in an MSVC developer shell:
 
@@ -62,11 +69,13 @@ The temporal FFT has its own normalization. `fast_fft` sets `pipeline.temporal_a
 | `oct_cao_depth` | Angular-spectrum OCT with an independent fit per depth window | XY stacks, phase cubes and interactive report |
 | `oct_cao_depth_8` | Same OCT scan in 64 independent 8-bin windows | Same products in a separate directory |
 
+The generated `fast_pca` profile exports only `pca_sum`. The [PCA recording](configs/recordings/fast_pca.yaml) also enables sliding averaging and flat-field correction for `pca_sum_ff`.
+
 Select the analysis through `pipeline.temporal_analysis.method`. Export products and scalar figure sources must be available from that analysis. The CLI checks cross-field constraints including packet bounds and product availability. The generated JSON Schema provides structural validation for editors.
 
 ## Computational adaptive optics
 
-Copy [fast_fft_cao.yaml](configs/profiles/fast_fft_cao.yaml) or [fast_pca_cao.yaml](configs/profiles/fast_pca_cao.yaml)
+Copy `configs/profiles/fast_fft_cao.yaml` or `configs/profiles/fast_pca_cao.yaml` after [generation](#run-from-this-directory)
 and supply the recording path and acquisition parameters. Both examples use 32-frame packets,
 0.490 m propagation and a sliding window of 64 packets. To enable one correction pass on
 another temporal-first FFT or PCA profile, add these settings under `pipeline`.
@@ -132,7 +141,7 @@ Short recordings yield empty datasets for products without complete windows.
 
 ### Reconstruct OCT views
 
-The [OCT profile](configs/profiles/oct.yaml) uses `D:\OCT_20201023_155140_8b.holo`, 50 kHz, 12 µm sensor pitch, 852 nm wavelength and +2 mm propagation. Run it from this directory.
+The [generated](#run-from-this-directory) OCT profile uses `D:\OCT_20201023_155140_8b.holo`, 50 kHz, 12 µm sensor pitch, 852 nm wavelength and +2 mm propagation. Run it from this directory.
 
 ```powershell
 uv run holodoppler run configs/profiles/oct.yaml
@@ -156,7 +165,7 @@ With the example recording, 13,312 frames yield 26 complete volumes. The three f
 uv run holodoppler run configs/profiles/oct_cao.yaml
 ```
 
-The [experimental profile](configs/profiles/oct_cao.yaml) saves raw float32 views in
+The generated `oct_cao.yaml` profile saves raw float32 views in
 `<recording-stem>_oct_cao.h5`. Graph and Perfetto artifacts use a separate
 `<recording-stem>_oct_cao` directory. Each complete volume yields one measurement with
 no inter-volume averaging or delay. The [pupil estimator](holodoppler/computations/adaptive_optics/pupil.py)
@@ -219,7 +228,7 @@ so validate optical quality and gain on each recording.
 
 ### Estimate phase along depth
 
-Run [oct_cao_depth.yaml](configs/profiles/oct_cao_depth.yaml) from this directory.
+Run the generated `oct_cao_depth.yaml` from this directory.
 
 ```powershell
 uv run holodoppler run configs/profiles/oct_cao_depth.yaml
@@ -283,7 +292,7 @@ pass the existing archive to `uv run holodoppler depth-report recording_oct_cao_
 
 ### Compare window width, gain and defocus
 
-The [8-bin profile](configs/profiles/oct_cao_depth_8.yaml) halves the averaging
+The generated 8-bin profile `oct_cao_depth_8.yaml` halves the averaging
 interval and keeps the full 512-bin scan. Run it on its own with
 `uv run holodoppler run configs/profiles/oct_cao_depth_8.yaml`.
 The [offline study](holodoppler/outputs/depth_study.py) compares both widths
@@ -490,7 +499,7 @@ The expression inside parentheses has only 14 × 32 entries for this band. For r
 
 The SVD filter returns a packet with the original shape. The same temporal FFT and `hnp.take` select frequencies with or without the filter. Look for `Fourier rows` in the compiled graph when the algebraic planner composes the FFT with preceding linear operations. The Fourier coefficients are constant across packets. Each packet supplies its own SVD basis.
 
-With `algebraic_simplification: true`, temporal-first SVD can use [selected projection](../../bench/fusion_v2/svd_projection.md) for centered, real packets of 32 or 64 frames when at most a quarter of the frequencies are needed after pairing conjugates. Wider selections and inputs where the planner cannot prove centering keep the FFT. Both orders subtract the requested temporal mean at the sensor to reduce cancellation from large stationary backgrounds.
+With `algebraic_simplification: true`, temporal-first SVD can use [selected projection](../../bench/fusion/svd_projection.md) for centered, real packets of 32 or 64 frames when at most a quarter of the frequencies are needed after pairing conjugates. Wider selections and inputs where the planner cannot prove centering keep the FFT. Both orders subtract the requested temporal mean at the sensor to reduce cancellation from large stationary backgrounds.
 
 The chirps have unit magnitude, so the spatial FFT changes the temporal Gram matrix only by a scale factor. With `backward` spatial normalization this factor is the number of pixels. This matters for `amplitude_threshold`. Spatial mean removal requires special handling at the sensor. With no output phase the constant field maps back to sensor sample `[0, 0]`. With output phase enabled the sensor projection removes the inverse-propagated constant field.
 
@@ -547,9 +556,9 @@ pipeline:
 
 Temporal-first PCA converts integer frames to float32 once before the shared `pca_input` queue. Both readers use the same converted packet. For aligned, contiguous 32 × 320 × 512 uint8 packets with 16 selected components, cooperative fusion can instead upload the bytes directly into that queue and let both matrix products read them. Look for `cuda-u8-gram` and `cuda-u8-projection` in the runner output. If either product is ineligible or fusion is off, the single shared conversion remains.
 
-The direct path computes exact integer dot products and rounds once to float32 before `eigh`. The projection uses float32 coefficients and accumulation. Rounding can rotate weak eigenvectors. On one [RTX 3090 recording](../../bench/fusion_v2/pca_u8.md), relative L2 differences from the shared conversion were 2.65% for raw images and 0.47% for both averaged and corrected images. Set `cooperative_fusion: false` to use the original Gram computation. This also disables other cooperative optimizations.
+The direct path computes exact integer dot products and rounds once to float32 before `eigh`. The projection uses float32 coefficients and accumulation. Rounding can rotate weak eigenvectors. On one [RTX 3090 recording](../../bench/fusion/pca_u8.md), relative L2 differences from the shared conversion were 2.65% for raw images and 0.47% for both averaged and corrected images. Set `cooperative_fusion: false` to use the original Gram computation. This also disables other cooperative optimizations.
 
-Both orders use the same ascending eigenvalue indices. The current unpadded Fresnel operator preserves the Gram matrix up to a common scale in exact arithmetic. The earlier [FP32 study](../../bench/fusion_v2/pca_order.md) measured 44.85% higher throughput with temporal-first, with relative L2 differences of 3.42% on the raw sum and 0.61% after flat-field correction.
+Both orders use the same ascending eigenvalue indices. The current unpadded Fresnel operator preserves the Gram matrix up to a common scale in exact arithmetic. The earlier [FP32 study](../../bench/fusion/pca_order.md) measured 44.85% higher throughput with temporal-first, with relative L2 differences of 3.42% on the raw sum and 0.61% after flat-field correction.
 
 ### CUDA preparation
 
@@ -581,7 +590,7 @@ nsight:
 
 `steady_state` repeats the complete packets in the selected frame interval until the Nsight capture ends or you press Ctrl+C. With Nsight disabled, playback continues until Ctrl+C. Both `live` and `cpu_cached` work. Sliding averages span wraps and apply `discard_first` once. The graph still downloads all selected outputs to the host. Native sinks discard them before Python batch delivery.
 
-During continuous temporal-first FFT and PCA, the sliding average uses a target capacity of five. One slot must stay empty, leaving room for two producer reservations while the consumer holds two packets. The averaging window stays unchanged. In this mode with averaging enabled, FFT keeps two packets in the device product queue. PCA reserves four packets in the covariance, eigenvector and device product queues. See the [PCA queue study](../../bench/fusion_v2/README.md#pca-queue-capacity) for measured throughput, latency and memory costs.
+During continuous temporal-first FFT and PCA, the sliding average uses a target capacity of five. One slot must stay empty, leaving room for two producer reservations while the consumer holds two packets. The averaging window stays unchanged. In this mode with averaging enabled, FFT keeps two packets in the device product queue. PCA reserves four packets in the covariance, eigenvector and device product queues. See the [PCA queue study](../../bench/fusion/README.md#pca-queue-capacity) for measured throughput, latency and memory costs.
 
 `nsight.enabled: true` makes the CLI launch Nsight Systems automatically. Use the usual command.
 
@@ -656,7 +665,7 @@ outputs:
 
 Provide one increasing range per selected product. An averaged plane inherits its source range unless an `_avg` override is present. The GPU clips values outside each range, scales linearly and rounds to the nearest byte. Choose ranges for your own data. Changing the FFT normalization, propagation or selected components can change image intensities. Reconstruction, averaging and flat-field correction still use float32.
 
-Set `uint8_ranges: {}` or omit it to download float32. Finite recording and HDF5 require this default. The [PCIe study](../../bench/fusion_v2/README.md#pcie-transfers) compares transfer costs and quantization errors.
+Set `uint8_ranges: {}` or omit it to download float32. Finite recording and HDF5 require this default. The [PCIe study](../../bench/fusion/README.md#pcie-transfers) compares transfer costs and quantization errors.
 
 ### Export the processing graphs
 

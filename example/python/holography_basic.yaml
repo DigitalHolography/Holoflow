@@ -1,6 +1,5 @@
 input:
   path: D:\\260312_GUJ_1.holo
-  # path: C:\\Users\\guill\\Documents\\holofiles_data\\GUJ_20260424_224317_AQ001.holo
   mode: looping
   start_frame: 0
   end_frame: null

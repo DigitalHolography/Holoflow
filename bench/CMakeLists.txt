@@ -18,5 +18,4 @@ add_subdirectory(pca)
 
 if(TARGET holoflow_python)
     add_subdirectory(fusion)
-    add_subdirectory(fusion_v2)
 endif()

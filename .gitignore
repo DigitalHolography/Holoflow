@@ -28,3 +28,7 @@ htmlcov/
 # Local CMake configuration and generated compilation database
 /CMakeUserPresets.json
 /compile_commands.json
+
+# Reference configurations produced by holodoppler generate
+/example/HoloDoppler/configs/profiles/*.yaml
+/example/HoloDoppler/schemas/run.schema.json

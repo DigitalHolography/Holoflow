@@ -1,0 +1,69 @@
+# yaml-language-server: $schema=../../schemas/run.schema.json
+schema_version: 1
+provenance:
+  reference_commit: 9e63864c7f479426645af30f30ad92511ee40c36
+  status: illustrative
+  description: 512-frame OCT volumes with Holovibes 14.16.4 cuts.
+input:
+  path: D:\OCT_20201023_155140_8b.holo
+  format: auto
+  load_kind: cpu_cached
+  first_frame: 0
+  end_frame: null
+acquisition:
+  sampling_frequency_hz: 50000.0
+  pixel_pitch_m: [1.2e-05, 1.2e-05]
+  wavelength_m: 8.52e-07
+pipeline:
+  partitioning:
+    window_size: 512
+    sample_stride: 1
+    incomplete_window: discard
+  temporal_analysis:
+    method: fft
+    normalization: backward
+    transform_order: temporal_first
+  filter2d:
+    inner_radius: 40
+    outer_radius: 362
+  propagation:
+    method: angular_spectrum
+    distance_m: 0.002
+  cuts:
+    x:
+      start: 208
+      width: 16
+    y:
+      start: 155
+      width: 16
+    z:
+      start: 66
+      width: 16
+  postprocessing:
+    contrast:
+      method: percentile
+      range: [0.5, 99.5]
+      scope: whole_recording
+      products: [oct_xz, oct_yz]
+prepare_cuda: false
+cooperative_fusion: true
+algebraic_simplification: null
+steady_state: true
+nsight:
+  enabled: false
+  cuda_graph_trace: node
+  cuda_trace: software
+  task_attribution: true
+  warmup_seconds: 5.0
+  capture_seconds: 1.0
+outputs:
+  directory: D:\holoflow_holodoppler_out
+  batch_size: 1
+  export_hdf5: true
+  export_graphs: true
+  export_perfetto: true
+  format: hdf5
+  dtype: float32
+  uint8_ranges: {}
+  products: [oct_xy, oct_xz, oct_yz]
+figures: {}

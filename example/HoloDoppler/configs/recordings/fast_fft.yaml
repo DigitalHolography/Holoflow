@@ -1,0 +1,69 @@
+# yaml-language-server: $schema=../../schemas/run.schema.json
+schema_version: 1
+provenance:
+  reference_commit: 9e63864c7f479426645af30f30ad92511ee40c36
+  status: illustrative
+  description: 32-frame FFT packets with an 8–16 kHz Doppler band.
+input:
+  path: "D:\\260312_GUJ_1.holo"
+  format: auto
+  load_kind: cpu_cached
+  first_frame: 0
+  end_frame: null
+acquisition:
+  sampling_frequency_hz: 37000.0
+  pixel_pitch_m: [2.0e-05, 2.0e-05]
+  wavelength_m: 8.52e-07
+pipeline:
+  partitioning:
+    window_size: 32
+    sample_stride: 1
+    incomplete_window: discard
+  propagation:
+    method: fresnel
+    distance_m: 0.49
+    normalization: backward
+    apply_output_phase_offset: false
+    padding_yx: [0, 0]
+  temporal_analysis:
+    method: fft
+    normalization: backward
+    svd:
+      mode: number_of_values
+      threshold: 4
+      remove_dc: true
+    transform_order: temporal_first
+    frequency_selection:
+      method: absolute_hz
+      ranges:
+      - [8000.0, 16000.0]
+    moments: [0, 1, 2]
+  postprocessing:
+    sliding_average:
+      window_size: 64
+      discard_first: 0
+    flatfield:
+      sigma_px: 35.0
+      method: fft_periodic
+prepare_cuda: true
+cooperative_fusion: true
+algebraic_simplification: null
+steady_state: true
+nsight:
+  enabled: true
+  cuda_graph_trace: graph
+  cuda_trace: software
+  task_attribution: true
+  warmup_seconds: 5.0
+  capture_seconds: 0.5
+outputs:
+  directory: "D:\\holoflow_holodoppler_out"
+  batch_size: 8
+  export_hdf5: true
+  export_graphs: true
+  export_perfetto: true
+  format: hdf5
+  dtype: float32
+  uint8_ranges: {}
+  products: [moment0, moment1, moment2, moment0_ff]
+figures: {}

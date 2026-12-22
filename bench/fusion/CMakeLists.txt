@@ -3,7 +3,7 @@
 find_package(CUDAToolkit REQUIRED)
 find_package(cufftdx REQUIRED CONFIG PATHS "${mathdx_DIR}/../cufftdx")
 find_package(Python3 3.14 COMPONENTS Interpreter Development.Module REQUIRED)
-add_library(fusion_study_common OBJECT gpu.cc ../fusion_v2/projection_reference.cu ../fusion_v2/oct.cu
+add_library(fusion_study_common OBJECT gpu.cc projection_reference.cu oct.cu
     spatial_contrast_reference.cu pctclip_sort.cu abs_max.cu min_max_mean.cu)
 target_link_libraries(fusion_study_common PUBLIC holonp holotask CUDA::cuda_driver
     PRIVATE pybind11::module numpy scipy INTERFACE "$<LINK_ONLY:numpy>" "$<LINK_ONLY:scipy>")
@@ -11,7 +11,7 @@ target_include_directories(fusion_study_common PRIVATE ${PROJECT_SOURCE_DIR}/src
 target_compile_definitions(fusion_study_common PRIVATE FUSION_CUFFTDX_VERSION="${cufftdx_VERSION}")
 set_target_properties(fusion_study_common PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)
 
-add_library(fusion_study_dx OBJECT ../fusion_v2/fresnel_dx.cu ../fusion_v2/bidirectional.cu)
+add_library(fusion_study_dx OBJECT fresnel_dx.cu bidirectional.cu)
 target_link_libraries(fusion_study_dx PRIVATE curaii cufftdx::cufftdx)
 math(EXPR fusion_dx_sm "${FRESNEL_BENCH_CUDA_ARCH} * 10")
 target_compile_definitions(fusion_study_dx PRIVATE FUSION_DX_SM=${fusion_dx_sm})
@@ -45,5 +45,12 @@ if(ENABLE_TESTING)
     add_test(NAME FusionCooperativeHosts COMMAND Python3::Interpreter
         "${CMAKE_CURRENT_SOURCE_DIR}/test_hosts.py" "$<TARGET_FILE_DIR:_fusion_gpu>")
     set_tests_properties(FusionCooperativeHosts PROPERTIES LABELS gpu TIMEOUT 180
+        RESOURCE_LOCK "${HOLOFLOW_GPU_RESOURCE_LOCKS}")
+
+    add_test(NAME FusionV2Archive COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_study.py")
+    set_tests_properties(FusionV2Archive PROPERTIES LABELS fast)
+    add_test(NAME FusionV2Compiler COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_compiler.py"
+        "$<TARGET_FILE_DIR:_fusion_gpu>")
+    set_tests_properties(FusionV2Compiler PROPERTIES LABELS gpu TIMEOUT 120
         RESOURCE_LOCK "${HOLOFLOW_GPU_RESOURCE_LOCKS}")
 endif()

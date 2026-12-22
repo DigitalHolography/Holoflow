@@ -12,7 +12,7 @@ applicable baseline and budget. Distinguish kernel duration, resident graph
 replay time and end-to-end throughput. Include compilation, transfers or
 queueing only as required by that metric. Record setup time separately.
 
-Start with the study README and existing artifacts. For fusion v2 inspect
+Start with the study README and existing artifacts. For fusion experiments inspect
 `manifest.json` and the matching `cells/*.jsonl` under
 `%LOCALAPPDATA%/Holoflow/studies/v2/runs/<run-id>` on Windows. Use the
 original run ID. Avoid regenerating reports just to inspect data.
@@ -34,15 +34,15 @@ As execution owner, coordinate exclusive access with the lead. Check
 `$cuda-correctness` first. Preserve existing locks, warm-up, sampling order
 and CI guards. If busy, defer. Bound waits and retries to the agreed budget.
 
-- For [fusion v2](../../../bench/fusion_v2/README.md#check-one-edit) reuse
+- For [fusion experiments](../../../bench/fusion/README.md#check-one-edit) reuse
   the Release `_fusion_gpu` module with matching sources and configuration.
   Python-defined kernels use NVRTC. Native edits may need one serialized
-  `cmake -P bench/fusion_v2/build_native.cmake` when builds are in scope.
+  `cmake -P bench/fusion/build_native.cmake` when builds are in scope.
 - Select a supported candidate and shape in the experiment definition.
   `run.py check` validates the candidate. Adding `--compare --mode rotating`
   validates and times that candidate, reference and compiler together.
   Skip a duplicate correctness-only call on the same input.
-- The [runner](../../../bench/fusion_v2/run.py) prints medians for this
+- The [runner](../../../bench/fusion/run.py) prints medians for this
   screen. It does not retain per-round samples or prove the chosen backend
   in console output. Preserve those limits when reporting results.
 - For other workloads use the owning [benchmark](../../../bench/) and

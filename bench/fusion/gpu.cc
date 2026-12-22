@@ -88,12 +88,12 @@ static py::bytes download_bytes(const void *source, size_t size) {
   return bytes;
 }
 
-#include "../fusion_v2/bidirectional_plans.hh"
-#include "../fusion_v2/compiled_region.hh"
-#include "../fusion_v2/flatfield_fft.hh"
-#include "../fusion_v2/fresnel_atomic.hh"
-#include "../fusion_v2/fresnel_dx.hh"
-#include "../fusion_v2/oct_plans.hh"
+#include "bidirectional_plans.hh"
+#include "compiled_region.hh"
+#include "flatfield_fft.hh"
+#include "fresnel_atomic.hh"
+#include "fresnel_dx.hh"
+#include "oct_plans.hh"
 #include "cache_study.hh"
 #include "min_schedules.hh"
 

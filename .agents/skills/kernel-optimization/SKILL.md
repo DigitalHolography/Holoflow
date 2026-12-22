@@ -7,8 +7,8 @@ description: Decide whether a Holoflow CUDA schedule or fusion is worth pursuing
 
 1. **Define the decision.** Identify the real workload, metric and meaningful
    gain before selecting a candidate. Trace the graph from its inputs to
-   every consumed output. Check existing [fusion cases](../../../bench/fusion/README.md)
-   and [v2 experiments](../../../bench/fusion_v2/README.md) for a matching
+   every consumed output. Check existing [fusion cases](../../../bench/fusion/CORPUS.md)
+   and [experiments](../../../bench/fusion/README.md) for a matching
    study before proposing new code.
 2. **Establish the baseline.** Inspect the decomposed graph and actual
    compiler lowering, including [cooperative operations](../../../src/holonp/src/cooperative.cc)

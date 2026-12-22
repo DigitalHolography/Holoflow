@@ -1,0 +1,60 @@
+# yaml-language-server: $schema=../../schemas/run.schema.json
+schema_version: 1
+provenance:
+  reference_commit: 9e63864c7f479426645af30f30ad92511ee40c36
+  status: reference_subset
+  description: Dedicated fast PCA, 16 weakest modes, magnitude sum; review §7.5.
+input:
+  path: "D:\\260312_GUJ_1.holo"
+  format: auto
+  load_kind: cpu_cached
+  first_frame: 0
+  end_frame: null
+acquisition:
+  sampling_frequency_hz: 37000.0
+  pixel_pitch_m: [2.0e-05, 2.0e-05]
+  wavelength_m: 8.52e-07
+pipeline:
+  partitioning:
+    window_size: 32
+    sample_stride: 1
+    incomplete_window: discard
+  propagation:
+    method: fresnel
+    distance_m: 0.490
+    normalization: backward
+    apply_output_phase_offset: false
+    padding_yx: [0, 0]
+  temporal_analysis:
+    method: pca
+    transform_order: temporal_first
+    components: [0, 16]
+    eigenvalue_order: ascending
+  postprocessing:
+    sliding_average:
+      window_size: 64
+    flatfield:
+      sigma_px: 35.0
+      method: fft_periodic
+prepare_cuda: true
+cooperative_fusion: true
+algebraic_simplification: null
+steady_state: true
+nsight:
+  enabled: true
+  cuda_graph_trace: graph
+  cuda_trace: software
+  task_attribution: true
+  warmup_seconds: 5.0
+  capture_seconds: 0.5
+outputs:
+  directory: "D:\\holoflow_holodoppler_out"
+  batch_size: 8
+  export_hdf5: true
+  export_graphs: true
+  export_perfetto: true
+  format: hdf5
+  dtype: float32
+  uint8_ranges: {}
+  products: [pca_sum, pca_sum_ff]
+figures: {}
