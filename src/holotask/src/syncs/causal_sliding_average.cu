@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "distance_input.hh"
 #include "holotask/syncs/causal_sliding_average.hh"
 
 #include <algorithm>
@@ -26,9 +27,12 @@ namespace holotask::syncs {
 
 void to_json(nlohmann::json &j, const CausalSlidingAverageSettings &s) {
   j = nlohmann::json{{"window_size", s.window_size}};
+  if (s.normalize_before_sum)
+    j["normalize_before_sum"] = true;
 }
 
 void from_json(const nlohmann::json &j, CausalSlidingAverageSettings &s) {
+  s.normalize_before_sum = j.value("normalize_before_sum", false);
   j.at("window_size").get_to(s.window_size);
 }
 
@@ -41,7 +45,8 @@ bool is_contiguous(const holoflow::core::TDesc &desc) {
 
 __global__ void causal_sliding_average_kernel(const float *input, float *output, float *history,
                                               float *running_sum, const size_t *sample_count,
-                                              size_t window_size, size_t element_count) {
+                                              size_t window_size, size_t element_count,
+                                              bool normalize_before_sum) {
   const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= element_count) {
     return;
@@ -54,6 +59,15 @@ __global__ void causal_sliding_average_kernel(const float *input, float *output,
   const size_t history_idx = history_offset + idx;
   const float  old_value   = history[history_idx];
   const float  new_value   = input[idx];
+  if (normalize_before_sum) {
+    auto sum = running_sum[idx];
+    sum += new_value / static_cast<float>(window_size);
+    sum -= old_value / static_cast<float>(window_size);
+    history[history_idx] = new_value;
+    running_sum[idx]     = sum;
+    output[idx]          = sum;
+    return;
+  }
   const float  new_sum     = running_sum[idx] + new_value - old_value;
   history[history_idx]     = new_value;
   running_sum[idx]         = new_sum;
@@ -85,6 +99,8 @@ public:
 
   // Updates reset device data without changing any captured pointer or kernel argument. The
   // compiler synchronizes the update stream before allowing execution to resume.
+  void prepare_parameters(holoflow::core::SyncCtx &) override { reset(); }
+
   void reset() {
     CUDA_CHECK(cudaMemsetAsync(
         history_.get(), 0, settings_.window_size * desc_.num_elements() * sizeof(float), stream_));
@@ -111,7 +127,7 @@ private:
     causal_sliding_average_kernel<<<grid_size, block_size, 0, stream_>>>(
         reinterpret_cast<const float *>(ctx.inputs[0].data()),
         reinterpret_cast<float *>(ctx.outputs[0].data()), history_.get(), running_sum_.get(),
-        sample_count_.get(), settings_.window_size, element_count);
+        sample_count_.get(), settings_.window_size, element_count, settings_.normalize_before_sum);
     increment_sample_count_kernel<<<1, 1, 0, stream_>>>(sample_count_.get());
     CUDA_CHECK(cudaGetLastError());
     return holoflow::core::OpResult::Ok;
@@ -130,6 +146,11 @@ private:
 holoflow::core::InferResult
 CausalSlidingAverageFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
                                    const nlohmann::json                  &jsettings) const {
+  if (input_descs.size() == 2) {
+    auto result = infer(input_descs.first(1), jsettings);
+    detail::bind_distance(result, input_descs[1]);
+    return result;
+  }
   const auto check = [&](bool condition, const std::string &message) {
     if (!condition) {
       logger()->error("[CausalSlidingAverageFactory::infer] error: {}", message);
@@ -147,12 +168,13 @@ CausalSlidingAverageFactory::infer(std::span<const holoflow::core::TDesc> input_
   check(settings.window_size > 0, "window_size must be positive");
 
   return {
-      .input_descs   = {input},
-      .output_descs  = {input},
-      .in_place      = {},
-      .owned_inputs  = {false},
-      .owned_outputs = {false},
-      .kind          = holoflow::core::TaskKind::Sync,
+      .input_descs     = {input},
+      .output_descs    = {input},
+      .in_place        = {},
+      .owned_inputs    = {false},
+      .owned_outputs   = {false},
+      .kind            = holoflow::core::TaskKind::Sync,
+      .retains_history = settings.window_size > 1,
   };
 }
 

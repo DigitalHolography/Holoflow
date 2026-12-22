@@ -5,6 +5,57 @@ Source operations return symbolic tensors. Collection sinks return symbolic
 result handles; other sinks return `None`. Python runs once
 during tracing. Task execution, storage, queues, and CUDA work remain native.
 
+## Live scalar parameters
+
+Use `hf.semi_constant` in a trace for each named scalar that can change between
+packets. Multiple keys may share one graph and one ordered packet admission
+point. References to the same key must agree on dtype, initial value and units.
+Supported dtypes are `hf.uint8`, `hf.uint16`, `hf.uint32`, `hf.float16`,
+`hf.float32` (default), `hf.complex32` and `hf.complex64`. A native propagation
+distance uses host float32 in metres.
+
+```python
+def pipeline():
+    frames = hf.sources.holofile(path, batch_size=8, loop=False).to("device")
+    z = hf.semi_constant("z", 0.125, device="host", positive=True, units="m")
+    image = hf.fresnel_diffraction(frames.astype(hf.float32), 850e-9, 8e-6, 4e-6,
+                                   z, output_magnitude=True)
+    return hf.sinks.numpy(hf.flatfield(image, 2.0, 1.5, z=z))
+
+with hf.trace(pipeline).compile() as run:
+    run.set_parameter("z", 0.25)
+    run.start()
+    result = run.result()
+```
+
+For a graph with two keys, use `run.set_parameters({"gain": 1.5, "offset": 4})`
+to apply both edits atomically. Invalid values or unknown keys reject the whole
+batch. Separate calls to `set_parameter` may take effect on different packets.
+Pure expressions refresh only when a key they depend on changes.
+
+Set parameters before starting finite runs. A looping graph also accepts edits
+while running. The setter validates and publishes the latest request. Packets
+already admitted keep their previous value. A one-to-one batch queue keeps the
+parameter paired with the data, including on CUDA Graph replay.
+
+Use the default device placement for NumPy expressions. For example, with
+`factor = z * z`, a packet expression `frames * factor` reuses the computed
+factor until the distance changes. Use host placement for native Fresnel,
+short-time Fresnel and flatfield preparation. The optional `z` argument to
+flatfield interprets both sigmas as pixel units at the initial distance.
+Live 2D filters prepare both spatial and FFT implementations up front. Crossing
+the algorithm threshold selects a cached variant for the current buffers.
+Sections that exceed the CUDA Graph limit run directly. Neither path requires
+recompilation for that switch. A one-dimensional filter remains spatial and
+rejects edits beyond its reserved kernel capacity.
+
+Fusion can combine frame operations that consume a prepared tensor. The
+compiler preserves on-change expressions and native parameter ports. Algebraic
+simplification remains disabled for live graphs. Unsupported histories,
+ambiguous joins and rebatching of parameter-dependent packets fail compilation.
+Finite graphs also reject parameter-only transforms that cannot run on change. Fixed graphs keep
+their existing optimizations.
+
 ## NumPy-style math
 
 `hf.trace` selects the NumPy CUDA factories by default for supported array
@@ -45,6 +96,21 @@ FFT magnitudes across a batch directly as cuFFT writes its output.
 For example, `hf.numpy.sum(hf.numpy.abs(field), axis=0)` can fuse with
 the spatial FFT above. Atomic additions can change the last few bits.
 Pass `allow_atomic_sum=False` to `hf.numpy.fft.fft2` to keep the sum separate.
+
+## Zernike phase
+
+Pass both sensor pitches to the native phase synthesizer. For example, a sensor
+with 8 micrometre columns and 4 micrometre rows uses
+
+```python
+phase = hf.zernike_phase(coefficients, modes, height, width, dx=8e-6, dy=4e-6)
+```
+
+Both values must be finite and positive. The physical pupil radius is half
+the smaller of the sensor width and height in metres. Use the original
+sensor pitches even if the Fresnel reconstruction has a different sampling
+interval. Existing `ZernikePhase` graphs missing either pitch must be regenerated
+or supplied with both fields before loading.
 
 ## Development build
 

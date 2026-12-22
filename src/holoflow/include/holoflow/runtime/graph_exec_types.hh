@@ -42,6 +42,9 @@ struct NodePlan {
   std::vector<int>  out_tids; ///< Output tensor IDs.
   bool can_evaluate = false;  ///< This constant and all dependencies allow early execution.
   bool evaluated    = false;  ///< Outputs already initialized during this compilation.
+  bool on_change    = false;  ///< Pure producer, excluded from the per-packet body.
+  std::vector<std::string> parameter_keys; ///< Dependencies of preparation or async history.
+  std::string              validation_key; ///< Direct F32 input checked by a native validator.
 
   bool constant_scalar(size_t port) const {
     const auto &desc = infer.output_descs.at(port);
@@ -75,7 +78,7 @@ struct MemoryBlock {
 };
 
 /// Owns the prepared CUDA graph executables for one execution section.
-/// Each variant records the section's work for one reachable combination of storage addresses.
+/// Each variant records the section's work for one combination of storage addresses and task modes.
 /// Variants are built or reused while execution is stopped, before the section resumes; only the
 /// section thread selects and launches them. A lookup miss disables graph execution and causes
 /// fallback to ordinary task execution. Other threads read diagnostics through snapshot().
@@ -94,9 +97,19 @@ struct SectionCudaGraphs {
   /// One address per storage_ids entry, encoded as uintptr_t (addresses, not domain indices).
   /// For storage_ids {a, b}, the tuple is {address of storage a, address of storage b}.
   using PointerTuple = std::vector<uintptr_t>;
-  /// Reachable address tuple -> index into executables and executable_node_counts.
+  /// Reachable address tuple -> first index of a contiguous group of mode combinations.
   /// Only prepared combinations are included, rather than every combination of known pointers.
   std::map<PointerTuple, size_t> tuple_indices;
+  struct ModeDomain {
+    std::string            name;
+    size_t                 count;
+    const core::ISyncTask *task; ///< Borrowed while the executable group is valid.
+    bool                   operator==(const ModeDomain &) const = default;
+  };
+  std::vector<ModeDomain> mode_domains; ///< Multi-mode tasks in recording order.
+  size_t                  modes_per_address = 1;
+  /// Read prepared task modes once per revision, after binding the packet's snapshot.
+  [[nodiscard]] size_t mode_index() const;
   /// Node count for executables[i], including nodes nested in conditional bodies.
   std::vector<size_t> executable_node_counts;
   /// Owned instantiated handles; each executes the entire section for its associated tuple.
@@ -120,6 +133,7 @@ struct SectionCudaGraphs {
   /// Runtime counters for graph launches, ordinary iterations, unknown individual addresses,
   /// and unprepared combinations of otherwise known addresses, respectively. Reset on compilation.
   std::atomic<uint64_t> launches{0}, ordinary_iterations{0}, pointer_misses{0}, tuple_misses{0};
+  std::vector<std::atomic<uint64_t>> mode_launches; ///< Empty for ordinary single-mode sections.
   std::atomic<size_t>   prequeue_depth{1};
   std::atomic<size_t>   prequeue_peak{0};
   std::atomic<uint64_t> prequeue_submissions{0}, prequeue_retirements{0};
@@ -143,7 +157,7 @@ struct SectionCudaGraphs {
   /// Retains pointer domains, planning metadata, diagnostics, and counters for refresh/reporting.
   /// Call only when no section launch is using these executables.
   void clear() noexcept;
-  /// Look up the executable index for current Storage::ptr addresses in storage_ids order.
+  /// Look up the group base for current Storage::ptr addresses in storage_ids order.
   /// Returns nullopt for an unprepared tuple; does not check enabled or report the miss.
   /// Every listed storage ID must exist in storages. Called by the section thread during execution.
   [[nodiscard]] std::optional<size_t>
@@ -186,6 +200,10 @@ struct Section {
   bool has_synchronizing_async_producer = false; ///< Producer supplies the section stream barrier.
   bool supports_prequeue = false; ///< Boundary ownership supports two outstanding iterations.
   std::string prequeue_fallback_reason;
+  /// Run pure producers and prepare mixed consumers in dependency order outside capture.
+  std::vector<GraphPlan::vertex_descriptor>   prepare_topo;
+  std::optional<GraphPlan::vertex_descriptor> parameter_input;
+  std::vector<GraphPlan::vertex_descriptor>   parameter_outputs;
 };
 
 } // namespace holoflow::runtime

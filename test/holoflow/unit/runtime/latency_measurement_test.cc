@@ -26,6 +26,22 @@ TEST(LatencyMeasurementTest, CorrelatesOffsetAndOverlappingWindowsAcrossBatches)
   EXPECT_EQ(measurement.snapshot().at("matched_outputs"), 2);
 }
 
+TEST(LatencyMeasurementTest, AccountsForDroppedWarmupWindowsAtDelivery) {
+  // Three-packet averages at the sensor and output suppress two packets each.
+  LatencyMeasurement measurement("preview", 4, 16, 0, 20, 4, 1000);
+  const LatencyMeasurement::Clock::time_point origin{};
+  for (int i = 0; i < 16; ++i)
+    measurement.input(origin + i * 1ms);
+  measurement.output(origin + 20ms); // Window 0–4.
+  measurement.output(origin + 21ms); // Window 1–5, already queued before the edit.
+  measurement.skip_outputs(4);
+  measurement.output(origin + 22ms); // First complete window 6–10.
+  const auto stats = measurement.snapshot();
+  EXPECT_EQ(stats.at("matched_outputs"), 3);
+  EXPECT_EQ(stats.at("oldest_ms").at("latest"), 16);
+  EXPECT_EQ(stats.at("newest_ms").at("latest"), 12);
+}
+
 TEST(LatencyMeasurementTest, CountsExpiredAndUnavailableSourceTimestamps) {
   LatencyMeasurement                          measurement("end", 4, 1, 0, 4, 4, 500);
   const LatencyMeasurement::Clock::time_point origin{};

@@ -27,6 +27,7 @@
 #include <QStandardItemModel>
 #include <QStandardPaths>
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace holovibes::ui {
@@ -144,7 +145,27 @@ void ImageRenderingWidget::set_filter_2d_enabled(bool enabled) {
   filter_2d_check_->setChecked(enabled);
 }
 void ImageRenderingWidget::set_filter_inner(int value) { filter_2d_inner_spin_->setValue(value); }
-void ImageRenderingWidget::set_filter_outer(int value) { filter_2d_outer_spin_->setValue(value); }
+void ImageRenderingWidget::set_filter_outer(int value, bool automatic) {
+  const QSignalBlocker blocker(filter_2d_outer_spin_);
+  filter_outer_auto_ = automatic;
+  filter_2d_outer_spin_->setValue(automatic && default_filter_outer_ > 0 ? default_filter_outer_
+                                                                         : value);
+}
+
+void ImageRenderingWidget::update_filter_outer_default(QSize source) {
+  const bool angular = get_space_transform() == "Angular Spectrum";
+  if (angular && is_asp_padding_enabled())
+    source = QSize(get_asp_padded_width(), get_asp_padded_height());
+  if (source.isEmpty())
+    return;
+  // ASP's plateau requires distance strictly below radius minus the one-bin taper.
+  constexpr int angular_taper = 1;
+  const auto    corner        = std::hypot(source.width(), source.height()) / 2.0;
+  default_filter_outer_       = angular ? static_cast<int>(std::floor(corner)) + 1 + angular_taper
+                                        : static_cast<int>(std::ceil(corner));
+  if (filter_outer_auto_)
+    set_filter_outer(default_filter_outer_, true);
+}
 void ImageRenderingWidget::set_space_transform(const QString &method) {
   space_transform_combo_->setCurrentText(method);
 }
@@ -418,7 +439,7 @@ void ImageRenderingWidget::setup_ui() {
   filter_layout->setSpacing(6);
   filter_2d_inner_spin_ = create_spin_box(filter_controls, 0, kLargeSpinMax, 0);
   filter_layout->addWidget(filter_2d_inner_spin_);
-  filter_2d_outer_spin_ = create_spin_box(filter_controls, 0, kLargeSpinMax, 1024);
+  filter_2d_outer_spin_ = create_spin_box(filter_controls, 0, kLargeSpinMax, 0);
   filter_layout->addWidget(filter_2d_outer_spin_);
   layout->addWidget(filter_controls, row, 1);
   ++row;
@@ -596,8 +617,10 @@ void ImageRenderingWidget::connect_signals() {
   connect(filter_2d_check_, &QCheckBox::toggled, this, &ImageRenderingWidget::settings_changed);
   connect(filter_2d_inner_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
           &ImageRenderingWidget::settings_changed);
-  connect(filter_2d_outer_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
-          &ImageRenderingWidget::settings_changed);
+  connect(filter_2d_outer_spin_, &QSpinBox::valueChanged, this, [this](int value) {
+    filter_outer_auto_ = value == default_filter_outer_;
+    emit settings_changed();
+  });
   connect(space_transform_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
     update_pca_transform_option();
     if (space_transform_combo_->currentText() == kLscsi2D ||

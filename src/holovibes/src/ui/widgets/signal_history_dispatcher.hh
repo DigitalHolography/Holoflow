@@ -27,6 +27,7 @@ public:
   SignalHistoryDispatcher(QObject *context, std::function<void()> reset,
                           std::function<void(Samples)> append);
 
+  void begin_segment();
   bool queue_reset();
   void enqueue(Samples samples);
   void cancel();

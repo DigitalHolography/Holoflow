@@ -159,12 +159,13 @@ holoflow::core::InferResult SquareFactory::infer(std::span<const holoflow::core:
   holoflow::core::TDesc o(a.shape, a.dtype, holoflow::core::MemLoc::Device);
 
   return holoflow::core::InferResult{
-      .input_descs   = {a},
-      .output_descs  = {o},
-      .in_place      = {},
-      .owned_inputs  = {false},
-      .owned_outputs = {false},
-      .kind          = holoflow::core::TaskKind::Sync,
+      .input_descs        = {a},
+      .output_descs       = {o},
+      .in_place           = {},
+      .owned_inputs       = {false},
+      .owned_outputs      = {false},
+      .kind               = holoflow::core::TaskKind::Sync,
+      .supports_on_change = true,
   };
 }
 

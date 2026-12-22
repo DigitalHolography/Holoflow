@@ -80,7 +80,8 @@ public:
   void                         update_stream(cudaStream_t stream);
 
 private:
-  void dispatch_to_ui(QByteArray payload, int width, int height, holoflow::core::DType dtype);
+  void dispatch_to_ui(QByteArray payload, int width, int height, holoflow::core::DType dtype,
+                      float z);
 
   DisplayTensorSettings                        settings_;
   holoflow::core::TDesc                        idesc_;
@@ -166,12 +167,15 @@ holoflow::core::OpResult DisplayTensorTask::execute(holoflow::core::SyncCtx &ctx
   }
 
   CUDA_CHECK(cudaStreamSynchronize(stream_));
-  dispatch_to_ui(std::move(payload), static_cast<int>(width), static_cast<int>(height), desc.dtype);
+  const float z =
+      ctx.inputs.size() == 2 ? *reinterpret_cast<const float *>(ctx.inputs[1].data()) : 0.f;
+  dispatch_to_ui(std::move(payload), static_cast<int>(width), static_cast<int>(height), desc.dtype,
+                 z);
   return holoflow::core::OpResult::Ok;
 }
 
 void DisplayTensorTask::dispatch_to_ui(QByteArray payload, int width, int height,
-                                       holoflow::core::DType dtype) {
+                                       holoflow::core::DType dtype, float z) {
   if (widget_.isNull()) {
     logger()->warn("[DisplayTensorTask::dispatchToUi] target widget is not available");
     return;
@@ -180,9 +184,14 @@ void DisplayTensorTask::dispatch_to_ui(QByteArray payload, int width, int height
   QPointer<holovibes::ui::TensorDisplayWidget> safe_widget = widget_;
   QMetaObject::invokeMethod(
       widget_.data(),
-      [safe_widget, payload = std::move(payload), width, height, dtype]() mutable {
+      [safe_widget, payload = std::move(payload), width, height, dtype, z]() mutable {
         if (safe_widget.isNull()) {
           return;
+        }
+        // Bind the label to the same queued Qt payload as the image.
+        if (safe_widget->property("presentedFocus").toFloat() != z) {
+          safe_widget->setProperty("presentedFocus", z);
+          safe_widget->setToolTip(z ? QString("Focus %1 mm").arg(z * 1000.f) : QString{});
         }
         safe_widget->presentTensor(payload, width, height, dtype);
       },
@@ -197,6 +206,17 @@ DisplayTensorFactory::DisplayTensorFactory(holovibes::ui::TensorDisplayWidget *w
 holoflow::core::InferResult
 DisplayTensorFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
                             const nlohmann::json                  &jsettings) const {
+  if (input_descs.size() == 2) {
+    auto        result = infer(input_descs.first(1), jsettings);
+    const auto &z      = input_descs[1];
+    check(z.dtype == holoflow::core::DType::F32 && z.mem_loc == holoflow::core::MemLoc::Host &&
+              z.shape == std::vector<size_t>{1},
+          "Focus must be a host F32 scalar");
+    result.input_descs.push_back(z);
+    result.owned_inputs.push_back(false);
+    result.requires_semi_constant_inputs = {1};
+    return result;
+  }
   auto settings = jsettings.get<DisplayTensorSettings>();
   check(settings.refresh_rate_hz > 0.0f, "refresh_rate_hz must be positive");
   check(input_descs.size() == 1, "expected exactly one input descriptor");

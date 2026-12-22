@@ -27,7 +27,8 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
     return spec;
   if (!finite)
     throw std::invalid_argument("NumPy collection requires finite changing sources (loop=False)");
-  const std::set<std::string> supported = {"Holofile",
+  const std::set<std::string> supported = {"semi_constant",
+                                           "Holofile",
                                            "ShortTimeFresnelDiffraction",
                                            "CausalSlidingAverage",
                                            "ShackHartmannSlopes",
@@ -172,9 +173,10 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
       inputs.at(port)   = metadata.at(source(e, spec)).outputs.at(spec[e].out_idx);
     }
     auto &m    = metadata[v];
-    m.constant = node.kind == "numpy.arange" || node.kind == "numpy.array" ||
-                 node.kind == "numpy.scalar" || node.kind == "Arange" || node.kind == "AsArray" ||
-                 node.kind == "ArrayLiteral";
+    // A parameter has no independent EOF or packet count.
+    m.constant = node.kind == "semi_constant" || node.kind == "numpy.arange" ||
+                 node.kind == "numpy.array" || node.kind == "numpy.scalar" ||
+                 node.kind == "Arange" || node.kind == "AsArray" || node.kind == "ArrayLiteral";
     if (degree && node.kind != "ArrayCollector" && node.kind != "ArrayStream" &&
         node.kind != "NpyStream" && node.kind != "Void") {
       m.constant = true;

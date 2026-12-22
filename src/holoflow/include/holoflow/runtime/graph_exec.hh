@@ -56,6 +56,11 @@ public:
   /// Report a captured worker failure on the calling thread. Does not join workers.
   void rethrow_failure() const;
 
+  /// Publish validated scalar edits. A batch is applied atomically or rejected in full.
+  [[nodiscard]] bool has_parameter(std::string_view key) const noexcept;
+  void               set_parameter(std::string_view key, const nlohmann::json &value);
+  void               set_parameters(const nlohmann::json &values);
+
   ~Scheduler();
 
   void set_metrics_interval(std::chrono::milliseconds interval);

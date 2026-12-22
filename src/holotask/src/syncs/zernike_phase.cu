@@ -36,6 +36,8 @@ void to_json(nlohmann::json &j, const ZernikePhaseSettings &s) {
       {"indexes", s.indexes},
       {"ny", s.ny},
       {"nx", s.nx},
+      {"dx", s.dx},
+      {"dy", s.dy},
       {"output", s.output},
   };
 }
@@ -51,6 +53,10 @@ void from_json(const nlohmann::json &j, ZernikePhaseSettings &s) {
 
   j.at("ny").get_to(s.ny);
   j.at("nx").get_to(s.nx);
+  if (!j.contains("dx") || !j.contains("dy"))
+    throw std::invalid_argument("ZernikePhase requires both sensor pixel pitches dx and dy");
+  j.at("dx").get_to(s.dx);
+  j.at("dy").get_to(s.dy);
 
   if (j.contains("output")) {
     j.at("output").get_to(s.output);
@@ -128,13 +134,21 @@ struct ZernikePhaseKernelSettings {
   int n_modes = 0;
   int ny      = 0;
   int nx      = 0;
+  float radius_x;
+  float radius_y;
 };
 
 ZernikePhaseKernelSettings make_kernel_settings(const ZernikePhaseSettings &settings) {
+  // Normalize both axes by the same physical pupil radius. Convert to pixel units once
+  // so the host and device evaluate the same coordinates, including outside the pupil.
+  const double radius = 0.5 * std::min(settings.nx * static_cast<double>(settings.dx),
+                                       settings.ny * static_cast<double>(settings.dy));
   ZernikePhaseKernelSettings kernel_settings{
       .n_modes = static_cast<int>(settings.indexes.size()),
       .ny      = settings.ny,
       .nx      = settings.nx,
+      .radius_x = static_cast<float>(radius / settings.dx),
+      .radius_y = static_cast<float>(radius / settings.dy),
   };
 
   for (std::size_t i = 0; i < settings.indexes.size(); ++i) {
@@ -193,12 +207,10 @@ __global__ void zernike_phase_kernel(const float *coefficients, float *phase,
   const int y_idx = idx / settings.nx;
   const int x_idx = idx % settings.nx;
 
-  const int   min_size     = settings.ny < settings.nx ? settings.ny : settings.nx;
   const float center_y     = (static_cast<float>(settings.ny) - 1.0f) * 0.5f;
   const float center_x     = (static_cast<float>(settings.nx) - 1.0f) * 0.5f;
-  const float pupil_radius = 0.5f * static_cast<float>(min_size);
-  const float x_n          = (static_cast<float>(x_idx) - center_x) / pupil_radius;
-  const float y_n          = (static_cast<float>(y_idx) - center_y) / pupil_radius;
+  const float x_n          = (static_cast<float>(x_idx) - center_x) / settings.radius_x;
+  const float y_n          = (static_cast<float>(y_idx) - center_y) / settings.radius_y;
 
   const float r2        = x_n * x_n + y_n * y_n;
   float       phase_rad = 0.0f;
@@ -254,12 +266,11 @@ public:
 
     const float center_y     = (static_cast<float>(ny) - 1.0f) * 0.5f;
     const float center_x     = (static_cast<float>(nx) - 1.0f) * 0.5f;
-    const float pupil_radius = 0.5f * static_cast<float>(std::min(ny, nx));
 
     for (int y_idx = 0; y_idx < ny; ++y_idx) {
       for (int x_idx = 0; x_idx < nx; ++x_idx) {
-        const float x_n = (static_cast<float>(x_idx) - center_x) / pupil_radius;
-        const float y_n = (static_cast<float>(y_idx) - center_y) / pupil_radius;
+        const float x_n = (static_cast<float>(x_idx) - center_x) / kernel_settings_.radius_x;
+        const float y_n = (static_cast<float>(y_idx) - center_y) / kernel_settings_.radius_y;
 
         const float r2        = x_n * x_n + y_n * y_n;
         float       phase_rad = 0.0f;
@@ -320,6 +331,8 @@ ZernikePhaseFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
   std::sort(uniq.begin(), uniq.end());
   check(std::adjacent_find(uniq.begin(), uniq.end()) == uniq.end(), "indexes must be unique");
 
+  check(std::isfinite(settings.dx) && settings.dx > 0.f, "dx must be finite and positive");
+  check(std::isfinite(settings.dy) && settings.dy > 0.f, "dy must be finite and positive");
   check(settings.ny > 0 && settings.nx > 0, "Resolution ny and nx must be greater than 0");
   check(idesc.shape[0] == settings.indexes.size(),
         "Input coefficient count must match settings.indexes size");

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "fused_f16.hh"
+#include "../distance_input.hh"
 #include "../fresnel_cuda_graph.cuh"
 #include "curaii/cuda.hh"
 #include "curaii/nvrtc.hh"
@@ -144,7 +145,12 @@ class FusedFresnel final : public holoflow::core::ISyncTask {
   curaii::unique_device_ptr<float>        partial_;
   curaii::unique_device_ptr<float>        scale_maxima_;
   CUfunction                              scale_partial_{}, scale_{}, x_{}, y_{}, finish_{};
-  CUfunction                              function(const char *name) {
+  void                                    update_lens(FresnelDiffractionSettings settings) {
+    auto  lens   = lens_.get();
+    void *args[] = {&lens, &settings.lambda, &settings.dx, &settings.dy, &settings.z};
+    launch(function("fused_f16_lens"), (320 * 512 + 255) / 256, 256, 1, 0, args);
+  }
+  CUfunction function(const char *name) {
     CUfunction f;
     driver(cuModuleGetFunction(&f, module_.value, name));
     return f;
@@ -205,10 +211,7 @@ public:
       return;
     holoflow::runtime::tracing::ScopedTrace timing("Fresnel FP16 Submit Lens Initialization",
                                                    "detail");
-    auto                                    lens = lens_.get();
-    float wavelength = settings.lambda, pitch = settings.dx, distance = settings.z;
-    void *args[] = {&lens, &wavelength, &pitch, &distance};
-    launch(function("fused_f16_lens"), (320 * 512 + 255) / 256, 256, 1, 0, args);
+    update_lens(settings);
     CUDA_CHECK(cudaStreamSynchronize(stream_));
   }
   bool update(const holoflow::core::TDesc &input, FresnelDiffractionSettings settings,
@@ -227,10 +230,7 @@ public:
     stream_ = stream;
     if (settings.z != settings_.z) {
       // Captured kernels retain the lens pointer and observe its new contents on replay.
-      auto  lens       = lens_.get();
-      float wavelength = settings.lambda, pitch = settings.dx, distance = settings.z;
-      void *args[] = {&lens, &wavelength, &pitch, &distance};
-      launch(function("fused_f16_lens"), (320 * 512 + 255) / 256, 256, 1, 0, args);
+      update_lens(settings);
     }
     settings_ = settings;
     return true;
@@ -240,8 +240,14 @@ public:
     graphs_.clear();
   }
   bool supports_cuda_graph() const noexcept override { return true; }
+  void prepare_parameters(holoflow::core::SyncCtx &ctx) override {
+    auto next = settings_;
+    next.z    = detail::distance(ctx.inputs[1]);
+    if (!update(input_, next, stream_))
+      throw std::runtime_error("Fused Fresnel parameter update failed");
+  }
   void prepare_cuda_graph_launch(holoflow::core::SyncCtx &ctx) override {
-    if (!ctx.event_reader || !lens_)
+    if (ctx.inputs.size() == 2 || !ctx.event_reader || !lens_)
       return;
     auto distance = settings_.z;
     while (auto event = ctx.event_reader->try_pop()) {
@@ -268,7 +274,7 @@ public:
 
     const detail::FresnelCudaGraph::Addresses addresses{
         ctx.inputs[0].data(), ctx.outputs[0].data(),
-        ctx.inputs.size() == 2 ? ctx.inputs[1].data() : nullptr};
+        detail::has_external_lens(ctx.inputs) ? ctx.inputs[1].data() : nullptr};
     cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
     CUDA_CHECK(cudaStreamIsCapturing(stream_, &capture_status));
     if (capture_status != cudaStreamCaptureStatusNone)
@@ -301,8 +307,9 @@ public:
   holoflow::core::OpResult enqueue(holoflow::core::SyncCtx &ctx) {
     auto input  = ctx.inputs[0].data();
     auto output = ctx.outputs[0].data();
-    auto lens =
-        ctx.inputs.size() == 2 ? reinterpret_cast<float2 *>(ctx.inputs[1].data()) : lens_.get();
+    auto  lens         = detail::has_external_lens(ctx.inputs)
+                             ? reinterpret_cast<float2 *>(ctx.inputs[1].data())
+                             : lens_.get();
     auto  scales       = scales_.get();
     auto  intermediate = intermediate_.get();
     auto  partial      = partial_.get();

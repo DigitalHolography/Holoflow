@@ -139,13 +139,14 @@ def _uses_complex_half(field, precision):
 
 
 def correct_aberration_native(field, config, *, precision="fp32"):
+    pitch = config.space["pixel_pitch_m"]
     return _correct_aberration(
         field,
         config,
         subaperture_fresnel=hf.short_time_fresnel_diffraction,
         measure_slopes=hf.shack_hartmann_slopes,
         fit_slopes=hf.zernike_from_slopes,
-        zernike_phase=hf.zernike_phase,
+        zernike_phase=partial(hf.zernike_phase, dx=pitch, dy=pitch),
         apply_phase=partial(hf.correct_phase, output_cf16=_uses_complex_half(field, precision)),
         normalize=hf.normalize,
     )

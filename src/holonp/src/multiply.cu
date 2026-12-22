@@ -232,12 +232,13 @@ holoflow::core::InferResult MultiplyFactory::infer(std::span<const holoflow::cor
   holoflow::core::TDesc o(out_shape, out_dtype, holoflow::core::MemLoc::Device);
 
   return holoflow::core::InferResult{
-      .input_descs   = {a, b},
-      .output_descs  = {o},
-      .in_place      = {},
-      .owned_inputs  = {false, false},
-      .owned_outputs = {false},
-      .kind          = holoflow::core::TaskKind::Sync,
+      .input_descs        = {a, b},
+      .output_descs       = {o},
+      .in_place           = {},
+      .owned_inputs       = {false, false},
+      .owned_outputs      = {false},
+      .kind               = holoflow::core::TaskKind::Sync,
+      .supports_on_change = true,
   };
 }
 

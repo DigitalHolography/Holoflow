@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "distance_input.hh"
 #include "holotask/syncs/short_time_fresnel_diffraction.hh"
 
 #include <utility>
@@ -405,7 +406,7 @@ __global__ void stft_output_phase_kernel(cuFloatComplex *output, const cuFloatCo
 }
 
 __global__ void stft_win_lens_kernel(cuFloatComplex *lens, int width, int height, float lambda,
-                                     float z, float dx) {
+                                     float z, float dx, float dy) {
   int col = blockIdx.x * blockDim.x + threadIdx.x;
   int row = blockIdx.y * blockDim.y + threadIdx.y;
   if (col >= width || row >= height)
@@ -415,23 +416,23 @@ __global__ void stft_win_lens_kernel(cuFloatComplex *lens, int width, int height
   int   off_x             = (size - width) / 2;
   int   off_y             = (size - height) / 2;
   float x                 = ((col + off_x) - size / 2.0f) * dx;
-  float y                 = ((row + off_y) - size / 2.0f) * dx;
+  float y                 = ((row + off_y) - size / 2.0f) * dy;
   float phase             = CUDART_PI_F / (lambda * z) * (x * x + y * y);
   lens[row * width + col] = make_cuComplex(cosf(phase), sinf(phase));
 }
 
 void update_win_lens(cuFloatComplex *lens, int win_w, int win_h, float lambda, float z, float dx,
-                     cudaStream_t stream) {
+                     float dy, cudaStream_t stream) {
   dim3 block(16, 16);
   dim3 grid((win_w + block.x - 1) / block.x, (win_h + block.y - 1) / block.y);
-  stft_win_lens_kernel<<<grid, block, 0, stream>>>(lens, win_w, win_h, lambda, z, dx);
+  stft_win_lens_kernel<<<grid, block, 0, stream>>>(lens, win_w, win_h, lambda, z, dx, dy);
 }
 
 // Build the output-plane quadratic lens for a window (same convention as classic Fresnel).
 DevPtr<cuFloatComplex> make_win_lens(int win_w, int win_h, float lambda, float z, float dx,
-                                     cudaStream_t stream) {
+                                     float dy, cudaStream_t stream) {
   auto d = curaii::make_unique_device_ptr<cuFloatComplex>(static_cast<size_t>(win_w) * win_h);
-  update_win_lens(d.get(), win_w, win_h, lambda, z, dx, stream);
+  update_win_lens(d.get(), win_w, win_h, lambda, z, dx, dy, stream);
   return d;
 }
 
@@ -520,6 +521,13 @@ public:
 
   bool supports_cuda_graph() const noexcept override { return true; }
 
+  void prepare_parameters(holoflow::core::SyncCtx &ctx) override {
+    auto next = impl_->settings;
+    next.z    = detail::distance(ctx.inputs[1]);
+    if (next.z != impl_->settings.z)
+      update_propagation_distance(next, impl_->stream);
+  }
+
   void record_cuda_graph(holoflow::core::CudaGraphCtx &ctx) override {
     holoflow::core::SyncCtx execution{ctx.inputs, ctx.outputs, nullptr, nullptr, nullptr};
     (void)enqueue(execution);
@@ -573,7 +581,7 @@ void ShortTimeFresnelDiffraction::update_propagation_distance(
                     input.x_origin, input.y_origin, settings.lambda, settings.z, im.stream);
   if (!settings.output_magnitude) {
     update_win_lens(im.d_win_lens.get(), im.win_w, im.win_h, settings.lambda, settings.z,
-                    settings.dx, im.stream);
+                    settings.dx, settings.dy, im.stream);
   }
   im.settings = settings;
 }
@@ -584,9 +592,9 @@ holoflow::core::OpResult ShortTimeFresnelDiffraction::execute(holoflow::core::Sy
   if (im.stream == nullptr)
     return enqueue(ctx);
 
-  const detail::FresnelCudaGraph::Addresses addresses{ctx.inputs[0].data(), ctx.outputs[0].data(),
-                                                      ctx.inputs.size() == 2 ? ctx.inputs[1].data()
-                                                                             : nullptr};
+  const detail::FresnelCudaGraph::Addresses addresses{
+      ctx.inputs[0].data(), ctx.outputs[0].data(),
+      detail::has_external_lens(ctx.inputs) ? ctx.inputs[1].data() : nullptr};
   cudaStreamCaptureStatus                   capture_status = cudaStreamCaptureStatusNone;
   CUDA_CHECK(cudaStreamIsCapturing(im.stream, &capture_status));
   if (capture_status != cudaStreamCaptureStatusNone)
@@ -630,8 +638,9 @@ holoflow::core::OpResult ShortTimeFresnelDiffraction::enqueue(holoflow::core::Sy
       auto *magnitude_output = reinterpret_cast<float *>(out_ptr);
       set_stft_magnitude_output_kernel<<<1, 1, 0, im.stream>>>(
           static_cast<STFTCallerInfo *>(im.d_caller_info.get()), magnitude_output,
-          ctx.inputs.size() == 2 ? reinterpret_cast<cuFloatComplex *>(ctx.inputs[1].data())
-                                 : nullptr);
+          detail::has_external_lens(ctx.inputs)
+              ? reinterpret_cast<cuFloatComplex *>(ctx.inputs[1].data())
+              : nullptr);
       fft_out = im.d_fft_output.get();
     }
 
@@ -659,6 +668,11 @@ holoflow::core::OpResult ShortTimeFresnelDiffraction::enqueue(holoflow::core::Sy
 holoflow::core::InferResult
 ShortTimeFresnelDiffractionFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
                                           const nlohmann::json                  &jsettings) const {
+  if (input_descs.size() == 2) {
+    auto result = infer(input_descs.first(1), jsettings);
+    detail::bind_distance(result, input_descs[1]);
+    return result;
+  }
   auto s = jsettings.get<ShortTimeFresnelDiffractionSettings>();
 
   // clang-format off
@@ -671,7 +685,6 @@ ShortTimeFresnelDiffractionFactory::infer(std::span<const holoflow::core::TDesc>
   check(s.lambda > 0.f, "lambda must be positive");
   check(s.dx > 0.f, "dx must be positive");
   check(s.dy > 0.f, "dy must be positive");
-  check(s.dx == s.dy, "dx must equal dy");
   check(s.z != 0.f, "z must be non-zero");
   check(s.win_h >= 1 && s.win_w >= 1, "window dimensions must be ≥ 1");
   check(s.stride_y >= 1 && s.stride_x >= 1, "strides must be ≥ 1");
@@ -712,8 +725,8 @@ std::unique_ptr<holoflow::core::ISyncTask>
 ShortTimeFresnelDiffractionFactory::create(std::span<const holoflow::core::TDesc> input_descs,
                                            const nlohmann::json                  &jsettings,
                                            const holoflow::core::SyncCreateCtx   &ctx) const {
-  check(input_descs.size() == 1, "expected exactly one input");
-  return create_with_lens(input_descs, jsettings, ctx);
+  (void)infer(input_descs, jsettings);
+  return create_with_lens(input_descs.first(1), jsettings, ctx);
 }
 
 std::unique_ptr<holoflow::core::ISyncTask> ShortTimeFresnelDiffractionFactory::create_with_lens(
@@ -810,7 +823,7 @@ std::unique_ptr<holoflow::core::ISyncTask> ShortTimeFresnelDiffractionFactory::c
   // -- Window-lens for output phase shift -------------------------------------------------------
   DevPtr<cuFloatComplex> d_win_lens;
   if (!s.output_magnitude)
-    d_win_lens = make_win_lens(win_w, win_h, s.lambda, s.z, s.dx, ctx.stream);
+    d_win_lens = make_win_lens(win_w, win_h, s.lambda, s.z, s.dx, s.dy, ctx.stream);
 
   // -- cuFFT plan -------------------------------------------------------------------------------
   curaii::CufftHandle plan;

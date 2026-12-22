@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "pipeline/manager.hh"
+#include "pipeline/preview_latency.hh"
 
 #include <QCoreApplication>
 #include <QMetaObject>
@@ -621,7 +622,7 @@ void Manager::pause_pipeline() {
   }
 }
 
-void Manager::resume_pipeline() {
+void Manager::resume_pipeline(std::optional<float> focus) {
   OperationTrace operation("resume");
   logger()->info("[Manager::resume_pipeline] Resuming pipeline...");
   std::unique_lock lock(mtx_, std::defer_lock);
@@ -646,6 +647,19 @@ void Manager::resume_pipeline() {
   }
 
   try {
+    if (focus && scheduler_ && scheduler_->has_parameter(kPropagationDistance)) {
+      try {
+        scheduler_->set_parameter(kPropagationDistance, *focus);
+        s_.spacial_z = *focus;
+      } catch (const std::out_of_range &error) {
+        logger()->info("[Manager::resume_pipeline] {}", error.what());
+        emit resume_requires_rebuild();
+        return;
+      } catch (const std::invalid_argument &error) {
+        logger()->warn("[Manager::resume_pipeline] {}", error.what());
+        emit focus_rejected(*focus, s_.spacial_z);
+      }
+    }
     resume_zernike_history();
     run_compiled_graph();
     logger()->info("[Manager::resume_pipeline] Pipeline resumed successfully");
@@ -706,6 +720,26 @@ void Manager::update_cut_ranges(const Settings &settings) {
 void Manager::update_focus(float z) {
   if (!scheduler_ || !scheduler_->is_running())
     return;
+
+  if (scheduler_->has_parameter(kPropagationDistance)) {
+    try {
+      scheduler_->set_parameter(kPropagationDistance, z);
+      std::lock_guard lock(mtx_);
+      s_.spacial_z = z;
+    } catch (const std::out_of_range &error) {
+      logger()->info("[Manager::update_focus] {}", error.what());
+      std::unique_lock lock(mtx_);
+      auto             next = s_;
+      lock.unlock();
+      next.spacial_z = z;
+      update_pipeline(next);
+    } catch (const std::invalid_argument &error) {
+      logger()->warn("[Manager::update_focus] {}", error.what());
+      std::lock_guard lock(mtx_);
+      emit            focus_rejected(z, s_.spacial_z);
+    }
+    return;
+  }
 
   std::vector<std::string> nodes;
   bool                     has_focus_method = false;
@@ -1201,7 +1235,8 @@ void Manager::run_compiled_graph() {
                       "Missing preview probes");
       // The final BatchQueue publishes completed images. Observe the consumer
       // before the display task throttles refreshes or copies an image to Qt.
-      latency_   = markers->observe(graph, *scheduler, false);
+      latency_ = markers->observe(graph, *scheduler, false);
+      observe_preview_warmup(s_, graph, *scheduler, latency_);
       scheduler_ = std::move(scheduler);
     } else {
       latency_->resume(std::chrono::steady_clock::now());

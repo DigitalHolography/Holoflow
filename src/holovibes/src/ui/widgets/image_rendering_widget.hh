@@ -70,7 +70,9 @@ public:
   void set_time_stride(int value);
   void set_filter_2d_enabled(bool enabled);
   void set_filter_inner(int value);
-  void set_filter_outer(int value);
+  void set_filter_outer(int value, bool automatic = false);
+  void update_filter_outer_default(QSize source);
+  bool filter_outer_auto() const { return filter_outer_auto_; }
   void set_space_transform(const QString &method);
   void set_time_transform(const QString &method);
   void set_time_window(int value);
@@ -161,6 +163,8 @@ private:
   QCheckBox       *filter_2d_check_;
   QSpinBox        *filter_2d_inner_spin_;
   QSpinBox        *filter_2d_outer_spin_;
+  bool             filter_outer_auto_    = true;
+  int              default_filter_outer_ = 0;
   QComboBox       *space_transform_combo_;
   QComboBox       *time_transform_combo_;
   QSpinBox        *time_window_spin_;

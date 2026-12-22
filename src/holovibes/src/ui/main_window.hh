@@ -31,10 +31,11 @@
 #include <cstddef>
 #include <optional>
 
-#include "pipeline/manager.hh"
 #include "pipeline/cut_geometry.hh"
+#include "pipeline/manager.hh"
 #include "pipeline/settings.hh"
 #include "pipeline/validation.hh"
+#include "ui/recording_updates.hh"
 #include "ui/source_info_reader.hh"
 #include "ui/widgets/export_widget.hh"
 #include "ui/widgets/image_rendering_widget.hh"
@@ -101,7 +102,9 @@ private:
   void                        setup_update_connections();
   void                        update_if_running();
   void                        submit_pipeline_settings();
-  void                        apply_pending_fps_limit();
+  bool                        optical_settings_pending() const;
+  void                        apply_pending_updates();
+  void                        apply_focus();
   void                        recording_file_path_changed();
   int                         estimate_pipeline_start_duration();
 
@@ -186,6 +189,7 @@ private:
   QString               session_date_;
   int                   next_acquisition_id_ = 1;
   std::optional<int>    pending_recording_acquisition_id_;
+  RecordingUpdates      recording_updates_;
 
   std::optional<int> submitted_fps_limit_;
 

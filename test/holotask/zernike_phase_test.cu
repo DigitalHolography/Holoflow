@@ -15,8 +15,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -91,6 +93,8 @@ nlohmann::json host_settings() {
       .indexes = {2, 4},
       .ny      = 2,
       .nx      = 3,
+      .dx = 1.f,
+      .dy = 1.f,
   };
 }
 
@@ -99,6 +103,8 @@ nlohmann::json device_settings() {
       .indexes = {2, 4},
       .ny      = 2,
       .nx      = 3,
+      .dx = 1.f,
+      .dy = 1.f,
       .output  = MemLoc::Device,
   };
 }
@@ -118,6 +124,20 @@ class ZernikePhaseInferTest : public ::testing::Test {
 protected:
   holotask::syncs::ZernikePhaseFactory factory;
 };
+
+TEST_F(ZernikePhaseInferTest, RequiresBothFinitePositivePitches) {
+  const std::vector<TDesc> in = {desc({2}, DType::F32, MemLoc::Host)};
+  for (const auto *key : {"dx", "dy"}) {
+    auto settings = host_settings();
+    settings.erase(key);
+    EXPECT_THROW((void)factory.infer(in, settings), std::invalid_argument);
+    for (float value : {0.f, -1.f, std::numeric_limits<float>::infinity(),
+                        std::numeric_limits<float>::quiet_NaN()}) {
+      settings[key] = value;
+      EXPECT_THROW((void)factory.infer(in, settings), std::invalid_argument);
+    }
+  }
+}
 
 TEST_F(ZernikePhaseInferTest, DefaultsToHostOutput) {
   const std::vector<TDesc> in = {desc({2}, DType::F32, MemLoc::Host)};
@@ -150,6 +170,26 @@ class ZernikePhaseExecuteTest : public ::testing::Test {
 protected:
   holotask::syncs::ZernikePhaseFactory factory;
 };
+
+TEST_F(ZernikePhaseExecuteTest, DefocusUsesPhysicalSensorRadiusOnBothAxes) {
+  for (const auto location : {MemLoc::Host, MemLoc::Device}) {
+    const auto d = desc({1}, DType::F32, location);
+    const holotask::syncs::ZernikePhaseSettings settings{
+        .indexes = {4}, .ny = 5, .nx = 5, .dx = 8e-6f, .dy = 4e-6f, .output = location};
+    const auto run = holonp_test::run_sync_factory(
+        factory, std::vector<TDesc>{d},
+        std::vector<std::vector<std::byte>>{as_bytes(std::vector<float>{1.f})}, settings);
+    ASSERT_EQ(run.output_bytes.size(), 1u);
+    std::array<float, 25> phase;
+    ASSERT_EQ(run.output_bytes[0].size(), sizeof(phase));
+    std::memcpy(phase.data(), run.output_bytes[0].data(), sizeof(phase));
+    // Z4 is quadratic in distance from centre. The physical pupil radius is 10 micrometres.
+    const float center = phase[12];
+    EXPECT_NEAR(center, -std::sqrt(3.f), 1e-5f);
+    EXPECT_NEAR(phase[17] - center, 2.f * std::sqrt(3.f) * 0.16f, 1e-5f);
+    EXPECT_NEAR(phase[13] - center, 4.f * (phase[17] - center), 1e-5f);
+  }
+}
 
 TEST_F(ZernikePhaseExecuteTest, ComputesHostOutput) {
   const TDesc d    = desc({2}, DType::F32, MemLoc::Host);

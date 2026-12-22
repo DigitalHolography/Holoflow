@@ -24,6 +24,10 @@
 
 namespace holovibes::pipeline {
 
+inline constexpr int kLegacyFilterOuterRadius = 1024;
+
+inline constexpr char kPropagationDistance[] = "propagation_distance_m";
+
 enum class ImportSource {
   AMETEK_S710_EURESYS_COAXLINK_OCTO,
   AMETEK_S711_EURESYS_COAXLINK_QSFP,
@@ -108,7 +112,8 @@ struct Settings {
   SpacialMethod spacial_method;
   float         spacial_lambda;
   float         spacial_z;
-  float         spacial_pixel_size;
+  float         pixel_pitch_x       = 20e-6f; ///< Column spacing in metres.
+  float         pixel_pitch_y       = 20e-6f; ///< Row spacing in metres.
   bool          fresnel_use_numpy   = false; ///< Use the graph-composed CUDA NumPy Fresnel path.
   bool          asp_padding_enabled = false;
   int           asp_padded_width    = 1024;
@@ -118,6 +123,7 @@ struct Settings {
   bool filter_2d;
   int  filter_r_inner;
   int  filter_r_outer;
+  bool filter_outer_auto = false;
   int  filter_smooth_inner;
   int  filter_smooth_outer;
 
@@ -210,6 +216,26 @@ struct Settings {
       return true;
     const auto cycle = (load_end - load_begin) / load_batch * load_batch;
     return !cycle || std::gcd(cycle, time_stride) >= time_window;
+  }
+
+  [[nodiscard]] bool records_fresnel_pitch() const {
+    return recording_method == RecordingMethod::PROCESSED && recording_format == "holo" &&
+           spacial_method == SpacialMethod::FRESNEL_DIFFRACTION &&
+           (!pp_spatial_contrast || pp_local_pca);
+  }
+
+  // Writers freeze metadata at construction. Keep their existing deferred reconfiguration
+  // until they can bind a separate optical snapshot for each file.
+  [[nodiscard]] bool live_fresnel() const {
+    return spacial_method == SpacialMethod::FRESNEL_DIFFRACTION &&
+           view_type == ViewType::PROCESSED && recording_method == RecordingMethod::NONE &&
+           !pp_spatial_contrast && !pp_local_pca && !view_3d_cuts;
+  }
+
+  [[nodiscard]] bool focus_requires_graph_update() const {
+    if (spacial_method == SpacialMethod::FRESNEL_DIFFRACTION)
+      return !live_fresnel();
+    return autofocus_enabled;
   }
 
   [[nodiscard]] bool can_use_camera_record() const {

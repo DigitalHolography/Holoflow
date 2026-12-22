@@ -13,12 +13,12 @@
     "dx": {
       "type": "number",
       "exclusiveMinimum": 0,
-      "description": "Pixel pitch along X in meters. Must satisfy:\n- dx > 0\n- dx == dy"
+      "description": "Pixel pitch along X in meters. Must satisfy:\n- dx > 0"
     },
     "dy": {
       "type": "number",
       "exclusiveMinimum": 0,
-      "description": "Pixel pitch along Y in meters. Must satisfy:\n- dy > 0\n- dy == dx"
+      "description": "Pixel pitch along Y in meters. Must satisfy:\n- dy > 0"
     },
     "z": {
       "type": "number",

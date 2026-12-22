@@ -30,6 +30,13 @@ set(SOURCES
     theme_test.cc
     update_checker_test.cc
     ../../src/holovibes/src/pipeline/validation.cc
+    ../../src/holovibes/src/pipeline/manager.cc
+    ../../src/holovibes/src/tasks/sinks/display_tensor.cc
+    ../../src/holovibes/src/tasks/sinks/display_signal_history.cc
+    ../../src/holovibes/src/tasks/sinks/display_zernike_coefficients.cc
+    ../../src/holovibes/src/ui/widgets/tensor_display_widget.cc
+    ../../src/holovibes/src/ui/widgets/slice_navigation_overlay.cc
+    ../../src/holovibes/src/ui/widgets/zernike_history_widget.cc
     ../../src/holovibes/src/tasks/sinks/average_image.cc
     ../../src/holovibes/src/pipeline/settings.cc
     ../../src/holovibes/src/pipeline/graph_builder_tracer.cc
@@ -74,6 +81,8 @@ target_link_libraries(${TARGET}
     Qt6::Widgets
     Qt6::Gui
     Qt6::Network
+    Qt6::OpenGL
+    Qt6::OpenGLWidgets
 )
 
 if(TARGET holoflow_ffmpeg)
@@ -90,8 +99,16 @@ if(TARGET holoflow_ffmpeg)
     endforeach()
 endif()
 
+set(live_focus_tests "ManagerFocusTest.*:GraphBuilderTest.LiveFocusReachesPreviewAcrossCaoAndBothFlatfields")
 holoflow_discover_tests(${TARGET}
     LABELS fast
     TIMEOUT 15
+    FILTER "-${live_focus_tests}"
+)
+holoflow_discover_tests(${TARGET}
+    LABELS gpu
+    RESOURCE_LOCK holoflow_gpu
+    TIMEOUT 60
+    FILTER "${live_focus_tests}"
 )
 

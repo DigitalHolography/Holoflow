@@ -53,6 +53,21 @@ TEST_F(SignalHistoryDispatcherTest, BuffersNewDataWhileGuiIsStalledAndResetsBefo
   EXPECT_EQ(received_.back().sample.time_seconds, 9);
 }
 
+TEST_F(SignalHistoryDispatcherTest, NewFocusStartsAnIndependentHistoryWithQueuedDelivery) {
+  auto dispatcher = make_dispatcher();
+  ASSERT_TRUE(dispatcher->queue_reset());
+  process();
+  dispatcher->enqueue({{4, {5, 100}}});
+  dispatcher->begin_segment();
+  dispatcher->enqueue({{4, {0, 200}}});
+  dispatcher->begin_segment();
+  dispatcher->enqueue({{4, {0, 300}}});
+  process();
+  EXPECT_EQ(resets_, 2);
+  ASSERT_EQ(received_.size(), 1);
+  EXPECT_EQ(received_[0].sample.value, 300);
+}
+
 TEST_F(SignalHistoryDispatcherTest, CancelledOldDeliveryCannotRepopulateNewHistory) {
   auto old = make_dispatcher();
   ASSERT_TRUE(old->queue_reset());

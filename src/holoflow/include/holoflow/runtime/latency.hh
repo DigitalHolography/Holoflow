@@ -57,6 +57,17 @@ public:
     ++batches_;
   }
 
+  // Advance only when the first completed output after a gap reaches the end probe.
+  // Already queued outputs must still use the old cursor.
+  void skip_outputs(uint64_t count) {
+    std::lock_guard lock(mutex_);
+    const auto      remaining = std::numeric_limits<uint64_t>::max() - next_frame_;
+    if (count && stride_ > remaining / count)
+      sequence_overflow_ = true;
+    if (!sequence_overflow_)
+      next_frame_ += count * stride_;
+  }
+
   void output(Clock::time_point now) {
     std::lock_guard lock(mutex_);
     const auto      first       = next_frame_;

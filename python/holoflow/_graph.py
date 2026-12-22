@@ -16,10 +16,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import json
+from numbers import Complex, Integral, Real
 from threading import Lock
 from types import MappingProxyType
 from typing import Any, Callable
@@ -313,6 +315,19 @@ class Event:
     data: dict[str, Any]
 
 
+def _parameter_value(value):
+    """Preserve integers and encode complex components explicitly in graph JSON."""
+    if isinstance(value, bool):
+        raise TypeError("Expected a numeric scalar")
+    if isinstance(value, Integral):
+        return int(value)
+    if isinstance(value, Real):
+        return float(value)
+    if isinstance(value, Complex):
+        return [float(value.real), float(value.imag)]
+    raise TypeError("Expected a numeric scalar")
+
+
 class Executable:
     """Own a native executable. Lifecycle mutations must not overlap."""
 
@@ -409,6 +424,17 @@ class Executable:
             return self._get()._read_array_batch(node_id)
         finally:
             self._lifecycle.release()
+
+    def set_parameter(self, key: str, value: int | float | complex) -> None:
+        """Publish one edit for the next eligible packet."""
+        self.set_parameters({key: value})
+
+    def set_parameters(self, values: Mapping[str, int | float | complex]) -> None:
+        """Validate all edits and publish them as one snapshot, or reject them all."""
+        if not isinstance(values, Mapping) or not all(isinstance(k, str) for k in values):
+            raise TypeError("Expected a mapping from parameter names to scalar values")
+        edits = {k: _parameter_value(v) for k, v in values.items()}
+        self._get().set_parameters(json.dumps(edits, allow_nan=False))
 
     def send_event(self, node_id: str, data: dict[str, Any]) -> bool:
         if not isinstance(data, dict):

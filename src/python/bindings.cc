@@ -527,6 +527,10 @@ public:
   }
   bool is_running() const { return scheduler_->is_running(); }
   bool stop_requested() const { return scheduler_->stop_requested(); }
+  void set_parameters(const std::string &values) {
+    check_failure();
+    scheduler_->set_parameters(Json::parse(values));
+  }
   bool send_event(const std::string &node_id, const std::string &data) {
     check_failure();
     if (!node_ids_.contains(node_id))
@@ -847,6 +851,7 @@ PYBIND11_MODULE(_native, m) {
       .def("is_running", &Executable::is_running)
       .def("stop_requested", &Executable::stop_requested)
       .def("check_failure", &Executable::check_failure)
+      .def("set_parameters", &Executable::set_parameters)
       .def("send_event", &Executable::send_event)
       .def("receive_event", &Executable::receive_event)
       .def("metrics", &Executable::metrics)

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "holoflow/runtime/compiler.hh"
+#include "../core/parameter.hh"
 #include "diagnostics_file_writer.hh"
 #include "holoflow/runtime/diagnostics.hh"
 #include "holoflow/runtime/tracing.hh"
@@ -66,6 +67,37 @@ public:
 using tracing::ScopedTrace;
 
 namespace {
+// A replacement may consume prepared tensors as external inputs. It must leave the
+// preparation subgraph intact, including native tasks that refresh private buffers.
+bool preserves_parameters(const GraphPlan &plan, const core::GraphSpec &replacement) {
+  std::map<std::string_view, core::GraphSpec::vertex_descriptor> nodes;
+  for (auto v : boost::make_iterator_range(vertices(replacement)))
+    nodes.emplace(replacement[v].name, v);
+  for (auto v : boost::make_iterator_range(vertices(plan))) {
+    const auto &node  = plan[v];
+    const auto &ports = node.infer.requires_semi_constant_inputs;
+    if (!node.on_change && ports.empty())
+      continue;
+    const auto found = nodes.find(node.spec.name);
+    if (found == nodes.end())
+      return false;
+    const auto w = found->second;
+    if (replacement[w].kind != node.spec.kind || replacement[w].settings != node.spec.settings)
+      return false;
+    for (auto e : boost::make_iterator_range(in_edges(v, plan))) {
+      const auto &port = plan[e].spec;
+      if (!node.on_change && std::ranges::find(ports, port.in_idx) == ports.end())
+        continue;
+      if (!std::ranges::any_of(boost::make_iterator_range(in_edges(w, replacement)), [&](auto f) {
+            return replacement[f].in_idx == port.in_idx && replacement[f].out_idx == port.out_idx &&
+                   replacement[source(f, replacement)].name == plan[source(e, plan)].spec.name;
+          }))
+        return false;
+    }
+  }
+  return true;
+}
+
 class CompilerLogBufferSink final : public spdlog::sinks::base_sink<std::mutex> {
 public:
   void clear() {
@@ -177,6 +209,7 @@ private:
   void build_graph_structure();
   void run_type_inference();
   void deduce_const_tasks();
+  void localize_parameters();
   void assign_tensor_ids();
   void assign_storage_ids();
   void verify_buffer_consistency();
@@ -247,13 +280,19 @@ std::unique_ptr<CompilerOutput> Compiler::Impl::run(const core::GraphSpec       
     run_pass("Type Inference", [&] { run_type_inference(); });
     run_pass("Const Deduction", [&] { deduce_const_tasks(); });
 
+    // Algebraic simplification can remove a dependency. Fusion can still combine packet
+    // operations as long as on-change work and explicit parameter ports remain intact.
+    const bool live = std::ranges::any_of(boost::make_iterator_range(vertices(out_->graph)),
+                                          [&](auto v) { return out_->graph[v].on_change; });
     std::optional<core::GraphSpec>     lowered;
     std::map<std::string, std::string> value_notes;
     const auto lower = [&](const auto &pass, const char *name, bool algebra = false) {
-      if (!pass)
+      if (!pass || (live && algebra))
         return;
       run_pass(name, [&] {
         if (auto replacement = pass(out_->graph, registry_)) {
+          if (live && !preserves_parameters(out_->graph, *replacement))
+            return;
           lowered = std::move(replacement);
           // Algebraic diagnostics must not affect primitive eligibility or kernel keys.
           if (algebra) {
@@ -284,6 +323,8 @@ std::unique_ptr<CompilerOutput> Compiler::Impl::run(const core::GraphSpec       
 
     lower(config_.lower_cooperative_tasks, "Cooperative Task Fusion");
 
+    if (live)
+      run_pass("Localize Parameter Inputs", [&] { localize_parameters(); });
     run_pass("Tensor IDs", [&] { assign_tensor_ids(); });
     run_pass("Storage Mapping", [&] { assign_storage_ids(); });
     run_pass("Buffer Consistency", [&] { verify_buffer_consistency(); });
@@ -580,6 +621,11 @@ void Compiler::Impl::deduce_const_tasks() {
     }
   }
 
+  const bool finite = std::ranges::any_of(boost::make_iterator_range(vertices(g)),
+                                          [&](auto v) { return g[v].infer.finite_source; });
+  auto       unsafe = blocked;
+  std::vector<std::set<std::string>>            dependencies(num_vertices(g));
+  std::map<std::string, const core::NodeSpec *> parameters;
   for (auto v : std::views::reverse(topo)) {
     auto      &node              = g[v];
     const auto in_degree         = boost::in_degree(v, g);
@@ -588,6 +634,78 @@ void Compiler::Impl::deduce_const_tasks() {
         return g[boost::source(edge, g)].infer.constness == core::ConstInferenceState::Constant;
       });
     };
+
+    std::set<std::string> prepared;
+    bool                  unsafe_ancestor = false;
+    bool                  has_change = false, has_packet = false;
+    for (auto e : boost::make_iterator_range(in_edges(v, g))) {
+      const auto &source_node = g[source(e, g)];
+      const auto &keys        = dependencies[source(e, g)];
+      dependencies[v].insert(keys.begin(), keys.end());
+      unsafe_ancestor |= unsafe.contains(source(e, g));
+      has_change |= source_node.on_change;
+      has_packet |= !source_node.on_change &&
+                    source_node.infer.constness != core::ConstInferenceState::Constant;
+      const auto &required = node.infer.requires_semi_constant_inputs;
+      if (std::ranges::find(required, g[e].spec.in_idx) != required.end()) {
+        prepared.insert(keys.begin(), keys.end());
+        if (node.infer.validate_parameter) {
+          if (required.size() != 1 || source_node.spec.kind != "semi_constant" ||
+              g[e].desc.dtype != core::DType::F32)
+            throw CompilerException("Expected a direct F32 parameter for " + node.spec.name);
+          node.validation_key = source_node.spec.settings.at("key").get<std::string>();
+          node.infer.validate_parameter(source_node.spec.settings.at("initial").get<float>());
+        }
+      } else if (source_node.on_change && g[e].desc.mem_loc == core::MemLoc::Host)
+        throw CompilerException("Host parameter needs a synchronous reader on " + node.spec.name);
+    }
+    for (auto port : node.infer.requires_semi_constant_inputs) {
+      if (!std::ranges::any_of(boost::make_iterator_range(in_edges(v, g)), [&](auto e) {
+            return g[e].spec.in_idx == port && g[source(e, g)].on_change;
+          }))
+        throw CompilerException("Missing semi-constant input on " + node.spec.name);
+    }
+    if (!dependencies[v].empty() && node.infer.retains_history &&
+        node.infer.requires_semi_constant_inputs.empty())
+      throw CompilerException("History needs an explicit reset on parameter changes at " +
+                              node.spec.name);
+    if (unsafe_ancestor && !has_packet)
+      unsafe.insert(v);
+    if (node.spec.kind == "semi_constant") {
+      const auto &s             = node.spec.settings;
+      const auto  key           = s.at("key").get<std::string>();
+      const auto [it, inserted] = parameters.try_emplace(key, &node.spec);
+      if (!inserted) {
+        const auto &first = it->second->settings;
+        if (first.value("dtype", core::DType::F32) != s.value("dtype", core::DType::F32) ||
+            first.value("units", "") != s.value("units", "") ||
+            core::encode_parameter(first, first.at("initial")) !=
+                core::encode_parameter(s, s.at("initial")))
+          throw CompilerException("Conflicting declarations for parameter " + key);
+      }
+      dependencies[v].insert(key);
+      node.on_change = true;
+    } else if (node.infer.kind == core::TaskKind::Sync && has_change && !has_packet &&
+               !node.infer.output_descs.empty()) {
+      // A packet task with no changing input ends after one execution in a finite graph.
+      // Refuse to treat that single output as a reusable parameter for later batches.
+      if (finite && !node.infer.supports_on_change && out_degree(v, g))
+        throw CompilerException("No on-change evaluation for " + node.spec.name);
+      node.on_change = node.infer.supports_on_change;
+    }
+    // Pure producers and histories depend on every input. Native preparation, such as a
+    // lens refresh, only depends on the declared ports, even if packet data has other keys.
+    const auto &keys =
+        node.on_change || node.infer.retains_history || node.infer.kind == core::TaskKind::Async
+            ? dependencies[v]
+            : prepared;
+    node.parameter_keys.assign(keys.begin(), keys.end());
+    if (node.on_change &&
+        (unsafe.contains(v) ||
+         std::ranges::any_of(node.infer.owned_inputs, [](bool x) { return x; }) ||
+         std::ranges::any_of(node.infer.owned_outputs, [](bool x) { return x; }) ||
+         std::ranges::any_of(node.infer.in_place, [](auto a) { return !a.read_only_alias; })))
+      throw CompilerException("Unsafe semi-constant ownership or alias on " + node.spec.name);
 
     if (node.infer.kind == core::TaskKind::Async) {
       node.infer.constness = core::ConstInferenceState::Mutable;
@@ -743,7 +861,8 @@ void Compiler::Impl::verify_buffer_consistency() {
 
   for (const auto &[sid, nodeList] : owners) {
     if (nodeList.size() > 1) {
-      throw CompilerException(std::format("Storage ID {} has multiple owners", sid));
+      throw CompilerException(std::format("Storage ID {} has multiple owners ({} and {})", sid,
+                                          nodeList.front(), nodeList.back()));
     }
   }
 }
@@ -968,17 +1087,83 @@ void Compiler::Impl::allocate_buffers() {
 // -------------------------------------------------------------------------------------------------
 // Pass: Section Partitioning
 // -------------------------------------------------------------------------------------------------
-void Compiler::Impl::partition_sections() {
-  auto      &g         = out_->graph;
-  auto       num_verts = boost::num_vertices(g);
-  const auto group_of  = [&](auto v, size_t port) -> size_t {
-    const auto &groups = g[v].infer.output_groups;
-    for (size_t group = 0; group < groups.size(); ++group)
-      if (std::ranges::find(groups[group], port) != groups[group].end())
-        return group;
-    return 0;
-  };
+namespace {
 
+// Include downstream queues even after the last explicit parameter port. A later
+// warm-up gate still needs the revision, and rebatching may mix different values.
+void plan_parameter_paths(const GraphPlan &graph, std::vector<Section> &sections,
+                          const std::map<GraphPlan::vertex_descriptor, size_t> &producers,
+                          const std::vector<std::vector<size_t>>               &successors) {
+  std::set<size_t> readers;
+  for (const auto &section : sections)
+    if (!section.prepare_topo.empty() || std::ranges::any_of(section.async_cons, [&](auto v) {
+          return !graph[v].parameter_keys.empty();
+        }))
+      readers.insert(section.id);
+  if (readers.empty())
+    return;
+
+  auto                upstream = readers;
+  std::vector<size_t> pending(readers.begin(), readers.end());
+  while (!pending.empty()) {
+    const auto id = pending.back();
+    pending.pop_back();
+    for (auto v : sections[id].async_cons)
+      if (auto it = producers.find(v); it != producers.end() && upstream.insert(it->second).second)
+        pending.push_back(it->second);
+  }
+  auto affected = readers;
+  pending.assign(readers.begin(), readers.end());
+  while (!pending.empty()) {
+    const auto id = pending.back();
+    pending.pop_back();
+    for (auto next : successors[id])
+      if (upstream.contains(next) && affected.insert(next).second)
+        pending.push_back(next);
+  }
+
+  size_t admissions = 0;
+  for (auto id : affected) {
+    auto &section = sections[id];
+    for (auto v : section.async_cons) {
+      auto it = producers.find(v);
+      if (it == producers.end() || !affected.contains(it->second))
+        continue;
+      if (!graph[v].infer.carries_parameter || section.parameter_input)
+        throw CompilerException("Unsupported parameter queue or join on " + graph[v].spec.name);
+      section.parameter_input = v;
+      sections[it->second].parameter_outputs.push_back(v);
+    }
+    if (!section.parameter_input)
+      ++admissions;
+  }
+  if (admissions != 1)
+    throw CompilerException("A live parameter needs one ordered admission point");
+  for (auto id : affected) {
+    auto current = id;
+    for (size_t depth = 0; sections[current].parameter_input; ++depth) {
+      if (depth >= affected.size())
+        throw CompilerException("Cyclic parameter path. Use separate references across queues");
+      current = producers.at(*sections[current].parameter_input);
+    }
+  }
+}
+
+bool is_prepared(const NodePlan &node) {
+  return node.on_change || node.infer.constness == core::ConstInferenceState::Constant;
+}
+
+size_t consumer_group(const NodePlan &node, size_t port) {
+  const auto &groups = node.infer.output_groups;
+  for (size_t group = 0; group < groups.size(); ++group)
+    if (std::ranges::find(groups[group], port) != groups[group].end())
+      return group;
+  return 0;
+}
+
+// First identify sections from the packet flow alone. After localization, include the
+// resulting local producers to assign stream ownership and build the execution order.
+std::vector<size_t> section_components(const GraphPlan &g, bool packet_only) {
   for (auto e : boost::make_iterator_range(boost::edges(g))) {
     const auto source = boost::source(e, g);
     const auto target = boost::target(e, g);
@@ -990,7 +1175,7 @@ void Compiler::Impl::partition_sections() {
     }
   }
 
-  std::vector<size_t> parent(num_verts);
+  std::vector<size_t> parent(boost::num_vertices(g));
   std::iota(parent.begin(), parent.end(), 0);
 
   auto find = [&](size_t i) {
@@ -1002,6 +1187,8 @@ void Compiler::Impl::partition_sections() {
   };
 
   auto unite = [&](size_t i, size_t j) {
+    if (packet_only && (is_prepared(g[i]) || is_prepared(g[j])))
+      return;
     size_t root_i = find(i);
     size_t root_j = find(j);
     if (root_i != root_j)
@@ -1024,16 +1211,15 @@ void Compiler::Impl::partition_sections() {
         if (g[p].infer.kind == core::TaskKind::Sync)
           sync_preds.push_back(p);
       }
-      if (!sync_preds.empty()) {
-        for (size_t i = 1; i < sync_preds.size(); ++i)
-          unite(sync_preds[0], sync_preds[i]);
-      }
+      // The push side of an async node belongs to its producer section.
+      for (auto pred : sync_preds)
+        unite(pred, v);
 
       std::map<size_t, std::vector<size_t>> sync_succs;
       for (auto e : boost::make_iterator_range(boost::out_edges(v, g))) {
         auto s = boost::target(e, g);
         if (g[s].infer.kind == core::TaskKind::Sync)
-          sync_succs[group_of(v, g[e].spec.out_idx)].push_back(s);
+          sync_succs[consumer_group(g[v], g[e].spec.out_idx)].push_back(s);
       }
       if (g[v].infer.output_groups.size() > 1 &&
           sync_succs.size() != g[v].infer.output_groups.size())
@@ -1044,13 +1230,80 @@ void Compiler::Impl::partition_sections() {
     }
   }
 
+  for (size_t i = 0; i < parent.size(); ++i)
+    parent[i] = find(i);
+  return parent;
+}
+
+} // namespace
+
+void Compiler::Impl::localize_parameters() {
+  auto &g = out_->graph;
+  if (std::ranges::none_of(boost::make_iterator_range(vertices(g)),
+                           [&](auto v) { return g[v].infer.kind == core::TaskKind::Async; }))
+    return;
+  auto component   = section_components(g, true);
+  using Vertex     = GraphPlan::vertex_descriptor;
+  using Connection = std::pair<Vertex, EdgePlan>;
+  std::vector<Vertex> order;
+  boost::topological_sort(g, std::back_inserter(order));
+  std::set<std::string> names;
+  for (auto v : order)
+    names.insert(g[v].spec.name);
+
+  // Visit consumers first. Each shared pure expression gets one instance per consuming
+  // section, including its inputs. Keep original vertex numbers for exported values.
+  std::set<Vertex> required;
+  for (auto v : order) {
+    if (!g[v].on_change && !required.contains(v))
+      continue;
+    std::map<size_t, std::vector<Connection>> uses;
+    for (auto e : boost::make_iterator_range(out_edges(v, g))) {
+      auto dst = target(e, g);
+      uses[component.at(dst)].emplace_back(dst, g[e]);
+    }
+    if (uses.empty())
+      continue;
+    component[v] = uses.begin()->first;
+    std::vector<Connection> inputs;
+    for (auto e : boost::make_iterator_range(in_edges(v, g))) {
+      auto src = source(e, g);
+      required.insert(src);
+      inputs.emplace_back(src, g[e]);
+    }
+    if (uses.size() == 1)
+      continue;
+    if (!g[v].on_change && !g[v].can_evaluate)
+      throw CompilerException("Cannot replicate this constant across sections: " + g[v].spec.name);
+    boost::clear_out_edges(v, g);
+    for (const auto &[section, consumers] : uses) {
+      auto instance = v;
+      if (section != component[v]) {
+        auto replica = g[v];
+        replica.spec.name += std::format("_section_{}", section);
+        while (!names.insert(replica.spec.name).second)
+          replica.spec.name += "_";
+        instance = boost::add_vertex(std::move(replica), g);
+        component.push_back(section);
+        for (const auto &[src, edge] : inputs)
+          boost::add_edge(src, instance, edge, g);
+      }
+      for (const auto &[dst, edge] : consumers)
+        boost::add_edge(instance, dst, edge, g);
+    }
+  }
+}
+
+void Compiler::Impl::partition_sections() {
+  auto                    &g          = out_->graph;
+  const auto               components = section_components(g, false);
   std::map<size_t, size_t> root_to_section_id;
   out_->sections.clear();
   int next_sec_id = 0;
   node_to_section_map_.clear();
 
   auto get_section_id = [&](size_t v_idx) {
-    size_t root = find(v_idx);
+    size_t root = components[v_idx];
     if (root_to_section_id.find(root) == root_to_section_id.end()) {
       Section s;
       s.id   = next_sec_id;
@@ -1068,9 +1321,11 @@ void Compiler::Impl::partition_sections() {
     auto &np = g[v];
     if (np.infer.kind == core::TaskKind::Sync) {
       size_t sec_id = get_section_id(v);
+      if (np.on_change || !np.infer.requires_semi_constant_inputs.empty())
+        out_->sections[sec_id].prepare_topo.push_back(v);
       if (np.infer.constness == core::ConstInferenceState::Constant) {
         out_->sections[sec_id].const_sync_topo.push_back(v);
-      } else {
+      } else if (!np.on_change) {
         out_->sections[sec_id].sync_topo.push_back(v);
       }
       node_to_section_map_[np.spec.name] = sec_id;
@@ -1085,7 +1340,7 @@ void Compiler::Impl::partition_sections() {
     for (auto e : boost::make_iterator_range(boost::out_edges(v, g))) {
       auto s = boost::target(e, g);
       if (g[s].infer.kind == core::TaskKind::Sync) {
-        unique_cons_sections.emplace(get_section_id(s), group_of(v, g[e].spec.out_idx));
+        unique_cons_sections.emplace(get_section_id(s), consumer_group(g[v], g[e].spec.out_idx));
       }
     }
     for (auto [sec_id, group] : unique_cons_sections) {
@@ -1116,6 +1371,7 @@ void Compiler::Impl::partition_sections() {
     for (auto v : section.async_cons)
       if (auto producer = producer_sections.find(v); producer != producer_sections.end())
         successors[producer->second].push_back(section.id);
+  plan_parameter_paths(g, out_->sections, producer_sections, successors);
   for (const auto &section : out_->sections) {
     if (!section.requires_reservations)
       continue;
@@ -1161,7 +1417,8 @@ void Compiler::Impl::partition_sections() {
       const auto v = section.async_cons[i];
       for (auto edge : boost::make_iterator_range(boost::out_edges(v, g))) {
         const auto port = g[edge].spec.out_idx;
-        if (group_of(v, port) == section.async_cons_groups[i] && !g[v].infer.owned_outputs.at(port))
+        if (consumer_group(g[v], port) == section.async_cons_groups[i] &&
+            !g[v].infer.owned_outputs.at(port))
           block_prequeue(g[v].spec.name + " has a connected non-owned output");
       }
     }
@@ -1474,6 +1731,8 @@ void Compiler::Impl::carry_section_cuda_graphs() {
     graphs->compilation_generation          = compilation_generation_;
     graphs->compilation_invalidation_reason = std::move(reason);
     graphs->launches.store(0);
+    for (auto &count : graphs->mode_launches)
+      count.store(0);
     graphs->ordinary_iterations.store(0);
     graphs->pointer_misses.store(0);
     graphs->tuple_misses.store(0);

@@ -367,20 +367,42 @@ __global__ void transform_frame(const float *input, float *output,
   *output = 2.F * *input + 1.F;
 }
 
+__global__ void transform_parameter(const float *input, const float *parameter,
+                                    const uint16_t *bias, float *output, unsigned mode) {
+  *output = 2.F * *input + *parameter + *bias + mode * 1000.F;
+}
+
 struct PipelineState {
   size_t                      target       = 128;
   unsigned long long          delay_cycles = 0;
   std::atomic<bool>           hold_source{false};
   size_t                      prepared = 0, paused = 0;
   std::vector<float>          results;
+  std::vector<float>          prepared_values;
   std::function<void(size_t)> hook;
+  std::function<void(size_t)> on_parameter_packet;
 };
 
 class PipelineTask final : public ISyncTask {
 public:
-  PipelineTask(int kind, cudaStream_t stream, std::shared_ptr<PipelineState> state)
-      : kind_(kind), stream_(stream), state_(std::move(state)) {}
+  PipelineTask(int kind, cudaStream_t stream, std::shared_ptr<PipelineState> state, bool modes)
+      : kind_(kind), stream_(stream), state_(std::move(state)), modes_(modes) {}
+  size_t cuda_graph_mode_count() const noexcept override { return modes_ ? 2 : 1; }
+  size_t cuda_graph_mode() const noexcept override { return mode_; }
   bool supports_cuda_graph() const noexcept override { return kind_ == 1; }
+  void   prepare_parameters(SyncCtx &ctx) override {
+    if (modes_)
+      mode_ = *reinterpret_cast<const float *>(ctx.inputs[3].data()) > 4.F;
+    if (kind_ == 2) {
+      parameter_      = *reinterpret_cast<float *>(ctx.inputs[1].data());
+      const auto bias = *reinterpret_cast<uint16_t *>(ctx.inputs[2].data());
+      EXPECT_EQ(bias, 2 * parameter_);
+      state_->prepared_values.push_back(parameter_);
+      // A stale captured algorithm produces an unmistakable offset even when the
+      // parameter buffers carry the correct values for this queued packet.
+      parameter_ += bias + (parameter_ > 4.F ? 1000.F : 0.F);
+    }
+  }
   void prepare_cuda_graph_launch(SyncCtx &) override { ++state_->prepared; }
   void pause(SyncCtx &ctx) override {
     if (kind_ == 1)
@@ -389,6 +411,14 @@ public:
       EXPECT_EQ(sink_ctx_, &ctx);
   }
   void record_cuda_graph(CudaGraphCtx &ctx) override {
+    if (ctx.inputs.size() >= 3) {
+      transform_parameter<<<1, 1, 0, ctx.stream>>>(
+          reinterpret_cast<float *>(ctx.inputs[0].data()),
+          reinterpret_cast<float *>(ctx.inputs[1].data()),
+          reinterpret_cast<uint16_t *>(ctx.inputs[2].data()),
+          reinterpret_cast<float *>(ctx.outputs[0].data()), static_cast<unsigned>(ctx.mode));
+      return;
+    }
     transform_frame<<<1, 1, 0, ctx.stream>>>(reinterpret_cast<float *>(ctx.inputs[0].data()),
                                              reinterpret_cast<float *>(ctx.outputs[0].data()),
                                              state_->delay_cycles);
@@ -404,9 +434,10 @@ public:
                                          next_);
       next_ += count;
     } else if (kind_ == 1) {
-      transform_frame<<<1, 1, 0, stream_>>>(reinterpret_cast<float *>(ctx.inputs[0].data()),
-                                            reinterpret_cast<float *>(ctx.outputs[0].data()),
-                                            state_->delay_cycles);
+      CudaGraphCtx bindings{ctx.inputs, ctx.outputs, stream_, nullptr, mode_};
+      record_cuda_graph(bindings);
+      if (ctx.inputs.size() == 3 && state_->on_parameter_packet)
+        state_->on_parameter_packet(++next_);
     } else {
       // Recording sinks retain the scheduler context for callbacks between calls.
       sink_ctx_ = &ctx;
@@ -414,7 +445,7 @@ public:
       CUDA_CHECK(cudaMemcpyAsync(&value, ctx.inputs[0].data(), sizeof(float),
                                  cudaMemcpyDeviceToHost, stream_));
       CUDA_CHECK(cudaStreamSynchronize(stream_));
-      state_->results.push_back(value);
+      state_->results.push_back(value - parameter_);
       if (state_->hook)
         state_->hook(state_->results.size());
       if (state_->results.size() == state_->target)
@@ -428,6 +459,9 @@ private:
   cudaStream_t                   stream_;
   std::shared_ptr<PipelineState> state_;
   SyncCtx                       *sink_ctx_ = nullptr;
+  bool                           modes_;
+  size_t                         mode_      = 0;
+  float                          parameter_ = 0;
   size_t                         next_ = 0;
 };
 
@@ -451,14 +485,24 @@ public:
           {},
           {false},
           TaskKind::Sync};
-    if (kind_ == 1)
-      return {{inputs.begin(), inputs.end()},          {inputs[0]}, {},
-              std::vector<bool>(inputs.size(), false), {false},     TaskKind::Sync};
+    if (kind_ == 1) {
+      InferResult result{{inputs.begin(), inputs.end()},          {inputs[0]}, {},
+                         std::vector<bool>(inputs.size(), false), {false},     TaskKind::Sync};
+      if (inputs.size() == 4)
+        result.requires_semi_constant_inputs = {3};
+      return result;
+    }
+    if (inputs.size() == 3) {
+      InferResult result{
+          {inputs[0], inputs[1], inputs[2]}, {}, {}, {false, false, false}, {}, TaskKind::Sync};
+      result.requires_semi_constant_inputs = {1, 2};
+      return result;
+    }
     return {{inputs[0]}, {}, {}, {false}, {}, TaskKind::Sync};
   }
-  std::unique_ptr<ISyncTask> create(std::span<const TDesc>, const nlohmann::json &,
-                                    const SyncCreateCtx &ctx) const override {
-    return std::make_unique<PipelineTask>(kind_, ctx.stream, state_);
+  std::unique_ptr<ISyncTask> create(std::span<const TDesc> inputs, const nlohmann::json &,
+                                    const SyncCreateCtx   &ctx) const override {
+    return std::make_unique<PipelineTask>(kind_, ctx.stream, state_, inputs.size() == 4);
   }
 
 private:
@@ -468,7 +512,8 @@ private:
 
 void run_pipeline(size_t graph_limit, bool prequeue, size_t output_capacity, bool pause,
                   bool sliding = false, bool performance = false, bool miss = false,
-                  bool stop_paused = false, bool dual_reader = false, bool validity = false) {
+                  bool stop_paused = false, bool dual_reader = false, bool validity = false,
+                  bool live = false) {
   auto state          = std::make_shared<PipelineState>();
   state->target       = performance ? 4096 : 128;
   state->delay_cycles = performance ? 100'000 : 0;
@@ -494,6 +539,21 @@ void run_pipeline(size_t graph_limit, bool prequeue, size_t output_capacity, boo
   add_edge(input, compute, EdgeSpec{0, 0}, spec);
   add_edge(compute, output, EdgeSpec{0, 0}, spec);
   add_edge(output, sink, EdgeSpec{0, 0}, spec);
+  if (live) {
+    nlohmann::json settings = {{"key", "z"}, {"initial", 3.F}, {"positive", true}};
+    auto           device   = add_vertex(NodeSpec{"z_gpu", "semi_constant", settings}, spec);
+    settings["mem_loc"]     = "Host";
+    auto host               = add_vertex(NodeSpec{"z_cpu", "semi_constant", settings}, spec);
+    add_edge(device, compute, EdgeSpec{0, 1}, spec);
+    add_edge(host, sink, EdgeSpec{0, 1}, spec);
+    add_edge(host, compute, EdgeSpec{0, 3}, spec);
+    settings            = {{"key", "bias"}, {"initial", 6}, {"dtype", "U16"}};
+    auto bias           = add_vertex(NodeSpec{"bias_gpu", "semi_constant", settings}, spec);
+    settings["mem_loc"] = "Host";
+    auto bias_host      = add_vertex(NodeSpec{"bias_cpu", "semi_constant", settings}, spec);
+    add_edge(bias, compute, EdgeSpec{0, 2}, spec);
+    add_edge(bias_host, sink, EdgeSpec{0, 2}, spec);
+  }
   if (dual_reader) {
     spec[source].settings = {{"batch_size", 4}};
     spec[input].kind      = "dual";
@@ -524,6 +584,9 @@ void run_pipeline(size_t graph_limit, bool prequeue, size_t output_capacity, boo
     state->hook = [&](size_t frames) {
       if (frames == 5 || frames == 17)
         scheduler.request_pause();
+      if (live && (frames == 36 || frames == 75))
+        scheduler.set_parameters(
+            {{"z", frames == 36 ? 5.F : 7.F}, {"bias", frames == 36 ? 10 : 14}});
     };
   const auto started = std::chrono::steady_clock::now();
   for (size_t pass = 0; pass < (pause ? 3U : 1U); ++pass) {
@@ -552,6 +615,10 @@ void run_pipeline(size_t graph_limit, bool prequeue, size_t output_capacity, boo
     ASSERT_TRUE(stopped) << "Pipeline deadlocked";
     if (pause && pass < 2)
       ASSERT_EQ(state->results.size(), pass == 0 ? 5U : 17U);
+    if (live && pass < 2) {
+      scheduler.set_parameter("z", 8.F);
+      scheduler.set_parameters({{"z", pass == 0 ? 10.F : 3.F}, {"bias", pass == 0 ? 20 : 6}});
+    }
     if (pause && pass == 0 && miss)
       for (const auto &section : out->sections)
         if (out->graph[section.sync_topo.front()].spec.name == "compute")
@@ -564,15 +631,27 @@ void run_pipeline(size_t graph_limit, bool prequeue, size_t output_capacity, boo
     }
   }
   ASSERT_EQ(state->results.size(), state->target);
+  if (live)
+    EXPECT_EQ(state->prepared_values, (std::vector<float>{3.F, 10.F, 3.F, 5.F, 7.F}));
   for (size_t i = 0; i < state->results.size(); ++i)
     EXPECT_FLOAT_EQ(state->results[i],
-                    2.F * static_cast<float>(i) + (sliding ? dual_reader ? 64.F : 7.F : 1.F));
+                    2.F * static_cast<float>(i) + (live      ? 0.F
+                                                   : sliding ? dual_reader ? 64.F : 7.F
+                                                             : 1.F));
   for (const auto &section : out->sections) {
     if (out->graph[section.sync_topo.front()].spec.name != "compute")
       continue;
     const auto &graphs = *out->resources.section_cuda_graphs.at(section.id);
     const auto  report = graphs.snapshot();
     EXPECT_EQ(state->prepared, graphs.launches.load());
+    if (live && graph_limit) {
+      EXPECT_GT(graphs.launches.load(), 0U);
+      if (!miss) {
+        ASSERT_EQ(report["mode_launches"].size(), 2U);
+        EXPECT_GT(report["mode_launches"][0].get<uint64_t>(), 0U);
+        EXPECT_GT(report["mode_launches"][1].get<uint64_t>(), 0U);
+      }
+    }
     if (pause)
       EXPECT_EQ(state->paused, stop_paused ? 1U : 2U);
     if (prequeue && !validity) {
@@ -689,6 +768,62 @@ TEST(PrequeueScheduler, PcaPublishesTwoInputsAcrossPauseFallbackAndStop) {
   compare(run_pca_pipeline(128, true, true));
   compare(run_pca_pipeline(128, true, true, true));
   compare(run_pca_pipeline(128, true, true, false, true));
+}
+
+TEST(PrequeueScheduler, WarmupAfterLastParameterReferenceKeepsPacketRevision) {
+  using holotask::asyncs::BatchQueueSettings;
+  auto state    = std::make_shared<PipelineState>();
+  state->target = 64;
+  Registry registry;
+  registry.register_sync("source", std::make_unique<PipelineFactory>(0, state));
+  registry.register_sync("compute", std::make_unique<PipelineFactory>(1, state));
+  registry.register_sync("sink", std::make_unique<PipelineFactory>(2, state));
+  registry.register_async("batch", std::make_unique<holotask::asyncs::BatchQueueFactory>());
+  GraphSpec spec;
+  auto      source = add_vertex(NodeSpec{"source", "source", {{"batch_size", 1}}}, spec);
+  auto      z = add_vertex(NodeSpec{"z", "semi_constant", {{"key", "z"}, {"initial", 3.F}}}, spec);
+  auto      bias = add_vertex(
+      NodeSpec{"bias", "semi_constant", {{"key", "bias"}, {"initial", 6}, {"dtype", "U16"}}}, spec);
+  auto first = add_vertex(NodeSpec{"first", "compute", {}}, spec);
+  auto middle =
+      add_vertex(NodeSpec{"middle", "batch", BatchQueueSettings{4, 1, 1, "error", 1, 1}}, spec);
+  auto second = add_vertex(NodeSpec{"second", "compute", {}}, spec);
+  auto gate =
+      add_vertex(NodeSpec{"gate", "batch", BatchQueueSettings{4, 1, 1, "error", 1, 1}}, spec);
+  auto sink = add_vertex(NodeSpec{"sink", "sink", {}}, spec);
+  add_edge(source, first, EdgeSpec{0, 0}, spec);
+  add_edge(z, first, EdgeSpec{0, 1}, spec);
+  add_edge(bias, first, EdgeSpec{0, 2}, spec);
+  add_edge(first, middle, EdgeSpec{0, 0}, spec);
+  add_edge(middle, second, EdgeSpec{0, 0}, spec);
+  add_edge(second, gate, EdgeSpec{0, 0}, spec);
+  add_edge(gate, sink, EdgeSpec{0, 0}, spec);
+  auto      out = Compiler(registry, {.dump_dot_on_failure = false}).compile(spec);
+  Scheduler scheduler(out->graph, out->sections, out->resources);
+  // The middle queue suppresses the entire B revision. The second queue must
+  // still restart warm-up on return to A, even though its observed z is unchanged.
+  state->on_parameter_packet = [&](size_t frames) {
+    if (frames == 10)
+      scheduler.set_parameter("z", 4.F);
+    if (frames == 11)
+      scheduler.set_parameter("z", 3.F);
+  };
+  scheduler.start();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!scheduler.stop_requested() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  scheduler.request_stop();
+  scheduler.wait();
+  ASSERT_EQ(state->results.size(), state->target);
+  // 4 * frame + 2 * (z + bias) + 1. Drop 0 and 1 at startup, then 10, 11 and 12.
+  for (size_t i = 0; i < state->target; ++i)
+    EXPECT_EQ(state->results[i], 4.F * (i + (i < 8 ? 2 : 5)) + 19.F);
+}
+
+TEST(PrequeueScheduler, SemiConstantSurvivesBacklogPauseAndGraphMiss) {
+  for (auto [limit, prequeue, miss] :
+       {std::tuple{0U, false, false}, std::tuple{512U, true, false}, std::tuple{512U, true, true}})
+    run_pipeline(limit, prequeue, 4, true, false, false, miss, false, false, false, true);
 }
 
 TEST(PrequeueScheduler, MatchesSerialGraphsAndOrdinaryExecution) {

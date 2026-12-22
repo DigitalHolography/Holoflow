@@ -34,6 +34,8 @@ struct BatchQueueSettings {
 
   size_t reader_count = 1; ///< Number of independent readers.
 
+  size_t discard_on_change = 0; ///< Suppress this many initial writes per parameter revision.
+
   bool operator==(const BatchQueueSettings &) const = default;
 };
 

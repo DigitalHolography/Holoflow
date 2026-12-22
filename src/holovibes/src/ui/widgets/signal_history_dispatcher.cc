@@ -29,6 +29,19 @@ bool SignalHistoryDispatcher::queue_reset() {
   return true;
 }
 
+void SignalHistoryDispatcher::begin_segment() {
+  {
+    std::lock_guard lock(mutex_);
+    pending_.clear();
+    // A queued reset can serve the newest segment. Queued drains will see WaitingForReset.
+    if (state_ != State::Ready)
+      return;
+    state_        = State::WaitingForReset;
+    reset_queued_ = false;
+  }
+  queue_reset();
+}
+
 void SignalHistoryDispatcher::enqueue(Samples samples) {
   bool schedule = false;
   {

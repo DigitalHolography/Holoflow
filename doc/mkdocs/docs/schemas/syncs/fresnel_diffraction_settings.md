@@ -29,8 +29,8 @@
 | Property             | Pattern | Type   | Deprecated | Definition | Title/Description                                                         |
 | -------------------- | ------- | ------ | ---------- | ---------- | ------------------------------------------------------------------------- |
 | + [lambda](#lambda ) | No      | number | No         | -          | Wavelength in meters. Must satisfy:<br />- lambda > 0                     |
-| + [dx](#dx )         | No      | number | No         | -          | Pixel pitch in meters along X. Must satisfy:<br />- dx > 0<br />- dx = dy |
-| + [dy](#dy )         | No      | number | No         | -          | Pixel pitch in meters along Y. Must satisfy:<br />- dy > 0<br />- dy = dx |
+| + [dx](#dx )         | No      | number | No         | -          | Pixel pitch in meters along X. Must satisfy:<br />- dx > 0 |
+| + [dy](#dy )         | No      | number | No         | -          | Pixel pitch in meters along Y. Must satisfy:<br />- dy > 0 |
 | + [z](#z )           | No      | number | No         | -          | Propagation distance in meters. Can be positive or negative.              |
 | - [skip_phase_shift](#skip_phase_shift ) | No      | boolean | No         | -          | When true, omit the output-plane quadratic phase factor after the FFT. When false, multiply the FFT result by exp(i*pi*(x^2+y^2)/(lambda*z)). |
 | - [output_magnitude](#output_magnitude ) | No      | boolean | No         | -          | When true, store the magnitude of each propagated complex sample directly from the FFT and return an F32 tensor. |

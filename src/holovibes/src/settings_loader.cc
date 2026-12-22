@@ -123,6 +123,7 @@ void write_image_rendering(json &j, const Settings &s) {
   rendering["filter2d"]["enabled"]      = s.filter_2d;
   rendering["filter2d"]["inner_radius"] = s.filter_r_inner;
   rendering["filter2d"]["outer_radius"] = s.filter_r_outer;
+  rendering["filter2d"]["outer_auto"]   = s.filter_outer_auto;
 
   rendering["autofocus"]["enabled"]   = s.autofocus_enabled;
   rendering["autofocus"]["nb_subaps"] = s.autofocus_nb_subaps;
@@ -195,8 +196,8 @@ void write_view(json &j, const Settings &s) {
 void write_info(json &j, const Settings &s) {
   auto &info = j["info"];
 
-  info["pixel_pitch"]["x"] = s.spacial_pixel_size;
-  info["pixel_pitch"]["y"] = s.spacial_pixel_size;
+  info["pixel_pitch"]["x"] = s.pixel_pitch_x;
+  info["pixel_pitch"]["y"] = s.pixel_pitch_y;
 }
 
 void write_export(json &j, const Settings &s) {
@@ -247,7 +248,10 @@ void read_image_rendering(Settings &s, const json &rendering) {
   const auto &filter2d = child_or_empty(rendering, "filter2d");
   s.filter_2d          = val(filter2d, "enabled", s.filter_2d);
   s.filter_r_inner     = val(filter2d, "inner_radius", s.filter_r_inner);
-  s.filter_r_outer     = val(filter2d, "outer_radius", s.filter_r_outer);
+  if (filter2d.contains("outer_radius")) {
+    s.filter_r_outer    = val(filter2d, "outer_radius", s.filter_r_outer);
+    s.filter_outer_auto = val(filter2d, "outer_auto", s.filter_r_outer == kLegacyFilterOuterRadius);
+  }
 
   const auto &autofocus                       = child_or_empty(rendering, "autofocus");
   s.autofocus_enabled                         = val(autofocus, "enabled", s.autofocus_enabled);
@@ -341,8 +345,10 @@ void read_view(Settings &s, const json &view) {
 }
 
 void read_info(Settings &s, const json &info) {
-  const auto &pixel_pitch = child_or_empty(info, "pixel_pitch");
-  s.spacial_pixel_size    = val(pixel_pitch, "x", s.spacial_pixel_size);
+  if (auto pitch = read_pixel_pitch(info)) {
+    s.pixel_pitch_x = pitch->first;
+    s.pixel_pitch_y = pitch->second;
+  }
 }
 
 void read_export(Settings &s, const json &export_settings) {
@@ -353,6 +359,18 @@ void read_export(Settings &s, const json &export_settings) {
 }
 
 } // namespace
+
+std::optional<std::pair<float, float>> read_pixel_pitch(const nlohmann::json &info) {
+  const auto it = info.find("pixel_pitch");
+  if (it == info.end())
+    return std::nullopt;
+  const auto &pitch = *it;
+  const float x = pitch.is_number() ? pitch.get<float>() : val(pitch, "x", val(pitch, "y", 0.f));
+  const float y = val(pitch, "y", x);
+  if (!(x > 0.f && y > 0.f))
+    return std::nullopt;
+  return std::pair{x, y};
+}
 
 nlohmann::json settings_to_old_json(const Settings &settings) {
   json j = json::object();

@@ -6,7 +6,9 @@
 //
 //     http://www.apache.org/licenses/LICENSE-2.0
 
+#include <QApplication>
 #include <QImage>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <chrono>
 #include <gtest/gtest.h>
@@ -29,17 +31,11 @@
 #include "pipeline/graph_builder_tasks.hh"
 #include "pipeline/settings.hh"
 
-// Graph construction serializes UI sinks too. Keep this inference test independent
-// of widget implementations; their settings do not affect the processing cadence.
-namespace holovibes::tasks::sinks {
-void to_json(nlohmann::json &j, const DisplayTensorSettings &) { j = nlohmann::json::object(); }
-void to_json(nlohmann::json &j, const DisplaySignalHistorySettings &) {
-  j = nlohmann::json::object();
-}
-void to_json(nlohmann::json &j, const DisplayZernikeCoefficientsSettings &) {
-  j = nlohmann::json::object();
-}
-} // namespace holovibes::tasks::sinks
+#include "pipeline/manager.hh"
+#include "pipeline/preview_latency.hh"
+#include "ui/widgets/auto_focus_widget.hh"
+#include "ui/widgets/tensor_display_widget.hh"
+#include "ui/widgets/zernike_history_widget.hh"
 
 namespace holovibes::pipeline {
 namespace {
@@ -54,10 +50,11 @@ using Vertex = Graph::vertex_descriptor;
 
 holoflow::core::Registry
 graph_registry(std::unique_ptr<holoflow::core::ISyncTaskFactory> source =
-                   std::make_unique<SourceFactory>(holoflow::core::DType::U8)) {
+                   std::make_unique<SourceFactory>(holoflow::core::DType::U8),
+               test_support::PreviewFrames *presented = nullptr) {
   holoflow::core::Registry registry;
   registry.register_sync("Holofile", std::move(source));
-  registry.register_sync("DisplayTensorXY", std::make_unique<DisplayFactory>());
+  registry.register_sync("DisplayTensorXY", std::make_unique<DisplayFactory>(nullptr, presented));
   holoflow::runtime::register_probes(registry);
   registry.register_sync("Memcpy", std::make_unique<holotask::syncs::MemcpyFactory>());
   registry.register_sync("Conversion", std::make_unique<holotask::syncs::ConversionFactory>());
@@ -111,7 +108,8 @@ Settings processed_settings() {
   settings.time_z_end         = 2;
   settings.spacial_method     = SpacialMethod::FRESNEL_DIFFRACTION;
   settings.spacial_lambda     = 850e-9f;
-  settings.spacial_pixel_size = 20e-6f;
+  settings.pixel_pitch_x      = 20e-6f;
+  settings.pixel_pitch_y      = 20e-6f;
   settings.spacial_z          = 0.1f;
   settings.pp_accumulation    = 1;
   settings.recording_method   = RecordingMethod::PROCESSED;
@@ -158,6 +156,310 @@ TEST(GraphBuilderTest, SelectsNativeOrNumpyFresnelForProcessedImages) {
     EXPECT_EQ(node_of_kind(graph, "Meshgrid").has_value(), use_numpy);
     EXPECT_EQ(upstream_port(graph, writer, use_numpy ? "FFT2" : "FresnelDiffraction").second, 0);
   }
+}
+
+TEST(GraphBuilderTest, PreservesIndependentFresnelPitchesForBothImplementations) {
+  auto registry          = graph_registry();
+  auto settings          = processed_settings();
+  settings.pixel_pitch_x = 6.75e-6f;
+  settings.pixel_pitch_y = 20e-6f;
+  const auto  native     = GraphBuilder(settings, registry).build();
+  const auto &fresnel    = native[node_of_kind(native, "FresnelDiffraction").value()].settings;
+  EXPECT_FLOAT_EQ(fresnel.at("dx").get<float>(), settings.pixel_pitch_x);
+  EXPECT_FLOAT_EQ(fresnel.at("dy").get<float>(), settings.pixel_pitch_y);
+  settings.fresnel_use_numpy = true;
+  const auto numpy           = GraphBuilder(settings, registry).build();
+  const auto grid            = node_of_kind(numpy, "Meshgrid").value();
+  EXPECT_FLOAT_EQ(numpy[producer(numpy, grid, 0).first].settings.at("step").get<float>(),
+                  settings.pixel_pitch_x);
+  EXPECT_FLOAT_EQ(numpy[producer(numpy, grid, 1).first].settings.at("step").get<float>(),
+                  settings.pixel_pitch_y);
+}
+
+void register_cao(holoflow::core::Registry &registry) {
+  using namespace holotask::syncs;
+  registry.register_sync("ShortTimeFresnelDiffraction",
+                         std::make_unique<ShortTimeFresnelDiffractionFactory>());
+  registry.register_sync("CausalSlidingAverage", std::make_unique<CausalSlidingAverageFactory>());
+  registry.register_sync("ShackHartmannSlopes", std::make_unique<ShackHartmannSlopesFactory>());
+  registry.register_sync("ZernikeFromSlopes", std::make_unique<ZernikeFromSlopesFactory>());
+  registry.register_sync("ZernikePhase", std::make_unique<ZernikePhaseFactory>());
+  registry.register_sync("CorrectPhase", std::make_unique<CorrectPhaseFactory>());
+  registry.register_sync("DisplayZernikeCoefficients", std::make_unique<DisplayFactory>());
+  registry.register_async("ZernikeDefocusZProp", std::make_unique<ZernikeDefocusZPropFactory>());
+  registry.register_sync("DisplaySignalHistory", std::make_unique<DisplayFactory>());
+  registry.register_sync("Flatfield", std::make_unique<FlatfieldFactory>());
+  registry.register_sync("Divide", std::make_unique<holonp::DivideFactory>());
+}
+
+Settings focus_fixture(const QTemporaryDir &directory) {
+  const auto             path  = directory.filePath("focus.holo").toStdString();
+  constexpr unsigned     width = 48, frames = 64;
+  const holofile::Header header{.magic_number       = holofile::Header::MAGIC_NUMBER_LE,
+                                .version            = holofile::Header::CURRENT_VERSION,
+                                .bits_per_pixel     = 8,
+                                .frame_width        = width,
+                                .frame_height       = width,
+                                .frame_count        = frames,
+                                .data_size_in_bytes = frames * width * width,
+                                .endianness         = holofile::Header::LITTLE_ENDIAN};
+  {
+    holofile::Writer          writer(path, header, holofile::Footer{});
+    std::vector<std::uint8_t> pixels(width * width);
+    for (unsigned i = 0; i < frames; ++i) {
+      for (size_t j = 0; j < pixels.size(); ++j)
+        pixels[j] = static_cast<std::uint8_t>(((i % 32) * 13 + j * 7 + (i % 32) * j) % 251);
+      writer.write_frames(pixels.data(), 1);
+    }
+    writer.write_footer();
+  }
+  auto settings                     = processed_settings();
+  settings.load_path                = path;
+  settings.load_end                 = frames;
+  settings.load_method              = LoadMethod::LOAD_IN_GPU;
+  settings.recording_method         = RecordingMethod::NONE;
+  settings.autofocus_enabled        = true;
+  settings.autofocus_nb_iter        = 1;
+  settings.autofocus_nb_subaps      = 3;
+  settings.autofocus_zernike_orders = {4};
+  settings.pixel_pitch_x            = 12e-6f;
+  settings.pixel_pitch_y            = 10e-6f;
+  settings.view_zernike_metrics     = true;
+  settings.pp_flatfield             = true;
+  // For this 48x48 image the 16x16 sensor windows switch near 135 mm and the
+  // final flatfield switches near 405 mm. Both start on the FFT path.
+  settings.pp_flatfield_cutoff_period_m = 0.033f;
+  settings.pp_pctclip_radius            = 0.9f;
+  settings.pp_accumulation              = 3;
+  return settings;
+}
+
+TEST(GraphBuilderTest, LiveFocusReachesPreviewAcrossCaoAndBothFlatfields) {
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  test_support::PreviewFrames presented;
+  auto                        registry =
+      graph_registry(std::make_unique<holotask::sources::HolofileFactory>(), &presented);
+  register_cao(registry);
+  auto settings = focus_fixture(directory);
+  ASSERT_FALSE(settings.focus_requires_graph_update());
+  for (bool numpy : {false, true}) {
+    SCOPED_TRACE(numpy);
+    presented.frames.clear();
+    presented.focus.store(0.f);
+    settings.fresnel_use_numpy         = numpy;
+    settings.pp_accumulation           = numpy ? 1 : 3;
+    auto                         graph = GraphBuilder(settings, registry).build();
+    holoflow::runtime::Compiler  compiler(registry, {.dump_dot_on_failure = false});
+    auto                         compiled = compiler.compile(graph);
+    holoflow::runtime::Scheduler pipeline(compiled->graph, compiled->sections, compiled->resources);
+    ASSERT_TRUE(pipeline.has_parameter(kPropagationDistance));
+    EXPECT_THROW(pipeline.set_parameter(kPropagationDistance, -0.1f), std::invalid_argument);
+    // Advance a synthetic clock by 1 ms per preview at the real end probe.
+    // Keep 16 extra inputs ready for the four CAO + preview warm-ups.
+    auto latency =
+        std::make_shared<holoflow::runtime::LatencyMeasurement>("test", 1, 32, 0, 1, 1, 1000);
+    using namespace std::chrono_literals;
+    const auto origin = std::chrono::steady_clock::now();
+    for (int i = 0; i < 16; ++i)
+      latency->input(origin + std::chrono::milliseconds(i));
+    const auto markers = holoflow::runtime::LatencyMarkers::find(compiled->graph);
+    ASSERT_TRUE(markers);
+    pipeline.observe_sync_node(markers->end, false, [latency, now = origin](auto) mutable {
+      latency->input(now + 16ms);
+      latency->output(now + 100ms);
+      now += 1ms;
+    });
+    observe_preview_warmup(settings, compiled->graph, pipeline, latency);
+    pipeline.set_parameter(kPropagationDistance, 0.2f);
+    pipeline.set_parameter(kPropagationDistance, 0.1f);
+    int expected_latency = 100;
+    pipeline.start();
+    for (float z : {0.1f, 0.2f, 0.5f, 0.2f, 0.1f}) {
+      pipeline.set_parameter(kPropagationDistance, z);
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (presented.focus.load() != z && pipeline.is_running() &&
+             std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      EXPECT_EQ(presented.focus.load(), z);
+      if (presented.focus.load() != z)
+        break;
+      EXPECT_EQ(latency->snapshot().at("oldest_ms").at("latest"), expected_latency);
+      if (!numpy)
+        expected_latency -= 4; // Two stages each discard two windows with accumulation 3.
+    }
+    pipeline.request_stop();
+    pipeline.wait();
+    EXPECT_EQ(latency->snapshot().at("unmatched_outputs"), 0);
+    size_t filters = 0;
+    for (const auto &section : pipeline.section_graph_diagnostics()) {
+      if (section.at("modes_per_address") == 1)
+        continue;
+      ++filters;
+      ASSERT_EQ(section.at("enabled"), true) << section.dump();
+      const auto &counts = section.at("mode_launches");
+      ASSERT_EQ(counts.size(), 2U);
+      EXPECT_GT(counts.at(0).get<size_t>(), 0U);
+      EXPECT_GT(counts.at(1).get<size_t>(), 0U);
+    }
+    EXPECT_EQ(filters, 2U);
+    ASSERT_EQ(presented.frames.size(), 5U);
+    EXPECT_NE(presented.frames[0], presented.frames[1]);
+    EXPECT_NE(presented.frames[1], presented.frames[2]);
+    EXPECT_EQ(presented.frames[1], presented.frames[3]);
+    EXPECT_EQ(presented.frames[0], presented.frames[4]);
+
+    // A repeating input window makes the first complete result directly comparable.
+    for (size_t index : {1U, 2U}) {
+      settings.spacial_z = index == 1 ? 0.2f : 0.5f;
+      presented.focus.store(0.f);
+      auto fresh = compiler.compile(GraphBuilder(settings, registry).build());
+      holoflow::runtime::Scheduler reference(fresh->graph, fresh->sections, fresh->resources);
+      reference.start();
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (!presented.focus.load() && reference.is_running() &&
+             std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      reference.request_stop();
+      reference.wait();
+      ASSERT_EQ(presented.frames.size(), 5U + index);
+      EXPECT_EQ(presented.frames[index], presented.frames.back());
+    }
+    settings.spacial_z = 0.1f;
+  }
+}
+
+TEST(ManagerFocusTest, CrossesBothThresholdsWithoutRebuildingAndKeepsLatency) {
+  int          argc   = 3;
+  char         name[] = "holovibes_test", option[] = "-platform", platform[] = "offscreen";
+  char        *argv[] = {name, option, platform, nullptr};
+  QApplication application(argc, argv);
+  QStandardPaths::setTestModeEnabled(true);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  auto settings           = focus_fixture(directory);
+  settings.load_fps_limit = 3200;
+  ui::AutoFocusWidget      autofocus;
+  ui::TensorDisplayWidget  xy, other;
+  ui::ZernikeHistoryWidget history;
+  int                      updates = 0, starts = 0, resumes = 0, samples = 0;
+  Manager manager(&autofocus, &xy, &other, &other, &other, &other, &other, &other, &other, &other,
+                  &other, &history);
+  const auto fail = [](const QString &message) { ADD_FAILURE() << message.toStdString(); };
+  QObject::connect(&manager, &Manager::start_pipeline_failure, fail);
+  QObject::connect(&manager, &Manager::update_pipeline_failure, fail);
+  QObject::connect(&manager, &Manager::resume_pipeline_failure, fail);
+  QObject::connect(&manager, &Manager::stop_pipeline_failure, fail);
+  QObject::connect(&manager, &Manager::resume_requires_rebuild, [] { ADD_FAILURE(); });
+  QObject::connect(&manager, &Manager::focus_rejected, [](float, float) { ADD_FAILURE(); });
+  QObject::connect(&manager, &Manager::update_pipeline_success, [&] { ++updates; });
+  QObject::connect(&manager, &Manager::start_pipeline_success, [&] { ++starts; });
+  QObject::connect(&manager, &Manager::resume_pipeline_success, [&] { ++resumes; });
+  QObject::connect(&manager, &Manager::metrics_updated,
+                   [&](double, double fps, double oldest, double newest) {
+                     if (fps > 0 && newest >= 0 && oldest >= newest)
+                       ++samples;
+                   });
+  const auto wait_for = [](auto ready) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!ready() && std::chrono::steady_clock::now() < deadline) {
+      QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return ready();
+  };
+  auto displayed = [&](float z) {
+    return wait_for([&] { return xy.property("presentedFocus").toFloat() == z; });
+  };
+  for (bool cao : {false, true}) {
+    SCOPED_TRACE(cao);
+    settings.autofocus_enabled    = cao;
+    settings.view_zernike_metrics = cao;
+    ASSERT_TRUE(settings.has_regular_preview_stride());
+    manager.update_pipeline(settings);
+    const int initial_updates = updates;
+    const int previous_starts = starts;
+    manager.start_pipeline();
+    ASSERT_EQ(starts, previous_starts + 1);
+    ASSERT_TRUE(displayed(0.1f));
+    samples = 0;
+    EXPECT_TRUE(wait_for([&] { return samples > 0; }));
+    for (float z : {0.2f, 0.5f, 0.2f, 0.1f}) {
+      manager.update_focus(z);
+      ASSERT_TRUE(displayed(z)) << z;
+      ASSERT_EQ(updates, initial_updates);
+    }
+    manager.pause_pipeline();
+    const float resumed          = cao ? 0.2f : 0.5f;
+    const int   previous_resumes = resumes;
+    manager.resume_pipeline(resumed);
+    ASSERT_EQ(resumes, previous_resumes + 1);
+    ASSERT_TRUE(displayed(resumed));
+    samples = 0;
+    EXPECT_TRUE(wait_for([&] { return samples > 0; }));
+    EXPECT_EQ(updates, initial_updates);
+    EXPECT_EQ(starts, previous_starts + 1);
+    manager.stop_pipeline();
+    QCoreApplication::processEvents();
+  }
+  QStandardPaths::setTestModeEnabled(false);
+}
+
+TEST(GraphBuilderTest, FocusRefreshesCaoAndPropagationWithSensorPitches) {
+  using namespace holotask::syncs;
+  auto registry =
+      graph_registry(std::make_unique<SourceFactory>(holoflow::core::DType::U8, 48, 48));
+  register_cao(registry);
+  auto settings                     = processed_settings();
+  settings.autofocus_enabled        = true;
+  settings.autofocus_nb_iter        = 1;
+  settings.autofocus_nb_subaps      = 3;
+  settings.autofocus_zernike_orders = {4};
+  settings.pp_pctclip_radius        = 0.9f;
+  settings.pixel_pitch_x            = 12e-6f;
+  settings.pixel_pitch_y            = 10e-6f;
+  ASSERT_TRUE(settings.focus_requires_graph_update());
+  for (const float distance : {0.1f, 0.2f}) {
+    settings.spacial_z = distance;
+    const auto graph   = GraphBuilder(settings, registry).build();
+    const auto params  = [&](std::string_view kind) -> const nlohmann::json  &{
+      return graph[node_of_kind(graph, kind).value()].settings;
+    };
+    for (const auto *kind : {"ShortTimeFresnelDiffraction", "ShackHartmannSlopes",
+                             "ZernikeFromSlopes", "ZernikePhase", "FresnelDiffraction"}) {
+      EXPECT_FLOAT_EQ(params(kind).at("dx").get<float>(), settings.pixel_pitch_x) << kind;
+      EXPECT_FLOAT_EQ(params(kind).at("dy").get<float>(), settings.pixel_pitch_y) << kind;
+    }
+    for (const auto *kind :
+         {"ShortTimeFresnelDiffraction", "ShackHartmannSlopes", "FresnelDiffraction"})
+      EXPECT_FLOAT_EQ(params(kind).at("z").get<float>(), distance) << kind;
+    EXPECT_FLOAT_EQ(params("ZernikeDefocusZProp").at("z_curr").get<float>(), distance);
+  }
+}
+
+TEST(GraphBuilderTest, ProcessedHolofileUsesReconstructedPitchAndRefreshesWithFocus) {
+  auto registry = graph_registry(std::make_unique<SourceFactory>(holoflow::core::DType::U8, 16, 8));
+  registry.register_sync("HolofileWriter", std::make_unique<holotask::sinks::HolofileFactory>());
+  auto settings             = processed_settings();
+  settings.pixel_pitch_x    = 6.75e-6f;
+  settings.pixel_pitch_y    = 20e-6f;
+  settings.recording_format = "holo";
+  settings.recording_path   = "processed.holo";
+  EXPECT_TRUE(settings.focus_requires_graph_update());
+  for (const float distance : {0.1f, -0.2f}) {
+    settings.spacial_z = distance;
+    const auto  graph  = GraphBuilder(settings, registry).build();
+    const auto &writer = graph[node_of_kind(graph, "HolofileWriter").value()].settings;
+    const auto &pitch  = writer.at("pipeline_settings").at("info").at("pixel_pitch");
+    const auto  scale  = settings.spacial_lambda * std::abs(distance);
+    EXPECT_FLOAT_EQ(pitch.at("x").get<float>(), scale / (16 * settings.pixel_pitch_x));
+    EXPECT_FLOAT_EQ(pitch.at("y").get<float>(), scale / (8 * settings.pixel_pitch_y));
+  }
+  settings.pp_spatial_contrast = true;
+  EXPECT_FALSE(settings.records_fresnel_pitch());
+  settings.pp_spatial_contrast = false;
+  settings.recording_method    = RecordingMethod::RAW;
+  EXPECT_FALSE(settings.records_fresnel_pitch());
 }
 
 TEST(GraphBuilderTest, LiveRegistrationDisplaysCorrelationDuringCompensatedExport) {
@@ -424,7 +726,7 @@ Settings cuts_settings() {
   settings.view_3d_cuts                = true;
   settings.spacial_method              = SpacialMethod::FRESNEL_DIFFRACTION;
   settings.spacial_lambda              = 850e-9f;
-  settings.spacial_pixel_size          = 20e-6f;
+  settings.pixel_pitch_x = settings.pixel_pitch_y = 20e-6f;
   settings.spacial_z                   = 0.1f;
   settings.pp_accumulation             = 1;
   settings.pp_pctclip                  = true;

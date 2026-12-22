@@ -303,6 +303,11 @@ public:
   bool                  supports_cuda_graph() const noexcept override {
     return !settings_.value("unsupported", false);
   }
+  size_t cuda_graph_mode_count() const noexcept override { return settings_.value("modes", 1U); }
+  size_t cuda_graph_mode() const noexcept override { return mode_; }
+  void   prepare_parameters(SyncCtx &ctx) override {
+    mode_ = static_cast<size_t>(*reinterpret_cast<const float *>(ctx.inputs[1].data()));
+  }
   OpResult execute(SyncCtx &ctx) override {
     if (state_->cancel_sync_once) {
       state_->cancel_sync_once = false;
@@ -311,7 +316,7 @@ public:
       return OpResult::Cancelled;
     }
     ++state_->executions;
-    enqueue(ctx.inputs, ctx.outputs, stream_);
+    enqueue(ctx.inputs, ctx.outputs, stream_, mode_);
     if (state_->operation_hook)
       state_->operation_hook("sync");
     return OpResult::Ok;
@@ -371,15 +376,18 @@ public:
       CUDA_CHECK(cudaStreamEndCapture(body_stream.get(), &body));
       ctx.set_dependencies(std::span{&node, size_t{1}});
     } else {
-      enqueue(ctx.inputs, ctx.outputs, ctx.stream);
+      enqueue(ctx.inputs, ctx.outputs, ctx.stream, ctx.mode);
     }
   }
 
 private:
-  void enqueue(std::span<TView> inputs, std::span<TView> outputs, cudaStream_t stream) {
+  size_t mode_ = 0;
+  void   enqueue(std::span<TView> inputs, std::span<TView> outputs, cudaStream_t stream,
+                 size_t mode) {
     affine<<<1, 1, 0, stream>>>(reinterpret_cast<float *>(inputs[0].data()),
                                 reinterpret_cast<float *>(outputs[0].data()),
-                                settings_.value("scale", 1.F), settings_.value("bias", 0.F));
+                                settings_.value("scale", 1.F),
+                                settings_.value("bias", 0.F) + settings_.value("step", 1.F) * mode);
     CUDA_CHECK(cudaGetLastError());
   }
   cudaStream_t           stream_;
@@ -398,6 +406,12 @@ public:
     auto output = inputs[0];
     if (!settings.value("alias", false))
       output.offset = 0;
+    if (settings.contains("modes")) {
+      InferResult result{{inputs[0], inputs[1]}, {output}, {},
+                         {false, false},         {false},  TaskKind::Sync};
+      result.requires_semi_constant_inputs = {1};
+      return result;
+    }
     return {{inputs[0]},
             {output},
             settings.value("alias", false) ? std::vector<InPlace>{{0, 0}} : std::vector<InPlace>{},
@@ -452,8 +466,29 @@ protected:
     config.dump_dot_on_failure     = dump_dot;
     return Compiler(registry, config).compile(spec, std::move(prev));
   }
-  void run(CompilerOutput &out) {
+  void add_modes() {
+    spec[first].settings["modes"] = 2;
+    spec[first].settings["step"]  = 10.F;
+    spec[last].settings["modes"]  = 3;
+    auto a                        = add_vertex(
+        NodeSpec{"a", "semi_constant", {{"key", "a"}, {"initial", 0.F}, {"mem_loc", "Host"}}},
+        spec);
+    auto b = add_vertex(
+        NodeSpec{"b", "semi_constant", {{"key", "b"}, {"initial", 0.F}, {"mem_loc", "Host"}}},
+        spec);
+    add_edge(a, first, EdgeSpec{0, 1}, spec);
+    add_edge(b, last, EdgeSpec{0, 1}, spec);
+  }
+  void run(CompilerOutput &out, bool change_modes = false) {
     Scheduler scheduler(out.graph, out.sections, out.resources);
+    if (change_modes) {
+      state->operation_hook = [&](std::string_view action) {
+        if (action == "push") {
+          const auto mode = state->results.size() / 2 % 6;
+          scheduler.set_parameters({{"a", mode / 3}, {"b", mode % 3}});
+        }
+      };
+    }
     scheduler.start();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!scheduler.stop_requested() && std::chrono::steady_clock::now() < deadline)
@@ -464,6 +499,13 @@ protected:
     metrics         = scheduler.metrics();
     section_metrics = scheduler.section_graph_metrics();
     diagnostics     = scheduler.section_graph_diagnostics();
+    if (change_modes) {
+      state->operation_hook = {};
+      for (size_t i = 0; i < state->results.size(); ++i) {
+        const auto mode = i / 2 % 6;
+        EXPECT_FLOAT_EQ(state->results[i], 2.F * i + 1 + 10 * (mode / 3) + mode % 3);
+      }
+    }
   }
   std::shared_ptr<State>             state = std::make_shared<State>();
   Registry                           registry;
@@ -493,6 +535,83 @@ TEST_F(SectionCudaGraphTest, EagerProductReplaysRotatingPointersAndOffsets) {
   EXPECT_NE(fmt::format("{}", metrics.at("first")).find("n/a (section graph)"), std::string::npos);
   EXPECT_EQ(metrics.at("first").sample_count, 13U);
   EXPECT_EQ(section_metrics.begin()->second.sample_count, 13U);
+}
+
+TEST_F(SectionCudaGraphTest, SelectsPreparedModesWithinRotatingAddressGroups) {
+  add_modes();
+  auto out = compile(36);
+  run(*out, true);
+  ASSERT_EQ(diagnostics.size(), 1);
+  const auto &report = diagnostics[0];
+  ASSERT_TRUE(report.at("enabled").get<bool>()) << report.dump();
+  EXPECT_EQ(report.at("address_tuples"), 6);
+  EXPECT_EQ(report.at("modes_per_address"), 6);
+  EXPECT_EQ(report.at("variants"), 36);
+  EXPECT_EQ(report.at("mode_launches"), nlohmann::json::array({3, 2, 2, 2, 2, 2}));
+  EXPECT_EQ(state->recordings, 72);
+  EXPECT_EQ(state->executions, 0);
+}
+
+TEST_F(SectionCudaGraphTest, ModeProductOverCapUsesOrdinaryExecution) {
+  add_modes();
+  auto out = compile(35);
+  run(*out, true);
+  EXPECT_FALSE(out->resources.section_cuda_graphs.begin()->second->enabled);
+  EXPECT_EQ(state->recordings, 0);
+  EXPECT_EQ(state->executions, state->frames * 2);
+}
+
+TEST_F(SectionCudaGraphTest, SecondModeFailureDiscardsAllModes) {
+  add_modes();
+  spec[last].settings["fail_after"] = 4;
+  auto out                          = compile();
+  run(*out, true);
+  const auto &graphs = *out->resources.section_cuda_graphs.begin()->second;
+  EXPECT_FALSE(graphs.enabled);
+  EXPECT_TRUE(graphs.executables.empty());
+  EXPECT_TRUE(graphs.tuple_indices.empty());
+  EXPECT_EQ(state->recordings, 4);
+  EXPECT_EQ(state->executions, state->frames * 2);
+}
+
+TEST_F(SectionCudaGraphTest, PointerMissPreservesModeInOrdinaryFallback) {
+  add_modes();
+  state->unexpected_pointer = true;
+  auto out                  = compile();
+  run(*out, true);
+  EXPECT_EQ(diagnostics[0]["pointer_misses"], 1);
+  EXPECT_EQ(diagnostics[0]["launches"], 2);
+}
+
+TEST_F(SectionCudaGraphTest, RefreshReusesCompleteAndPartialModeGroups) {
+  add_modes();
+  auto out = compile();
+  run(*out);
+  auto &graphs = *out->resources.section_cuda_graphs.begin()->second;
+  ASSERT_EQ(graphs.executables.size(), 36);
+  CUDA_CHECK(cudaGraphExecDestroy(graphs.executables[1]));
+  graphs.executables[1] = nullptr;
+  state->frames += 13;
+  run(*out);
+  EXPECT_EQ(graphs.snapshot()["reused"], 35);
+  EXPECT_EQ(graphs.snapshot()["created"], 1);
+  EXPECT_EQ(graphs.snapshot()["discarded"], 0);
+  for (auto handle : graphs.executables)
+    EXPECT_NE(handle, nullptr);
+}
+
+TEST_F(SectionCudaGraphTest, ChangedModeDomainOrderRejectsEqualProduct) {
+  add_modes();
+  auto out = compile();
+  run(*out);
+  auto &graphs = *out->resources.section_cuda_graphs.begin()->second;
+  ASSERT_EQ(graphs.mode_domains.size(), 2);
+  std::swap(graphs.mode_domains[0], graphs.mode_domains[1]);
+  state->frames += 13;
+  run(*out);
+  EXPECT_EQ(graphs.snapshot()["reused"], 0);
+  EXPECT_EQ(graphs.snapshot()["created"], 36);
+  EXPECT_EQ(graphs.snapshot()["discarded"], 36);
 }
 
 TEST_F(SectionCudaGraphTest, CapAndDisabledUseOrdinaryExecution) {

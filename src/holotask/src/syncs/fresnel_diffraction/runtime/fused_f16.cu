@@ -50,11 +50,11 @@ __device__ float2 apply_lens(const void *input, int i, float2 lens) {
 #endif
 #endif
 }
-extern "C" __global__ void fused_f16_lens(float2 *lens, float wavelength, float pitch,
+extern "C" __global__ void fused_f16_lens(float2 *lens, float wavelength, float dx, float dy,
                                           float distance) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < WH) {
-    float x = (i % W - W / 2) * pitch, y = (i / W - H / 2) * pitch;
+    float x = (i % W - W / 2) * dx, y = (i / W - H / 2) * dy;
     float phase = CUDART_PI_F / (wavelength * distance) * (x * x + y * y);
     lens[i]     = make_float2(cosf(phase), sinf(phase));
   }

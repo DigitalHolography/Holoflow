@@ -63,16 +63,20 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <exception>
 #include <functional>
+#include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "driver_types.h"
@@ -80,6 +84,22 @@
 #include "holoflow_event/router.hh"
 
 namespace holoflow::core {
+
+/// Encoded in the declared tensor dtype. The largest supported scalar is CF32.
+using ParameterValue = std::array<std::byte, 2 * sizeof(float)>;
+struct ParameterEntry {
+  ParameterValue bytes;
+  // A downstream history can miss an entire revision when a warm-up queue drops its packets.
+  uint64_t changed_at                               = 1;
+  bool     operator==(const ParameterEntry &) const = default;
+};
+using ParameterValues = std::map<std::string, ParameterEntry, std::less<>>;
+
+/// A packet owns its immutable values until the last downstream reader releases it.
+struct ParameterSnapshot {
+  uint64_t                               revision = 0;
+  std::shared_ptr<const ParameterValues> values;
+};
 
 /// Runtime execution context for a synchronous task.
 struct SyncCtx {
@@ -89,6 +109,7 @@ struct SyncCtx {
   holoflow_event::EventWriter *event_writer;           ///< Event writer for emitting events.
   holoflow_event::EventReader *event_reader;           ///< Event reader for receiving events.
   std::atomic<uint64_t>       *stream_epoch = nullptr; ///< Incremented when a source loops.
+  ParameterSnapshot            parameter{};            ///< Available during on-change preparation.
 };
 
 /// Recording-only context. The stream is already capturing into graph. Bindings are private
@@ -103,6 +124,8 @@ struct CudaGraphCtx {
   /// Shared section graph receiving the capture, including work recorded by other tasks.
   /// Borrowed handle for appending explicit nodes; the runtime owns its lifetime.
   cudaGraph_t graph;
+  /// Local algorithm to record. Recording must not change the prepared execution mode.
+  size_t mode = 0;
 
   /// Copy the current capture frontier into nodes and edges, replacing their contents.
   /// These are the dependencies for the next captured operation, not every graph node.
@@ -134,12 +157,15 @@ struct CudaGraphCtx {
 struct AsyncPushCtx {
   std::span<TView>   inputs;    ///< Scheduler-provided input views; some may be owned.
   std::atomic<bool> *cancelled; ///< Non-null cancellation flag.
+  ParameterSnapshot  parameter{}; ///< Bound before try_push, after reservation for queued work.
+  uint64_t input_revision = 0;    ///< Changes only when a parameter affecting this input changes.
 };
 
 /// Runtime execution context for an asynchronous task pop operation.
 struct AsyncPopCtx {
   std::span<TView>   outputs;   ///< Output slots; owned outputs are written by the task.
   std::atomic<bool> *cancelled; ///< Non-null cancellation flag.
+  ParameterSnapshot  parameter{}; ///< Filled on successful pop or reservation.
 };
 
 /// Possible expected outcomes of a task operation.
@@ -260,9 +286,17 @@ public:
   /// Called once after every changing input closes, before publishing output EOF.
   virtual void end_of_stream(SyncCtx &) {}
 
+  /// Before the first body using a revision, outside capture. Read host inputs synchronously.
+  /// Order all device work on the section stream. Packet inputs are not ready yet.
+  virtual void prepare_parameters(SyncCtx &) {}
+
   /// Opt-in promise: fixed bindings/configuration replay correctly without host-side execution,
   /// events, control results, or ownership publication. GPU-side state/conditionals are allowed.
   [[nodiscard]] virtual bool supports_cuda_graph() const noexcept { return false; }
+  /// Finite capture alternatives. Count is positive and immutable for this task instance.
+  /// A multi-mode task selects its local mode during prepare_parameters on the section thread.
+  [[nodiscard]] virtual size_t cuda_graph_mode_count() const noexcept { return 1; }
+  [[nodiscard]] virtual size_t cuda_graph_mode() const noexcept { return 0; }
   /// execute() can submit a bounded iteration without host waits or control results other than
   /// Ok. Work must be ordered on the section stream. Owned outputs must support two outstanding
   /// views and FIFO release with the retired view rebound by the scheduler. Once submission
@@ -334,6 +368,9 @@ public:
   /// Append producer CUDA work after upstream work on producer_stream; never synchronize or
   /// cancel after submission. Called exactly once for a successfully reserved ticket.
   virtual void enqueue_push(AsyncTicket);
+  virtual void bind_parameter(AsyncTicket, ParameterSnapshot) {
+    throw std::logic_error("Queue cannot carry parameter snapshots");
+  }
   /// After GPU completion, publish the oldest submitted ticket. Must not change Storage bindings.
   virtual void commit_push(AsyncTicket);
   /// Cancel the newest, not-yet-submitted producer reservation.
@@ -409,6 +446,14 @@ struct InferResult {
   bool supports_constant_evaluation = false;
   /// Request known float32 singleton inputs during creation and update.
   bool specialize_scalar_inputs = false;
+  /// Pure, repeatable execute with plain views and work ordered on the section stream.
+  bool supports_on_change = false;
+  /// Ports requiring on-change tensors. Host values must be consumed synchronously.
+  std::vector<size_t> requires_semi_constant_inputs;
+  /// Validate a directly bound F32 scalar before admission. Throw out_of_range for reconfiguration.
+  std::function<void(float)> validate_parameter;
+  bool retains_history   = false; ///< Affected history requires a revision-aware implementation.
+  bool carries_parameter = false; ///< Preserves packet boundaries and stamps on both protocols.
 };
 
 /// Controls how dependent executables are invalidated during a task update.

@@ -17,10 +17,15 @@
 #include "pipeline/settings.hh"
 
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 namespace holovibes::pipeline {
+
+/// Return (dx, dy) in the source units. Legacy scalar or single-axis pitches apply to both axes.
+std::optional<std::pair<float, float>> read_pixel_pitch(const nlohmann::json &info);
 
 /**
  * @brief Convert the new Settings structure to the legacy JSON format.

@@ -356,6 +356,81 @@ TEST_F(FlatfieldExecuteTest, ParticipatesInOuterCaptureForSpatialAndFftPaths) {
   }
 }
 
+TEST_F(FlatfieldExecuteTest, TensorFocusRefreshesSpatialAndFftWeightsOnReplay) {
+  using namespace holoflow::core;
+  const auto         desc = device_desc({8, 8}, DType::F32);
+  const TDesc        z_desc({1}, DType::F32, MemLoc::Host);
+  std::vector<float> values(desc.num_elements());
+  for (size_t i = 0; i < values.size(); ++i)
+    values[i] = float((i * 17 + 2) % 41) - 13.F;
+  for (float scale : {1.F, 16.F}) {
+    curaii::CudaStream stream;
+    auto               config = settings(scale, scale * 0.75f);
+    config["focus_geometry"]  = {
+        {"wavelength", 1.F}, {"extent_y", scale}, {"extent_x", scale * 0.75F}, {"sigma_m", 1.F}};
+    auto task = factory.create(std::array{desc, z_desc}, config, {.stream = stream.get()});
+    holonp_test::TensorTestBuffer input(desc), output(desc), z(z_desc);
+    input.upload(as_bytes(values));
+    std::array inputs{input.view(), z.view()};
+    std::array outputs{output.view()};
+    ASSERT_EQ(task->cuda_graph_mode_count(), 2U);
+    std::array<cudaGraphExec_t, 2> executables{};
+    for (size_t mode = 0; mode < executables.size(); ++mode) {
+      cudaGraph_t graph = nullptr;
+      CUDA_CHECK(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal));
+      CudaGraphCtx recording{inputs, outputs, stream.get(), nullptr, mode};
+      task->record_cuda_graph(recording);
+      CUDA_CHECK(cudaStreamEndCapture(stream.get(), &graph));
+      CUDA_CHECK(cudaGraphInstantiateWithFlags(&executables[mode], graph, 0));
+      CUDA_CHECK(cudaGraphDestroy(graph));
+    }
+    // Scale distances to put a 65/63 tap transition between 433 and 434 mm.
+    constexpr float                sensor_scale = 0.00187F * 102.F * 20e-6F / 851e-9F;
+    const float                    fft          = scale * 0.433F / sensor_scale;
+    const float                    spatial      = scale * 0.434F / sensor_scale;
+    const size_t                   initial      = scale == 16.F ? 1U : 0U;
+    const std::pair<float, size_t> sweep[] = {{1.F, initial}, {1.25F, initial}, {fft, 1},
+                                              {spatial, 0},   {fft, 1},         {1.F, initial}};
+    for (auto [distance, expected_mode] : sweep) {
+      z.upload(as_bytes(std::vector<float>{distance}));
+      std::atomic<bool> cancelled{false};
+      SyncCtx           ctx{inputs, outputs, &cancelled, nullptr, nullptr};
+      task->prepare_parameters(ctx);
+      const auto mode = task->cuda_graph_mode();
+      ASSERT_EQ(mode, expected_mode);
+      CUDA_CHECK(cudaGraphLaunch(executables[mode], stream.get()));
+      CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+      auto       fresh    = settings(scale / distance, 0.75F * scale / distance);
+      const auto expected = as_floats(execute_default_stream(factory, desc, fresh, values));
+      expect_f32_near(output.download(), expected);
+      CUDA_CHECK(
+          cudaMemsetAsync(outputs[0].data(), 0, values.size() * sizeof(float), stream.get()));
+      ASSERT_EQ(task->execute(ctx), OpResult::Ok);
+      CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+      expect_f32_near(output.download(), expected);
+    }
+    // Recompiling the same task as fixed must discard the two-mode domain.
+    ExecutionInvalidation invalidation{[&]() noexcept {
+      for (auto &executable : executables) {
+        CUDA_CHECK_NT(cudaGraphExecDestroy(executable));
+        executable = nullptr;
+      }
+    }};
+    task = factory.update(std::move(task), std::array{desc}, settings(scale, scale * 0.75F),
+                          {.stream = stream.get(), .execution_invalidation = &invalidation});
+    for (auto executable : executables)
+      EXPECT_EQ(executable, nullptr);
+    ASSERT_EQ(task->cuda_graph_mode_count(), 1U);
+    EXPECT_EQ(task->cuda_graph_mode(), 0U);
+    std::atomic<bool> cancelled{false};
+    SyncCtx           fixed{std::span(inputs).first(1), outputs, &cancelled, nullptr, nullptr};
+    ASSERT_EQ(task->execute(fixed), OpResult::Ok);
+    CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+    expect_f32_near(output.download(),
+                    as_floats(execute_default_stream(factory, desc, config, values)));
+  }
+}
+
 TEST_F(FlatfieldExecuteTest, OuterGraphReplaysSigmaUpdatesForSpatialAndFftPaths) {
   using namespace holoflow::core;
   const TDesc        desc = device_desc({8, 8}, DType::F32);

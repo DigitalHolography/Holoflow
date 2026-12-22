@@ -103,7 +103,7 @@ __global__ void quadratic_lens_kernel(const float *r2, const float *z, cuFloatCo
   lens[idx] = make_cuComplex(cos_phase, sin_phase);
 }
 
-__global__ void quadratic_r2_kernel(float *r2, int width, int height, float pixel_size) {
+__global__ void quadratic_r2_kernel(float *r2, int width, int height, float dx, float dy) {
   int col = blockIdx.x * blockDim.x + threadIdx.x;
   int row = blockIdx.y * blockDim.y + threadIdx.y;
   if (col >= width || row >= height)
@@ -114,8 +114,8 @@ __global__ void quadratic_r2_kernel(float *r2, int width, int height, float pixe
   int offset_x = (size - width) / 2;
   int offset_y = (size - height) / 2;
 
-  float x = ((col + offset_x) - size / 2.0f) * pixel_size;
-  float y = ((row + offset_y) - size / 2.0f) * pixel_size;
+  float x = ((col + offset_x) - size / 2.0f) * dx;
+  float y = ((row + offset_y) - size / 2.0f) * dy;
 
   r2[row * width + col] = x * x + y * y;
 }
@@ -127,7 +127,7 @@ DevPtr<float> make_quadratic_r2(const FresnelQinSettings &settings, cudaStream_t
 
   dim3 block_size(16, 16);
   dim3 grid_size((nx + block_size.x - 1) / block_size.x, (ny + block_size.y - 1) / block_size.y);
-  quadratic_r2_kernel<<<grid_size, block_size, 0, stream>>>(d_r2.get(), nx, ny, settings.dx);
+  quadratic_r2_kernel<<<grid_size, block_size, 0, stream>>>(d_r2.get(), nx, ny, settings.dx, settings.dy);
   return d_r2;
 }
 
@@ -154,7 +154,6 @@ FresnelQinFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
   check(settings.lambda > 0.0f, "wavelength must be positive");
   check(settings.dx > 0.0f, "dx must be positive");
   check(settings.dy > 0.0f, "dy must be positive");
-  check(settings.dx == settings.dy, "dx must equal dy");
   check(settings.nx > 0, "nx must be positive");
   check(settings.ny > 0, "ny must be positive");
 

@@ -239,6 +239,7 @@ TemporalWindowFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
       .kind                         = holoflow::core::TaskKind::Async,
       .synchronizes_producer_stream = true,
       .owned_output_pointer_counts  = {1},
+      .retains_history              = true,
   };
 }
 

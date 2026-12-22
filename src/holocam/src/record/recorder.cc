@@ -203,10 +203,8 @@ void RecordingSession::worker(const RecordSettings &settings, size_t buffer_part
           err_msg = std::format("failed to write to disk: {}", e.what());
           failed.store(true, std::memory_order_relaxed);
         }
-        if (!cancelled.stop_requested() && !failed.load(std::memory_order_acquire)) {
+        if (!cancelled.stop_requested() && !failed.load(std::memory_order_acquire))
           finished.fetch_add(1);
-          buffer_flushing_finished_callback_(id_);
-        }
         logger()->info("[RecordingSession::worker::writer_thread] writer thread finished "
                        "(cancelled: {}, failed: {})",
                        cancelled.stop_requested(), failed.load(std::memory_order_acquire));
@@ -224,6 +222,10 @@ void RecordingSession::worker(const RecordSettings &settings, size_t buffer_part
     if (cancelled.stop_requested() || failed.load(std::memory_order_acquire)) {
       remove_incomplete_camera_recording(settings.file_path);
       failure_callback_(id_, err_msg);
+    } else {
+      // The receiver may rebuild the graph immediately. Publish only after close and the
+      // final cancellation check, when teardown can no longer remove the completed file.
+      buffer_flushing_finished_callback_(id_);
     }
     logger()->info("[RecordingSession::worker::worker_thread] worker thread finished (cancelled: "
                    "{}, failed: {})",

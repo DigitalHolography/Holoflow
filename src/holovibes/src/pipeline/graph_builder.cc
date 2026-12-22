@@ -131,7 +131,17 @@ private:
 
   TDesc manual_batch_queue(const char *name, const TDesc &desc, size_t requested_depth,
                            int output_size, int output_stride);
+  TDesc correction_queue(const char *name, const TDesc &input, int depth);
   TDesc processed_display_queue(const TDesc &frame);
+
+  // The compiler localizes shared parameter expressions on either side of queues.
+  TDesc              focus_tensor(holoflow::core::MemLoc location = holoflow::core::MemLoc::Host);
+  std::vector<TDesc> optical_node(std::string_view name, std::string_view kind, const TDesc &input,
+                                  const nlohmann::json &settings);
+  TDesc              optical_flatfield(const TDesc &image, size_t height, size_t width,
+                                       holotask::syncs::FlatfieldSettings settings);
+  TDesc propagate(const TDesc &field, holotask::syncs::FresnelDiffractionSettings settings);
+  std::optional<TDesc> host_focus_;
 
   Settings s_;
   size_t   frame_bytes_            = 0;
@@ -149,6 +159,8 @@ private:
 // -----------------------------------------------------------------------------
 
 namespace {
+
+constexpr float kFlatfieldCutoffConstant = 0.187f;
 
 // Axes of the [N, Nz, Hy, Hx] tensors produced by the time transform.
 constexpr int kBatchAxis     = 0;
@@ -233,6 +245,48 @@ GraphBuilder::failure_graph_dot(const holoflow::core::GraphSpecDumpPreferences &
 
 GraphBuilder::Impl::Impl(const Settings &settings, holoflow::core::Registry &registry)
     : GraphBuilderTasks(registry), s_(settings) {}
+
+GraphBuilder::Impl::TDesc GraphBuilder::Impl::focus_tensor(holoflow::core::MemLoc location) {
+  using holoflow::core::MemLoc;
+  if (location == MemLoc::Host && host_focus_)
+    return *host_focus_;
+  const nlohmann::json spec{
+      {"key", kPropagationDistance}, {"initial", s_.spacial_z}, {"units", "m"},
+      {"mem_loc", location},         {"nonzero", true},         {"positive", s_.autofocus_enabled}};
+  auto z = make_source_sync_node("focus", "semi_constant", "semi_constant", spec).at(0);
+  if (location == MemLoc::Host)
+    host_focus_ = z;
+  return z;
+}
+
+std::vector<GraphBuilder::Impl::TDesc>
+GraphBuilder::Impl::optical_node(std::string_view name, std::string_view kind, const TDesc &input,
+                                 const nlohmann::json &settings) {
+  if (!s_.live_fresnel())
+    return make_unary_sync_node(name, kind, kind, input, settings);
+  const std::array inputs{input, focus_tensor()};
+  return make_nary_sync_node(name, kind, kind, inputs, settings);
+}
+
+GraphBuilder::Impl::TDesc
+GraphBuilder::Impl::propagate(const TDesc                                &field,
+                              holotask::syncs::FresnelDiffractionSettings settings) {
+  return optical_node("fresnel_diffraction", "FresnelDiffraction", field, settings).at(0);
+}
+
+GraphBuilder::Impl::TDesc
+GraphBuilder::Impl::optical_flatfield(const TDesc &image, size_t height, size_t width,
+                                      holotask::syncs::FlatfieldSettings settings) {
+  if (!s_.live_fresnel())
+    return flatfield(image, settings);
+  nlohmann::json config    = settings;
+  config["focus_geometry"] = {
+      {"wavelength", s_.spacial_lambda},
+      {"extent_y", static_cast<float>(height) * s_.pixel_pitch_y},
+      {"extent_x", static_cast<float>(width) * s_.pixel_pitch_x},
+      {"sigma_m", kFlatfieldCutoffConstant * s_.pp_flatfield_cutoff_period_m}};
+  return optical_node("flatfield", "Flatfield", image, config).at(0);
+}
 
 GraphBuilder::Impl::TDesc
 GraphBuilder::Impl::manual_batch_queue(const char *name, const TDesc &desc, size_t requested_depth,
@@ -470,8 +524,8 @@ void GraphBuilder::Impl::build_local_pca_view(const TDesc &H) {
   if (s_.spacial_method != SpacialMethod::NONE) {
     if (s_.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION)
       frames = fresnel_diffraction(frames, {.lambda           = s_.spacial_lambda,
-                                            .dx               = s_.spacial_pixel_size,
-                                            .dy               = s_.spacial_pixel_size,
+                                            .dx               = s_.pixel_pitch_x,
+                                            .dy               = s_.pixel_pitch_y,
                                             .z                = s_.spacial_z,
                                             .axes             = {-2, -1},
                                             .output_magnitude = false});
@@ -498,6 +552,10 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_preprocessing(TDesc H) {
   using Strat  = holotask::syncs::ConversionSettings::Strategy;
   if (H.mem_loc != MemLoc::Device) {
     H = memcpy(H, {holotask::syncs::MemcpySettings::Target::Device});
+  } else if (s_.import_source == ImportSource::HOLOFILE &&
+             s_.load_method == LoadMethod::LOAD_IN_GPU) {
+    // The cached source owns its output. The queue needs a separate writable slot.
+    H = copy(H, {});
   }
   // Always queue this stage, including GPU-cached sources, so input batching and
   // temporal stride scheduling stay identical for every load method.
@@ -643,7 +701,17 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_aberration_correction(const 
   }
 
   // Decouple the final propagation so it can overlap the next Shack-Hartmann iteration.
-  return manual_batch_queue("aberration correction", corrected, 2, 1, 1);
+  return correction_queue("aberration correction", corrected, 2);
+}
+
+GraphBuilder::Impl::TDesc GraphBuilder::Impl::correction_queue(const char *name, const TDesc &input,
+                                                               int depth) {
+  const auto capacity = manual_queue_depth(s_, name, depth);
+  const auto skip     = s_.live_fresnel() ? static_cast<size_t>(s_.pp_accumulation - 1) : 0;
+  return batched_queue(input, {.target_capacity   = static_cast<int>(capacity),
+                               .output_size       = 1,
+                               .output_stride     = 1,
+                               .discard_on_change = skip});
 }
 
 GraphBuilder::Impl::TDesc
@@ -687,8 +755,8 @@ GraphBuilder::Impl::shack_hartmann_geometry(const TDesc &FH) const {
   }
 
   const auto  wavelength           = s_.spacial_lambda;
-  const auto  pixel_pitch_x        = s_.spacial_pixel_size;
-  const auto  pixel_pitch_y        = s_.spacial_pixel_size;
+  const auto  pixel_pitch_x        = s_.pixel_pitch_x;
+  const auto  pixel_pitch_y        = s_.pixel_pitch_y;
   const auto  propagation_distance = s_.spacial_z;
   const auto  width_m  = static_cast<float>(subaperture_width * nb_subapertures) * pixel_pitch_x;
   const auto  height_m = static_cast<float>(subaperture_height * nb_subapertures) * pixel_pitch_y;
@@ -715,7 +783,10 @@ GraphBuilder::Impl::build_shack_hartmann_sensor(const TDesc                 &FH,
       geometry.pixel_pitch_y, geometry.propagation_distance, PhaseReference::GLOBAL);
 
   auto sensor_images = mean(propagated, {{1}, false});
-  sensor_images      = causal_slide_avg(sensor_images, {static_cast<size_t>(s_.pp_accumulation)});
+  sensor_images      = optical_node("causal_slide_avg", "CausalSlidingAverage", sensor_images,
+                                    holotask::syncs::CausalSlidingAverageSettings{
+                                        static_cast<size_t>(s_.pp_accumulation)})
+                           .at(0);
   sensor_images      = fftshift(sensor_images, {{-2, -1}});
 
   if (!s_.pp_flatfield) {
@@ -728,7 +799,8 @@ GraphBuilder::Impl::build_shack_hartmann_sensor(const TDesc                 &FH,
 
   const auto cutoff   = s_.pp_flatfield_cutoff_period_m;
   const auto settings = flatfield_settings_from_cutoff_period(cutoff, dy, dx);
-  sensor_images       = flatfield(sensor_images, settings);
+  sensor_images       = optical_flatfield(sensor_images, geometry.subaperture_height,
+                                          geometry.subaperture_width, settings);
   return sensor_images;
 }
 
@@ -776,7 +848,7 @@ void GraphBuilder::Impl::build_shack_hartmann_view(const TDesc                 &
   display      = transpose(display, {{0, 1, 3, 2, 4}});
   display      = reshape(display, {{1, height, width}});
   display      = convert(display, {Target::U8, Strat::Scaled});
-  display      = manual_batch_queue("Shack-Hartmann display", display, 4, 1, 1);
+  display      = correction_queue("Shack-Hartmann display", display, 4);
   shack_hartmann_display(display, {});
 }
 
@@ -794,7 +866,7 @@ void GraphBuilder::Impl::build_shack_hartmann_xcorr_view(const TDesc            
   display = convert(display, {Target::U8, Strat::Scaled});
   display = transpose(display, {{0, 1, 3, 2, 4}});
   display = reshape(display, {{1, height, width}});
-  display = manual_batch_queue("Shack-Hartmann xcorr display", display, 4, 1, 1);
+  display = correction_queue("Shack-Hartmann xcorr display", display, 4);
   shack_hartmann_xcorr_display(display, {});
 }
 
@@ -845,7 +917,12 @@ GraphBuilder::Impl::build_zernike_correction(const TDesc &FH, const TDesc &slope
   coeffs         = slice(coeffs, {{0, 0, {}}});
   auto height    = static_cast<int>(geometry.frame_height);
   auto width     = static_cast<int>(geometry.frame_width);
-  auto phase     = zernike_phase(coeffs, {s_.autofocus_zernike_orders, height, width, Device});
+  auto phase     = zernike_phase(coeffs, {.indexes = s_.autofocus_zernike_orders,
+                                          .ny      = height,
+                                          .nx      = width,
+                                          .dx      = geometry.pixel_pitch_x,
+                                          .dy      = geometry.pixel_pitch_y,
+                                          .output  = Device});
   auto corrected = correct_phase(FH, phase, correction);
 
   const auto accumulate = [this](auto &cumulative, const auto &value) {
@@ -864,8 +941,6 @@ GraphBuilder::Impl::build_zernike_correction(const TDesc &FH, const TDesc &slope
 
 void GraphBuilder::Impl::build_zernike_outputs(const AberrationCorrectionState &state,
                                                const ShackHartmannGeometry     &geometry) {
-  auto Host = holotask::syncs::MemcpySettings::Target::Host;
-
   HOLOVIBES_CHECK(state.cumulative_coeffs_gpu.has_value());
   HOLOVIBES_CHECK(state.cumulative_phase_gpu.has_value());
 
@@ -873,26 +948,35 @@ void GraphBuilder::Impl::build_zernike_outputs(const AberrationCorrectionState &
   const auto &phase  = *state.cumulative_phase_gpu;
 
   auto coeffs_reshaped = reshape(coeffs, {{1, static_cast<int64_t>(coeffs.shape.at(0))}});
-  auto queue      = manual_batch_queue("Zernike coefficients display", coeffs_reshaped, 4, 1, 1);
+  auto queue           = correction_queue("Zernike coefficients display", coeffs_reshaped, 4);
   coeffs_reshaped = reshape(queue, {{static_cast<int64_t>(coeffs.shape.at(0))}});
   zernike_coefficients_display(coeffs_reshaped, {s_.autofocus_zernike_orders});
 
   if (s_.view_zernike_metrics) {
-    auto coeffs_host = memcpy(coeffs_reshaped, {Host});
-    zernike_history_display(coeffs_host, {
-                                             s_.autofocus_zernike_orders,
-                                             s_.signal_plot_time_window_seconds,
-                                             s_.signal_plot_sample_time_seconds(),
-                                             static_cast<size_t>(s_.pp_accumulation - 1),
-                                         });
+    const tasks::sinks::DisplaySignalHistorySettings history{
+        s_.autofocus_zernike_orders, s_.signal_plot_time_window_seconds,
+        s_.signal_plot_sample_time_seconds(),
+        s_.live_fresnel() ? 0 : static_cast<size_t>(s_.pp_accumulation - 1)};
+    // Let the history sink synchronize its download before it reads the coefficients.
+    optical_node("zernike_history_display", "DisplaySignalHistory", coeffs_reshaped, history);
   }
 
   const bool defocus_included =
       std::ranges::find(s_.autofocus_zernike_orders, 4) != s_.autofocus_zernike_orders.end();
 
   if (defocus_included) {
-    zernike_defocus_z_prop(coeffs, {s_.autofocus_zernike_orders, geometry.wavelength,
-                                    geometry.propagation_distance, geometry.pupil_radius_m});
+    const holotask::syncs::ZernikeDefocusZPropSettings settings{
+        s_.autofocus_zernike_orders, geometry.wavelength, geometry.propagation_distance,
+        geometry.pupil_radius_m};
+    if (s_.live_fresnel()) {
+      nlohmann::json config       = settings;
+      config["discard_on_change"] = s_.pp_accumulation - 1;
+      const std::array inputs{coeffs, focus_tensor()};
+      make_nary_async_node("zernike_defocus_z_prop", "ZernikeDefocusZProp", "ZernikeDefocusZProp",
+                           inputs, config);
+    } else {
+      zernike_defocus_z_prop(coeffs, settings);
+    }
   }
 
   if (s_.view_zernike_phase) {
@@ -901,7 +985,7 @@ void GraphBuilder::Impl::build_zernike_outputs(const AberrationCorrectionState &
     auto display = copy(phase, {});
     display      = wrap2pi(display, {});
     display      = reshape(display, {{1, height, width}});
-    display      = manual_batch_queue("Zernike phase display", display, 4, 1, 1);
+    display      = correction_queue("Zernike phase display", display, 4);
     zernike_phase_display(display, {});
   }
 }
@@ -909,18 +993,21 @@ void GraphBuilder::Impl::build_zernike_outputs(const AberrationCorrectionState &
 GraphBuilder::Impl::TDesc GraphBuilder::Impl::short_time_fresnel_diffraction(
     const TDesc &field, size_t win_w, size_t win_h, size_t stride_x, size_t stride_y, float lam,
     float dx, float dy, float z_prop, PhaseReference phase_ref, bool skip_phase_shift) {
-  return GraphBuilderTasks::short_time_fresnel_diffraction(field,
-                                                           {.lambda           = lam,
-                                                            .dx               = dx,
-                                                            .dy               = dy,
-                                                            .z                = z_prop,
-                                                            .win_h            = win_h,
-                                                            .win_w            = win_w,
-                                                            .stride_y         = stride_y,
-                                                            .stride_x         = stride_x,
-                                                            .phase_ref        = phase_ref,
-                                                            .skip_phase_shift = skip_phase_shift,
-                                                            .output_magnitude = true});
+  const holotask::syncs::ShortTimeFresnelDiffractionSettings settings{.lambda    = lam,
+                                                                      .dx        = dx,
+                                                                      .dy        = dy,
+                                                                      .z         = z_prop,
+                                                                      .win_h     = win_h,
+                                                                      .win_w     = win_w,
+                                                                      .stride_y  = stride_y,
+                                                                      .stride_x  = stride_x,
+                                                                      .phase_ref = phase_ref,
+                                                                      .skip_phase_shift =
+                                                                          skip_phase_shift,
+                                                                      .output_magnitude = true};
+  return optical_node("short_time_fresnel_diffraction", "ShortTimeFresnelDiffraction", field,
+                      settings)
+      .at(0);
 }
 
 GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_spatial_propagation(const TDesc &FH) {
@@ -937,14 +1024,14 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_spatial_propagation(const TD
         (!s_.filter_2d || enable_f16_filter2d) && s_.moment_type == MomentType::M0 &&
         FH.shape[FH.rank() - 2] == 320 && FH.shape.back() == 512;
     fused_spatial_mean_ = use_half && fuse_fresnel_mean;
-    return fresnel_diffraction(FH, {.lambda           = s_.spacial_lambda,
-                                    .dx               = s_.spacial_pixel_size,
-                                    .dy               = s_.spacial_pixel_size,
-                                    .z                = s_.spacial_z,
-                                    .axes             = {-2, -1},
-                                    .output_magnitude = true,
-                                    .use_fused_f16    = use_half,
-                                    .reduce_magnitude = fused_spatial_mean_});
+    return propagate(FH, {.lambda           = s_.spacial_lambda,
+                          .dx               = s_.pixel_pitch_x,
+                          .dy               = s_.pixel_pitch_y,
+                          .z                = s_.spacial_z,
+                          .axes             = {-2, -1},
+                          .output_magnitude = true,
+                          .use_fused_f16    = use_half,
+                          .reduce_magnitude = fused_spatial_mean_});
   }
 
   if (s_.spacial_method == SpacialMethod::ANGULAR_SPECTRUM) {
@@ -966,8 +1053,8 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_spatial_propagation(const TD
     }
 
     return angular_spectrum(FH, {.lambda  = s_.spacial_lambda,
-                                 .dx      = s_.spacial_pixel_size,
-                                 .dy      = s_.spacial_pixel_size,
+                                 .dx      = s_.pixel_pitch_x,
+                                 .dy      = s_.pixel_pitch_y,
                                  .z       = s_.spacial_z,
                                  .filter  = filter,
                                  .padding = padding});
@@ -980,7 +1067,8 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::fresnel_diffraction_numpy(const TD
   if (FH.shape.size() < 2) {
     throw std::invalid_argument("NumPy Fresnel diffraction requires at least two dimensions");
   }
-  if (s_.spacial_lambda <= 0.0f || s_.spacial_z == 0.0f || s_.spacial_pixel_size <= 0.0f) {
+  if (s_.spacial_lambda <= 0.0f || s_.spacial_z == 0.0f || s_.pixel_pitch_x <= 0.0f ||
+      s_.pixel_pitch_y <= 0.0f) {
     throw std::invalid_argument("NumPy Fresnel diffraction requires valid optical parameters");
   }
 
@@ -990,29 +1078,30 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::fresnel_diffraction_numpy(const TD
   const auto   offset_x = static_cast<double>((size - width) / 2);
   const auto   offset_y = static_cast<double>((size - height) / 2);
   const auto   half     = static_cast<double>(size) / 2.0;
-  const auto   dx       = static_cast<double>(s_.spacial_pixel_size);
 
-  const auto coordinate = [&](size_t extent, double offset) {
-    const double start = (offset - half) * dx;
-    const double stop  = start + (static_cast<double>(extent) - 0.5) * dx;
+  const auto coordinate = [&](size_t extent, double offset, double pitch) {
+    const double start = (offset - half) * pitch;
+    const double stop  = start + (static_cast<double>(extent) - 0.5) * pitch;
     return arange({.start  = start,
                    .stop   = stop,
-                   .step   = dx,
+                   .step   = pitch,
                    .dtype  = holoflow::core::DType::F32,
                    .device = holoflow::core::MemLoc::Device});
   };
 
-  const auto                 x = coordinate(width, offset_x);
-  const auto                 y = coordinate(height, offset_y);
+  const auto                 x = coordinate(width, offset_x, s_.pixel_pitch_x);
+  const auto                 y = coordinate(height, offset_y, s_.pixel_pitch_y);
   const std::array<TDesc, 2> axes{x, y};
   const auto                 grids = meshgrid(axes, {.indexing = holonp::MeshgridIndexing::XY});
   const auto                 radius_squared = add(square(grids[0], {}), square(grids[1], {}), {});
 
-  const auto phase_scale =
-      asarray({.value  = static_cast<double>(std::numbers::pi_v<float>) /
-                         (static_cast<double>(s_.spacial_lambda) * s_.spacial_z),
-               .dtype  = holoflow::core::DType::F32,
-               .device = holoflow::core::MemLoc::Device});
+  auto phase_scale = asarray(
+      {.value = static_cast<double>(std::numbers::pi_v<float>) /
+                (static_cast<double>(s_.spacial_lambda) * (s_.live_fresnel() ? 1.f : s_.spacial_z)),
+       .dtype = holoflow::core::DType::F32,
+       .device = holoflow::core::MemLoc::Device});
+  if (s_.live_fresnel())
+    phase_scale = divide(phase_scale, focus_tensor(holoflow::core::MemLoc::Device), {});
   const auto imaginary = asarray({.value  = 0.0,
                                   .imag   = 1.0,
                                   .dtype  = holoflow::core::DType::CF32,
@@ -1095,9 +1184,9 @@ void GraphBuilder::Impl::build_spatial_contrast_view(const TDesc &frames) {
     result = fftshift(result, {{-2, -1}});
   if (s_.pp_flatfield) {
     // Spatial contrast uses the camera grid for flatfield filtering.
-    const auto pitch = s_.spacial_pixel_size;
-    result           = flatfield(result, flatfield_settings_from_cutoff_period(
-                                             s_.pp_flatfield_cutoff_period_m, pitch, pitch));
+    result =
+        flatfield(result, flatfield_settings_from_cutoff_period(
+                              s_.pp_flatfield_cutoff_period_m, s_.pixel_pitch_y, s_.pixel_pitch_x));
   }
   build_xy_output(result, 0, true);
 }
@@ -1145,7 +1234,8 @@ void GraphBuilder::Impl::build_xy_post_processing(TDesc result, const TDesc &FH_
   if (s_.pp_flatfield) {
     auto cutoff         = s_.pp_flatfield_cutoff_period_m;
     const auto [dy, dx] = post_propagation_pitch(s_, FH_z);
-    result              = flatfield(result, flatfield_settings_from_cutoff_period(cutoff, dy, dx));
+    result = optical_flatfield(result, FH_z.shape.at(FH_z.rank() - 2), FH_z.shape.back(),
+                               flatfield_settings_from_cutoff_period(cutoff, dy, dx));
   }
 
   // Average the small temporal batch before registration and preview accumulation.
@@ -1155,7 +1245,9 @@ void GraphBuilder::Impl::build_xy_post_processing(TDesc result, const TDesc &FH_
   if (s_.pp_registration) {
     using Target        = holotask::syncs::ConversionSettings::Target;
     using Strat         = holotask::syncs::ConversionSettings::Strategy;
-    const auto outputs  = registration_outputs(result, {.radius = s_.pp_registration_radius});
+    const auto outputs =
+        optical_node("registration", "Registration", result,
+                     holotask::syncs::RegistrationSettings{.radius = s_.pp_registration_radius});
     result              = outputs.at(0);
     auto output_display = fftshift(outputs.at(1), {{-2, -1}});
     output_display      = normalize(output_display, {{-2, -1}, 0.0f, 255.0f});
@@ -1188,7 +1280,19 @@ void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
 
   auto slide_settings =
     SlidingAverageSettings{target_capacity_frames, window_size, discard_first};
-  result              = slide_avg(result, slide_settings);
+  if (s_.live_fresnel()) {
+    // Each revision starts with empty private history. Older committed results remain readable.
+    if (window_size > 1)
+      result = optical_node("output_average", "CausalSlidingAverage", result,
+                            holotask::syncs::CausalSlidingAverageSettings{window_size, true})
+                   .at(0);
+    result = batched_queue(result, {.target_capacity   = static_cast<int>(target_capacity_frames),
+                                    .output_size       = 1,
+                                    .output_stride     = 1,
+                                    .discard_on_change = window_size - 1});
+  } else {
+    result = slide_avg(result, slide_settings);
+  }
 
   if (s_.pp_convolution) {
     throw std::logic_error{"Convolution is currently not supported"};
@@ -1232,7 +1336,13 @@ void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
       if (s_.recording_format == "npy") {
         npyfile_write(result_rec, {path, count, true});
       } else if (s_.recording_format == "holo") {
-        holofile_write(result_rec, {path, count, settings_to_old_json(s_), true});
+        auto metadata = settings_to_old_json(s_);
+        if (s_.records_fresnel_pitch()) {
+          // Store the reconstructed image spacing. The writer converts metres to micrometres.
+          const auto [dy, dx]             = post_propagation_pitch(s_, result_rec);
+          metadata["info"]["pixel_pitch"] = {{"x", dx}, {"y", dy}};
+        }
+        holofile_write(result_rec, {path, count, std::move(metadata), true});
       } else {
         const bool resize_to_square = s_.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION;
         ffmpeg_write(result_rec, {path, count, s_.input_sampling_frequency_hz / s_.time_stride,
@@ -1248,7 +1358,16 @@ void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
   preview = measure_preview(preview, single_frame ? 1 : s_.time_window, window_size, discard_first,
                             s_.autofocus_enabled && !s_.autofocus_zernike_orders.empty(),
                             single_frame ? 1 : s_.time_stride);
-  xy_processed_display(preview, {});
+  if (s_.live_fresnel()) {
+    host_focus_.reset();
+    auto presented                                         = focus_tensor();
+    g_[presented.producer->vertex].settings["acknowledge"] = window_size > 1;
+    const std::array inputs{preview, presented};
+    make_nary_sync_node("xy_processed_display", "DisplayTensorXY", "DisplayTensorXY", inputs,
+                        tasks::sinks::DisplayTensorSettings{});
+  } else {
+    xy_processed_display(preview, {});
+  }
 }
 
 GraphBuilder::Impl::TDesc GraphBuilder::Impl::processed_display_queue(const TDesc &frame) {
@@ -1315,8 +1434,6 @@ void GraphBuilder::Impl::build_3d_cuts(const TDesc &FH_z) {
 
 namespace {
 
-constexpr float kFlatfieldCutoffConstant = 0.187f;
-
 holotask::syncs::FlatfieldSettings flatfield_settings_from_cutoff_period(float cutoff_period_m,
                                                                          float dy_m, float dx_m) {
   if (cutoff_period_m <= 0.0f || dy_m <= 0.0f || dx_m <= 0.0f) {
@@ -1356,11 +1473,11 @@ std::pair<float, float> post_propagation_pitch(const Settings              &sett
   if (settings.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION) {
     const auto rank = desc.shape.size();
     return fresnel_1fft_output_pitch(settings.spacial_lambda, settings.spacial_z,
-                                     settings.spacial_pixel_size, settings.spacial_pixel_size,
+                                     settings.pixel_pitch_y, settings.pixel_pitch_x,
                                      desc.shape.at(rank - 2), desc.shape.at(rank - 1));
   }
 
-  return {settings.spacial_pixel_size, settings.spacial_pixel_size};
+  return {settings.pixel_pitch_y, settings.pixel_pitch_x};
 }
 
 } // namespace

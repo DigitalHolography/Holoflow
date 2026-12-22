@@ -69,6 +69,7 @@ inline Result result(Inputs in, std::vector<hc::TDesc> out, bool alias = false) 
 inline Result pure_result(Inputs in, std::vector<hc::TDesc> out, bool alias = false) {
   auto r                         = result(in, std::move(out), alias);
   r.supports_constant_evaluation = true;
+  r.supports_on_change           = true;
   return r;
 }
 template <class T> T *ptr(hc::TView &v) { return reinterpret_cast<T *>(v.data()); }

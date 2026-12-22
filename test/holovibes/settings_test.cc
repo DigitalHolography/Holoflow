@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <QApplication>
 #include <QFile>
 #include <QTemporaryDir>
 
@@ -23,6 +24,8 @@
 
 #include "pipeline/validation.hh"
 #include "settings_loader.hh"
+#include "ui/recording_updates.hh"
+#include "ui/widgets/image_rendering_widget.hh"
 
 namespace holovibes::pipeline {
 
@@ -34,6 +37,96 @@ bool has_issue(const ValidationResult &result, std::string_view code) {
 }
 
 } // namespace
+
+TEST(PixelPitchSettingsTest, PreservesBothAxesAndLegacySquarePixels) {
+  Settings settings{};
+  settings.pixel_pitch_x = 6.75e-6f;
+  settings.pixel_pitch_y = 20e-6f;
+  auto json              = settings_to_old_json(settings);
+  auto restored          = old_json_to_settings(json, Settings{});
+  EXPECT_FLOAT_EQ(restored.pixel_pitch_x, settings.pixel_pitch_x);
+  EXPECT_FLOAT_EQ(restored.pixel_pitch_y, settings.pixel_pitch_y);
+  auto &pitch = json["info"]["pixel_pitch"];
+  pitch.erase("y");
+  restored = old_json_to_settings(json, Settings{});
+  EXPECT_FLOAT_EQ(restored.pixel_pitch_y, settings.pixel_pitch_x);
+  pitch    = 8e-6f;
+  restored = old_json_to_settings(json, Settings{});
+  EXPECT_FLOAT_EQ(restored.pixel_pitch_x, 8e-6f);
+  EXPECT_FLOAT_EQ(restored.pixel_pitch_y, 8e-6f);
+
+  // Holofile footer values are already in the units used by the import widget.
+  pitch         = {{"x", 6.75f}, {"y", 20.f}};
+  const auto um = read_pixel_pitch(json["info"]);
+  ASSERT_TRUE(um);
+  EXPECT_FLOAT_EQ(um->first, 6.75f);
+  EXPECT_FLOAT_EQ(um->second, 20.f);
+}
+
+TEST(FocusSettingsTest, DefersAllEditsUntilLastCameraWriterFinishes) {
+  ui::RecordingUpdates updates;
+  EXPECT_FALSE(updates.defer_if_busy(false));
+  EXPECT_TRUE(updates.defer_if_busy(true)); // Start request queued.
+  updates.camera_started();
+  EXPECT_TRUE(updates.defer_if_busy(false)); // Acquisition finished, still flushing.
+  EXPECT_TRUE(updates.defer_if_busy(false)); // Reverting an edit must also avoid a restart.
+  updates.camera_started();
+  updates.camera_finished();
+  EXPECT_TRUE(updates.defer_if_busy(false));
+  updates.camera_finished();
+  EXPECT_TRUE(updates.pending());
+  EXPECT_FALSE(updates.defer_if_busy(false));
+  EXPECT_FALSE(updates.pending());
+}
+
+TEST(FocusSettingsTest, UsesLiveFocusForOpticalPreviewAndRebuildsForRecording) {
+  Settings settings{};
+  settings.spacial_method = SpacialMethod::FRESNEL_DIFFRACTION;
+  EXPECT_FALSE(settings.focus_requires_graph_update());
+  settings.autofocus_enabled = true;
+  settings.pp_flatfield      = true;
+  settings.fresnel_use_numpy = true;
+  EXPECT_FALSE(settings.focus_requires_graph_update());
+  settings.recording_method = RecordingMethod::PROCESSED;
+  EXPECT_TRUE(settings.focus_requires_graph_update());
+  settings.recording_method = RecordingMethod::RAW;
+  EXPECT_TRUE(settings.focus_requires_graph_update());
+}
+
+TEST(Filter2DSettingsTest, DistinguishesLegacyDefaultAndExplicitRadius) {
+  Settings settings{};
+  settings.filter_r_outer    = 1024;
+  settings.filter_outer_auto = false;
+  auto json                  = settings_to_old_json(settings);
+  EXPECT_FALSE(old_json_to_settings(json, Settings{}).filter_outer_auto);
+  auto &filter = json["compute_settings"]["image_rendering"]["filter2d"];
+  filter.erase("outer_auto");
+  EXPECT_TRUE(old_json_to_settings(json, Settings{}).filter_outer_auto);
+  filter["outer_radius"] = 123;
+  EXPECT_FALSE(old_json_to_settings(json, Settings{}).filter_outer_auto);
+}
+
+TEST(Filter2DSettingsTest, FollowsSourceAndPaddingUntilManuallyEdited) {
+  int          argc   = 3;
+  char         name[] = "holovibes_test", option[] = "-platform", platform[] = "offscreen";
+  char        *argv[] = {name, option, platform, nullptr};
+  QApplication application(argc, argv);
+  ui::ImageRenderingWidget widget;
+  widget.update_filter_outer_default({512, 320});
+  EXPECT_EQ(widget.get_filter_outer(), 302);
+  widget.update_filter_outer_default({800, 600});
+  EXPECT_EQ(widget.get_filter_outer(), 500);
+  widget.set_space_transform("Angular Spectrum");
+  widget.set_asp_padding_enabled(true);
+  widget.set_asp_padded_width(1600);
+  widget.set_asp_padded_height(1200);
+  widget.update_filter_outer_default({800, 600});
+  EXPECT_EQ(widget.get_filter_outer(), 1002);
+  widget.filter_2d_outer_spin()->setValue(99);
+  widget.set_space_transform("Fresnel Diffraction");
+  widget.update_filter_outer_default({1600, 900});
+  EXPECT_EQ(widget.get_filter_outer(), 99);
+}
 
 TEST(HolofileSettingsTest, OnlyExplicitFooterLimitsOverridePlaybackRate) {
   Settings defaults{};

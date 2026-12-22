@@ -100,6 +100,8 @@ using IndexTupleSet = std::set<IndexTuple>;
 struct SectionPlan {
   std::vector<StorageDomain> domains;
   std::vector<IndexTuple>    tuples;
+  std::vector<SectionCudaGraphs::ModeDomain> mode_domains;
+  size_t                                     modes_per_address = 1;
   nlohmann::json             report;
   std::string                fatal;
   bool                       cache_was_enabled = false;
@@ -242,10 +244,12 @@ size_t discard_obsolete_variants(SectionCudaGraphs &current, const SectionCudaGr
                                  const std::set<PointerTuple> &desired);
 
 void record_variant(GraphContext &context, const Section &section, SectionCudaGraphs &graphs,
-                    const PointerTuple &tuple, TaskTraceNames names, nlohmann::json &report);
+                    const PointerTuple &tuple, size_t mode, TaskTraceNames names,
+                    nlohmann::json &report);
 
 void record_section_tasks(GraphContext &context, const Section &section, StorageBindings &bindings,
-                          cudaGraph_t graph, TaskTraceNames names, nlohmann::json &report);
+                          cudaGraph_t graph, size_t mode, size_t mode_count, TaskTraceNames names,
+                          nlohmann::json &report);
 
 StorageBindings make_variant_bindings(GraphContext &context, const SectionCudaGraphs &graphs,
                                       const PointerTuple &tuple);
@@ -385,7 +389,19 @@ void write_section_cuda_graph_diagnostics(const ExecResouces &resources) {
 
 SectionCudaGraphs::~SectionCudaGraphs() { clear(); }
 
-// Return the prepared graph variant matching the section's current storage addresses.
+// Combine local mode digits in the same topological order used during recording.
+size_t SectionCudaGraphs::mode_index() const {
+  size_t mode = 0;
+  for (const auto &domain : mode_domains) {
+    const auto local = domain.task->cuda_graph_mode();
+    if (local >= domain.count)
+      throw std::logic_error("Invalid CUDA graph mode for " + domain.name);
+    mode = mode * domain.count + local;
+  }
+  return mode;
+}
+
+// Return the prepared graph group matching the section's current storage addresses.
 std::optional<size_t> SectionCudaGraphs::variant(const StorageMap &storages) const {
   const auto tuple = current_pointer_tuple(storage_ids, storages);
   const auto found = tuple_indices.find(tuple);
@@ -402,6 +418,11 @@ nlohmann::json SectionCudaGraphs::snapshot() const {
 
   auto result                      = diagnostics;
   result["launches"]               = launches.load(std::memory_order_relaxed);
+  if (!mode_launches.empty()) {
+    auto &counts = result["mode_launches"] = nlohmann::json::array();
+    for (const auto &count : mode_launches)
+      counts.push_back(count.load(std::memory_order_relaxed));
+  }
   result["ordinary_iterations"]    = ordinary_iterations.load(std::memory_order_relaxed);
   result["pointer_misses"]         = pointer_misses.load(std::memory_order_relaxed);
   result["tuple_misses"]           = tuple_misses.load(std::memory_order_relaxed);
@@ -457,6 +478,8 @@ void SectionCudaGraphs::clear() noexcept {
   executables.clear();
   executable_node_counts.clear();
   tuple_indices.clear();
+  mode_domains.clear(); // Tasks can be destroyed immediately after invalidation.
+  modes_per_address = 1;
   node_count = 0;
   enabled    = false;
 }
@@ -579,9 +602,15 @@ SectionPlan inspect_section(GraphContext &context, const Section &section,
   // planning ill-defined.
   if (!has_unknown_count && plan.fatal.empty() && !storage_ids.empty() &&
       context.resources.max_section_cuda_graphs != 0) {
-    plan_tuples(plan, context.resources.max_section_cuda_graphs);
+    const auto limit = context.resources.max_section_cuda_graphs;
+    if (!plan.modes_per_address || plan.modes_per_address > limit)
+      block_tuple_planning(plan, "Task modes exceed graph limit");
+    else
+      plan_tuples(plan, limit / plan.modes_per_address);
   }
 
+  plan.report["modes_per_address"] = plan.modes_per_address;
+  plan.report["address_tuples"]    = plan.tuples.size();
   if (plan.eligible())
     enumerate_pointer_domains(context, section, owners, plan);
 
@@ -605,6 +634,18 @@ std::set<size_t> inspect_tasks(GraphContext &context, const Section &section, Se
     auto       *instance = context.resources.tasks.at(node.spec.name).get();
     auto       *task     = static_cast<core::ISyncTask *>(instance);
 
+    const auto count = task->cuda_graph_mode_count();
+    if (count == 0) {
+      plan.invalid(node.spec.name + " must declare a positive CUDA graph mode count");
+    } else if (count > 1) {
+      if (node.infer.requires_semi_constant_inputs.empty())
+        plan.invalid(node.spec.name + " must bind a parameter to select CUDA graph modes");
+      plan.mode_domains.push_back({node.spec.name, count, task});
+      if (plan.modes_per_address > std::numeric_limits<size_t>::max() / count)
+        plan.modes_per_address = 0; // Unrepresentable product, ordinary execution only.
+      else
+        plan.modes_per_address *= count;
+    }
     const bool supports_cuda_graph = task->supports_cuda_graph();
     const bool owns_output =
         std::ranges::any_of(node.infer.owned_outputs, [](bool owned) { return owned; });
@@ -612,6 +653,7 @@ std::set<size_t> inspect_tasks(GraphContext &context, const Section &section, Se
     plan.report["tasks"].push_back({{"name", node.spec.name},
                                     {"kind", node.spec.kind},
                                     {"supports_cuda_graph", supports_cuda_graph},
+                                    {"mode_count", count},
                                     {"owns_output", owns_output}});
 
     if (!supports_cuda_graph || owns_output)
@@ -1094,7 +1136,14 @@ void prepare_section(GraphContext &context, const Section &section, SectionPlan 
     install_graph_cache(graphs, replacement);
   }
 
-  graphs.variant_count   = plan.tuples.size();
+  // Snapshot readers use the diagnostic mutex. Section workers are stopped during refresh.
+  {
+    std::lock_guard lock(graphs.diagnostic_mutex);
+    const auto count = graphs.enabled && plan.modes_per_address > 1 ? plan.modes_per_address : 0;
+    if (graphs.mode_launches.size() != count)
+      graphs.mode_launches = std::vector<std::atomic<uint64_t>>(count);
+  }
+  graphs.variant_count   = plan.tuples.size() * plan.modes_per_address;
   graphs.fallback_reason = report["fallback_reason"].get<std::string>();
   graphs.construction_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -1111,8 +1160,10 @@ bool cached_tuples_match(const SectionPlan &plan, const SectionCudaGraphs &graph
   // before that inspection is eligible for retention; runtime fallback must take the normal path.
   if (!plan.cache_was_enabled || graphs.storage_ids.size() != plan.domains.size() ||
       graphs.tuple_indices.size() != plan.tuples.size() ||
-      graphs.executables.size() != plan.tuples.size() ||
-      graphs.executable_node_counts.size() != plan.tuples.size())
+      graphs.mode_domains != plan.mode_domains ||
+      graphs.executables.size() != plan.tuples.size() * plan.modes_per_address ||
+      graphs.executable_node_counts.size() != graphs.executables.size() ||
+      std::ranges::any_of(graphs.executables, [](auto handle) { return !handle; }))
     return false;
 
   for (size_t i = 0; i < plan.domains.size(); ++i) {
@@ -1125,8 +1176,8 @@ bool cached_tuples_match(const SectionPlan &plan, const SectionCudaGraphs &graph
     for (size_t i = 0; i < indices.size(); ++i)
       tuple[i] = reinterpret_cast<uintptr_t>(plan.domains[i].pointers.at(indices[i]));
     const auto found = graphs.tuple_indices.find(tuple);
-    if (found == graphs.tuple_indices.end() || found->second >= graphs.executables.size() ||
-        !graphs.executables[found->second])
+    if (found == graphs.tuple_indices.end() ||
+        found->second > graphs.executables.size() - plan.modes_per_address)
       return false;
   }
 
@@ -1144,8 +1195,8 @@ void build_graph_variants(GraphContext &context, const Section &section, Section
 
   stats.discarded = discard_obsolete_variants(current, replacement, desired_set);
 
-  replacement.executables.reserve(desired.size());
-  replacement.executable_node_counts.reserve(desired.size());
+  replacement.executables.reserve(desired.size() * plan.modes_per_address);
+  replacement.executable_node_counts.reserve(desired.size() * plan.modes_per_address);
 
   // Every pointer variant records the same tasks in section order.
   std::vector<tracing::RegisteredTraceName> names;
@@ -1161,21 +1212,23 @@ void build_graph_variants(GraphContext &context, const Section &section, Section
     replacement.tuple_indices.emplace(tuple, replacement.executables.size());
 
     const auto old = current.tuple_indices.find(tuple);
-    if (old != current.tuple_indices.end() && current.executables[old->second]) {
-      replacement.executables.push_back(current.executables[old->second]);
-      current.executables[old->second] = nullptr;
-      replacement.executable_node_counts.push_back(current.executable_node_counts[old->second]);
-      replacement.node_count += current.executable_node_counts[old->second];
-      ++stats.reused;
-      continue;
-    }
+    for (size_t mode = 0; mode < plan.modes_per_address; ++mode) {
+      if (old != current.tuple_indices.end() && current.executables[old->second + mode]) {
+        const auto i = old->second + mode;
+        replacement.executables.push_back(std::exchange(current.executables[i], nullptr));
+        replacement.executable_node_counts.push_back(current.executable_node_counts[i]);
+        replacement.node_count += current.executable_node_counts[i];
+        ++stats.reused;
+        continue;
+      }
 
-    tracing::ScopedTrace variant_trace(
-        std::format("Prepare CUDA Graph Variant {}", replacement.executables.size()), "detail",
-        tracing::TraceTarget::PerfettoOnly);
-    plan.report["variant_index"] = replacement.executables.size();
-    record_variant(context, section, replacement, tuple, names, plan.report);
-    ++stats.created;
+      tracing::ScopedTrace variant_trace(
+          std::format("Prepare CUDA Graph Variant {}", replacement.executables.size()), "detail",
+          tracing::TraceTarget::PerfettoOnly);
+      plan.report["variant_index"] = replacement.executables.size();
+      record_variant(context, section, replacement, tuple, mode, names, plan.report);
+      ++stats.created;
+    }
   }
 
   plan.report["failure_stage"] = "";
@@ -1211,15 +1264,25 @@ size_t discard_obsolete_variants(SectionCudaGraphs &current, const SectionCudaGr
                                  const std::set<PointerTuple> &desired) {
   tracing::ScopedTrace trace("Discard Obsolete CUDA Graph Variants", "detail");
   size_t               discarded    = 0;
-  const bool           same_domains = current.storage_ids == replacement.storage_ids;
+  if (current.storage_ids != replacement.storage_ids ||
+      current.mode_domains != replacement.mode_domains) {
+    const auto count = current.executables.size();
+    current.clear();
+    return count;
+  }
 
   for (const auto &[tuple, index] : current.tuple_indices) {
-    if (same_domains && desired.contains(tuple))
+    if (desired.contains(tuple))
       continue;
 
-    CUDA_CHECK_NT(cudaGraphExecDestroy(current.executables[index]));
-    current.executables[index] = nullptr;
-    ++discarded;
+    for (size_t mode = 0; mode < current.modes_per_address; ++mode) {
+      auto &handle = current.executables[index + mode];
+      if (handle) {
+        CUDA_CHECK_NT(cudaGraphExecDestroy(handle));
+        handle = nullptr;
+        ++discarded;
+      }
+    }
   }
 
   return discarded;
@@ -1234,7 +1297,8 @@ size_t discard_obsolete_variants(SectionCudaGraphs &current, const SectionCudaGr
 // invalidated stream capture may transfer ownership, destroy the original graph, or return a
 // replacement graph.
 void record_variant(GraphContext &context, const Section &section, SectionCudaGraphs &graphs,
-                    const PointerTuple &tuple, TaskTraceNames names, nlohmann::json &report) {
+                    const PointerTuple &tuple, size_t mode, TaskTraceNames names,
+                    nlohmann::json &report) {
   auto bindings = make_variant_bindings(context, graphs, tuple);
 
   cudaGraph_t     graph      = nullptr;
@@ -1251,7 +1315,8 @@ void record_variant(GraphContext &context, const Section &section, SectionCudaGr
       capturing = true;
     }
 
-    record_section_tasks(context, section, bindings, graph, names, report);
+    record_section_tasks(context, section, bindings, graph, mode, graphs.modes_per_address, names,
+                         report);
 
     report["failure_stage"] = "capture_end";
     cudaGraph_t captured    = nullptr;
@@ -1310,7 +1375,8 @@ void record_variant(GraphContext &context, const Section &section, SectionCudaGr
 // Ask every synchronous task in topological order to record its CUDA work into the active section
 // capture. Task errors are annotated with the task name before leaving the recording layer.
 void record_section_tasks(GraphContext &context, const Section &section, StorageBindings &bindings,
-                          cudaGraph_t graph, TaskTraceNames names, nlohmann::json &report) {
+                          cudaGraph_t graph, size_t mode, size_t mode_count, TaskTraceNames names,
+                          nlohmann::json &report) {
   tracing::ScopedTrace trace("Record CUDA Graph Tasks", "detail", tracing::TraceTarget::PerfettoOnly);
   for (size_t i = 0; i < section.sync_topo.size(); ++i) {
     const auto          &node = context.graph[section.sync_topo[i]];
@@ -1325,6 +1391,15 @@ void record_section_tasks(GraphContext &context, const Section &section, Storage
     try {
       auto *instance = context.resources.tasks.at(node.spec.name).get();
       auto *task     = static_cast<core::ISyncTask *>(instance);
+      // Decode the most significant digit first. Each task records only its own mode.
+      const auto count = task->cuda_graph_mode_count();
+      if (!count || mode_count % count)
+        throw std::logic_error("CUDA graph mode domain changed during recording");
+      if (count > 1) {
+        mode_count /= count;
+        graph_context.mode = mode / mode_count;
+        mode %= mode_count;
+      }
       task->record_cuda_graph(graph_context);
     } catch (const std::exception &error) {
       throw std::runtime_error(std::format("{}: {}", node.spec.name, error.what()));
@@ -1405,6 +1480,8 @@ size_t validate_recorded_graph(cudaGraph_t graph) {
 
 // Initialize the immutable pointer-domain metadata of a replacement graph cache.
 void initialize_graph_cache_domains(const SectionPlan &plan, SectionCudaGraphs &graphs) {
+  graphs.mode_domains      = plan.mode_domains;
+  graphs.modes_per_address = plan.modes_per_address;
   graphs.storage_ids.reserve(plan.domains.size());
   graphs.pointers.reserve(plan.domains.size());
 
@@ -1419,6 +1496,8 @@ void initialize_graph_cache_domains(const SectionPlan &plan, SectionCudaGraphs &
 void install_graph_cache(SectionCudaGraphs &destination, SectionCudaGraphs &source) {
   tracing::ScopedTrace trace("Install CUDA Graph Cache", "detail");
   destination.clear();
+  destination.mode_domains           = std::move(source.mode_domains);
+  destination.modes_per_address      = source.modes_per_address;
   destination.storage_ids            = std::move(source.storage_ids);
   destination.pointers               = std::move(source.pointers);
   destination.tuple_indices          = std::move(source.tuple_indices);

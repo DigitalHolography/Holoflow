@@ -401,6 +401,7 @@ DualReaderBatchQueueFactory::infer(std::span<const holoflow::core::TDesc> input_
       .owned_output_pointer_counts = {slots, slots + (delay != 0 ? 1 : 0), std::nullopt},
       .supports_prequeued_push     = true,
       .supports_prequeued_pop      = true,
+      .retains_history             = true,
   };
 }
 

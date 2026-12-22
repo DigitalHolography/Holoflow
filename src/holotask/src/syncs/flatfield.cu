@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "distance_input.hh"
 #include "holotask/syncs/flatfield.hh"
 
 #include <algorithm>
@@ -216,6 +217,25 @@ bool should_use_fft_flatfield(int height, int width, size_t kernel_y_size, size_
   // The spatial path preserves the exact clamp-at-edge behavior for small kernels. Large kernels
   // use the analytic Fourier-domain Gaussian high-pass to avoid O(pixels * kernel radius) work.
   return height > 1 && width > 1 && std::max(kernel_y_size, kernel_x_size) >= kMinFftKernelSize;
+}
+
+// Both the full frame and each Shack-Hartmann window have their own physical extent.
+struct FocusGeometry {
+  float wavelength;
+  float extent_y;
+  float extent_x;
+  float sigma_m;
+
+  FlatfieldSettings at(float z) const {
+    const auto scale = wavelength * std::abs(z);
+    return {sigma_m / (scale / extent_y), sigma_m / (scale / extent_x)};
+  }
+};
+
+FocusGeometry focus_geometry(const nlohmann::json &settings) {
+  const auto &geometry = settings.at("focus_geometry");
+  return {geometry.at("wavelength").get<float>(), geometry.at("extent_y").get<float>(),
+          geometry.at("extent_x").get<float>(), geometry.at("sigma_m").get<float>()};
 }
 
 __global__ void gaussian_horizontal_kernel(const float *__restrict__ input,
@@ -439,17 +459,27 @@ public:
 
   bool supports_cuda_graph() const noexcept override { return true; }
 
+  bool live() const noexcept { return geometry_.has_value(); }
+
+  size_t cuda_graph_mode_count() const noexcept override {
+    return live() && height_ > 1 && width_ > 1 ? 2 : 1;
+  }
+  size_t cuda_graph_mode() const noexcept override {
+    return cuda_graph_mode_count() == 2 && use_fft_ ? 1 : 0;
+  }
+
   void record_cuda_graph(holoflow::core::CudaGraphCtx &ctx) override {
     std::atomic<bool>       cancelled{false};
     holoflow::core::SyncCtx execution{ctx.inputs, ctx.outputs, &cancelled, nullptr, nullptr};
-    (void)enqueue(execution);
+    // Capture each topology without changing the mode selected for ordinary execution.
+    (void)enqueue(execution, cuda_graph_mode_count() == 2 ? ctx.mode == 1 : use_fft_);
   }
 
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
-    const GraphAddresses addresses{ctx.inputs[0].data(), ctx.outputs[0].data()};
-    if (stream_ == nullptr) {
+    // A live fallback must not build a second, task-local graph cache on a slider move.
+    if (live() || stream_ == nullptr)
       return enqueue(ctx);
-    }
+    const GraphAddresses addresses{ctx.inputs[0].data(), ctx.outputs[0].data()};
 
     cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
     CUDA_CHECK(cudaStreamIsCapturing(stream_, &capture_status));
@@ -466,7 +496,7 @@ public:
     }
     graph_capture_enabled_ = true;
     stream_                = stream;
-    if (use_fft_) {
+    if (fwd_plan_) {
       CUFFT_CHECK(cufftSetStream(fwd_plan_->get(), stream_));
       CUFFT_CHECK(cufftSetStream(inv_plan_->get(), stream_));
     }
@@ -493,6 +523,17 @@ public:
     highpass_lto_      = std::move(highpass_lto);
   }
 
+  void set_geometry(FocusGeometry geometry) { geometry_ = geometry; }
+
+  void prepare_parameters(holoflow::core::SyncCtx &ctx) override {
+    const auto next = geometry_->at(detail::distance(ctx.inputs[1]));
+    if (next == settings_)
+      return;
+    use_fft_ = should_use_fft_flatfield(height_, width_, gaussian_kernel_size(next.sigma_y),
+                                        gaussian_kernel_size(next.sigma_x));
+    update_settings(next, stream_);
+  }
+
   void update_settings(const FlatfieldSettings &settings, cudaStream_t stream) {
     update_stream(stream);
 
@@ -514,6 +555,7 @@ public:
 private:
   // The FFT graph's opaque cuFFT nodes embed buffer addresses, so cache the finite set of rotating
   // pipeline buffers instead of attempting node-parameter updates.
+  std::optional<FocusGeometry> geometry_;
   static constexpr size_t fft_graph_cache_capacity = 128;
 
   void update_spatial_settings(const FlatfieldSettings &settings) {
@@ -543,11 +585,13 @@ private:
                                cudaMemcpyHostToDevice, stream_));
   }
 
-  holoflow::core::OpResult enqueue(holoflow::core::SyncCtx &ctx) {
+  holoflow::core::OpResult enqueue(holoflow::core::SyncCtx &ctx) { return enqueue(ctx, use_fft_); }
+
+  holoflow::core::OpResult enqueue(holoflow::core::SyncCtx &ctx, bool fft) {
     auto *idata = reinterpret_cast<float *>(ctx.inputs[0].data());
     auto *odata = reinterpret_cast<float *>(ctx.outputs[0].data());
 
-    if (use_fft_) {
+    if (fft) {
       CUFFT_CHECK(cufftXtExec(fwd_plan_->get(), idata, d_spectrum_.get(), CUFFT_FORWARD));
       CUFFT_CHECK(cufftXtExec(inv_plan_->get(), d_spectrum_.get(), odata, CUFFT_INVERSE));
       return holoflow::core::OpResult::Ok;
@@ -684,6 +728,24 @@ private:
 holoflow::core::InferResult
 FlatfieldFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
                         const nlohmann::json                  &jsettings) const {
+  if (input_descs.size() == 2) {
+    auto result = infer(input_descs.first(1), jsettings);
+    detail::bind_distance(result, input_descs[1]);
+    const auto  geometry        = focus_geometry(jsettings);
+    const auto &shape           = input_descs.front().shape;
+    const bool  one_dimensional = shape[shape.size() - 2] == 1 || shape.back() == 1;
+    result.validate_parameter   = [geometry, one_dimensional](float z) {
+      auto            next      = geometry.at(z);
+      constexpr float max_sigma = static_cast<float>(INT_MAX / 8);
+      for (float sigma : {next.sigma_y, next.sigma_x})
+        if (!(sigma > 0 && sigma < max_sigma))
+          throw std::invalid_argument("Invalid distance for flatfield");
+      if (one_dimensional &&
+          gaussian_kernel_size(std::max(next.sigma_y, next.sigma_x)) > kMinFftKernelSize)
+        throw std::out_of_range("Focus change exceeds the 1D spatial filter capacity");
+    };
+    return result;
+  }
   const auto settings = jsettings.get<FlatfieldSettings>();
 
   check(input_descs.size() == 1, "expected exactly one input");
@@ -729,7 +791,10 @@ FlatfieldFactory::create(std::span<const holoflow::core::TDesc> input_descs,
   auto task = std::make_unique<Flatfield>(settings, idesc, idesc.num_elements(), height, width,
                                           use_fft, ctx.stream);
 
-  if (use_fft) {
+  if (input_descs.size() == 2)
+    task->set_geometry(focus_geometry(jsettings));
+  const bool dual_mode = task->cuda_graph_mode_count() == 2;
+  if (use_fft || dual_mode) {
     const int filter_width = width / 2 + 1;
     auto      highpass_lto = highpass_callback_lto(width, height);
     auto      d_spectrum   = curaii::make_unique_device_ptr<cuFloatComplex>(
@@ -770,11 +835,14 @@ FlatfieldFactory::create(std::span<const holoflow::core::TDesc> input_descs,
 
     task->set_fft_data(std::move(fwd_plan), std::move(inv_plan), std::move(d_spectrum),
                        std::move(d_caller_info), highpass_lto.take());
-    return task;
+    if (!dual_mode)
+      return task;
   }
 
-  const auto kernel_y = make_gaussian_kernel(settings.sigma_y);
-  const auto kernel_x = make_gaussian_kernel(settings.sigma_x);
+  // An initially inactive spatial branch needs valid bindings for capture. Its first
+  // selection uploads the real coefficients before launch, regardless of the initial FFT sigma.
+  const auto kernel_y = use_fft ? std::vector<float>{1.F} : make_gaussian_kernel(settings.sigma_y);
+  const auto kernel_x = use_fft ? std::vector<float>{1.F} : make_gaussian_kernel(settings.sigma_x);
 
   // Reserve enough room for every normal 2-D spatial kernel so sigma changes do not usually
   // require a device allocation. Degenerate 1-D inputs can grow beyond this and are handled by
@@ -810,8 +878,8 @@ FlatfieldFactory::update(std::unique_ptr<holoflow::core::ISyncTask> old_task,
   (void)this->infer(input_descs, jsettings);
 
   auto *old_flatfield = dynamic_cast<Flatfield *>(old_task.get());
-  if (old_flatfield == nullptr) {
-    logger()->debug("[FlatfieldFactory::update] old task is not a Flatfield; creating new task");
+  if (!old_flatfield || old_flatfield->live() || input_descs.size() == 2) {
+    // Switching between fixed and live configurations changes the capture domain.
     ctx.invalidate_execution();
     return create(input_descs, jsettings, ctx);
   }

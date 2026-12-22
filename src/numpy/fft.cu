@@ -263,7 +263,9 @@ struct Shift {
   static Result infer(Inputs in, const Json &j) {
     require(in.size() == 1, "fftshift operand count");
     (void)mask(in[0], j);
-    return result(in, {dense(in[0].shape, in[0].dtype)});
+    auto r               = result(in, {dense(in[0].shape, in[0].dtype)});
+    r.supports_on_change = true;
+    return r;
   }
   static Launch prepare(const Result &r, const Json &j, cudaStream_t s) {
     auto a    = r.input_descs[0];

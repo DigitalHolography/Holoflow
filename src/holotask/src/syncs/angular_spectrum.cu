@@ -242,14 +242,14 @@ __device__ cuFloatComplex apply_transfer_function_callback(
 // -------------------------------------------------------------------------------------------------
 
 __global__ void spectral_lens_kernel(cuFloatComplex *lens, int width, int height, float lambda,
-                                     float z, float pixel_size) {
+                                     float z, float dx, float dy) {
   int col = blockIdx.x * blockDim.x + threadIdx.x;
   int row = blockIdx.y * blockDim.y + threadIdx.y;
   if (col >= width || row >= height)
     return;
 
-  float du = 1.0f / (width * pixel_size);
-  float dv = 1.0f / (height * pixel_size);
+  float du = 1.0f / (width * dx);
+  float dv = 1.0f / (height * dy);
   float u  = (col - width / 2) * du;
   float v  = (row - height / 2) * dv;
 
@@ -353,7 +353,7 @@ DevPtr<cuFloatComplex> make_transfer_function(int width, int height,
   dim3 block(16, 16);
   dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
   spectral_lens_kernel<<<grid, block>>>(d_transfer_function.get(), width, height, settings.lambda,
-                                        settings.z, settings.dx);
+                                        settings.z, settings.dx, settings.dy);
 
   if (settings.filter.has_value()) {
     const auto &f = settings.filter.value();
@@ -462,7 +462,6 @@ AngularSpectrumFactory::infer(std::span<const holoflow::core::TDesc> input_descs
   check(settings.lambda > 0.0f, "wavelength must be positive");
   check(settings.dx > 0.0f, "dx must be positive");
   check(settings.dy > 0.0f, "dy must be positive");
-  check(settings.dx == settings.dy, "dx must equal dy");
   if (settings.padding.has_value()) {
     const auto &padding = settings.padding.value();
     const auto  height  = static_cast<int64_t>(idesc.shape[idesc.rank() - 2]);

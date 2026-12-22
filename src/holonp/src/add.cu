@@ -161,12 +161,13 @@ holoflow::core::InferResult AddFactory::infer(std::span<const holoflow::core::TD
   holoflow::core::TDesc o(out_shape, a.dtype, holoflow::core::MemLoc::Device);
 
   return holoflow::core::InferResult{
-      .input_descs   = {a, b},
-      .output_descs  = {o},
-      .in_place      = {},
-      .owned_inputs  = {false, false},
-      .owned_outputs = {false},
-      .kind          = holoflow::core::TaskKind::Sync,
+      .input_descs        = {a, b},
+      .output_descs       = {o},
+      .in_place           = {},
+      .owned_inputs       = {false, false},
+      .owned_outputs      = {false},
+      .kind               = holoflow::core::TaskKind::Sync,
+      .supports_on_change = true,
   };
 }
 

@@ -30,6 +30,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QMessageBox>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStackedLayout>
 #include <QStandardPaths>
@@ -39,6 +40,7 @@
 #include "holofile/holofile.hh"
 #include "logger.hh"
 #include "pipeline/settings.hh"
+#include "settings_loader.hh"
 
 namespace holovibes::ui {
 
@@ -57,7 +59,7 @@ QComboBox *create_combo_box(QWidget *parent, const QStringList &items) {
   return combo_box;
 }
 
-constexpr int kLargeSpinMax = 1024 * 1024;
+constexpr double kDefaultPixelPitchUm = 20.0;
 
 } // namespace
 
@@ -76,7 +78,21 @@ std::optional<int> ImportWidget::get_fps_limit() const {
   return fps_spin_->value();
 }
 double ImportWidget::get_sampling_frequency_hz() const { return sampling_frequency_spin_->value(); }
-double ImportWidget::get_pixel_space_size() const { return pixel_space_size_spin_->value(); }
+double ImportWidget::pixel_pitch_x_um() const { return pitch_x_spin_->value(); }
+double ImportWidget::pixel_pitch_y_um() const { return pitch_y_spin_->value(); }
+
+void ImportWidget::set_pixel_pitch_um(double dx, double dy) {
+  const QSignalBlocker x(pitch_x_spin_), y(pitch_y_spin_);
+  // Processed Fresnel files can have much larger pitches than the sensor.
+  const auto set_axis = [](QDoubleSpinBox *spin, double pitch) {
+    if (pitch > spin->maximum())
+      spin->setMaximum(pitch);
+    spin->setValue(pitch);
+  };
+  set_axis(pitch_x_spin_, dx);
+  set_axis(pitch_y_spin_, dy);
+  emit settings_changed();
+}
 int    ImportWidget::get_start_index() const { return start_index_spin_->value(); }
 int    ImportWidget::get_end_index() const { return end_index_spin_->value(); }
 QString ImportWidget::get_load_method() const { return load_method_combo_->currentText(); }
@@ -119,7 +135,6 @@ QPushButton    *ImportWidget::start_button() { return start_button_; }
 QPushButton    *ImportWidget::stop_button() { return stop_button_; }
 QSpinBox       *ImportWidget::fps_spin() { return fps_spin_; }
 QDoubleSpinBox *ImportWidget::sampling_frequency_spin() { return sampling_frequency_spin_; }
-QDoubleSpinBox *ImportWidget::pixel_space_size_spin() { return pixel_space_size_spin_; }
 QSpinBox       *ImportWidget::start_index_spin() { return start_index_spin_; }
 QSpinBox       *ImportWidget::end_index_spin() { return end_index_spin_; }
 QComboBox      *ImportWidget::load_method_combo() { return load_method_combo_; }
@@ -169,17 +184,21 @@ void ImportWidget::setup_ui() {
   frequency_layout->addWidget(sampling_frequency_spin_);
   main_layout->addWidget(sampling_frequency_row);
 
-  auto *pixel_space_size_row = new QWidget(this);
-  auto *pixel_pitch_layout   = new QHBoxLayout(pixel_space_size_row);
-  pixel_pitch_layout->setContentsMargins(0, 0, 0, 0);
-  pixel_pitch_layout->addWidget(new QLabel("Pixel space size", this));
-  pixel_space_size_spin_ = new QDoubleSpinBox(this);
-  pixel_space_size_spin_->setRange(1.0e-3, 1.0e3);
-  pixel_space_size_spin_->setDecimals(2);
-  pixel_space_size_spin_->setValue(20);
-  pixel_space_size_spin_->setSuffix(" um");
-  pixel_pitch_layout->addWidget(pixel_space_size_spin_);
-  main_layout->addWidget(pixel_space_size_row);
+  main_layout->addWidget(new QLabel(tr("Pixel pitch (\u00b5m)"), this));
+  auto *pitch_layout = new QHBoxLayout();
+  const auto add_pitch = [&](const QString &axis) {
+    auto *spin = new QDoubleSpinBox(this);
+    spin->setDecimals(6);
+    spin->setRange(1.0e-6, 1.0e3);
+    spin->setValue(kDefaultPixelPitchUm);
+    spin->setPrefix(axis);
+    spin->setKeyboardTracking(false);
+    pitch_layout->addWidget(spin);
+    return spin;
+  };
+  pitch_y_spin_ = add_pitch(QStringLiteral("dy "));
+  pitch_x_spin_ = add_pitch(QStringLiteral("dx "));
+  main_layout->addLayout(pitch_layout);
 
   auto *button_layout = new QHBoxLayout();
   start_button_       = new QPushButton("Start", this);
@@ -210,13 +229,12 @@ void ImportWidget::connect_signals() {
           &ImportWidget::browse_camera_config);
 
   // Emit settings_changed for all control changes
-  connect(file_line_edit_, &QLineEdit::editingFinished, this, &ImportWidget::update_source);
   connect(fps_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
           &ImportWidget::settings_changed);
   connect(sampling_frequency_spin_, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
           &ImportWidget::settings_changed);
-  connect(pixel_space_size_spin_, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
-          &ImportWidget::settings_changed);
+  for (auto *pitch : {pitch_x_spin_, pitch_y_spin_})
+    connect(pitch, &QDoubleSpinBox::valueChanged, this, &ImportWidget::settings_changed);
   connect(start_index_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
           &ImportWidget::settings_changed);
   connect(end_index_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
@@ -423,8 +441,6 @@ void ImportWidget::clear_validation_styles() {
 }
 
 void ImportWidget::update_source() {
-  constexpr double default_spacial_pixel_size = 20.0;
-
   std::map<std::string, pipeline::ImportSource> source_from_str{
       {"Ametek S710 Euresys Coaxlink Octo",
        pipeline::ImportSource::AMETEK_S710_EURESYS_COAXLINK_OCTO},
@@ -434,21 +450,21 @@ void ImportWidget::update_source() {
        pipeline::ImportSource::AMETEK_S991_EURESYS_COAXLINK_QSFP},
   };
 
-  auto spacial_pixel_size = default_spacial_pixel_size;
+  double dx = kDefaultPixelPitchUm, dy = kDefaultPixelPitchUm;
   if (!is_camera_mode()) {
     if (is_source_valid()) {
       auto load_path = get_file_path().toStdString();
       try {
-        auto reader = holofile::Reader(load_path);
-        auto footer = reader.footer();
-        spacial_pixel_size =
-            footer->pipeline_settings.at("info").at("pixel_pitch").at("x").get<float>();
-        logger()->debug("[ImportWidget::update_source] read spacial_pixel_size from file {}um ",
-                        spacial_pixel_size);
+        if (const auto footer = holofile::Reader(load_path).footer()) {
+          if (auto pitch = pipeline::read_pixel_pitch(footer->pipeline_settings.at("info"))) {
+            dx = pitch->first;
+            dy = pitch->second;
+          }
+        }
       } catch (const std::exception &error) {
         logger()->warn("[ImportWidget::update_source] could not read pixel pitch from {}: {}; "
                        "using default={}",
-                       load_path, error.what(), default_spacial_pixel_size);
+                       load_path, error.what(), kDefaultPixelPitchUm);
       }
     }
   } else {
@@ -456,10 +472,9 @@ void ImportWidget::update_source() {
     auto    name        = pipeline::to_string(source_from_str.at(source.toStdString()));
     auto    pixel_pitch = holocam::name_to_info.at(name).pixel_size;
 
-    spacial_pixel_size = pixel_pitch;
+    dx = dy = pixel_pitch;
   }
 
-  pixel_space_size_spin_->setValue(spacial_pixel_size);
-  emit settings_changed();
+  set_pixel_pitch_um(dx, dy);
 }
 } // namespace holovibes::ui

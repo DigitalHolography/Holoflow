@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "distance_input.hh"
 #include "fresnel_callback_source.hh"
 #include "fresnel_diffraction/fused_f16.hh"
 #include "holotask/syncs/fresnel_diffraction.hh"
@@ -288,7 +289,7 @@ CachedLto apply_lens_lto(bool is_fast, std::string_view input_type, unsigned int
 // -------------------------------------------------------------------------------------------------
 
 __global__ void quadratic_lens_kernel(cuFloatComplex *lens, int width, int height, float lambda,
-                                      float z, float pixel_size) {
+                                      float z, float dx, float dy) {
   int col = blockIdx.x * blockDim.x + threadIdx.x;
   int row = blockIdx.y * blockDim.y + threadIdx.y;
   if (col >= width || row >= height)
@@ -297,8 +298,8 @@ __global__ void quadratic_lens_kernel(cuFloatComplex *lens, int width, int heigh
   int   size     = width > height ? width : height;
   int   offset_x = (size - width) / 2;
   int   offset_y = (size - height) / 2;
-  float x        = ((col + offset_x) - size / 2.0f) * pixel_size;
-  float y        = ((row + offset_y) - size / 2.0f) * pixel_size;
+  float x        = ((col + offset_x) - size / 2.0f) * dx;
+  float y        = ((row + offset_y) - size / 2.0f) * dy;
 
   float phase             = CUDART_PI_F / (lambda * z) * (x * x + y * y);
   lens[row * width + col] = make_cuComplex(cosf(phase), sinf(phase));
@@ -309,7 +310,7 @@ void update_quadratic_lens(cuFloatComplex *lens, int width, int height,
   dim3 block(16, 16);
   dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
   quadratic_lens_kernel<<<grid, block, 0, stream>>>(lens, width, height, settings.lambda,
-                                                    settings.z, settings.dx);
+                                                    settings.z, settings.dx, settings.dy);
 }
 
 DevPtr<cuFloatComplex> make_quadratic_lens(int width, int height,
@@ -394,7 +395,7 @@ public:
 
     const detail::FresnelCudaGraph::Addresses addresses{
         ctx.inputs[0].data(), ctx.outputs[0].data(),
-        ctx.inputs.size() == 2 ? ctx.inputs[1].data() : nullptr};
+        detail::has_external_lens(ctx.inputs) ? ctx.inputs[1].data() : nullptr};
     cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
     CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
     if (capture_status != cudaStreamCaptureStatusNone)
@@ -427,8 +428,9 @@ public:
   holoflow::core::OpResult enqueue(holoflow::core::SyncCtx &ctx) {
     auto *idata_base = reinterpret_cast<uint8_t *>(ctx.inputs[0].data());
     auto *odata_base = reinterpret_cast<uint8_t *>(ctx.outputs[0].data());
-    auto *lens =
-        ctx.inputs.size() == 2 ? reinterpret_cast<cuFloatComplex *>(ctx.inputs[1].data()) : nullptr;
+    auto *lens       = detail::has_external_lens(ctx.inputs)
+                           ? reinterpret_cast<cuFloatComplex *>(ctx.inputs[1].data())
+                           : nullptr;
     if (lens && !settings.output_magnitude)
       set_magnitude_output_kernel<<<1, 1, 0, stream>>>(
           static_cast<ApplyLensCallerInfo *>(d_caller_info.get()), nullptr, lens);
@@ -460,8 +462,15 @@ public:
   }
 
   // -- Update utilities ---------------------------------------------------------------------------
+  void prepare_parameters(holoflow::core::SyncCtx &ctx) override {
+    auto next = settings;
+    next.z    = detail::distance(ctx.inputs[1]);
+    if (next.z != settings.z)
+      update_propagation_distance(next, stream);
+  }
+
   void process_focus_updates(holoflow::core::SyncCtx &ctx) {
-    if (!ctx.event_reader)
+    if (ctx.inputs.size() == 2 || !ctx.event_reader)
       return;
 
     std::unique_lock lock(focus_mutex, std::try_to_lock);
@@ -547,6 +556,9 @@ public:
       magnitudes_ = std::make_unique<holoflow::core::Tensor>(inference.output_descs[0]);
     legacy_ = factory.create(std::span<const holoflow::core::TDesc>(&desc, 1), settings, ctx);
   }
+  void prepare_parameters(holoflow::core::SyncCtx &ctx) override {
+    legacy_->prepare_parameters(ctx);
+  }
   ~LegacyHalfFresnel() override { CUDA_CHECK_NT(cudaStreamSynchronize(stream_)); }
   void prepare_cuda_graph_launch(holoflow::core::SyncCtx &ctx) override {
     legacy_->prepare_cuda_graph_launch(ctx);
@@ -597,6 +609,11 @@ bool same_settings_except_z(FresnelDiffractionSettings lhs, FresnelDiffractionSe
 holoflow::core::InferResult
 FresnelDiffractionFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
                                  const nlohmann::json                  &jsettings) const {
+  if (input_descs.size() == 2) {
+    auto result = infer(input_descs.first(1), jsettings);
+    detail::bind_distance(result, input_descs[1]);
+    return result;
+  }
   auto settings = jsettings.get<FresnelDiffractionSettings>();
 
   // clang-format off
@@ -617,7 +634,6 @@ FresnelDiffractionFactory::infer(std::span<const holoflow::core::TDesc> input_de
   check(settings.lambda > 0.0f, "wavelength must be positive");
   check(settings.dx > 0.0f, "dx must be positive");
   check(settings.dy > 0.0f, "dy must be positive");
-  check(settings.dx == settings.dy, "dx must equal dy");
   // clang-format on
 
   holoflow::core::TDesc odesc;
@@ -649,6 +665,10 @@ std::unique_ptr<holoflow::core::ISyncTask>
 FresnelDiffractionFactory::create(std::span<const holoflow::core::TDesc> input_descs,
                                   const nlohmann::json                  &jsettings,
                                   const holoflow::core::SyncCreateCtx   &ctx) const {
+  if (input_descs.size() == 2) {
+    (void)infer(input_descs, jsettings);
+    input_descs = input_descs.first(1);
+  }
   return create_with_lens(input_descs, jsettings, ctx, {}, {});
 }
 
@@ -668,6 +688,8 @@ std::unique_ptr<holoflow::core::ISyncTask> FresnelDiffractionFactory::create_wit
                                      idesc.shape, holoflow::core::DType::F32, idesc.mem_loc)},
                                  jsettings)
                    : this->infer(input_descs, jsettings);
+  check(!external_lens || requested.output_magnitude || requested.skip_phase_shift,
+        "An external input lens cannot supply the complex output phase");
   if (external_lens && requested.use_fused_f16)
     return create_fused_f16_fresnel(input_descs[0], requested, ctx, true, load, store);
   if (requested.use_fused_f16 && supports_fused_f16_fresnel(input_descs[0], requested)) {

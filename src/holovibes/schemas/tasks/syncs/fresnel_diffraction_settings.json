@@ -11,11 +11,11 @@
     },
     "dx": {
       "type": "number",
-      "description": "Pixel pitch in meters along X. Must satisfy:\n- dx > 0\n- dx = dy"
+      "description": "Pixel pitch in meters along X. Must satisfy:\n- dx > 0"
     },
     "dy": {
       "type": "number",
-      "description": "Pixel pitch in meters along Y. Must satisfy:\n- dy > 0\n- dy = dx"
+      "description": "Pixel pitch in meters along Y. Must satisfy:\n- dy > 0"
     },
     "z": {
       "type": "number",

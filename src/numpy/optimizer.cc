@@ -922,7 +922,8 @@ void regions(const Graph &g, const hc::Registry &registry, std::span<const Verte
   for (auto v : order) {
     rank.emplace(v, rank.size());
     const auto &node = g[v];
-    if (node.infer.constness == hc::ConstInferenceState::Constant ||
+    if (node.on_change || !node.infer.requires_semi_constant_inputs.empty() ||
+        node.infer.constness == hc::ConstInferenceState::Constant ||
         !registry.is_sync_registered(node.spec.kind) || node.infer.output_descs.size() != 1 ||
         in_degree(v, g) != node.infer.input_descs.size())
       continue;

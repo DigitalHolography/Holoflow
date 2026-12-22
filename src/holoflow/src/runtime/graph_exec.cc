@@ -15,6 +15,7 @@
 #define NOMINMAX
 
 #include "holoflow/runtime/graph_exec.hh"
+#include "../core/parameter.hh"
 #include "holoflow/runtime/diagnostics.hh"
 #include "holoflow/runtime/tracing.hh"
 
@@ -57,6 +58,16 @@
 
 namespace holoflow::runtime {
 namespace {
+
+bool inputs_changed(const NodePlan &node, const core::ParameterSnapshot &prev,
+                    const core::ParameterSnapshot &next) {
+  if (!prev.values)
+    return true;
+  return prev.revision != next.revision &&
+         std::ranges::any_of(node.parameter_keys, [&](const auto &key) {
+           return prev.values->at(key) != next.values->at(key);
+         });
+}
 
 inline std::string node_context_msg(const holoflow::runtime::GraphPlan             &g,
                                     holoflow::runtime::GraphPlan::vertex_descriptor v,
@@ -238,6 +249,12 @@ public:
   [[nodiscard]] std::optional<holoflow_event::Event> ui_try_receive() noexcept;
 
   void prepare_cuda_graph_launch(const Section &section);
+  void               prepare_parameters(const Section &section, core::ParameterSnapshot &snapshot);
+  size_t             prepared_mode(const Section &section, const SectionCudaGraphs &graphs);
+  [[nodiscard]] bool has_parameter(std::string_view key) const noexcept {
+    return parameter_sources_.contains(key);
+  }
+  void set_parameters(const nlohmann::json &values);
 
   /// Run every node pause callback for a section on that section's worker thread.
   void pause_section(const Section &section);
@@ -354,6 +371,18 @@ private:
   std::atomic<bool>     paused_{false};
   std::atomic<bool>     aborted_{false};
   bool                  tasks_cancelled_ = false;
+  std::map<std::string, std::vector<GraphPlan::vertex_descriptor>, std::less<>> parameter_sources_;
+  std::mutex                                                                    parameter_mutex_;
+  std::shared_ptr<const core::ParameterValues>                                  requested_;
+  std::atomic<bool>                                                             pending_edit_{true};
+  std::optional<GraphPlan::vertex_descriptor>                                   acknowledgement_;
+  std::atomic<uint64_t>                                                         acknowledged_{0};
+  core::ParameterSnapshot admitted_; ///< Only touched by the single admission section.
+  struct PreparedRevision {
+    uint64_t              revision = 0;
+    std::optional<size_t> mode;
+  };
+  std::vector<PreparedRevision> prepared_revisions_;
   struct SectionCheckpoint {
     enum class Stage { AcquireSync, AcquireProducer, Pop, Compute, Barrier, Push, Release };
     Stage                                     stage               = Stage::AcquireSync;
@@ -365,6 +394,8 @@ private:
     size_t                                    const_output_port   = 0;
     bool                                      computation_started = false;
     bool                                      graph_submitted     = false;
+    size_t                                    mode                = 0;
+    core::ParameterSnapshot                   parameter;
     std::vector<GraphPlan::vertex_descriptor> produced;
     std::vector<GraphPlan::vertex_descriptor> completed_const_nodes;
   };
@@ -384,7 +415,10 @@ private:
     cudaEvent_t              done                        = nullptr;
     std::vector<Reservation> pushes, pops;
     bool                     acquired  = false;
+    bool                     prepared  = false;
+    core::ParameterSnapshot  parameter;
     size_t                   next_sync = 0;
+    size_t                   mode      = 0;
     // Storage is shared by task contexts. Save addresses, rather than copying mutable TViews.
     std::vector<std::pair<core::Storage *, std::byte *>> bindings;
     struct OwnedOutput {
@@ -552,8 +586,24 @@ Scheduler::Impl::Impl(const GraphPlan &graph, const std::vector<Section> &sectio
   node_eof_.assign(num_vertices(graph_), 0);
   node_ran_.assign(num_vertices(graph_), 0);
   producer_closed_.assign(num_vertices(graph_), 0);
-  for (const auto v : boost::make_iterator_range(vertices(graph_)))
+  auto initial = std::make_shared<core::ParameterValues>();
+  for (const auto v : boost::make_iterator_range(vertices(graph_))) {
     finite_mode_ |= graph_[v].infer.finite_source;
+    if (graph_[v].spec.kind == "semi_constant") {
+      const auto &settings = graph_[v].spec.settings;
+      if (settings.value("acknowledge", false)) {
+        if (acknowledgement_)
+          throw std::invalid_argument("Multiple parameter acknowledgement points");
+        acknowledgement_ = v;
+      }
+      const auto key = settings.at("key").get<std::string>();
+      parameter_sources_[key].push_back(v);
+      initial->emplace(
+          key, core::ParameterEntry{core::encode_parameter(settings, settings.at("initial"))});
+    }
+  }
+  requested_ = std::move(initial);
+  prepared_revisions_.resize(sections_.size());
   prequeues_.resize(sections_.size());
   section_traces_.reserve(sections_.size());
   for (const auto &section : sections_)
@@ -640,9 +690,13 @@ void Scheduler::Impl::start() {
   tracing::ScopedTrace trace("Scheduler Start", "scheduler", tracing::TraceTarget::PerfettoOnly);
   logger()->info("[Scheduler::start] Starting scheduler");
   stream_epoch_.store(0, std::memory_order_release);
-  if (running_.exchange(true)) {
-    logger()->warn("[Scheduler::start] Scheduler is already running");
-    return;
+  {
+    // A finite run freezes its parameters before any worker can admit a packet.
+    std::lock_guard lock(parameter_mutex_);
+    if (running_.exchange(true)) {
+      logger()->warn("[Scheduler::start] Scheduler is already running");
+      return;
+    }
   }
 
   const bool resume = paused_.exchange(false) && !aborted_.load();
@@ -989,7 +1043,8 @@ bool Scheduler::Impl::inputs_closed(GraphPlan::vertex_descriptor v) const {
   size_t open = 0, closed = 0;
   for (auto e : boost::make_iterator_range(in_edges(v, graph_))) {
     const auto upstream = source(e, graph_);
-    if (graph_[upstream].infer.constness == core::ConstInferenceState::Constant)
+    if (graph_[upstream].on_change ||
+        graph_[upstream].infer.constness == core::ConstInferenceState::Constant)
       continue;
     if (node_eof_[upstream])
       ++closed;
@@ -1093,6 +1148,8 @@ void Scheduler::Impl::retire_prequeued(int section_id, bool cleanup) {
   slot.pops.clear();
   slot.bindings.clear();
   slot.acquired  = false;
+  slot.prepared  = false;
+  slot.parameter = {};
   slot.next_sync = 0;
   state.head     = (state.head + 1) % state.slots.size();
   --state.size;
@@ -1156,6 +1213,7 @@ bool Scheduler::Impl::run_prequeued_section(int section_id) {
   detail::PrequeueNvtxCondition pressure;
   using Phase         = detail::PrequeueNvtxPhase;
   const auto rollback = [&](InFlight &slot) {
+    slot.parameter         = {};
     const auto cancel_pops = [&] {
       for (auto it = slot.pops.rbegin(); it != slot.pops.rend(); ++it)
         std::get<AsyncRt>(node_rts_.at(it->node)).task->cancel_output_group(it->group, it->ticket);
@@ -1264,6 +1322,8 @@ bool Scheduler::Impl::run_prequeued_section(int section_id) {
                                          std::chrono::steady_clock::now() - started)
                                          .count()),
                group});
+          if (section.parameter_input == v)
+            slot.parameter = ctx.parameter;
           for (size_t i = 0; i < views.size(); ++i) {
             const auto port = groups.empty() ? i : groups[group][i];
             if (graph_[v].infer.owned_outputs[port]) {
@@ -1343,12 +1403,17 @@ bool Scheduler::Impl::run_prequeued_section(int section_id) {
           continue;
         return false;
       }
+      if (!slot.prepared && (section.parameter_input || !section.prepare_topo.empty())) {
+        prepare_parameters(section, slot.parameter);
+        slot.prepared = true;
+      }
       if (variant) {
+        slot.mode = prepared_mode(section, graphs);
         prepare_cuda_graph_launch(section);
         const auto started = std::chrono::steady_clock::now();
         {
           nvtx3::scoped_range launch_range{graph_launch_name()};
-          CUDA_CHECK(cudaGraphLaunch(graphs.executables.at(*variant), section.stream));
+          CUDA_CHECK(cudaGraphLaunch(graphs.executables.at(*variant + slot.mode), section.stream));
         }
         auto &acc = graph_metric_accumulators_.at(section_id);
         acc.duration_ns.fetch_add(
@@ -1358,6 +1423,8 @@ bool Scheduler::Impl::run_prequeued_section(int section_id) {
             std::memory_order_relaxed);
         acc.run_count.fetch_add(1, std::memory_order_relaxed);
         graphs.launches.fetch_add(1, std::memory_order_relaxed);
+        if (!graphs.mode_launches.empty())
+          graphs.mode_launches[slot.mode].fetch_add(1, std::memory_order_relaxed);
         const auto now = std::chrono::steady_clock::now();
         for (auto v : section.sync_topo) {
           metric_accumulators_.at(v).total_successes.fetch_add(1, std::memory_order_relaxed);
@@ -1396,6 +1463,9 @@ bool Scheduler::Impl::run_prequeued_section(int section_id) {
         auto               &runtime      = std::get<AsyncRt>(node_rts_.at(reservation.node));
         const auto          push_started = std::chrono::steady_clock::now();
         nvtx3::scoped_range task_range{runtime.push_trace};
+        if (std::ranges::find(section.parameter_outputs, reservation.node) !=
+            section.parameter_outputs.end())
+          runtime.task->bind_parameter(reservation.ticket, slot.parameter);
         runtime.task->enqueue_push(reservation.ticket);
         const auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                   std::chrono::steady_clock::now() - push_started)
@@ -1558,6 +1628,10 @@ void Scheduler::Impl::run_section(int section_id) {
     checkpoint.const_output_port  = 0;
     current_node_name             = {};
     detail::current_node_name()   = {};
+    // A pure graph has no iteration on which to admit its initial parameter.
+    if (!stop_.load() && !sec.prepare_topo.empty() && sec.sync_topo.empty() &&
+        sec.async_cons.empty() && sec.async_prod.empty() && !checkpoint.parameter.revision)
+      prepare_parameters(sec, checkpoint.parameter);
     CUDA_CHECK(cudaStreamSynchronize(sec.stream));
 
     const bool any_recurring_work =
@@ -1652,6 +1726,8 @@ void Scheduler::Impl::run_section(int section_id) {
           try {
             ranges.phase(Phase::Pop);
             const auto result = run_async_cons(v);
+            if (result == core::OpResult::Ok && sec.parameter_input == v)
+              checkpoint.parameter = std::get<AsyncRt>(node_rts_.at(v)).xctx.parameter;
             if (result == core::OpResult::Ok)
               checkpoint.produced.push_back(v);
             if (result == core::OpResult::Ok || (finite_mode_ && result == core::OpResult::Eof))
@@ -1673,38 +1749,52 @@ void Scheduler::Impl::run_section(int section_id) {
               finite_mode_ &&
               (std::ranges::any_of(sec.async_cons, [this](auto v) { return node_eof_[v] != 0; }) ||
                std::ranges::any_of(sec.sync_topo, [this](auto v) { return node_eof_[v] != 0; }));
+          std::optional<size_t> variant;
           if (!closed_input && graph_it != res_.section_cuda_graphs.end() &&
               graph_it->second->enabled) {
-            auto      &graphs  = *graph_it->second;
-            const auto variant = graphs.variant(res_.storages);
-            if (variant) {
-              prepare_cuda_graph_launch(sec);
-              const auto started = std::chrono::steady_clock::now();
-              {
-                nvtx3::scoped_range launch_range{graph_launch_name()};
-                CUDA_CHECK(cudaGraphLaunch(graphs.executables.at(*variant), sec.stream));
+            variant = graph_it->second->variant(res_.storages);
+            if (!variant)
+              graph_it->second->report_miss(res_.storages);
+          }
+          if (!closed_input && (sec.parameter_input || !sec.prepare_topo.empty())) {
+            prepare_parameters(sec, checkpoint.parameter);
+            for (auto v : sec.async_prod) {
+              auto &ctx = std::get<AsyncRt>(node_rts_.at(v)).pctx;
+              if (inputs_changed(graph_[v], ctx.parameter, checkpoint.parameter))
+                ctx.input_revision = checkpoint.parameter.revision;
+              ctx.parameter = checkpoint.parameter;
+            }
+          }
+          if (variant) {
+            auto &graphs    = *graph_it->second;
+            checkpoint.mode = prepared_mode(sec, graphs);
+            prepare_cuda_graph_launch(sec);
+            const auto started = std::chrono::steady_clock::now();
+            {
+              nvtx3::scoped_range launch_range{graph_launch_name()};
+              CUDA_CHECK(
+                  cudaGraphLaunch(graphs.executables.at(*variant + checkpoint.mode), sec.stream));
+            }
+            checkpoint.graph_submitted = true;
+            graphs.launches.fetch_add(1, std::memory_order_relaxed);
+            if (!graphs.mode_launches.empty())
+              graphs.mode_launches[checkpoint.mode].fetch_add(1, std::memory_order_relaxed);
+            auto &acc = graph_metric_accumulators_.at(section_id);
+            acc.duration_ns.fetch_add(
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now() - started)
+                                          .count()),
+                std::memory_order_relaxed);
+            acc.run_count.fetch_add(1, std::memory_order_relaxed);
+            for (auto v : sec.sync_topo)
+              metric_accumulators_.at(v).total_successes.fetch_add(1, std::memory_order_relaxed);
+            if (!sync_observers.empty()) {
+              const auto now = std::chrono::steady_clock::now();
+              for (auto v : sec.sync_topo) {
+                const auto observer = sync_observers.find(v);
+                if (observer != sync_observers.end() && !observer->second.after_barrier)
+                  observer->second.notify(now);
               }
-              checkpoint.graph_submitted = true;
-              graphs.launches.fetch_add(1, std::memory_order_relaxed);
-              auto &acc = graph_metric_accumulators_.at(section_id);
-              acc.duration_ns.fetch_add(
-                  static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                            std::chrono::steady_clock::now() - started)
-                                            .count()),
-                  std::memory_order_relaxed);
-              acc.run_count.fetch_add(1, std::memory_order_relaxed);
-              for (auto v : sec.sync_topo)
-                metric_accumulators_.at(v).total_successes.fetch_add(1, std::memory_order_relaxed);
-              if (!sync_observers.empty()) {
-                const auto now = std::chrono::steady_clock::now();
-                for (auto v : sec.sync_topo) {
-                  const auto observer = sync_observers.find(v);
-                  if (observer != sync_observers.end() && !observer->second.after_barrier)
-                    observer->second.notify(now);
-                }
-              }
-            } else {
-              graphs.report_miss(res_.storages);
             }
           }
           if (!checkpoint.graph_submitted && graph_it != res_.section_cuda_graphs.end())
@@ -1885,6 +1975,91 @@ void Scheduler::Impl::release_owned_outputs(GraphPlan::vertex_descriptor v, size
   }
 }
 
+void Scheduler::Impl::set_parameters(const nlohmann::json &values) {
+  if (!values.is_object() || values.empty())
+    throw std::invalid_argument("Expected a nonempty object of named parameters");
+  std::lock_guard lock(parameter_mutex_);
+  if (finite_mode_ && (running_.load() || paused_.load()))
+    throw std::logic_error("Set parameters before starting a finite run");
+  auto next = std::make_shared<core::ParameterValues>(*requested_);
+  for (const auto &[key, value] : values.items()) {
+    if (!has_parameter(key))
+      throw std::invalid_argument("Unknown semi-constant parameter: " + key);
+    auto &entry = next->at(key);
+    for (auto v : parameter_sources_.at(key))
+      entry.bytes = core::encode_parameter(graph_[v].spec.settings, value);
+    // Compare with admission, so edits coalesced before the next packet have no effect.
+    if (admitted_.values) {
+      const auto &previous = admitted_.values->at(key);
+      entry.changed_at =
+          entry.bytes == previous.bytes ? previous.changed_at : admitted_.revision + 1;
+    }
+  }
+  for (auto v : boost::make_iterator_range(vertices(graph_))) {
+    const auto &node = graph_[v];
+    if (node.infer.validate_parameter && values.contains(node.validation_key))
+      node.infer.validate_parameter(core::parameter_f32(next->at(node.validation_key).bytes));
+  }
+  requested_ = std::move(next);
+  pending_edit_.store(true, std::memory_order_release);
+}
+
+void Scheduler::Impl::prepare_parameters(const Section           &section,
+                                         core::ParameterSnapshot &snapshot) {
+  if (!section.parameter_input) {
+    // Writers copy the pending values under this lock. Admission shares the immutable
+    // result with every queue. Unchanged packets only check the flag.
+    if (pending_edit_.load(std::memory_order_acquire) &&
+        (!acknowledgement_ ||
+         acknowledged_.load(std::memory_order_acquire) == admitted_.revision)) {
+      std::lock_guard lock(parameter_mutex_);
+      if (!admitted_.values || *admitted_.values != *requested_)
+        admitted_ = {admitted_.revision + 1, requested_};
+      pending_edit_.store(false, std::memory_order_release);
+    }
+    snapshot = admitted_;
+  }
+  if (!snapshot.values)
+    throw std::runtime_error("Missing queued parameter snapshot in " + section.name);
+  auto &prepared = prepared_revisions_.at(section.id);
+  if (prepared.revision == snapshot.revision)
+    return;
+
+  prepared = {};
+  for (auto v : section.prepare_topo) {
+    detail::current_node_name() = graph_[v].spec.name;
+    auto &runtime               = std::get<SyncRt>(node_rts_.at(v));
+    if (acknowledgement_ == v)
+      acknowledged_.store(snapshot.revision, std::memory_order_release);
+    const bool changed    = inputs_changed(graph_[v], runtime.ctx.parameter, snapshot);
+    runtime.ctx.parameter = snapshot;
+    if (!changed)
+      continue;
+    if (graph_[v].on_change) {
+      // Preparation cannot be interrupted after admission.
+      (void)run_sync(v, true);
+      const auto observer = sync_observers.find(v);
+      if (observer != sync_observers.end() && !observer->second.after_barrier)
+        observer->second.notify(std::chrono::steady_clock::now());
+    } else
+      runtime.task->prepare_parameters(runtime.ctx);
+  }
+  detail::current_node_name() = {};
+  prepared.revision =
+      snapshot.revision; // Enqueued on the ordered stream, not necessarily complete.
+}
+
+// Resolve the address group before admission, then select within it only after the
+// packet's parameters have been prepared. Ordinary fallback needs no graph selection.
+size_t Scheduler::Impl::prepared_mode(const Section &section, const SectionCudaGraphs &graphs) {
+  if (graphs.modes_per_address == 1)
+    return 0;
+  auto &mode = prepared_revisions_.at(section.id).mode;
+  if (!mode)
+    mode = graphs.mode_index();
+  return *mode;
+}
+
 void Scheduler::Impl::prepare_cuda_graph_launch(const Section &section) {
   for (const auto v : section.sync_topo) {
     auto &runtime = std::get<SyncRt>(node_rts_.at(v));
@@ -1902,6 +2077,7 @@ void Scheduler::Impl::pause_section(const Section &section) {
   };
 
   append_unique(section.const_sync_topo);
+  append_unique(section.prepare_topo);
   append_unique(section.sync_topo);
   append_unique(section.async_cons);
   append_unique(section.async_prod);
@@ -2007,7 +2183,7 @@ core::OpResult Scheduler::Impl::run_sync(GraphPlan::vertex_descriptor v, bool pr
   HOLOFLOW_CHECK(std::holds_alternative<SyncRt>(nrt));
   auto &srt = std::get<SyncRt>(nrt);
 
-  if (finite_mode_) {
+  if (finite_mode_ && !np.on_change) {
     if (node_eof_[idx])
       return core::OpResult::Eof;
     if (inputs_closed(v)) {
@@ -2367,6 +2543,16 @@ Scheduler::Scheduler(const GraphPlan &graph, const std::vector<Section> &section
 Scheduler::~Scheduler() = default;
 
 void Scheduler::rethrow_failure() const { impl_->rethrow_failure(); }
+
+bool Scheduler::has_parameter(std::string_view key) const noexcept {
+  return impl_->has_parameter(key);
+}
+
+void Scheduler::set_parameter(std::string_view key, const nlohmann::json &value) {
+  impl_->set_parameters({{std::string(key), value}});
+}
+
+void Scheduler::set_parameters(const nlohmann::json &values) { impl_->set_parameters(values); }
 
 void Scheduler::set_metrics_interval(std::chrono::milliseconds interval) {
   impl_->set_metrics_interval(interval);

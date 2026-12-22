@@ -56,6 +56,13 @@ public:
       : settings_(std::move(settings)), idesc_(std::move(idesc)),
         dispatcher_(std::move(dispatcher)), stream_(stream) {}
 
+  void prepare_parameters(holoflow::core::SyncCtx &) override {
+    if (received_sample_index_) {
+      received_sample_index_ = valid_sample_index_ = 0;
+      dispatcher_->begin_segment();
+    }
+  }
+
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
     if (received_sample_index_++ < settings_.discard_first) {
       return holoflow::core::OpResult::Ok;
@@ -136,6 +143,17 @@ DisplaySignalHistoryFactory::DisplaySignalHistoryFactory(
 holoflow::core::InferResult
 DisplaySignalHistoryFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
                                    const nlohmann::json                  &jsettings) const {
+  if (input_descs.size() == 2) {
+    auto        result = infer(input_descs.first(1), jsettings);
+    const auto &z      = input_descs[1];
+    check(z.dtype == holoflow::core::DType::F32 && z.mem_loc == holoflow::core::MemLoc::Host &&
+              z.shape == std::vector<size_t>{1},
+          "Focus must be a host F32 scalar");
+    result.input_descs.push_back(z);
+    result.owned_inputs.push_back(false);
+    result.requires_semi_constant_inputs = {1};
+    return result;
+  }
   const auto settings = jsettings.get<DisplaySignalHistorySettings>();
   check(std::isfinite(settings.time_window_seconds) && settings.time_window_seconds > 0.0,
         "time_window_seconds must be positive and finite");

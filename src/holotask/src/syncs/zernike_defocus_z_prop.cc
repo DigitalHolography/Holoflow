@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "holotask/syncs/zernike_defocus_z_prop.hh"
+#include "distance_input.hh"
 
 #include <algorithm>
 #include <chrono>
@@ -129,12 +130,20 @@ ZPropEstimate estimate_z_prop_from_a4(float a4_rad, const ZernikeDefocusZPropSet
 class ZernikeDefocusZProp : public holoflow::core::IAsyncTask {
 public:
   ZernikeDefocusZProp(ZernikeDefocusZPropSettings settings, holoflow::core::TDesc idesc,
-                      cudaStream_t stream)
-      : settings_(std::move(settings)), idesc_(std::move(idesc)), stream_(stream) {}
+                      cudaStream_t stream, size_t warmup)
+      : warmup_(warmup), settings_(std::move(settings)), idesc_(std::move(idesc)), stream_(stream) {
+  }
 
   holoflow::core::OpResult try_push(holoflow::core::AsyncPushCtx &ctx) override {
     const auto now            = std::chrono::steady_clock::now();
-    const bool should_execute = now >= next_execution_;
+    if (revision_ != ctx.input_revision) {
+      revision_       = ctx.input_revision;
+      remaining_      = warmup_;
+      next_execution_ = {};
+    }
+    const bool should_execute = !remaining_ && now >= next_execution_;
+    if (remaining_)
+      --remaining_;
 
     const float *src    = nullptr;
     float        a4_rad = 0.0f;
@@ -172,6 +181,8 @@ public:
       return holoflow::core::OpResult::Ok;
     }
 
+    if (ctx.inputs.size() == 2)
+      settings_.z_curr = detail::distance(ctx.inputs[1]);
     const auto estimate = estimate_z_prop_from_a4(a4_rad, settings_);
     if (!std::isfinite(estimate.z_new) || std::abs(1.0 / estimate.z_new) <= kInverseZEpsilon) {
       logger()->info("[ZernikeDefocusZPropTask] a4={:.4e} rad; estimated z_prop is undefined",
@@ -196,6 +207,8 @@ public:
   void                               update_stream(cudaStream_t stream) { stream_ = stream; }
 
 private:
+  size_t                                warmup_, remaining_ = 0;
+  uint64_t                              revision_ = 0;
   ZernikeDefocusZPropSettings           settings_;
   holoflow::core::TDesc                 idesc_;
   std::chrono::steady_clock::time_point next_execution_{};
@@ -211,6 +224,11 @@ private:
 holoflow::core::InferResult
 ZernikeDefocusZPropFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
                                   const nlohmann::json                  &jsettings) const {
+  if (input_descs.size() == 2) {
+    auto result = infer(input_descs.first(1), jsettings);
+    detail::bind_distance(result, input_descs[1]);
+    return result;
+  }
   const auto settings = jsettings.get<ZernikeDefocusZPropSettings>();
 
   check(settings.lambda > 0.0f, "lambda must be positive");
@@ -259,7 +277,8 @@ ZernikeDefocusZPropFactory::create(std::span<const holoflow::core::TDesc> input_
 
   auto settings = jsettings.get<ZernikeDefocusZPropSettings>();
   return std::make_unique<ZernikeDefocusZProp>(std::move(settings), input_descs[0],
-                                               ctx.producer_stream);
+                                               ctx.producer_stream,
+                                               jsettings.value("discard_on_change", size_t{0}));
 }
 
 std::unique_ptr<holoflow::core::IAsyncTask>
@@ -270,7 +289,7 @@ ZernikeDefocusZPropFactory::update(std::unique_ptr<holoflow::core::IAsyncTask> o
   (void)infer(input_descs, jsettings);
 
   auto *old = dynamic_cast<ZernikeDefocusZProp *>(old_task.get());
-  if (old == nullptr) {
+  if (old == nullptr || input_descs.size() == 2) {
     return create(input_descs, jsettings, ctx);
   }
 

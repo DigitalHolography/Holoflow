@@ -17,7 +17,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <span>
@@ -84,20 +86,25 @@ public:
       : counter_(std::move(counter)), constness_(constness), input_count_(input_count),
         has_output_(has_output), on_execute_(std::move(on_execute)), owned_output_(owned_output) {}
 
-  InferResult infer(std::span<const TDesc> inputs, const nlohmann::json &) const override {
+  InferResult infer(std::span<const TDesc> inputs, const nlohmann::json &settings) const override {
     if (inputs.size() != input_count_) {
       throw std::invalid_argument("unexpected test task input count");
     }
 
     return InferResult{
-        .input_descs   = std::vector<TDesc>(inputs.begin(), inputs.end()),
-        .output_descs  = has_output_ ? std::vector<TDesc>{TDesc({1}, DType::F32, MemLoc::Host)}
-                                     : std::vector<TDesc>{},
-        .in_place      = {},
-        .owned_inputs  = std::vector<bool>(inputs.size(), false),
-        .owned_outputs = has_output_ ? std::vector<bool>{owned_output_} : std::vector<bool>{},
-        .kind          = TaskKind::Sync,
-        .constness     = constness_,
+        .input_descs        = std::vector<TDesc>(inputs.begin(), inputs.end()),
+        .output_descs       = has_output_ ? std::vector<TDesc>{TDesc({1}, DType::F32, MemLoc::Host)}
+                                          : std::vector<TDesc>{},
+        .in_place           = {},
+        .owned_inputs       = std::vector<bool>(inputs.size(), false),
+        .owned_outputs      = has_output_ ? std::vector<bool>{owned_output_} : std::vector<bool>{},
+        .kind               = TaskKind::Sync,
+        .constness          = constness_,
+        .supports_on_change = settings.contains("pure"),
+        .requires_semi_constant_inputs =
+            settings.contains("live")
+                ? (inputs.size() == 2 ? std::vector<size_t>{0, 1} : std::vector<size_t>{0})
+                : std::vector<size_t>{},
     };
   }
 
@@ -142,6 +149,185 @@ public:
     return std::make_unique<NoOpAsyncTask>();
   }
 };
+
+TEST(ConstTasksTest, SemiConstantRunsPureDescendantsOncePerAdmittedRevision) {
+  using holoflow::runtime::Scheduler;
+  holoflow::core::Registry registry;
+  auto                     calls   = std::make_shared<Counter>();
+  auto                     packets = std::make_shared<Counter>();
+  std::vector<float>       results;
+  Scheduler               *running = nullptr;
+  registry.register_sync(
+      "double",
+      std::make_unique<TestFactory>(calls, ConstInferenceState::Undefined, 1, true, [](auto &ctx) {
+        *reinterpret_cast<float *>(ctx.outputs[0].data()) =
+            2.F * *reinterpret_cast<float *>(ctx.inputs[0].data());
+        return OpResult::Ok;
+      }));
+  registry.register_sync("read",
+                         std::make_unique<TestFactory>(
+                             packets, ConstInferenceState::Undefined, 1, false, [&](auto &ctx) {
+                               results.push_back(*reinterpret_cast<float *>(ctx.inputs[0].data()));
+                               if (results.size() == 1) {
+                                 running->set_parameter("z", 8.F);
+                                 running->set_parameter("z", 3.F);
+                               } else if (results.size() == 2) {
+                                 running->set_parameter("z", 4.F);
+                               } else if (results.size() == 4) {
+                                 running->set_parameter("z", 3.F);
+                               }
+                               return results.size() == 5 ? OpResult::Eof : OpResult::Ok;
+                             }));
+
+  GraphSpec  graph;
+  const auto source = add_vertex(
+      NodeSpec{"z",
+               "semi_constant",
+               {{"key", "z"}, {"initial", 3.F}, {"mem_loc", "Host"}, {"positive", true}}},
+      graph);
+  const auto pure = add_vertex(NodeSpec{"pure", "double", {{"live", true}, {"pure", true}}}, graph);
+  const auto sink = add_vertex(NodeSpec{"sink", "read", {{"live", true}}}, graph);
+  add_edge(source, pure, {0, 0}, graph);
+  add_edge(pure, sink, {0, 0}, graph);
+  holoflow::runtime::Compiler compiler(registry, {.dump_dot_on_failure = false});
+  auto                        out = compiler.compile(graph);
+  ASSERT_TRUE(out->graph[pure].on_change);
+  EXPECT_FALSE(out->graph[pure].can_evaluate);
+  EXPECT_EQ(calls->calls.load(), 0);
+  Scheduler scheduler(out->graph, out->sections, out->resources);
+  running = &scheduler;
+  EXPECT_TRUE(scheduler.has_parameter("z"));
+  EXPECT_THROW(scheduler.set_parameter("unknown", 1.F), std::invalid_argument);
+  EXPECT_THROW(scheduler.set_parameter("z", 0.F), std::invalid_argument);
+  EXPECT_THROW(scheduler.set_parameter("z", std::numeric_limits<float>::infinity()),
+               std::invalid_argument);
+  scheduler.start();
+  scheduler.wait();
+  EXPECT_EQ(calls->calls.load(), 3);
+  EXPECT_EQ(results, (std::vector<float>{6.F, 6.F, 8.F, 8.F, 6.F}));
+}
+
+TEST(ConstTasksTest, SemiConstantRefreshesOnlyChangedInputsAndRejectsPartialEdits) {
+  holoflow::core::Registry      registry;
+  auto                          calls = std::make_shared<Counter>();
+  std::vector<float>            results;
+  holoflow::runtime::Scheduler *running = nullptr;
+  registry.register_sync(
+      "square",
+      std::make_unique<TestFactory>(calls, ConstInferenceState::Undefined, 1, true, [](auto &ctx) {
+        const auto x = *reinterpret_cast<float *>(ctx.inputs[0].data());
+        *reinterpret_cast<float *>(ctx.outputs[0].data()) = x * x;
+        return OpResult::Ok;
+      }));
+  registry.register_sync(
+      "sum",
+      std::make_unique<TestFactory>(
+          std::make_shared<Counter>(), ConstInferenceState::Undefined, 2, false, [&](auto &ctx) {
+            const auto squared = *reinterpret_cast<float *>(ctx.inputs[0].data());
+            const auto bias    = *reinterpret_cast<uint16_t *>(ctx.inputs[1].data());
+            results.push_back(squared + bias);
+            if (results.size() == 1)
+              running->set_parameter("bias", 1);
+            else if (results.size() == 2)
+              running->set_parameters({{"x", 4.F}, {"bias", 10}});
+            else if (results.size() == 3)
+              EXPECT_THROW(running->set_parameters({{"bias", 99}, {"x", 0.F}}),
+                           std::invalid_argument);
+            return results.size() == 4 ? OpResult::Eof : OpResult::Ok;
+          }));
+  GraphSpec graph;
+  auto      x = add_vertex(
+      NodeSpec{"x",
+               "semi_constant",
+               {{"key", "x"}, {"initial", 3.F}, {"mem_loc", "Host"}, {"positive", true}}},
+      graph);
+  auto bias =
+      add_vertex(NodeSpec{"bias",
+                          "semi_constant",
+                          {{"key", "bias"}, {"initial", 0}, {"mem_loc", "Host"}, {"dtype", "U16"}}},
+                 graph);
+  auto square = add_vertex(NodeSpec{"square", "square", {{"live", true}, {"pure", true}}}, graph);
+  auto sink   = add_vertex(NodeSpec{"sink", "sum", {{"live", true}}}, graph);
+  add_edge(x, square, {0, 0}, graph);
+  add_edge(square, sink, {0, 0}, graph);
+  add_edge(bias, sink, {0, 1}, graph);
+  holoflow::runtime::Compiler  compiler(registry, {.dump_dot_on_failure = false});
+  auto                         out = compiler.compile(graph);
+  holoflow::runtime::Scheduler scheduler(out->graph, out->sections, out->resources);
+  running = &scheduler;
+  EXPECT_TRUE(scheduler.has_parameter("bias"));
+  EXPECT_THROW(scheduler.set_parameter("bias", -1), std::invalid_argument);
+  EXPECT_THROW(scheduler.set_parameter("bias", 65536), std::invalid_argument);
+  EXPECT_THROW(scheduler.set_parameter("bias", 1.5), std::invalid_argument);
+  EXPECT_THROW(scheduler.set_parameter("bias", true), std::invalid_argument);
+  EXPECT_THROW(scheduler.set_parameters({{"x", 8.0}, {"unknown", 1}}), std::invalid_argument);
+  scheduler.start();
+  scheduler.wait();
+  EXPECT_EQ(calls->calls.load(), 2);
+  EXPECT_EQ(results, (std::vector<float>{9.F, 10.F, 26.F, 26.F}));
+}
+
+TEST(ConstTasksTest, SemiConstantPreservesFullIntegerAndComplexPrecision) {
+  holoflow::core::Registry registry;
+  auto                     calls = std::make_shared<Counter>();
+  registry.register_sync(
+      "read",
+      std::make_unique<TestFactory>(calls, ConstInferenceState::Undefined, 2, false, [](auto &ctx) {
+        EXPECT_EQ(*reinterpret_cast<const uint32_t *>(ctx.inputs[0].data()), 4294967295U);
+        const auto *pair = reinterpret_cast<const float *>(ctx.inputs[1].data());
+        EXPECT_FLOAT_EQ(pair[0], -2.5F);
+        EXPECT_FLOAT_EQ(pair[1], 3.75F);
+        return OpResult::Eof;
+      }));
+  GraphSpec graph;
+  auto      u =
+      add_vertex(NodeSpec{"u",
+                          "semi_constant",
+                          {{"key", "u"}, {"initial", 0}, {"mem_loc", "Host"}, {"dtype", "U32"}}},
+                 graph);
+  auto c =
+      add_vertex(NodeSpec{"c",
+                          "semi_constant",
+                          {{"key", "c"}, {"initial", 0}, {"mem_loc", "Host"}, {"dtype", "CF32"}}},
+                 graph);
+  auto sink = add_vertex(NodeSpec{"sink", "read", {{"live", true}}}, graph);
+  add_edge(u, sink, {0, 0}, graph);
+  add_edge(c, sink, {0, 1}, graph);
+  holoflow::runtime::Compiler  compiler(registry, {.dump_dot_on_failure = false});
+  auto                         out = compiler.compile(graph);
+  holoflow::runtime::Scheduler scheduler(out->graph, out->sections, out->resources);
+  scheduler.set_parameters({{"u", 4294967295U}, {"c", {-2.5, 3.75}}});
+  scheduler.start();
+  scheduler.wait();
+  EXPECT_EQ(calls->calls.load(), 1);
+}
+
+TEST(ConstTasksTest, SemiConstantOnlyGraphPreparesOnceBeforeCompletion) {
+  holoflow::core::Registry registry;
+  auto                     calls    = std::make_shared<Counter>();
+  float                    observed = 0.f;
+  registry.register_sync(
+      "pure",
+      std::make_unique<TestFactory>(calls, ConstInferenceState::Undefined, 1, true, [&](auto &ctx) {
+        observed = *reinterpret_cast<float *>(ctx.inputs[0].data());
+        return OpResult::Ok;
+      }));
+  GraphSpec graph;
+  auto      z = add_vertex(
+      NodeSpec{"z", "semi_constant", {{"key", "z"}, {"initial", 3.F}, {"mem_loc", "Host"}}}, graph);
+  auto output = add_vertex(NodeSpec{"pure", "pure", {{"live", true}, {"pure", true}}}, graph);
+  add_edge(z, output, {0, 0}, graph);
+  auto other = add_vertex(NodeSpec{"other", "pure", {{"live", true}, {"pure", true}}}, graph);
+  add_edge(z, other, {0, 0}, graph);
+  holoflow::runtime::Compiler  compiler(registry, {.dump_dot_on_failure = false});
+  auto                         out = compiler.compile(graph);
+  holoflow::runtime::Scheduler scheduler(out->graph, out->sections, out->resources);
+  scheduler.set_parameter("z", 5.F);
+  scheduler.start();
+  scheduler.wait();
+  EXPECT_EQ(calls->calls.load(), 2);
+  EXPECT_EQ(observed, 5.F);
+}
 
 TEST(ConstTasksTest, CompilerPropagatesConstnessButKeepsSinkMutable) {
   auto                     counter = std::make_shared<Counter>();

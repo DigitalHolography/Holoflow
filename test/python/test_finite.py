@@ -63,6 +63,122 @@ class FiniteTest(unittest.TestCase):
                 expected = expected.real
             np.testing.assert_allclose(self.collect(pipeline), expected, rtol=1e-5, atol=0.01)
 
+    def test_semi_constant_composition(self):
+        def pipeline():
+            z = hf.semi_constant("z", 2.0, positive=True)
+            data = self.source().to("device").astype(hf.float32)
+            factor = z * z
+            queued = hf.batch_queue(data * factor, 16, 8, 8)
+            return hf.sinks.numpy(queued * factor)
+
+        for capture in (False, True):
+            with self.subTest(capture=capture), hf.trace(pipeline).compile(capture=capture) as run:
+                with self.assertRaises(ValueError):
+                    run.set_parameter("z", 0.0)
+                run.set_parameter("z", 3.0)
+                run.start()
+                np.testing.assert_array_equal(run.result(), self.expected.astype(np.float32) * 81.0)
+
+    def test_typed_parameters_and_atomic_update(self):
+        def pipeline():
+            x = self.source().to("device").astype(hf.float32)
+            gain = hf.semi_constant("gain", 1.0, positive=True)
+            bias = hf.semi_constant("bias", 1, dtype=hf.uint16)
+            return hf.sinks.numpy(x * gain + bias.astype(hf.float32))
+
+        with hf.trace(pipeline).compile() as run:
+            run.set_parameters({"gain": 2.0, "bias": np.uint16(17)})
+            for invalid in (-1, 0.5, 65536, 1j, True):
+                with self.assertRaises((ValueError, TypeError)):
+                    run.set_parameters({"gain": 5.0, "bias": invalid})
+            with self.assertRaises(ValueError):
+                run.set_parameters({"gain": -1.0, "bias": 9})
+            run.start()
+            np.testing.assert_array_equal(run.result(), self.expected.astype(np.float32) * 2 + 17)
+
+    def test_semi_constant_types(self):
+        def pipeline(dtype, initial):
+            self.assertEqual(hf.semi_constant("x", initial, dtype).dtype, dtype)
+
+        for dtype, initial, edit, invalid in (
+                (hf.uint8, 255, 0, 256), (hf.uint16, 65535, 101, -1),
+                (hf.uint32, 1, 2**32 - 1, 2**32), (hf.float16, 1.5, 0.5, 1e6),
+                (hf.float32, -1.0, 0, 1e100), (hf.complex32, 1 + 2j, 3 + 2j, 1e6j),
+                (hf.complex64, 3 - 4j, np.complex64(4 - 3j), 1e100j)):
+            with self.subTest(dtype=dtype), hf.trace(pipeline, dtype, initial).compile() as run:
+                run.set_parameter("x", edit)
+                with self.assertRaises(ValueError):
+                    run.set_parameter("x", invalid)
+
+    def test_half_parameter_conversion_across_batches(self):
+        def pipeline(source_type, target_type):
+            x = self.source().to("device").astype(target_type)
+            gain = hf.semi_constant("gain", 1.5, dtype=source_type)
+            return hf.sinks.numpy(x * gain.astype(target_type))
+
+        for source, target, gain in ((hf.float16, hf.float32, -0.75),
+                                     (hf.complex32, hf.complex64, 0.5 + 2j)):
+            graph = hf.trace(pipeline, source, target)
+            for capture in (False, True):
+                with self.subTest(source=source, capture=capture), graph.compile(capture=capture) as run:
+                    run.set_parameter("gain", gain)
+                    run.start()
+                    np.testing.assert_array_equal(run.result(), self.expected.astype(np.float32) * gain)
+
+    def test_shifted_parameter_across_batches(self):
+        def pipeline():
+            x = self.source().to("device").astype(hf.float32)
+            factors = hf.fft.fftshift(hf.arange(0, 4) * hf.semi_constant("gain", 1.0))
+            return hf.sinks.numpy(x * factors)
+
+        with hf.trace(pipeline).compile(capture=False) as run:
+            run.set_parameter("gain", 2.0)
+            run.start()
+            expected = self.expected.astype(np.float32) * np.fft.fftshift(np.arange(4) * 2)
+            np.testing.assert_array_equal(run.result(), expected)
+
+    def test_finite_rejects_unsupported_parameter_only_transform(self):
+        def pipeline():
+            x = self.source().to("device").astype(hf.complex64)
+            factors = hf.arange(0, 4) * hf.semi_constant("gain", 1.0)
+            return hf.sinks.numpy(x * hf.fft.fft(factors, node_id="gain_fft"))
+
+        graph = hf.trace(pipeline)
+        with self.assertRaisesRegex(RuntimeError, "No on-change evaluation for gain_fft"):
+            graph.compile()
+
+    def test_fusion_preserves_prepared_scalar(self):
+        def pipeline():
+            data = self.source().to("device").astype(hf.float32)
+            z = hf.semi_constant("z", 2.0)
+            factor = hf.multiply(z, z, node_id="prepared")
+            scaled = hf.multiply(data, factor, node_id="scale")
+            return hf.sinks.numpy(hf.square(scaled, node_id="power"))
+
+        with hf.trace(pipeline).compile(cooperative_fusion=True) as run:
+            stages = [name for group in run.cooperative_stages.values() for name in group]
+            self.assertNotIn("prepared", stages)
+            self.assertIn("scale", stages)
+            self.assertIn("power", stages)
+            run.set_parameter("z", 3.0)
+            run.start()
+            np.testing.assert_array_equal(run.result(), np.square(self.expected.astype(np.float32) * 9))
+
+    def test_semi_constant_native_optics(self):
+        def pipeline(live):
+            x = self.source().to("device").astype(hf.float32)
+            z = hf.semi_constant("z", np.float32(0.125), device="host", positive=True) if live else 0.25
+            image = hf.fresnel_diffraction(x, 850e-9, 8e-6, 4e-6, z, output_magnitude=True)
+            filtered = (hf.flatfield(image, 2.0, 1.5, z=z) if live
+                        else hf.flatfield(image, 1.0, 0.75))
+            return hf.sinks.numpy(filtered)
+
+        reference = self.collect(lambda: pipeline(False))
+        with hf.trace(lambda: pipeline(True)).compile() as run:
+            run.set_parameter("z", 0.25)
+            run.start()
+            np.testing.assert_allclose(run.result(), reference, rtol=1e-5, atol=1e-3)
+
     def test_flatfield_gaussian_reference(self):
         sy, sx = 0.75, 1.25
         def pipeline():

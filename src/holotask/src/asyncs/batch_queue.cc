@@ -46,11 +46,14 @@ void to_json(nlohmann::json &j, const BatchQueueSettings &bqs) {
       {"output_size", bqs.output_size},
       {"output_stride", bqs.output_stride},
   };
+  if (bqs.discard_on_change)
+    j["discard_on_change"] = bqs.discard_on_change;
   if (bqs.reader_count != 1)
     j["reader_count"] = bqs.reader_count;
 }
 
 void from_json(const nlohmann::json &j, BatchQueueSettings &bqs) {
+  bqs.discard_on_change = j.value("discard_on_change", size_t{0});
   bqs.reader_count = j.value("reader_count", size_t{1});
   bqs.tail         = j.value("tail", std::string{"error"});
   j.at("target_capacity").get_to(bqs.target_capacity);
@@ -67,7 +70,10 @@ public:
              size_t input_size, size_t element_size)
       : settings_(std::move(settings)), idesc_(std::move(idesc)), odesc_(std::move(odesc)),
         h_buf_(std::move(h_buf)), d_buf_(std::move(d_buf)), buf_(buf), nb_slots_(nb_slots),
-        input_size_(input_size), element_size_(element_size), readers_(settings_.reader_count) {}
+        input_size_(input_size), element_size_(element_size), readers_(settings_.reader_count),
+        parameters_(input_size == settings_.output_stride && input_size == settings_.output_size
+                        ? nb_slots / input_size
+                        : 0) {}
 
   std::optional<holoflow::core::TView> acquire_input(int index) override;
   void                                 release_output(int index) override;
@@ -76,6 +82,10 @@ public:
   holoflow::core::OpResult             reserve_push(holoflow::core::AsyncPushCtx &,
                                                     holoflow::core::AsyncTicket &) override;
   void                                 enqueue_push(holoflow::core::AsyncTicket ticket) override;
+  void bind_parameter(holoflow::core::AsyncTicket       ticket,
+                      holoflow::core::ParameterSnapshot parameter) override {
+    pending_writes_.get(ticket).parameter = parameter;
+  }
   void                                 commit_push(holoflow::core::AsyncTicket ticket) override;
   void                                 cancel_push(holoflow::core::AsyncTicket ticket) override;
   holoflow::core::OpResult             reserve_pop(holoflow::core::AsyncPopCtx &,
@@ -114,6 +124,8 @@ public:
   owned_input_pointer_sequence(size_t index) const override {
     if (index != 0)
       throw std::out_of_range("BatchQueue input port");
+    if (settings_.discard_on_change)
+      return std::nullopt;
     return sequence(write_idx_.load(std::memory_order_relaxed) / input_size_,
                     nb_slots_ / input_size_);
   }
@@ -163,9 +175,14 @@ private:
   struct PendingWrite {
     size_t next;
     bool   submitted = false;
+    holoflow::core::ParameterSnapshot parameter;
   };
   alignas(CACHE_LINE_SIZE) detail::ReservationQueue<PendingWrite> pending_writes_;
   std::vector<Reader> readers_;
+  // The same release/acquire cursors publish and protect both bytes and metadata.
+  uint64_t                                       revision_  = 0;
+  size_t                                         remaining_ = 0;
+  std::vector<holoflow::core::ParameterSnapshot> parameters_;
 };
 
 holoflow::core::OpResult BatchQueue::reserve_push(holoflow::core::AsyncPushCtx &ctx,
@@ -195,7 +212,10 @@ void BatchQueue::enqueue_push(holoflow::core::AsyncTicket ticket) {
 void BatchQueue::commit_push(holoflow::core::AsyncTicket ticket) {
   if (!pending_writes_.get(ticket).submitted)
     throw std::logic_error("BatchQueue reservation not submitted");
-  write_idx_.store(pending_writes_.pop(ticket).next, std::memory_order_release);
+  const auto pending = pending_writes_.pop(ticket);
+  if (!parameters_.empty())
+    parameters_[write_idx_.load(std::memory_order_relaxed) / input_size_] = pending.parameter;
+  write_idx_.store(pending.next, std::memory_order_release);
 }
 
 void BatchQueue::cancel_push(holoflow::core::AsyncTicket ticket) {
@@ -235,6 +255,8 @@ holoflow::core::OpResult BatchQueue::reserve_output_group(size_t                
   auto &storage  = storage_access().owned_output_storage(group);
   storage.ptr    = buf_ + read * element_size_;
   ctx.outputs[0] = {odesc_, &storage};
+  if (!parameters_.empty())
+    ctx.parameter = parameters_[read / input_size_];
   ticket         = reader.pending.push((read + settings_.output_stride) % nb_slots_);
   return OpResult::Ok;
 }
@@ -283,7 +305,7 @@ void BatchQueue::release_output(int index) {
   readers_[0].committed.store(next_read_idx, std::memory_order_release);
 }
 
-holoflow::core::OpResult BatchQueue::try_push(holoflow::core::AsyncPushCtx &) {
+holoflow::core::OpResult BatchQueue::try_push(holoflow::core::AsyncPushCtx &ctx) {
   size_t write_idx      = write_idx_.load(std::memory_order_relaxed);
   size_t next_write_idx = write_idx + input_size_;
   if (next_write_idx >= nb_slots_) {
@@ -291,6 +313,22 @@ holoflow::core::OpResult BatchQueue::try_push(holoflow::core::AsyncPushCtx &) {
   }
   auto &storage = storage_access().owned_input_storage(0);
   storage.ptr   = nullptr;
+  // Serial pushes only. The scheduler has already completed the producer barrier.
+  // Leave the uncommitted position free for reuse without touching any reader.
+  if (settings_.discard_on_change) {
+    if (!ctx.input_revision)
+      throw std::logic_error("Warm-up queue requires a parameter revision");
+    if (revision_ != ctx.input_revision) {
+      revision_  = ctx.input_revision;
+      remaining_ = settings_.discard_on_change;
+    }
+    if (remaining_) {
+      --remaining_;
+      return holoflow::core::OpResult::Ok;
+    }
+  }
+  if (!parameters_.empty())
+    parameters_[write_idx / input_size_] = ctx.parameter;
   write_idx_.store(next_write_idx, std::memory_order_release);
   return holoflow::core::OpResult::Ok;
 }
@@ -388,11 +426,13 @@ BatchQueueFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
       .owned_input_pointer_counts = {slots / input_descs[0].shape[0]},
       .owned_output_pointer_counts =
           std::vector<std::optional<size_t>>(settings.reader_count, slots / settings.output_stride),
-      .supports_prequeued_push = true,
+      .supports_prequeued_push = !settings.discard_on_change,
       .supports_prequeued_pop  = true,
       .output_groups           = std::move(groups),
       .read_only_outputs       = settings.reader_count > 1,
       .reserved_pop_eof        = true,
+      .carries_parameter       = settings.output_stride == input_descs[0].shape[0] &&
+                                 settings.output_size == input_descs[0].shape[0],
   };
 }
 

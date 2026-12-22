@@ -29,6 +29,8 @@ struct ZernikePhaseSettings {
   std::vector<int>       indexes;
   int                    ny;
   int                    nx;
+  float                  dx = 0.f; ///< Required sensor pitch along columns, in metres.
+  float                  dy = 0.f; ///< Required sensor pitch along rows, in metres.
   holoflow::core::MemLoc output = holoflow::core::MemLoc::Host;
 
   bool operator==(const ZernikePhaseSettings &) const = default;

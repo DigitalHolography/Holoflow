@@ -39,7 +39,8 @@ public:
   QString            get_file_path() const;
   std::optional<int> get_fps_limit() const;
   double             get_sampling_frequency_hz() const;
-  double             get_pixel_space_size() const;
+  double             pixel_pitch_x_um() const;
+  double             pixel_pitch_y_um() const;
   int                get_start_index() const;
   int                get_end_index() const;
   QString            get_load_method() const;
@@ -47,6 +48,7 @@ public:
   QString            get_camera_config() const;
 
   // Setters
+  void set_pixel_pitch_um(double dx, double dy);
   void set_file_path(const QString &path);
   void set_fps_limit(std::optional<int> value);
   void set_sampling_frequency_hz(double value);
@@ -78,7 +80,6 @@ public:
   QPushButton    *stop_button();
   QSpinBox       *fps_spin();
   QDoubleSpinBox *sampling_frequency_spin();
-  QDoubleSpinBox *pixel_space_size_spin();
   QSpinBox       *start_index_spin();
   QSpinBox       *end_index_spin();
   QComboBox      *load_method_combo();
@@ -106,7 +107,8 @@ private:
   void update_source();
 
   QDoubleSpinBox *sampling_frequency_spin_;
-  QDoubleSpinBox *pixel_space_size_spin_;
+  QDoubleSpinBox *pitch_x_spin_;
+  QDoubleSpinBox *pitch_y_spin_;
 
   // File mode widgets
   QLineEdit   *file_line_edit_;

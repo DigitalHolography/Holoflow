@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "distance_input.hh"
 #include "holotask/syncs/registration.hh"
 
 #include <cub/cub.cuh>
@@ -133,6 +134,8 @@ public:
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaMemsetAsync(d_estimate_.get(), 0, sizeof(Estimate), stream_));
   }
+
+  void prepare_parameters(holoflow::core::SyncCtx &) override { ref_initialized_ = false; }
 
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
     if (ctx.cancelled && ctx.cancelled->load(std::memory_order_acquire)) {
@@ -335,6 +338,11 @@ private:
 holoflow::core::InferResult
 RegistrationFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
                            const nlohmann::json                  &jsettings) const {
+  if (input_descs.size() == 2) {
+    auto result = infer(input_descs.first(1), jsettings);
+    detail::bind_distance(result, input_descs[1]);
+    return result;
+  }
   check(!input_descs.empty(), "No input descriptors provided");
   check(input_descs.size() == 1, "Registration expects exactly one input");
 
@@ -357,12 +365,13 @@ RegistrationFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
   holoflow::core::TDesc output_desc = input_desc;
 
   return holoflow::core::InferResult{
-      .input_descs   = {input_desc},
-      .output_descs  = {output_desc, output_desc},
-      .in_place      = {},
-      .owned_inputs  = {false},
-      .owned_outputs = {false, false},
-      .kind          = holoflow::core::TaskKind::Sync,
+      .input_descs     = {input_desc},
+      .output_descs    = {output_desc, output_desc},
+      .in_place        = {},
+      .owned_inputs    = {false},
+      .owned_outputs   = {false, false},
+      .kind            = holoflow::core::TaskKind::Sync,
+      .retains_history = true,
   };
 }
 

@@ -118,7 +118,7 @@ def test_native_stages(tmp_path, hf, mode, grid):
         fit = operation("ZernikeFromSlopes", (slopes,), dict(geometry, indexes=modes))[0, 0]
         coefficients = fit_coefficients(images, config)
         phase = zernike_phase(coefficients, modes, shape)
-        expected = hf.zernike_phase(coefficients, modes, *shape)
+        expected = hf.zernike_phase(coefficients, modes, *shape, dx=geometry["dx"], dy=geometry["dy"])
         outputs = (sensor, images, fit, coefficients, expected, phase,
                    hf.correct_phase(planes, phase), planes * hf.numpy.exp(phase * -1j))
         return tuple(hf.sinks.numpy(t) for t in outputs)

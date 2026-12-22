@@ -76,7 +76,7 @@ public:
   void pause_pipeline();
 
   /// @brief Restarts execution from the retained compiled graph and task state.
-  void resume_pipeline();
+  void resume_pipeline(std::optional<float> focus = std::nullopt);
 
   /// @brief Updates settings and dynamically rebuilds/restarts the pipeline if currently running.
   void update_pipeline(const Settings &settings);
@@ -130,6 +130,8 @@ signals:
   void stop_pipeline_success();
   void stop_pipeline_failure(const QString &error);
   void resume_pipeline_success();
+  void resume_requires_rebuild();
+  void focus_rejected(float requested, float accepted);
   void resume_pipeline_failure(const QString &error);
   void update_pipeline_success();
   void update_pipeline_failure(const QString &error);

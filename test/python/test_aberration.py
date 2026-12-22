@@ -175,7 +175,8 @@ class AberrationTest(unittest.TestCase):
                         coefficients = fit_zernike(slopes[0], indexes, 1.0, **geometry)
 
                         def phase(fit):
-                            return hf.zernike_phase(fit[0, 0, :], indexes, h, w).reshape((1, h, w))
+                            return hf.zernike_phase(fit[0, 0, :], indexes, h, w,
+                                                    dx=geometry["dx"], dy=geometry["dy"]).reshape((1, h, w))
 
                         outputs = (*baseline, expected, phase(expected),
                                    *slopes, coefficients, phase(coefficients))
@@ -883,7 +884,7 @@ class HolographyDemoTest(unittest.TestCase):
             real = hf.sources.holofile(path, batch_size=9, loop=False).to("device").astype(hf.float32)
             coefficients = hf.mean(real, axis=(-2, -1)) * 1e-4
             phase = aberration_ops.zernike_phase(coefficients, modes, 16, 21)
-            native_phase = hf.zernike_phase(coefficients, modes, 16, 21)
+            native_phase = hf.zernike_phase(coefficients, modes, 16, 21, dx=1.0, dy=1.0)
             outputs = [
                 native_phase.reshape((1, 16, 21)),
                 phase.reshape((1, 16, 21)),

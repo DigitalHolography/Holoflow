@@ -23,6 +23,8 @@ namespace holoflow::core {
 
 class Registry {
 public:
+  Registry();
+
   using Key      = std::string;
   using SyncPtr  = std::unique_ptr<ISyncTaskFactory>;
   using AsyncPtr = std::unique_ptr<IAsyncTaskFactory>;

@@ -56,9 +56,10 @@ uint16 = DType.uint16
 uint32 = DType.uint32
 float16 = DType.float16
 float32 = DType.float32
+complex32 = DType.complex32
 complex64 = DType.complex64
 
-from ._ops import arange, asarray, meshgrid, square, exp, abs, add, multiply, fft2, fftshift, dual_reader_batch_queue
+from ._ops import arange, asarray, semi_constant, meshgrid, square, exp, abs, add, multiply, fft2, fftshift, dual_reader_batch_queue
 from ._ops import divide, max, min, remainder, subtract
 
 from ._ops import filter2d, filter2d_decomposed, flatfield, pct_clip

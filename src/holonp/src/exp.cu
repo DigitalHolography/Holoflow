@@ -144,12 +144,13 @@ holoflow::core::InferResult ExpFactory::infer(std::span<const holoflow::core::TD
   holoflow::core::TDesc odesc(idesc.shape, idesc.dtype, holoflow::core::MemLoc::Device);
 
   return holoflow::core::InferResult{
-      .input_descs   = {idesc},
-      .output_descs  = {odesc},
-      .in_place      = {},
-      .owned_inputs  = {false},
-      .owned_outputs = {false},
-      .kind          = holoflow::core::TaskKind::Sync,
+      .input_descs        = {idesc},
+      .output_descs       = {odesc},
+      .in_place           = {},
+      .owned_inputs       = {false},
+      .owned_outputs      = {false},
+      .kind               = holoflow::core::TaskKind::Sync,
+      .supports_on_change = true,
   };
 }
 

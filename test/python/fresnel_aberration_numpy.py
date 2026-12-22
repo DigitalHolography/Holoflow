@@ -85,7 +85,8 @@ def pipeline(path, start, end):
     coefficients = hf.zernike_from_slopes(
         slopes, ZERNIKE_INDEXES, WAVELENGTH, PIXEL_PITCH, PIXEL_PITCH,
         win_h, win_w, win_h, win_w)[0, 0, :]
-    phase = hf.zernike_phase(coefficients, ZERNIKE_INDEXES, height, width)
+    phase = hf.zernike_phase(coefficients, ZERNIKE_INDEXES, height, width,
+                             dx=PIXEL_PITCH, dy=PIXEL_PITCH)
     corrected = hf.correct_phase(delayed, phase)
     corrected = hf.batch_queue(corrected, 2, 1, 1)
 

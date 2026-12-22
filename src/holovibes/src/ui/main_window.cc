@@ -847,6 +847,8 @@ void MainWindow::refresh_command_bar() {
   start_command_button_->setText(primary_action);
   start_command_button_->setEnabled(import_widget_->start_button()->isEnabled());
   stop_command_button_->setEnabled(import_widget_->stop_button()->isEnabled());
+  if (recording_updates_.pending())
+    export_widget_->set_record_enabled(false);
   record_command_button_->setEnabled(export_widget_->record_button()->isEnabled());
   stop_record_command_button_->setEnabled(export_widget_->stop_button()->isEnabled());
   render_widget_->set_spatial_contrast_appearance_locked(
@@ -918,6 +920,8 @@ void MainWindow::save_persistent_state(bool controls_only, const QString &group)
   settings.setValue("camera_mode", import_widget_->is_camera_mode());
   settings.setValue("file_path", import_widget_->get_file_path());
   settings.setValue("fps_limit", import_widget_->get_fps_limit().value_or(0));
+  settings.setValue("pixel_pitch_x_um", import_widget_->pixel_pitch_x_um());
+  settings.setValue("pixel_pitch_y_um", import_widget_->pixel_pitch_y_um());
   settings.setValue("sampling_frequency_hz", import_widget_->get_sampling_frequency_hz());
   settings.setValue("load_method", import_widget_->get_load_method());
   settings.setValue("camera_type", import_widget_->get_camera_type());
@@ -943,6 +947,7 @@ void MainWindow::save_persistent_state(bool controls_only, const QString &group)
   settings.setValue("filter_2d", render_widget_->is_filter_2d_enabled());
   settings.setValue("filter_inner", render_widget_->get_filter_inner());
   settings.setValue("filter_outer", render_widget_->get_filter_outer());
+  settings.setValue("filter_outer_auto", render_widget_->filter_outer_auto());
   settings.setValue("space_transform", render_widget_->get_space_transform());
   settings.setValue("time_transform", render_widget_->get_time_transform());
   settings.setValue("time_window", render_widget_->get_time_window());
@@ -1087,6 +1092,9 @@ void MainWindow::restore_persistent_state(bool controls_only) {
   restore_combo_text(settings, "load_method", import_widget_->load_method_combo());
   restore_combo_text(settings, "camera_type", import_widget_->camera_combo());
   restore_combo_text(settings, "camera_config", import_widget_->camera_config_combo());
+  import_widget_->set_pixel_pitch_um(
+      settings.value("pixel_pitch_x_um", import_widget_->pixel_pitch_x_um()).toDouble(),
+      settings.value("pixel_pitch_y_um", import_widget_->pixel_pitch_y_um()).toDouble());
   import_widget_->set_sampling_frequency_hz(
       settings.value("sampling_frequency_hz", import_widget_->get_sampling_frequency_hz())
           .toDouble());
@@ -1113,8 +1121,10 @@ void MainWindow::restore_persistent_state(bool controls_only) {
       settings.value("filter_2d", render_widget_->is_filter_2d_enabled()).toBool());
   render_widget_->set_filter_inner(
       settings.value("filter_inner", render_widget_->get_filter_inner()).toInt());
+  const auto outer = settings.value("filter_outer", pipeline::kLegacyFilterOuterRadius).toInt();
   render_widget_->set_filter_outer(
-      settings.value("filter_outer", render_widget_->get_filter_outer()).toInt());
+      outer,
+      settings.value("filter_outer_auto", outer == pipeline::kLegacyFilterOuterRadius).toBool());
   restore_combo_text(settings, "space_transform", render_widget_->space_transform_combo());
   render_widget_->set_time_transform(settings.value("time_transform", "None").toString());
   render_widget_->set_time_window(
@@ -1500,6 +1510,26 @@ void MainWindow::connect_manager_signals() {
   connect(pipeline_manager_, &pipeline::Manager::resume_pipeline_failure, this,
           &MainWindow::on_resume_pipeline_failure);
 
+  connect(pipeline_manager_, &pipeline::Manager::resume_requires_rebuild, this, [this] {
+    if (!pipeline_paused_ || !resume_in_progress_)
+      return;
+    resume_in_progress_ = false;
+    paused_settings_dirty_ = true;
+    import_widget_->set_start_enabled(true);
+    import_widget_->set_stop_enabled(true);
+    on_import_start_clicked();
+  });
+  connect(pipeline_manager_, &pipeline::Manager::focus_rejected, this,
+          [this](float requested, float accepted) {
+            if (!applied_settings_ || applied_settings_->spacial_z != requested)
+              return;
+            applied_settings_->spacial_z = accepted;
+            if (static_cast<float>(render_widget_->get_focus()) * 1e-3f == requested) {
+              const QSignalBlocker blocker(render_widget_);
+              render_widget_->set_focus(static_cast<int>(std::lround(accepted * 1e3f)));
+            }
+          });
+
   connect(pipeline_manager_, &pipeline::Manager::update_pipeline_success, this,
           &MainWindow::on_update_pipeline_success);
 
@@ -1559,6 +1589,17 @@ void MainWindow::connect_manager_signals() {
 }
 
 void MainWindow::connect_import_controls() {
+  auto update_filter_default = [this]() {
+    try {
+      render_widget_->update_filter_outer_default(guess_source_dims());
+    } catch (const std::exception &) {
+      // The source may not yet be selected. Input validation handles unreadable files.
+    }
+  };
+  connect(import_widget_, &ImportWidget::settings_changed, this, update_filter_default);
+  connect(render_widget_, &ImageRenderingWidget::settings_changed, this, update_filter_default);
+  update_filter_default();
+
   auto update_source_batch = [this]() {
     pipeline_queues_widget_->set_input_batch_available(!import_widget_->is_camera_mode());
     int parts = 1;
@@ -1603,6 +1644,10 @@ void MainWindow::connect_import_controls() {
           prev_settings.view_type          = pipeline::ViewType::PROCESSED;
           pipeline::Settings new_settings =
               pipeline::old_json_to_settings(footer.pipeline_settings, prev_settings);
+          // ImportWidget already converted the footer pitch (micrometres) into UI values.
+          // JSON processing settings use metres.
+          new_settings.pixel_pitch_x = prev_settings.pixel_pitch_x;
+          new_settings.pixel_pitch_y = prev_settings.pixel_pitch_y;
           set_pipeline_settings(new_settings);
         }
       }
@@ -1958,6 +2003,7 @@ void MainWindow::show_pipeline_error_popup(const QString &message) {
 
 void MainWindow::on_start_pipeline_success() {
   logger()->info("[MainWindow::on_start_pipeline_success]");
+  recording_updates_ = {};
   reset_recording_state();
   pipeline_running_      = true;
   pipeline_paused_       = false;
@@ -2002,7 +2048,7 @@ void MainWindow::on_start_pipeline_success() {
   refresh_command_bar();
 
   monitor_widget_->pipeline_progress_bar_finished();
-  apply_pending_fps_limit();
+  apply_pending_updates();
 }
 
 void MainWindow::on_start_pipeline_failure(const QString &error) {
@@ -2083,7 +2129,7 @@ void MainWindow::on_resume_pipeline_success() {
   refresh_visualization_availability();
   display_workspace_->set_pipeline_running(true);
   refresh_command_bar();
-  apply_pending_fps_limit();
+  apply_pending_updates();
 }
 
 void MainWindow::on_resume_pipeline_failure(const QString &error) {
@@ -2108,6 +2154,7 @@ void MainWindow::reset_recording_state() {
 }
 
 void MainWindow::reset_pipeline_ui_after_stop() {
+  recording_updates_ = {};
   clear_cut_geometry();
   pipeline_running_      = false;
   pipeline_paused_       = false;
@@ -2189,8 +2236,10 @@ void MainWindow::on_metrics_updated(double input_fps, double output_fps, double 
 void MainWindow::on_update_pipeline_success() {
   logger()->info("[MainWindow::on_update_pipeline_success]");
   // Live updates replace the scheduler. An unchanged resume uses its own callback.
-  if (pipeline_running_)
+  if (pipeline_running_) {
+    recording_updates_ = {};
     reset_recording_state();
+  }
   update_in_progress_ = false;
   import_widget_->set_start_enabled(pipeline_running_);
   export_widget_->set_record_enabled(pipeline_running_ && export_widget_->isChecked());
@@ -2235,7 +2284,7 @@ void MainWindow::on_update_pipeline_success() {
     pending_import_update_ = false;
     update_if_running();
   }
-  apply_pending_fps_limit();
+  apply_pending_updates();
 }
 
 void MainWindow::on_update_pipeline_failure(const QString &error) {
@@ -2281,6 +2330,8 @@ void MainWindow::on_raw_record_flushing_finished(size_t id) {
   logger()->info("[MainWindow::on_raw_record_flushing_finished] queue {} has been flushed to disk",
                  id);
   record_widget_->free(id, true);
+  recording_updates_.camera_finished();
+  apply_pending_updates();
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
@@ -2315,7 +2366,12 @@ void MainWindow::on_import_start_clicked() {
     import_widget_->set_start_enabled(false);
     import_widget_->set_stop_enabled(false);
     refresh_command_bar();
-    auto resume = [manager = pipeline_manager_]() { manager->resume_pipeline(); };
+    std::optional<float> focus;
+    if (applied_settings_ && applied_settings_->live_fresnel()) {
+      focus                        = static_cast<float>(render_widget_->get_focus()) * 1e-3f;
+      applied_settings_->spacial_z = *focus;
+    }
+    auto resume = [manager = pipeline_manager_, focus]() { manager->resume_pipeline(focus); };
     HOLOVIBES_CHECK(QMetaObject::invokeMethod(pipeline_manager_, resume, Qt::QueuedConnection));
     return;
   }
@@ -2360,7 +2416,7 @@ void MainWindow::on_import_stop_clicked() {
 }
 
 void MainWindow::on_export_record_clicked() {
-  if (update_in_progress_) {
+  if (update_in_progress_ || recording_updates_.pending()) {
     logger()->warn("[MainWindow::on_export_record_clicked] Pipeline update in progress");
     return;
   }
@@ -2423,6 +2479,8 @@ void MainWindow::on_export_stop_clicked() {
 
 void MainWindow::on_raw_record_started_success() {
   logger()->info("[MainWindow::on_raw_record_started_success]");
+  if (applied_settings_ && applied_settings_->can_use_camera_record())
+    recording_updates_.camera_started();
   export_in_progress_ = true;
   export_widget_->set_stop_enabled(true);
   export_widget_->set_record_enabled(false);
@@ -2436,6 +2494,7 @@ void MainWindow::on_raw_record_started_failure(const QString &error) {
   export_widget_->set_stop_enabled(false);
   refresh_command_bar();
 
+  apply_pending_updates();
   show_pipeline_error_popup(tr("An error occurred while starting raw recording:\n%1").arg(error));
 }
 
@@ -2452,22 +2511,25 @@ void MainWindow::on_raw_record_stopped_success() {
   export_widget_->set_stop_enabled(false);
 
   refresh_command_bar();
+  apply_pending_updates();
 }
 
 void MainWindow::on_raw_record_stopped_failure(const QString &error, std::optional<size_t> id) {
   if (id.has_value()) {
+    recording_updates_.camera_finished();
     record_widget_->free(*id, true);
+    reset_recording_state();
+    export_widget_->set_stop_enabled(false);
+    export_widget_->set_record_enabled(pipeline_running_ && export_widget_->isChecked());
+    apply_pending_updates();
     logger()->error("[MainWindow::on_raw_record_stopped_failure] record {} failed to stop: {}", *id,
                     error.toStdString());
   } else {
+    // The stop request did not reach the writer. Keep its state and allow another stop.
+    export_widget_->set_stop_enabled(pipeline_running_ && export_in_progress_);
     logger()->error("[MainWindow::on_raw_record_stopped_failure] record failed to stop: {}",
                     error.toStdString());
   }
-
-  export_in_progress_ = false;
-  import_widget_->fps_spin()->setEnabled(true);
-  export_widget_->set_stop_enabled(pipeline_running_);
-  export_widget_->set_record_enabled(pipeline_running_ && export_widget_->isChecked());
 
   refresh_command_bar();
   show_pipeline_error_popup(tr("An error occurred while stopping raw recording:\n%1").arg(error));
@@ -2601,13 +2663,7 @@ void MainWindow::setup_validation_connections() {
   connect(import_widget_, &ImportWidget::settings_changed, this, cb);
   connect(export_widget_, &ExportWidget::settings_changed, this, cb);
   connect(render_widget_, &ImageRenderingWidget::settings_changed, this, cb);
-  connect(render_widget_, &ImageRenderingWidget::focus_update, this, [this](int value) {
-    auto update = [manager = pipeline_manager_, value]() {
-      manager->update_focus(static_cast<float>(value) * 1e-3f);
-    };
-    HOLOVIBES_CHECK(
-        QMetaObject::invokeMethod(pipeline_manager_, std::move(update), Qt::QueuedConnection));
-  });
+  connect(render_widget_, &ImageRenderingWidget::focus_update, this, &MainWindow::apply_focus);
   connect(pipeline_queues_widget_, &PipelineQueuesWidget::settings_changed, this, cb);
   connect(view_widget_, &ViewWidget::settings_changed, this, cb);
   connect(display_workspace_, &VisualizationWorkspace::visualization_preferences_changed, this, cb);
@@ -2693,6 +2749,12 @@ void MainWindow::update_if_running() {
   if (loading_holofile_) {
     return;
   }
+  // Replacing a paused graph would also cancel camera writes still running in the background.
+  const bool deferred = recording_updates_.pending();
+  if (recording_updates_.defer_if_busy(export_in_progress_ || pending_recording_acquisition_id_)) {
+    refresh_command_bar();
+    return;
+  }
   if (pipeline_paused_) {
     paused_settings_dirty_ = true;
     return;
@@ -2708,6 +2770,11 @@ void MainWindow::update_if_running() {
     return;
   }
 
+  if (deferred) {
+    // Restore Record even if validation fails or only a live cut move follows.
+    export_widget_->set_record_enabled(export_widget_->isChecked());
+    refresh_command_bar();
+  }
   if (!validate_inputs()) {
     return;
   }
@@ -2743,12 +2810,56 @@ void MainWindow::submit_pipeline_settings() {
   HOLOVIBES_CHECK(QMetaObject::invokeMethod(pipeline_manager_, update, Qt::QueuedConnection));
 }
 
-void MainWindow::apply_pending_fps_limit() {
-  // A second edit can arrive while a start, resume or live update is still running.
-  if (pipeline_running_ && import_widget_->is_stop_enabled() && !import_widget_->is_camera_mode() &&
-      import_widget_->fps_spin()->isEnabled() &&
-      import_widget_->get_fps_limit() != submitted_fps_limit_) {
+void MainWindow::apply_focus() {
+  if (loading_holofile_ || !applied_settings_)
+    return;
+  const auto z = static_cast<float>(render_widget_->get_focus()) * 1e-3f;
+  if (applied_settings_->spacial_z == z)
+    return;
+  if (pipeline_paused_ || pause_requested_) {
+    // The resume command binds the latest value before restarting the workers.
+    if (applied_settings_->live_fresnel() && !paused_settings_dirty_)
+      return;
+    if (!recording_updates_.defer_if_busy(export_in_progress_ || pending_recording_acquisition_id_))
+      paused_settings_dirty_ = true;
+    return;
+  }
+  if (!pipeline_running_ || update_in_progress_ || !import_widget_->is_stop_enabled())
+    return;
+
+  if (applied_settings_->focus_requires_graph_update()) {
     update_if_running();
+    return;
+  }
+
+  applied_settings_->spacial_z = z;
+  auto update                  = [manager = pipeline_manager_, z]() { manager->update_focus(z); };
+  HOLOVIBES_CHECK(QMetaObject::invokeMethod(pipeline_manager_, update, Qt::QueuedConnection));
+}
+
+bool MainWindow::optical_settings_pending() const {
+  if (!applied_settings_)
+    return false;
+  const auto &s = *applied_settings_;
+  return (s.focus_requires_graph_update() &&
+          s.spacial_z != static_cast<float>(render_widget_->get_focus()) * 1e-3f) ||
+         s.pixel_pitch_x != static_cast<float>(import_widget_->pixel_pitch_x_um() * 1e-6) ||
+         s.pixel_pitch_y != static_cast<float>(import_widget_->pixel_pitch_y_um() * 1e-6) ||
+         s.filter_r_outer != render_widget_->get_filter_outer() ||
+         s.filter_outer_auto != render_widget_->filter_outer_auto();
+}
+
+void MainWindow::apply_pending_updates() {
+  // A second edit can arrive while a start, resume or live update is still running.
+  if (!pipeline_running_ || !import_widget_->is_stop_enabled() || update_in_progress_)
+    return;
+  const bool fps_changed = !import_widget_->is_camera_mode() &&
+                           import_widget_->fps_spin()->isEnabled() &&
+                           import_widget_->get_fps_limit() != submitted_fps_limit_;
+  if (fps_changed || recording_updates_.pending() || optical_settings_pending()) {
+    update_if_running();
+  } else {
+    apply_focus();
   }
 }
 
@@ -2779,7 +2890,7 @@ QSize MainWindow::processed_display_dims(QSize source_dims) const {
 pipeline::Settings MainWindow::get_pipeline_settings() {
   using namespace holovibes::pipeline;
 
-  Settings s;
+  Settings s{};
 
   // Pipeline queues
   {
@@ -2842,7 +2953,8 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
     s.spacial_lambda = static_cast<float>(render_widget_->get_lambda()) * 1e-9f;
     s.spacial_z      = static_cast<float>(render_widget_->get_focus()) * 1e-3f;
 
-    s.spacial_pixel_size = import_widget_->get_pixel_space_size() * 1e-6;
+    s.pixel_pitch_x = static_cast<float>(import_widget_->pixel_pitch_x_um() * 1e-6);
+    s.pixel_pitch_y = static_cast<float>(import_widget_->pixel_pitch_y_um() * 1e-6);
 
     s.asp_padding_enabled = render_widget_->is_asp_padding_enabled();
     s.asp_padded_width    = render_widget_->get_asp_padded_width();
@@ -2852,6 +2964,7 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
     s.filter_2d           = render_widget_->is_filter_2d_enabled();
     s.filter_r_inner      = render_widget_->get_filter_inner();
     s.filter_r_outer      = render_widget_->get_filter_outer();
+    s.filter_outer_auto   = render_widget_->filter_outer_auto();
     s.filter_smooth_inner = 0;
     s.filter_smooth_outer = 1;
   }
@@ -3073,6 +3186,7 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
       }
       import_widget_->set_camera_type(source);
     }
+    import_widget_->set_pixel_pitch_um(s.pixel_pitch_x * 1e6, s.pixel_pitch_y * 1e6);
     import_widget_->set_sampling_frequency_hz(s.input_sampling_frequency_hz);
   }
 
@@ -3101,7 +3215,7 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
   {
     render_widget_->set_filter_2d_enabled(s.filter_2d);
     render_widget_->set_filter_inner(s.filter_r_inner);
-    render_widget_->set_filter_outer(s.filter_r_outer);
+    render_widget_->set_filter_outer(s.filter_r_outer, s.filter_outer_auto);
     // smooth_inner/smooth_outer omitted since not exposed in UI
   }
   {

@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <vector>
@@ -62,18 +63,44 @@ private:
 };
 
 // Display task that drops its frames, so graphs that run can still reach their views.
+struct PreviewFrames {
+  std::atomic<float>                  focus{0.f};
+  std::vector<std::vector<std::byte>> frames;
+};
+
 class DiscardDisplay final : public holoflow::core::ISyncTask {
 public:
-  holoflow::core::OpResult execute(holoflow::core::SyncCtx &) override {
+  DiscardDisplay(PreviewFrames *presented, cudaStream_t stream)
+      : presented_(presented), stream_(stream) {}
+  void prepare_parameters(holoflow::core::SyncCtx &ctx) override {
+    if (presented_)
+      pending_ = *reinterpret_cast<const float *>(ctx.inputs[1].data());
+  }
+
+  holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
+    if (pending_) {
+      auto &frame = presented_->frames.emplace_back(ctx.inputs[0].desc.num_bytes());
+      CUDA_CHECK(cudaMemcpyAsync(frame.data(), ctx.inputs[0].data(), frame.size(),
+                                 cudaMemcpyDeviceToHost, stream_));
+      CUDA_CHECK(cudaStreamSynchronize(stream_));
+      presented_->focus.store(*pending_);
+      pending_.reset();
+    }
     return holoflow::core::OpResult::Ok;
   }
+
+private:
+  PreviewFrames       *presented_;
+  cudaStream_t         stream_;
+  std::optional<float> pending_;
 };
 
 class DisplayFactory final : public holoflow::core::ISyncTaskFactory {
 public:
   // When given, receives the shape of the tensor the view would display.
-  explicit DisplayFactory(std::vector<size_t> *received_shape = nullptr)
-      : received_shape_(received_shape) {}
+  explicit DisplayFactory(std::vector<size_t> *received_shape = nullptr,
+                          PreviewFrames       *presented      = nullptr)
+      : presented_(presented), received_shape_(received_shape) {}
 
   holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc> inputs,
                                     const nlohmann::json &) const override {
@@ -83,17 +110,20 @@ public:
     return {.input_descs   = {inputs.begin(), inputs.end()},
             .output_descs  = {},
             .in_place      = {},
-            .owned_inputs  = {false},
+            .owned_inputs  = std::vector<bool>(inputs.size(), false),
             .owned_outputs = {},
-            .kind          = holoflow::core::TaskKind::Sync};
+            .kind          = holoflow::core::TaskKind::Sync,
+            .requires_semi_constant_inputs =
+                inputs.size() == 2 ? std::vector<size_t>{1} : std::vector<size_t>{}};
   }
   std::unique_ptr<holoflow::core::ISyncTask>
   create(std::span<const holoflow::core::TDesc>, const nlohmann::json &,
-         const holoflow::core::SyncCreateCtx &) const override {
-    return std::make_unique<DiscardDisplay>();
+         const holoflow::core::SyncCreateCtx &ctx) const override {
+    return std::make_unique<DiscardDisplay>(presented_, ctx.stream);
   }
 
 private:
+  PreviewFrames       *presented_;
   std::vector<size_t> *received_shape_;
 };
 

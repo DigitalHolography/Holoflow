@@ -34,6 +34,7 @@
 #include "holoflow/core/tasks.hh"
 #include "holoflow/core/tensor.hh"
 #include "holoflow_event/router.hh"
+#include "holotask/syncs/angular_spectrum.hh"
 #include "holotask/syncs/fresnel_diffraction.hh"
 #include "holotask/syncs/short_time_fresnel_diffraction.hh"
 
@@ -179,6 +180,46 @@ void expect_magnitude_matches(const TaskResult &complex_result,
 
 } // namespace
 
+TEST(PixelPitchTest, FresnelUsesRowAndColumnSpacing) {
+  holotask::syncs::FresnelDiffractionFactory factory;
+  auto                                       settings = fresnel_settings(1.f);
+  settings["lambda"]                                  = 1.f;
+  settings["dx"]                                      = 0.25f;
+  settings["dy"]                                      = 0.5f;
+  // An impulse one row above the centre contributes pi * dy^2 at DC.
+  const auto                  desc = device_desc({4, 4}, DType::CF32);
+  std::vector<cuFloatComplex> input(desc.num_elements());
+  input[1 * 4 + 2] = make_cuFloatComplex(1.f, 0.f);
+  for (bool skip : {false, true}) {
+    settings["skip_phase_shift"] = skip;
+    const auto result            = run_task(factory, desc, as_bytes(input), settings);
+    ASSERT_EQ(result.bytes.size(), input.size() * sizeof(cuFloatComplex));
+    cuFloatComplex dc;
+    std::memcpy(&dc, result.bytes.data(), sizeof(dc));
+    // The optional output lens at (0,0) adds pi * ((2 dx)^2 + (2 dy)^2) = 5 pi / 4.
+    EXPECT_NEAR(dc.x, skip ? std::sqrt(0.5f) : 0.f, 1e-5f);
+    EXPECT_NEAR(dc.y, skip ? std::sqrt(0.5f) : -1.f, 1e-5f);
+  }
+}
+
+TEST(PixelPitchTest, AngularSpectrumUsesVerticalFrequencySpacing) {
+  holotask::syncs::AngularSpectrumFactory        factory;
+  const holotask::syncs::AngularSpectrumSettings settings{
+      .lambda = 1.f, .dx = 1.f, .dy = 0.5f, .z = 1.f};
+  const auto desc = device_desc({4, 4}, DType::F32);
+  // A vertical Nyquist wave with dy = lambda / 2 has zero longitudinal frequency.
+  // The unnormalized transform pair contributes a factor of width * height.
+  std::vector<float> input(desc.num_elements());
+  for (size_t i = 0; i < input.size(); ++i)
+    input[i] = (i / 4) % 2 == 0 ? 1.f : -1.f;
+  const auto result = run_task(factory, desc, as_bytes(input), settings);
+  ASSERT_EQ(result.bytes.size(), input.size() * sizeof(cuFloatComplex));
+  cuFloatComplex first;
+  std::memcpy(&first, result.bytes.data(), sizeof(first));
+  EXPECT_NEAR(first.x, 16.f, 1e-5f);
+  EXPECT_NEAR(first.y, 0.f, 1e-5f);
+}
+
 TEST(FresnelDiffractionMagnitudeTest, DefaultsToComplexAndSerializesOptIn) {
   holotask::syncs::FresnelDiffractionFactory factory;
   const std::vector<TDesc>                   input = {device_desc({2, 4, 4}, DType::CF32)};
@@ -252,10 +293,14 @@ TEST(ShortTimeFresnelDiffractionMagnitudeTest, LazilyUpdatesChangingOutputPointe
 
 void expect_outer_graph_distance_update(const holoflow::core::ISyncTaskFactory &factory,
                                         const TDesc &desc, nlohmann::json initial,
-                                        nlohmann::json updated, bool test_focus = false) {
+                                        nlohmann::json updated, bool test_focus = false,
+                                        bool tensor_focus = false) {
   using namespace holoflow::core;
   curaii::CudaStream          stream;
-  const std::array            descriptors{desc};
+  const TDesc                 z_desc({1}, DType::F32, MemLoc::Host);
+  std::vector<TDesc>          descriptors{desc};
+  if (tensor_focus)
+    descriptors.push_back(z_desc);
   const auto                  infer = factory.infer(descriptors, initial);
   auto                        task = factory.create(descriptors, initial, {.stream = stream.get()});
   std::vector<cuFloatComplex> values(desc.num_elements());
@@ -275,7 +320,12 @@ void expect_outer_graph_distance_update(const holoflow::core::ISyncTaskFactory &
   }
   holonp_test::TensorTestBuffer input(desc), output(infer.output_descs[0]);
   input.upload(bytes);
-  std::array  inputs{input.view()}, outputs{output.view()};
+  holonp_test::TensorTestBuffer z(z_desc);
+  std::vector<TView>            inputs{input.view()}, outputs{output.view()};
+  if (tensor_focus) {
+    z.upload(as_bytes(std::vector<float>{initial.at("z").get<float>()}));
+    inputs.push_back(z.view());
+  }
   cudaGraph_t graph = nullptr;
   CUDA_CHECK(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal));
   CudaGraphCtx recording{inputs, outputs, stream.get(), nullptr};
@@ -290,8 +340,15 @@ void expect_outer_graph_distance_update(const holoflow::core::ISyncTaskFactory &
     CUDA_CHECK_NT(cudaGraphExecDestroy(executable));
     executable = nullptr;
   }};
-  task = factory.update(std::move(task), descriptors, updated,
-                        {.stream = stream.get(), .execution_invalidation = &invalidation});
+  if (tensor_focus) {
+    z.upload(as_bytes(std::vector<float>{updated.at("z").get<float>()}));
+    std::atomic<bool> cancelled{false};
+    SyncCtx           ctx{inputs, outputs, &cancelled, nullptr, nullptr};
+    task->prepare_parameters(ctx);
+  } else {
+    task = factory.update(std::move(task), descriptors, updated,
+                          {.stream = stream.get(), .execution_invalidation = &invalidation});
+  }
   ASSERT_FALSE(invalidation.invalidated);
   CUDA_CHECK(cudaGraphLaunch(executable, stream.get()));
   CUDA_CHECK(cudaStreamSynchronize(stream.get()));
@@ -322,6 +379,19 @@ void expect_outer_graph_distance_update(const holoflow::core::ISyncTaskFactory &
   CUDA_CHECK(cudaGraphDestroy(graph));
 }
 
+TEST(FresnelDiffractionUpdateTest, TensorFocusUpdatesCapturedFullAndSubapertureLenses) {
+  holotask::syncs::FresnelDiffractionFactory          full;
+  holotask::syncs::ShortTimeFresnelDiffractionFactory sensor;
+  for (bool magnitude : {false, true}) {
+    auto a = fresnel_settings(0.01F), b = fresnel_settings(0.02F);
+    a["output_magnitude"] = b["output_magnitude"] = magnitude;
+    expect_outer_graph_distance_update(full, device_desc({4, 4}, DType::CF32), a, b, false, true);
+    auto c = short_time_fresnel_settings(0.01F), d = short_time_fresnel_settings(0.02F);
+    c["output_magnitude"] = d["output_magnitude"] = magnitude;
+    expect_outer_graph_distance_update(sensor, device_desc({8, 8}, DType::CF32), c, d, false, true);
+  }
+}
+
 TEST(FresnelDiffractionUpdateTest, OuterGraphReplaysUpdatedDistanceWithoutRecapture) {
   holotask::syncs::FresnelDiffractionFactory factory;
   for (bool magnitude : {false, true}) {
@@ -330,6 +400,13 @@ TEST(FresnelDiffractionUpdateTest, OuterGraphReplaysUpdatedDistanceWithoutRecapt
     expect_outer_graph_distance_update(factory, device_desc({4, 4}, DType::CF32), initial, updated,
                                        true);
   }
+}
+
+TEST(PixelPitchTest, ShortTimeFresnelReplaysWithUnequalPitches) {
+  holotask::syncs::ShortTimeFresnelDiffractionFactory factory;
+  auto initial = short_time_fresnel_settings(0.01F), updated = short_time_fresnel_settings(0.02F);
+  initial["dy"] = updated["dy"] = 12e-6F;
+  expect_outer_graph_distance_update(factory, device_desc({8, 8}, DType::CF32), initial, updated);
 }
 
 TEST(ShortTimeFresnelDiffractionUpdateTest, OuterGraphReplaysUpdatedDistanceWithoutRecapture) {
@@ -463,6 +540,20 @@ TEST(FresnelF16Production, UnsupportedSizeFallsBackWithReducedF32Output) {
   EXPECT_GT(*std::max_element(values.begin(), values.end()), 0.f);
 }
 
+TEST(PixelPitchTest, FusedFresnelReplaysWithUnequalPitches) {
+  holotask::syncs::FresnelDiffractionFactory factory;
+  auto                                       initial = fresnel_settings(.49f);
+  initial["dy"]                                      = 12e-6f;
+  initial["use_fused_f16"]                           = true;
+  initial["output_magnitude"]                        = true;
+  auto updated                                       = initial;
+  updated["z"]                                       = .65f;
+  const auto desc                                    = device_desc({1, 4, 320, 512}, DType::F16);
+  if (!holotask::syncs::supports_fused_f16_fresnel(
+          desc, initial.get<holotask::syncs::FresnelDiffractionSettings>()))
+    GTEST_SKIP() << "Fused F16 Fresnel is unavailable on this device";
+  expect_outer_graph_distance_update(factory, desc, initial, updated, true);
+}
 
 TEST(FresnelF16Production, DistanceUpdatesReuseTaskAndOuterGraph) {
   using namespace holoflow::core;

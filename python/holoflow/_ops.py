@@ -15,10 +15,11 @@
 """Typed wrappers mapping Python settings to native factory settings."""
 
 import json
+from dataclasses import dataclass
 from operator import index
 from struct import pack, unpack
 
-from ._graph import Tensor, operation
+from ._graph import Tensor, _parameter_value, operation
 
 
 def _slope_recipe(kind, x, settings, node_id):
@@ -109,12 +110,27 @@ def pca_projection(x: Tensor, eigenvectors: Tensor, begin: int, end: int, *,
     }, node_id)
 
 
+@dataclass(frozen=True)
+class _SemiConstant(Tensor):
+    initial: int | float | complex
+
+
+def _distance_inputs(x, z):
+    if not isinstance(z, Tensor):
+        return (x,), z
+    from . import _native
+    if not isinstance(z, _SemiConstant) or z.device != "host" or z.dtype != _native.DType.float32:
+        raise ValueError("Native propagation requires a host float32 semi-constant")
+    return (x, z), float(z.initial)
+
+
 def fresnel_diffraction(x: Tensor, wavelength: float, dx: float, dy: float,
-                        z: float, axes=(-2, -1), output_magnitude: bool = False,
+                        z: float | Tensor, axes=(-2, -1), output_magnitude: bool = False,
                         skip_phase_shift: bool = True,
                         *, use_fused_f16: bool = False, reduce_magnitude: bool = False,
                         node_id: str | None = None) -> Tensor:
-    return operation("FresnelDiffraction", (x,), {
+    inputs, z = _distance_inputs(x, z)
+    return operation("FresnelDiffraction", inputs, {
         "lambda": wavelength, "dx": dx, "dy": dy, "z": z, "axes": list(axes),
         "output_magnitude": output_magnitude, "skip_phase_shift": skip_phase_shift,
         **({"use_fused_f16": True} if use_fused_f16 else {}),
@@ -174,6 +190,27 @@ def arange(start, stop, step=1, *, dtype=None, device="device", node_id=None):
     if device not in ("host", "device"):
         raise ValueError("device must be host or device")
     return operation("Arange", (), dict(start=start, stop=stop, step=step, dtype="F32", device=device.title()), node_id)
+
+
+def semi_constant(key, initial, dtype=None, *, device="device", positive=False, nonzero=False,
+                  units="", node_id=None):
+    """Trace a named scalar tensor. The default dtype is float32."""
+    from . import _native
+
+    if not isinstance(key, str) or not key:
+        raise ValueError("A semi-constant requires a nonempty key")
+    types = {_native.DType.uint8: "U8", _native.DType.uint16: "U16", _native.DType.uint32: "U32",
+             _native.DType.float16: "F16", _native.DType.float32: "F32",
+             _native.DType.complex32: "CF16", _native.DType.complex64: "CF32"}
+    dtype = _native.DType.float32 if dtype is None else dtype
+    if dtype not in types:
+        raise TypeError("Expected a Holoflow scalar dtype")
+    if device not in ("host", "device"):
+        raise ValueError("Expected host or device placement")
+    spec = dict(key=key, initial=_parameter_value(initial), dtype=types[dtype], mem_loc=device.title(),
+                positive=positive, nonzero=nonzero, units=units)
+    z = operation("semi_constant", (), spec, node_id)
+    return _SemiConstant(z._builder, z._vertex, z._port, z._desc, initial)
 
 
 def asarray(value, dtype=None, *, node_id=None):
@@ -402,16 +439,26 @@ def pct_clip(x: Tensor, min_pct: float, max_pct: float, *, roi_radius: float | N
 
 
 def flatfield(x: Tensor, sigma_y: float, sigma_x: float,
-              *, node_id: str | None = None) -> Tensor:
-    """Subtract a Gaussian background; sigmas are measured in pixels."""
-    return operation("Flatfield", (x,), dict(sigma_y=sigma_y, sigma_x=sigma_x), node_id)
+              *, z=None, node_id: str | None = None) -> Tensor:
+    """Subtract a Gaussian background. With live z, sigmas refer to its initial distance."""
+    settings = dict(sigma_y=sigma_y, sigma_x=sigma_x)
+    if z is None:
+        return operation("Flatfield", (x,), settings, node_id)
+    inputs, initial = _distance_inputs(x, z)
+    if len(inputs) != 2:
+        raise TypeError("Live flatfield requires a named distance tensor")
+    # Normalize geometry so sigma(z) = sigma(initial) * |initial| / |z|.
+    settings["focus_geometry"] = dict(wavelength=1., extent_y=sigma_y, extent_x=sigma_x,
+                                      sigma_m=initial if initial > 0 else -initial)
+    return operation("Flatfield", inputs, settings, node_id)
 
 
 def short_time_fresnel_diffraction(x, wavelength, dx, dy, z, win_h, win_w,
                                    stride_y, stride_x, *, phase_ref="GLOBAL",
                                    axes=(-2, -1), output_magnitude=True,
                                    skip_phase_shift=True, node_id=None):
-    return operation("ShortTimeFresnelDiffraction", (x,), {
+    inputs, z = _distance_inputs(x, z)
+    return operation("ShortTimeFresnelDiffraction", inputs, {
         "lambda": wavelength, "dx": dx, "dy": dy, "z": z,
         "win_h": win_h, "win_w": win_w, "stride_y": stride_y, "stride_x": stride_x,
         "phase_ref": phase_ref, "axes": list(axes), "output_magnitude": output_magnitude,
@@ -461,11 +508,13 @@ def zernike_from_slopes(x, indexes, wavelength, dx, dy, subaperture_height,
         "skip_subapertures_outside_pupil": skip_subapertures_outside_pupil}, node_id)
 
 
-def zernike_phase(coefficients, indexes, ny, nx, *, device="device", node_id=None):
+def zernike_phase(coefficients, indexes, ny, nx, dx, dy, *, device="device", node_id=None):
+    """Synthesize phase using positive sensor column (dx) and row (dy) pitches in metres."""
     if device not in ("host", "device"):
         raise ValueError("device must be host or device")
     return operation("ZernikePhase", (coefficients,), {
-        "indexes": list(indexes), "ny": ny, "nx": nx, "output": device.title()}, node_id)
+        "indexes": list(indexes), "ny": ny, "nx": nx, "dx": dx, "dy": dy,
+        "output": device.title()}, node_id)
 
 
 def correct_phase(x, phase, *, output_cf16=False, node_id=None):

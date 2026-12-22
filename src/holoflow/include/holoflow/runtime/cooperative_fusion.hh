@@ -43,7 +43,8 @@ inline std::vector<Offer> discover(const Graph &graph, const core::Registry &reg
   std::set<Vertex>                             scalars;
   for (auto v : order) {
     const auto &node = graph[v];
-    if (node.infer.constness == core::ConstInferenceState::Constant ||
+    if (node.on_change || !node.infer.requires_semi_constant_inputs.empty() ||
+        node.infer.constness == core::ConstInferenceState::Constant ||
         node.infer.input_descs.empty() || node.infer.input_descs.size() > 2 ||
         in_degree(v, graph) != node.infer.input_descs.size() ||
         node.infer.output_descs.size() != 1 || !registry.is_sync_registered(node.spec.kind))
@@ -248,7 +249,10 @@ inline std::vector<const Offer *> select(const Graph &graph, const std::vector<O
   std::vector<const Offer *> selected;
   for (const auto &offer : offers) {
     if (!offer.rejection.empty() || !matches_boundary(graph, offer) ||
-        std::ranges::any_of(offer.nodes, [&](auto v) { return used.contains(v); }))
+        std::ranges::any_of(offer.nodes, [&](auto v) {
+          return used.contains(v) || graph[v].on_change ||
+                 !graph[v].infer.requires_semi_constant_inputs.empty();
+        }))
       continue;
     selected.push_back(&offer);
     auto                candidate = contract(graph, selected);

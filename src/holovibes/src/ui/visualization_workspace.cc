@@ -17,6 +17,7 @@
 #include <DockAreaWidget.h>
 #include <DockManager.h>
 #include <DockWidget.h>
+#include <DockWidgetTab.h>
 
 #include <QAction>
 #include <QLabel>
@@ -151,6 +152,16 @@ bool VisualizationWorkspace::register_visualization(VisualizationDescriptor desc
   entry->descriptor      = std::move(descriptor);
   entry->view_preference = entry->descriptor.default_enabled;
   entry->dock_widget     = new ads::CDockWidget(dock_manager_, entry->descriptor.title);
+  // ADS uses the system light/dark palette for unfocused tabs, even with a custom theme.
+  entry->dock_widget->tabWidget()->setStyleSheet(QStringLiteral(R"(
+    ads--CDockWidgetTab { background: palette(window); }
+    ads--CDockWidgetTab[activeTab="true"] { background: palette(alternate-base); }
+    ads--CDockWidgetTab QLabel, ads--CDockWidgetTab[activeTab="true"] QLabel {
+      color: palette(window-text);
+    }
+    ads--CDockWidgetTab[focused="true"] { background: palette(highlight); }
+    ads--CDockWidgetTab[focused="true"] QLabel { color: palette(highlighted-text); }
+  )"));
   entry->dock_widget->setObjectName(entry->descriptor.id);
   entry->dock_widget->setFeatures(
       ads::CDockWidget::DockWidgetClosable | ads::CDockWidget::DockWidgetMovable |

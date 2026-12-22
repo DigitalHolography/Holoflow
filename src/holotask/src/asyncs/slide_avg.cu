@@ -460,6 +460,7 @@ SlidingAverageFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
       .owned_output_pointer_counts = {settings.target_capacity + settings.window_size},
       .supports_prequeued_push     = input_descs.size() == 1,
       .supports_prequeued_pop      = true,
+      .retains_history             = settings.window_size > 1,
   };
 }
 

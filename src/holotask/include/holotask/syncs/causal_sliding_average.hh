@@ -28,6 +28,8 @@ namespace holotask::syncs {
 struct CausalSlidingAverageSettings {
   size_t window_size;
 
+  bool normalize_before_sum = false; ///< Match SlidingAverage rounding for complete windows.
+
   bool operator==(const CausalSlidingAverageSettings &) const = default;
 };
 
