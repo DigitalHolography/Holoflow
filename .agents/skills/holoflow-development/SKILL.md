@@ -35,20 +35,23 @@ behavior is never R0 solely because it lives in a script.
 
 ## Execute only the selected checks
 
-From the repository root in an MSVC developer shell, reuse `build/msvc-multi`.
-Check the cache and required options. Run `cmake --preset msvc-multi` only
-when initial configuration or changed settings require it. The two
-`.codex-*.cmd` wrappers do full builds. Avoid them during targeted iteration.
+From the repository root, use [`.codex-msvc.cmd`](../../../.codex-msvc.cmd)
+for each command, including from the Codex app. It sets up MSVC and returns
+the command's exit code. Reuse `build/msvc-multi` and check its cached options.
+Run `.\.codex-msvc.cmd cmake --preset msvc-multi` only for initial configuration
+or changed settings. Pass the affected targets after `--target` during iteration.
 
 Examples below are independent. Substitute the affected target and actual
 registered test name. Check [CTest registration](../../../cmake/Testing.cmake)
 and [presets](../../../CMakePresets.json) before broadening a filter.
+PowerShell's `--%` preserves the quotes around regexes so `cmd.exe` passes
+the leading `^` to CTest.
 
 ```powershell
-cmake --build --preset build-Release --target holonp_test
-ctest --preset test-fast -R '^FusionV2Archive$' --no-tests=error
-ctest --preset test-iteration -R '^holonp_test$' --no-tests=error
-.\build\msvc-multi\Release\holonp_test.exe --gtest_filter=FFTOracleTest.F32Axis1ForwardNorm
+.\.codex-msvc.cmd cmake --build --preset build-Release --target holonp_test
+.\.codex-msvc.cmd --% ctest --preset test-fast -R "^FusionV2Archive$" --no-tests=error
+.\.codex-msvc.cmd --% ctest --preset test-iteration -R "^holonp_test$" --no-tests=error
+.\.codex-msvc.cmd .\build\msvc-multi\Release\holonp_test.exe --gtest_filter=FFTOracleTest.F32Axis1ForwardNorm
 ```
 
 - `holonp_test`, regular `holotask_test` and `holoflow_runtime_test` normally

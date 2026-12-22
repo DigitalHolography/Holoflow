@@ -45,12 +45,16 @@ Treat missing, stale, empty or skipped checks as gaps.
 
 The [development skill](.agents/skills/holoflow-development/SKILL.md) maps risk
 to presets. Documentation and agent definitions need static checks only.
-For integration use the existing Release workflow, configuring only when needed.
+From the repository root, prefix each Windows build or test command with
+`.\.codex-msvc.cmd`. It reuses an active x64 developer shell or locates Visual
+Studio or Build Tools with `vswhere` and activates MSVC for that command.
+Use `--target` and focused tests during iteration. For integration use the
+Release workflow below, configuring only when needed.
 
 ```powershell
-cmake --preset msvc-multi
-cmake --build --preset build-Release
-ctest --preset test-Release
+.\.codex-msvc.cmd cmake --preset msvc-multi
+.\.codex-msvc.cmd cmake --build --preset build-Release
+.\.codex-msvc.cmd ctest --preset test-Release
 ```
 
 Before using `nsys` read
