@@ -36,17 +36,9 @@ public:
   void set_gpu_throughput(const QString &text);
   void set_ram_usage(const QString &text);
   void set_vram_usage(const QString &text);
+  void set_vram_warning(qulonglong used_vram, qulonglong total_vram);
+  void set_batch_info(double batch_bytes, qulonglong frames_per_batch);
   void set_dropped_frames(const QString &text);
-
-  void set_input_queue(int value, int max) {
-    input_queue_bar_->setMaximum(max);
-    input_queue_bar_->setValue(value);
-  }
-
-  void set_output_queue(int value, int max) {
-    output_queue_bar_->setMaximum(max);
-    output_queue_bar_->setValue(value);
-  }
 
   void start_pipeline_progress_bar(int estimated_time);
   void stop_pipeline_progress_bar();
@@ -68,14 +60,12 @@ private:
   QLabel *gpu_throughput_value_;
   QLabel *ram_usage_value_;
   QLabel *vram_usage_value_;
+  QLabel *vram_warning_;
   QLabel *dropped_frames_value_;
-
-  // Queue progress bars
-  QProgressBar *input_queue_bar_;
-  QProgressBar *output_queue_bar_;
+  QLabel *batch_info_value_;
 
   QProgressBar *pipeline_start_bar_;
-  QTimer* pipeline_start_timer_;
+  QTimer       *pipeline_start_timer_;
 };
 
 } // namespace holovibes::ui

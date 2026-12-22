@@ -66,6 +66,8 @@ Before using `nsys` read
 - Keep patches small. Match nearby structure and naming. Update relevant
   documentation and explain non-obvious behavior. Simplify related code only
   when behavior is preserved and verified. Propose broader work separately.
+- Give non-obvious numeric values descriptive names with `constexpr` where
+  appropriate, or express them through a domain type or configuration value.
 - If work requires a new dependency, CI edit or large refactor without explicit
   authorization, stop that part and explain why. Leave `CHANGELOG.md` generation
   to `cz bump`. Use Conventional Commits when committing.

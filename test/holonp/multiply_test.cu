@@ -37,7 +37,6 @@ using holoflow::core::MemLoc;
 using holoflow::core::TaskKind;
 using holoflow::core::TDesc;
 
-
 static TDesc device_desc(std::vector<size_t> shape, DType dtype) {
   return TDesc(std::move(shape), dtype, MemLoc::Device);
 }
@@ -49,8 +48,8 @@ template <typename T> static std::vector<std::byte> as_bytes(const std::vector<T
 }
 
 static void expect_near_reference(const std::vector<std::byte> &actual,
-                               const std::vector<std::byte> &expected, DType dtype,
-                               float rtol = 1e-5f) {
+                                  const std::vector<std::byte> &expected, DType dtype,
+                                  float rtol = 1e-5f) {
   ASSERT_EQ(actual.size(), expected.size());
   const size_t n = actual.size() / holoflow::core::size_of(dtype);
   if (dtype == DType::U8) {
@@ -115,10 +114,10 @@ TEST_F(MultiplyReferenceTest, F32TimesU16) {
   const auto run = holonp_test::run_sync_factory(factory, std::vector<TDesc>{a, b}, data,
                                                  nlohmann::json::object());
   holonp_test::ReferenceInput oi;
-  oi.op             = "multiply";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {a, b};
-  oi.input_bytes    = data;
+  oi.op                = "multiply";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {a, b};
+  oi.input_bytes       = data;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_near_reference(run.output_bytes[0], reference.output_bytes[0], DType::F32);
 }
@@ -133,10 +132,10 @@ TEST_F(MultiplyReferenceTest, F32Broadcast) {
   const auto run = holonp_test::run_sync_factory(factory, std::vector<TDesc>{a, b}, data,
                                                  nlohmann::json::object());
   holonp_test::ReferenceInput oi;
-  oi.op             = "multiply";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {a, b};
-  oi.input_bytes    = data;
+  oi.op                = "multiply";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {a, b};
+  oi.input_bytes       = data;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_near_reference(run.output_bytes[0], reference.output_bytes[0], DType::F32);
 }
@@ -154,10 +153,10 @@ TEST_F(MultiplyReferenceTest, CF32TimesF32) {
   const auto run = holonp_test::run_sync_factory(factory, std::vector<TDesc>{a, b}, data,
                                                  nlohmann::json::object());
   holonp_test::ReferenceInput oi;
-  oi.op             = "multiply";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {a, b};
-  oi.input_bytes    = data;
+  oi.op                = "multiply";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {a, b};
+  oi.input_bytes       = data;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_near_reference(run.output_bytes[0], reference.output_bytes[0], DType::CF32);
 }
@@ -177,10 +176,10 @@ TEST_F(MultiplyUpdateTest, ReusesMultiplyTask) {
   const auto run = holonp_test::run_sync_factory_update(factory, std::vector<TDesc>{a, b}, data,
                                                         nlohmann::json::object());
   holonp_test::ReferenceInput oi;
-  oi.op             = "multiply";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {a, b};
-  oi.input_bytes    = data;
+  oi.op                = "multiply";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {a, b};
+  oi.input_bytes       = data;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_near_reference(run.output_bytes[0], reference.output_bytes[0], DType::F32);
 }
@@ -223,10 +222,10 @@ TEST_F(MultiplyUpdateTest, RecreatesOnWrongTaskType) {
   CUDA_CHECK(cudaStreamSynchronize(stream.get()));
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "multiply";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {a, b};
-  oi.input_bytes    = {ba, bb};
+  oi.op                = "multiply";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {a, b};
+  oi.input_bytes       = {ba, bb};
   const auto reference = holonp_test::invoke_reference(oi);
   expect_near_reference(out_buf.download(), reference.output_bytes[0], DType::F32);
 }

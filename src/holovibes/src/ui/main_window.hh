@@ -28,24 +28,30 @@
 #include <QToolButton>
 #include <QUrl>
 #include <QWidget>
+#include <cstddef>
 #include <optional>
 
-#include "pipeline/field_help.hh"
 #include "pipeline/manager.hh"
+#include "pipeline/cut_geometry.hh"
 #include "pipeline/settings.hh"
 #include "pipeline/validation.hh"
+#include "ui/source_info_reader.hh"
 #include "ui/widgets/export_widget.hh"
 #include "ui/widgets/image_rendering_widget.hh"
 #include "ui/widgets/import_widget.hh"
+#include "ui/widgets/pipeline_queues_widget.hh"
 #include "ui/widgets/record_monitor_widget.hh"
 #include "ui/widgets/system_monitor_widget.hh"
 #include "ui/widgets/view_widget.hh"
+
+class QSplitter;
 
 namespace holovibes::ui {
 
 class ZernikeHistoryWidget;
 class SelectedWidgetSettingsPanel;
 class VisualizationWorkspace;
+class ControlsPanel;
 class UpdateChecker;
 class GraphVisualizerWidget;
 
@@ -62,23 +68,17 @@ private slots:
   void on_import_start_clicked();
   void on_import_stop_clicked();
   void on_metrics_updated(double input_fps, double output_fps, double oldest_ms, double newest_ms);
+  void on_memory_metrics_updated(qulonglong used_vram, qulonglong total_vram, qulonglong used_ram,
+                                 qulonglong total_ram);
+  void update_queue_memory_estimate();
   void on_export_record_clicked();
   void on_export_stop_clicked();
   void on_raw_record_started_success();
   void on_raw_record_started_failure(const QString &error);
   void on_raw_record_stopped_success();
-  void on_raw_record_stopped_failure(const QString &error);
-
+  void on_raw_record_stopped_failure(const QString &error, std::optional<size_t> id);
 
 private:
-  ImportWidget                *import_widget_;
-  ExportWidget                *export_widget_;
-  ImageRenderingWidget        *render_widget_;
-  ViewWidget                  *view_widget_;
-  SystemMonitorWidget         *monitor_widget_;
-  RecordMonitorWidget         *record_widget_;
-  SelectedWidgetSettingsPanel *selected_widget_settings_panel_;
-
   void show_pipeline_error_popup(const QString &message);
   void on_start_pipeline_success();
   void on_start_pipeline_failure(const QString &error);
@@ -89,13 +89,13 @@ private:
   void on_update_pipeline_success();
   void on_update_pipeline_failure(const QString &error);
 
-  void on_update_record(size_t id, size_t frame_recorded, size_t writing_speed, size_t elapsed_time);
+  void on_update_record(size_t id, size_t frame_recorded, size_t writing_speed,
+                        size_t elapsed_time);
   void on_update_acquisition(size_t id, size_t frame_acquired);
   void on_raw_record_flushing_finished(size_t id);
 
-  bool                        validate_inputs();
-  void                        apply_validation_result(const pipeline::ValidationResult &result);
-  void                        refresh_validation_tooltips(const pipeline::ValidationResult &result);
+  bool validate_inputs(bool show_source_error = false);
+  void log_input_frame_size_once(const std::filesystem::path &path, size_t width, size_t height);
   pipeline::ValidationContext build_validation_context(const pipeline::Settings &settings) const;
   void                        setup_validation_connections();
   void                        setup_update_connections();
@@ -120,6 +120,10 @@ private:
   void check_for_updates();
   void show_fft_frequency_tool();
   void show_preferences();
+  void reload_settings_file();
+  void save_settings_file();
+  void load_settings_file();
+  bool load_settings_file_from_path(const QString &path, bool show_error);
   void show_pipeline_graph();
   void open_dot_file();
 
@@ -127,37 +131,69 @@ private:
   void    select_configurable_widget(ZernikeHistoryWidget *widget);
   void    on_selected_visualization_changed(const QString &visualization_id);
   void    reset_pipeline_ui_after_stop();
+  void    reset_recording_state();
   void    configure_unsupported_features();
-  void    save_persistent_state();
-  void    restore_persistent_state();
-  QString sanitize_recording_token(const QString &value) const;
+  void    save_persistent_state(bool           controls_only = false,
+                                const QString &group         = QStringLiteral("ui/current"));
+  void    restore_persistent_state(bool controls_only = false);
   QString recording_file_name(int acquisition_id) const;
-  QString acquisition_label(int acquisition_id) const;
-  void    update_acquisition_label();
   void    update_recording_path_preview();
+  void    update_processed_recording_frame_count();
   void    refresh_command_bar();
   void    set_status_label(QLabel *label, const QString &text, const char *tone);
+
+  // 3D cut navigation
+  /// Take the cut volume extents from the running pipeline's settings and processed dims.
+  void refresh_cut_geometry(const pipeline::Settings &settings, QSize processed_dims);
+  /// Centre the View bands on the clicked normalized positions; absent axes keep their band.
+  void move_cut_slices(std::optional<double> x, std::optional<double> y, std::optional<double> z);
+  /// Grow (positive) or shrink the X and Y bands, or the Z band, by `steps` planes.
+  void resize_cut_slices(bool xy, int steps);
+  void clear_cut_geometry();
+  void refresh_cut_guides();
 
   std::filesystem::path makeRecordingPath(const QString &userText);
   QStringList           load_available_camera_configs();
   std::string           get_selected_camera_config_path();
 
+private:
+  mutable SourceInfoCache      source_info_cache_;
+  ImportWidget                *import_widget_;
+  ExportWidget                *export_widget_;
+  ImageRenderingWidget        *render_widget_;
+  PipelineQueuesWidget        *pipeline_queues_widget_;
+  ViewWidget                  *view_widget_;
+  SystemMonitorWidget         *monitor_widget_;
+  RecordMonitorWidget         *record_widget_;
+  SelectedWidgetSettingsPanel *selected_widget_settings_panel_;
+
   // Current state
-  bool               update_in_progress_              = false;
-  bool               pipeline_running_                = false;
-  bool               pipeline_paused_                 = false;
-  bool               pause_requested_                 = false;
-  bool               resume_in_progress_              = false;
-  bool               paused_settings_dirty_           = false;
-  bool               export_in_progress_              = false;
-  bool               geometry_restored_               = false;
-  bool               dump_runtime_failure_graphs_     = false;
-  bool               failure_graph_available_         = false;
-  double             signal_plot_time_window_seconds_ = 8.0;
-  QString            session_id_;
-  int                next_acquisition_id_ = 1;
-  std::optional<int> pending_recording_acquisition_id_;
+  bool                  update_in_progress_ = false;
+  bool                  loading_holofile_   = false;
+  std::filesystem::path logged_input_path_;
+  bool                  pending_import_update_           = false;
+  bool                  pipeline_running_                = false;
+  bool                  pipeline_paused_                 = false;
+  bool                  pause_requested_                 = false;
+  bool                  resume_in_progress_              = false;
+  bool                  paused_settings_dirty_           = false;
+  bool                  export_in_progress_              = false;
+  bool                  geometry_restored_               = false;
+  bool                  dump_runtime_failure_graphs_     = false;
+  bool                  failure_graph_available_         = false;
+  double                last_input_fps_                  = 0.0;
+  double                signal_plot_time_window_seconds_ = 8.0;
+  QString               session_date_;
+  int                   next_acquisition_id_ = 1;
+  std::optional<int>    pending_recording_acquisition_id_;
+
   std::optional<int> submitted_fps_limit_;
+
+  // 3D cut navigation: set while a running pipeline computes the cuts.
+  bool                                 cut_update_pending_ = false;
+  std::optional<pipeline::CutGeometry> cut_geometry_;
+  /// Settings last sent to the Manager, to tell cut-only updates from the others.
+  std::optional<pipeline::Settings> applied_settings_;
 
   // Workers
   pipeline::Manager *pipeline_manager_        = nullptr;
@@ -176,21 +212,21 @@ private:
   TensorDisplayWidget  *zernike_phase_widget_;
   ZernikeHistoryWidget *zernike_history_widget_;
   // Application columns and central visualization workspace
-  QLineEdit              *patient_line_edit_          = nullptr;
-  QComboBox              *eye_side_combo_             = nullptr;
-  QLabel                 *session_value_label_        = nullptr;
-  QLabel                 *acquisition_value_label_    = nullptr;
   QPushButton            *start_command_button_       = nullptr;
   QPushButton            *stop_command_button_        = nullptr;
   QPushButton            *record_command_button_      = nullptr;
   QPushButton            *stop_record_command_button_ = nullptr;
+  QPushButton            *reload_settings_button_     = nullptr;
   QLabel                 *pipeline_status_label_      = nullptr;
   QLabel                 *source_status_label_        = nullptr;
   QLabel                 *view_status_label_          = nullptr;
   QLabel                 *fps_status_label_           = nullptr;
   QLabel                 *recording_status_label_     = nullptr;
   VisualizationWorkspace *display_workspace_          = nullptr;
+  ControlsPanel          *controls_panel_             = nullptr;
+  QSplitter              *controls_splitter_          = nullptr;
   QWidget                *right_sidebar_              = nullptr;
+  bool                    splitter_manually_resized_  = false;
   QToolButton            *update_indicator_           = nullptr;
   UpdateChecker          *update_checker_             = nullptr;
   GraphVisualizerWidget  *graph_visualizer_widget_    = nullptr;

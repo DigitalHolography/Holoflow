@@ -37,7 +37,6 @@ using holoflow::core::MemLoc;
 using holoflow::core::TaskKind;
 using holoflow::core::TDesc;
 
-
 // -------------------------------------------------------------------------------------------------
 // Helpers
 // -------------------------------------------------------------------------------------------------
@@ -61,8 +60,8 @@ static nlohmann::json axis_settings(std::optional<int> axis) {
 
 // Element-wise comparison: exact for integer types, toleranced for F32/CF32.
 static void expect_near_reference(const std::vector<std::byte> &actual,
-                               const std::vector<std::byte> &expected, DType dtype,
-                               float rtol = 1e-5f) {
+                                  const std::vector<std::byte> &expected, DType dtype,
+                                  float rtol = 1e-5f) {
   ASSERT_EQ(actual.size(), expected.size());
   const size_t n = actual.size() / holoflow::core::size_of(dtype);
 
@@ -199,11 +198,11 @@ protected:
     const auto run = holonp_test::run_sync_factory(factory, input_descs, input_bytes, settings);
 
     holonp_test::ReferenceInput oi;
-    oi.op             = "concatenate";
-    oi.n_outputs      = 1;
-    oi.input_descs    = input_descs;
-    oi.input_bytes    = input_bytes;
-    oi.settings       = settings;
+    oi.op                = "concatenate";
+    oi.n_outputs         = 1;
+    oi.input_descs       = input_descs;
+    oi.input_bytes       = input_bytes;
+    oi.settings          = settings;
     const auto reference = holonp_test::invoke_reference(oi);
 
     ASSERT_EQ(run.output_bytes.size(), 1u);
@@ -253,7 +252,7 @@ TEST_F(ConcatenateReferenceTest, F32Axis1OffsetStridedInput) {
   const auto run = holonp_test::run_sync_factory(factory, in, data, axis_settings(1));
 
   expect_near_reference(run.output_bytes[0],
-                     as_bytes(std::vector<float>{1.f, 2.f, 10.f, 3.f, 4.f, 20.f}), DType::F32);
+                        as_bytes(std::vector<float>{1.f, 2.f, 10.f, 3.f, 4.f, 20.f}), DType::F32);
 }
 
 TEST_F(ConcatenateReferenceTest, F32AxisNullFlatten) {
@@ -321,11 +320,11 @@ TEST_F(ConcatenateUpdateTest, ReusesConcatenateTask) {
   const auto run = holonp_test::run_sync_factory_update(factory, in, data, axis_settings(0));
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "concatenate";
-  oi.n_outputs      = 1;
-  oi.input_descs    = in;
-  oi.input_bytes    = data;
-  oi.settings       = axis_settings(0);
+  oi.op                = "concatenate";
+  oi.n_outputs         = 1;
+  oi.input_descs       = in;
+  oi.input_bytes       = data;
+  oi.settings          = axis_settings(0);
   const auto reference = holonp_test::invoke_reference(oi);
 
   ASSERT_EQ(run.output_bytes.size(), 1u);
@@ -375,11 +374,11 @@ TEST_F(ConcatenateUpdateTest, RecreatesOnChangedAxis) {
   CUDA_CHECK(cudaStreamSynchronize(stream.get()));
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "concatenate";
-  oi.n_outputs      = 1;
-  oi.input_descs    = in;
-  oi.input_bytes    = data;
-  oi.settings       = j_new;
+  oi.op                = "concatenate";
+  oi.n_outputs         = 1;
+  oi.input_descs       = in;
+  oi.input_bytes       = data;
+  oi.settings          = j_new;
   const auto reference = holonp_test::invoke_reference(oi);
 
   const auto actual = out_buf.download();
@@ -434,11 +433,11 @@ TEST_F(ConcatenateUpdateTest, RecreatesOnWrongTaskType) {
   CUDA_CHECK(cudaStreamSynchronize(stream.get()));
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "concatenate";
-  oi.n_outputs      = 1;
-  oi.input_descs    = in;
-  oi.input_bytes    = data;
-  oi.settings       = settings;
+  oi.op                = "concatenate";
+  oi.n_outputs         = 1;
+  oi.input_descs       = in;
+  oi.input_bytes       = data;
+  oi.settings          = settings;
   const auto reference = holonp_test::invoke_reference(oi);
 
   const auto actual = out_buf.download();

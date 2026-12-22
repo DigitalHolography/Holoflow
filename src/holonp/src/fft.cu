@@ -14,9 +14,11 @@
 
 #include "holonp/fft.hh"
 #include "utils/fft_callback.hh"
+#include "utils/fft_common.hh"
 #include "utils/tensor_common.hh"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cuComplex.h>
@@ -125,13 +127,16 @@ __global__ void fft_power_kernel(const cuFloatComplex *input, float *output, siz
 using holoflow::runtime::detail::CachedLto;
 using holoflow::runtime::detail::configure_callback_plan;
 
-CachedLto load_real_as_complex_lto() {
-  std::string src = R"(
+/// Load callback reading a real F32, U8 or U16 sample as a complex one, so camera integers go
+/// into the FFT without a separate conversion pass.
+CachedLto load_real_as_complex_lto(holoflow::core::DType dtype) {
+  const std::string src = R"(
 #include <cuComplex.h>
 
 __device__ cuFloatComplex load_real_as_complex_callback(
     void *data, unsigned long long offset, void *callerInfo, void *sharedPtr) {
-  return make_cuComplex(((float *)data)[offset], 0.0f);
+  return make_cuComplex(static_cast<float>(((const )" +
+                          std::string{real_sample_type(dtype)} + R"( *)data)[offset]), 0.0f);
 }
 )";
 
@@ -269,15 +274,14 @@ void FFT::enqueue(holoflow::core::TView &input, std::span<holoflow::core::TView>
   auto *idata = input.data();
   auto *odata = outputs.back().data();
 
-  auto *in_f  = reinterpret_cast<float *>(idata);
-  auto *in_c  = reinterpret_cast<cuFloatComplex *>(idata);
-  auto *out_c = reinterpret_cast<cuFloatComplex *>(odata);
-  auto *out_f = reinterpret_cast<float *>(odata);
+  auto      *in_bytes = static_cast<std::byte *>(idata);
+  auto      *out_c    = reinterpret_cast<cuFloatComplex *>(odata);
+  auto      *out_f    = reinterpret_cast<float *>(odata);
+  const auto item     = holoflow::core::size_of(input_dtype_);
 
   for (size_t i = 0; i < exec_count_; ++i) {
-    const auto offset = i * exec_stride_;
-    auto *in_ptr  = input_dtype_ == holoflow::core::DType::F32 ? static_cast<void *>(in_f + offset)
-                                                               : static_cast<void *>(in_c + offset);
+    const auto offset  = i * exec_stride_;
+    auto      *in_ptr  = static_cast<void *>(in_bytes + offset * item);
     auto *out_ptr = spectrum_ ? reinterpret_cast<cuFloatComplex *>(outputs.front().data()) + offset
                     : settings_.power ? power_scratch_.get() + offset
                                       : out_c + offset;
@@ -316,8 +320,8 @@ holoflow::core::InferResult FFTFactory::infer(std::span<const holoflow::core::TD
 
   check(idesc.mem_loc == holoflow::core::MemLoc::Device, "only Device tensors are supported");
   check(utils::is_c_contiguous(idesc), "input must be C-contiguous");
-  check(idesc.dtype == holoflow::core::DType::F32 || idesc.dtype == holoflow::core::DType::CF32,
-        "input dtype must be F32 or CF32");
+  check(idesc.dtype == holoflow::core::DType::CF32 || is_real_fft_input(idesc.dtype),
+        "input dtype must be U8, U16, F32 or CF32");
   check(!settings.inverse || idesc.dtype == holoflow::core::DType::CF32,
         "inverse FFT input must be CF32");
 
@@ -330,6 +334,15 @@ holoflow::core::InferResult FFTFactory::infer(std::span<const holoflow::core::TD
 
   const auto total = utils::product_shape(idesc.shape);
   check(total > 0, "input tensor has zero elements");
+
+  // cuFFT needs aligned input pointers, so integer samples are transformed in one call from the
+  // start of the buffer: every axis before the transform axis must have size 1.
+  if (idesc.dtype == holoflow::core::DType::U8 || idesc.dtype == holoflow::core::DType::U16) {
+    for (int i = 0; i < axis; ++i) {
+      check(idesc.shape[static_cast<size_t>(i)] == 1,
+            "U8/U16 input needs size 1 on every axis before the transform axis");
+    }
+  }
 
   auto shape = idesc.shape;
   if (!settings.power_bands.empty()) {
@@ -423,8 +436,8 @@ create_fft(std::span<const holoflow::core::TDesc> input_descs, const FFTSettings
   curaii::CufftHandle plan;
 
   CachedLto load_lto;
-  if (idesc.dtype == holoflow::core::DType::F32) {
-    load_lto = load_real_as_complex_lto();
+  if (is_real_fft_input(idesc.dtype)) {
+    load_lto = load_real_as_complex_lto(idesc.dtype);
   }
 
   CachedLto                    store_lto;
@@ -458,7 +471,7 @@ create_fft(std::span<const holoflow::core::TDesc> input_descs, const FFTSettings
                                           : store_power_lto(bin_map ? inner : 0))
                                  : store_scaled_complex_lto();
     configure_callback_plan(plan, ctx.stream, {&load_lto, &store_lto}, [&] {
-      if (idesc.dtype == holoflow::core::DType::F32) {
+      if (is_real_fft_input(idesc.dtype)) {
         CUFFT_CHECK(cufftXtSetJITCallback(plan.get(), "load_real_as_complex_callback",
                                           load_lto.data(), load_lto.size(), CUFFT_CB_LD_COMPLEX,
                                           nullptr));

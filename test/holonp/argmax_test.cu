@@ -36,7 +36,6 @@ using holoflow::core::MemLoc;
 using holoflow::core::TaskKind;
 using holoflow::core::TDesc;
 
-
 // -------------------------------------------------------------------------------------------------
 // Helpers
 // -------------------------------------------------------------------------------------------------
@@ -232,11 +231,11 @@ protected:
     const auto run = holonp_test::run_sync_factory(factory, input_descs, input_data, jsettings);
 
     holonp_test::ReferenceInput oi;
-    oi.op             = "argmax";
-    oi.n_outputs      = 1;
-    oi.input_descs    = {idesc};
-    oi.input_bytes    = {ibytes};
-    oi.settings       = jsettings;
+    oi.op                = "argmax";
+    oi.n_outputs         = 1;
+    oi.input_descs       = {idesc};
+    oi.input_bytes       = {ibytes};
+    oi.settings          = jsettings;
     const auto reference = holonp_test::invoke_reference(oi);
 
     ASSERT_EQ(run.output_bytes.size(), 1u);

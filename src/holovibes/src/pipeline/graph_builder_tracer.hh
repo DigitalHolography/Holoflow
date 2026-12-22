@@ -67,11 +67,11 @@ protected:
 
   TDesc measure_input(const TDesc &frames);
   TDesc measure_preview(const TDesc &image, size_t frames_per_packet, size_t average_packets,
-                        size_t discard_first, bool sensor_correction);
+                        size_t discard_first, bool sensor_correction, size_t stride_frames = 0);
 
   // Available after a task factory rejects a tensor while the graph is still being built.
-  [[nodiscard]] std::string failure_graph_dot(
-      const holoflow::core::GraphSpecDumpPreferences &prefs) const;
+  [[nodiscard]] std::string
+  failure_graph_dot(const holoflow::core::GraphSpecDumpPreferences &prefs) const;
 
   template <typename InferFn>
   auto infer_node(V vertex, std::span<const TDesc> inputs, InferFn &&infer);

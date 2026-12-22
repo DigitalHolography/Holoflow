@@ -18,6 +18,7 @@ target_link_libraries(holoflow_logging PUBLIC project_options spdlog::spdlog)
 
 add_subdirectory(holovibes)
 add_subdirectory(holoflow)
+add_subdirectory(holocam)
 add_subdirectory(holotask)
 add_subdirectory(holonp)
 add_subdirectory(numpy)

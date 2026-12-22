@@ -18,15 +18,33 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <format>
+#include <functional>
 #include <map>
+#include <memory>
 #include <numbers>
+#include <numeric>
 #include <optional>
 #include <spdlog/fmt/ranges.h>
+#include <sstream>
 #include <stdexcept>
-#include <utility>
+#include <string>
+#include <vector>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <cuda_runtime.h>
+#include <windows.h>
 
 #include "bug.hh"
+#include "curaii/cuda.hh"
 #include "graph_builder_tasks.hh"
+#include "holofile/holofile.hh"
 #include "logger.hh"
 #include "pipeline/settings.hh"
 #include "settings_loader.hh"
@@ -49,6 +67,8 @@ public:
   failure_graph_dot(const holoflow::core::GraphSpecDumpPreferences &prefs) const {
     return GraphBuilderTracer::failure_graph_dot(prefs);
   }
+  [[nodiscard]] size_t frame_bytes() const noexcept { return frame_bytes_; }
+  [[nodiscard]] size_t effective_source_batch() const noexcept { return effective_source_batch_; }
 
 private:
   struct ShackHartmannGeometry {
@@ -79,10 +99,15 @@ private:
   TDesc build_acquisition();
   TDesc short_time_fresnel_diffraction(const TDesc &field, size_t win_w, size_t win_h, size_t stride_x, size_t stride_y, float lam, float dx, float dy, float z_prop, PhaseReference phase_ref, bool skip_phase_shift = true);
   void build_raw_record(const TDesc &H);
+  void build_average_image_record(const TDesc &frames, tasks::sinks::AverageImageSettings settings);
+  std::vector<TDesc> motion_compensated_export(const TDesc &frames);
   bool build_raw_view(const TDesc &H);
+  void build_local_pca_view(const TDesc &H);
   TDesc build_preprocessing(TDesc H);
   bool fused_spatial_mean_ = false;
-  TDesc build_time_frequency_analysis(TDesc H, int64_t T);
+  TDesc build_batched_pca(TDesc H);
+  TDesc build_time_frequency_analysis(TDesc H);
+  TDesc select_frequency_band(const TDesc &FH);
   TDesc build_aberration_correction(const TDesc &FH_current, const TDesc &FH_delayed);
   TDesc build_aberration_correction_pass(const TDesc &FH_current, const TDesc &FH_delayed, bool is_last_pass, AberrationCorrectionState &state);
   ShackHartmannGeometry shack_hartmann_geometry(const TDesc &FH) const;
@@ -95,12 +120,22 @@ private:
   TDesc build_spatial_propagation(const TDesc &FH);
   TDesc fresnel_diffraction_numpy(const TDesc &FH);
   TDesc build_spatial_filter(const TDesc &FH_z);
-  void build_xy_view(const TDesc &FH_z, size_t frames_per_packet);
+  TDesc build_spatial_contrast_input(TDesc H);
+  void build_spatial_contrast_view(const TDesc &frames);
+  void build_xy_view(const TDesc &FH_z);
+  void build_xy_post_processing(TDesc moment, const TDesc &FH_z);
+  void build_xy_output(TDesc result, size_t discard_first, bool fixed_contrast_range = false, const TDesc *unregistered = nullptr);
   void build_3d_cuts(const TDesc &FH_z);
   TDesc build_freq_weights();
   // clang-format on
 
+  TDesc manual_batch_queue(const char *name, const TDesc &desc, size_t requested_depth,
+                           int output_size, int output_stride);
+  TDesc processed_display_queue(const TDesc &frame);
+
   Settings s_;
+  size_t   frame_bytes_            = 0;
+  size_t   effective_source_batch_ = 0;
 
   std::map<LoadMethod, holotask::sources::HolofileSettings::LoadKind> load_method_map_{
       {LoadMethod::READ_LIVE, holotask::sources::HolofileSettings::LoadKind::Live},
@@ -114,6 +149,52 @@ private:
 // -----------------------------------------------------------------------------
 
 namespace {
+
+// Axes of the [N, Nz, Hy, Hx] tensors produced by the time transform.
+constexpr int kBatchAxis     = 0;
+constexpr int kFrequencyAxis = 1;
+constexpr int kRowAxis       = 2;
+constexpr int kColumnAxis    = 3;
+
+// Normalized circle through the frame corners: percentile clipping then uses every cut pixel.
+constexpr float kFrameCenter       = 0.5f;
+constexpr float kFrameCircumradius = std::numbers::sqrt2_v<float> / 2.0f;
+constexpr holotask::syncs::PctClipSettings::Ellipse kFullFrameRoi{.cx    = kFrameCenter,
+                                                                  .cy    = kFrameCenter,
+                                                                  .rx    = kFrameCircumradius,
+                                                                  .ry    = kFrameCircumradius,
+                                                                  .angle = 0.0f};
+
+// 3D cut contrast when PCT is off: clips the DC rows without hiding the structure.
+constexpr float kCutContrastLowerPercentile = 0.5f;
+constexpr float kCutContrastUpperPercentile = 99.5f;
+
+// Display queues hand over one frame per read and keep a single spare frame.
+constexpr size_t kProcessedDisplayQueueDepth = 2;
+constexpr int    kDisplayFramesPerRead       = 1;
+
+// Queue targets are expressed in frames; BatchQueue converts targets into allocated slots.
+size_t manual_queue_depth(const Settings &settings, const std::string &name, size_t fallback) {
+  static const std::array<const char *, kManualQueueDepthCount> names{
+      "raw display",
+      "GPU input",
+      "time-frequency input",
+      "timing dual-reader",
+      "aberration correction",
+      "Shack-Hartmann display",
+      "Shack-Hartmann xcorr display",
+      "Zernike coefficients display",
+      "Zernike phase display",
+      "spatial contrast GPU input",
+      "processed recording",
+      "processed display",
+      "sliding average"};
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (name == names[i] && settings.manual_queue_depths[i] > 0)
+      return static_cast<size_t>(settings.manual_queue_depths[i]);
+  }
+  return fallback;
+}
 
 holotask::syncs::FlatfieldSettings flatfield_settings_from_cutoff_period(float cutoff_period_m,
                                                                          float dy_m, float dx_m);
@@ -130,6 +211,11 @@ std::pair<float, float> post_propagation_pitch(const Settings              &sett
 // Initialization
 // -------------------------------------------------------------------------------------------------
 
+size_t GraphBuilder::frame_bytes() const noexcept { return impl_->frame_bytes(); }
+
+size_t GraphBuilder::effective_source_batch() const noexcept {
+  return impl_->effective_source_batch();
+}
 GraphBuilder::GraphBuilder(const Settings &settings, holoflow::core::Registry &registry)
     : impl_(std::make_unique<Impl>(settings, registry)) {}
 
@@ -148,6 +234,13 @@ GraphBuilder::failure_graph_dot(const holoflow::core::GraphSpecDumpPreferences &
 GraphBuilder::Impl::Impl(const Settings &settings, holoflow::core::Registry &registry)
     : GraphBuilderTasks(registry), s_(settings) {}
 
+GraphBuilder::Impl::TDesc
+GraphBuilder::Impl::manual_batch_queue(const char *name, const TDesc &desc, size_t requested_depth,
+                                       int output_size, int output_stride) {
+  const size_t target_frames = manual_queue_depth(s_, name, requested_depth);
+  return batched_queue(desc, {static_cast<int>(target_frames), output_size, output_stride});
+}
+
 // -------------------------------------------------------------------------------------------------
 // Top-level pipeline
 // -------------------------------------------------------------------------------------------------
@@ -162,7 +255,8 @@ holoflow::core::GraphSpec GraphBuilder::Impl::build() {
     throw std::invalid_argument("derived signal plot sample time must be positive and finite");
   }
 
-  TDesc H = measure_input(build_acquisition());
+  TDesc H      = measure_input(build_acquisition());
+  frame_bytes_ = H.num_bytes() / std::max<size_t>(1, H.shape.at(0));
 
   if (s_.recording_method == RecordingMethod::RAW) {
     build_raw_record(H);
@@ -175,14 +269,30 @@ holoflow::core::GraphSpec GraphBuilder::Impl::build() {
     }
   }
 
-  if (s_.time_method != TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS)
-    H = build_preprocessing(H);
+  if (s_.pp_local_pca) {
+    build_local_pca_view(H);
+    return g_;
+  }
 
-  // Host PCA rebatches on upload. Other paths already carry one temporal window.
-  const size_t frames_per_packet = H.mem_loc == holoflow::core::MemLoc::Host
-                                       ? static_cast<size_t>(s_.time_window)
-                                       : H.shape.at(0);
-  TDesc        FH = build_time_frequency_analysis(H, static_cast<int64_t>(frames_per_packet));
+  if (s_.pp_spatial_contrast) {
+    auto frames = build_spatial_contrast_input(H);
+    if (s_.pp_spatial_contrast_dimensions != 2) {
+      size_t source_cycle_frames = 0;
+      if (s_.import_source == ImportSource::HOLOFILE && s_.load_batch > 0 &&
+          s_.load_end > s_.load_begin) {
+        const int selected_frames = s_.load_end - s_.load_begin;
+        source_cycle_frames = static_cast<size_t>(selected_frames / s_.load_batch * s_.load_batch);
+      }
+      frames = temporal_window(frames, {.window_size         = static_cast<size_t>(s_.time_window),
+                                        .stride_size         = static_cast<size_t>(s_.time_stride),
+                                        .source_cycle_frames = source_cycle_frames});
+    }
+    build_spatial_contrast_view(frames);
+    return g_;
+  }
+
+  TDesc FH = use_batched_pca(s_) ? build_batched_pca(H)
+                                : build_time_frequency_analysis(build_preprocessing(H));
 
   bool filter_2d_standalone = s_.spacial_method != SpacialMethod::ANGULAR_SPECTRUM;
   if (s_.filter_2d && filter_2d_standalone) {
@@ -195,11 +305,12 @@ holoflow::core::GraphSpec GraphBuilder::Impl::build() {
 
   // Batch queue with two readers. FH_delayed is used for Shack-Hartmann correction, FH_current is
   // used for propagation.
-  auto        target_capacity = std::max<size_t>(2, 2 * FH.shape.at(0));
-  auto        window_size     = static_cast<size_t>(s_.pp_accumulation);
-  const auto  timing_outputs  = dual_reader_batch_queue(FH, {target_capacity, window_size});
-  TDesc       FH_current      = timing_outputs.at(0);
-  const TDesc FH_delayed      = timing_outputs.at(1);
+  const auto target_capacity =
+      manual_queue_depth(s_, "timing dual-reader", std::max<size_t>(2, 2 * FH.shape.at(0)));
+  const size_t window_size    = static_cast<size_t>(s_.pp_accumulation);
+  const auto   timing_outputs = dual_reader_batch_queue(FH, {target_capacity, window_size});
+  TDesc        FH_current     = timing_outputs.at(0);
+  const TDesc  FH_delayed     = timing_outputs.at(1);
 
   if (s_.autofocus_enabled) {
     FH_current = build_aberration_correction(FH_current, FH_delayed);
@@ -207,10 +318,11 @@ holoflow::core::GraphSpec GraphBuilder::Impl::build() {
 
   TDesc FH_z = build_spatial_propagation(FH_current);
 
-  build_xy_view(FH_z, frames_per_packet);
-
   if (s_.view_3d_cuts) {
+    // The cuts node also integrates the Z band of the XY view, so every band can move live.
     build_3d_cuts(FH_z);
+  } else {
+    build_xy_view(FH_z);
   }
 
   return g_;
@@ -224,41 +336,74 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_acquisition() {
   auto cam_path = s_.camera_config_path.string();
 
   if (s_.import_source == ImportSource::HOLOFILE) {
+    const int source_batch  = s_.load_batch;
+    effective_source_batch_ = static_cast<size_t>(source_batch);
     return holofile_read({.path        = s_.load_path.string(),
                           .load_kind   = load_method_map_.at(s_.load_method),
                           .start_frame = s_.load_begin,
                           .end_frame   = s_.load_end,
-                          .batch_size  = s_.load_batch,
+                          .batch_size  = source_batch,
                           .max_fps     = s_.load_fps_limit,
                           .keep_cursor = false});
   }
 
-  if (s_.import_source == ImportSource::AMETEK_S710_EURESYS_COAXLINK_OCTO) {
-    return ametek_s710_euresys_coaxlink_octo({cam_path});
-  }
-
-  std::optional<holotask::sources::RecordSettings> record_settings = std::nullopt;
+  std::optional<holocam::RecordSettings> record_settings = std::nullopt;
   if (s_.can_use_camera_record()) {
-    record_settings = holotask::sources::RecordSettings{
-        .file_path          = s_.recording_path.string(),
-        .recording_count    = s_.recording_count,
-        .pipeline_config    = settings_to_old_json(s_),
-        .record_queue_count = static_cast<size_t>(s_.recording_queue_count)};
+    record_settings = holocam::RecordSettings{.file_path       = s_.recording_path.string(),
+                                              .recording_count = s_.recording_count,
+                                              .pipeline_config = settings_to_old_json(s_),
+                                              .record_queue_count =
+                                                  static_cast<size_t>(s_.recording_queue_count)};
   }
 
-  if (s_.import_source == ImportSource::AMETEK_S711_EURESYS_COAXLINK_QSFP) {
-    holotask::sources::AmetekS711EuresysCoaxlinkQSFPSettings settings{
-        .cfg_path = cam_path, .record_settings = record_settings};
-    return ametek_s711_euresys_coaxlink_qsfp_plus(settings);
-  }
+  holotask::sources::CameraSettings settings{.cfg_path        = cam_path,
+                                             .name            = to_string(s_.import_source),
+                                             .record_settings = record_settings};
+  auto                              source = camera(settings);
+  effective_source_batch_                  = source.shape.at(0);
+  return source;
+}
 
-  if (s_.import_source == ImportSource::AMETEK_S991_EURESYS_COAXLINK_QSFP) {
-    holotask::sources::AmetekS991EuresysCoaxlinkQSFPSettings settings{
-        .cfg_path = cam_path, .record_settings = record_settings};
-    return ametek_s991_euresys_coaxlink_qsfp_plus(settings);
-  }
+std::vector<GraphBuilder::Impl::TDesc>
+GraphBuilder::Impl::motion_compensated_export(const TDesc &X) {
+  const auto input_batch    = static_cast<int>(X.shape[0]);
+  const auto queue_capacity = std::max(2, input_batch);
+  auto       single_frames  = input_batch == 1 ? X : batched_queue(X, {queue_capacity, 1, 1});
+  using Target              = holotask::syncs::ConversionSettings::Target;
+  using Strategy            = holotask::syncs::ConversionSettings::Strategy;
+  auto float_frames         = [&] {
+    if (X.dtype == holoflow::core::DType::F32)
+      return single_frames;
+    if (X.dtype == holoflow::core::DType::U16) {
+      auto complex_frames = convert(single_frames, {Target::CF32, Strategy::Real});
+      return convert(complex_frames, {Target::F32, Strategy::Modulus});
+    }
+    return convert(single_frames, {Target::F32, Strategy::Real});
+  }();
+  constexpr float kExportMaxShiftFraction = 0.45f;
+  return registration_for_export(float_frames, {.radius = s_.recording_motion_compensation_radius,
+                                                .max_shift_fraction = kExportMaxShiftFraction});
+}
 
-  HOLOVIBES_UNREACHABLE();
+void GraphBuilder::Impl::build_average_image_record(const TDesc                       &frames,
+                                                    tasks::sinks::AverageImageSettings settings) {
+  using MemLoc = holoflow::core::MemLoc;
+  using Target = holotask::syncs::MemcpySettings::Target;
+  if (s_.recording_motion_compensation) {
+    const auto device_frames = memcpy(frames, {Target::Device});
+    auto registered = motion_compensated_export(device_frames);
+    if (s_.recording_method == RecordingMethod::PROCESSED && s_.pp_pctclip) {
+      using Clip = holotask::syncs::PctClipSettings;
+      registered[0] = pct_clip(registered[0], {s_.pp_pctclip_lower, s_.pp_pctclip_upper,
+          Clip::Ellipse{0.5f, 0.5f, s_.pp_pctclip_radius, s_.pp_pctclip_radius, 0.0f}});
+    }
+    const std::array inputs{memcpy(registered.at(0), {Target::Host}),
+                            memcpy(registered.at(1), {Target::Host})};
+    average_image_write(inputs, settings);
+  } else {
+    const auto image = frames.mem_loc == MemLoc::Host ? frames : memcpy(frames, {Target::Host});
+    average_image_write(std::span{&image, 1}, settings);
+  }
 }
 
 void GraphBuilder::Impl::build_raw_record(const TDesc &H) {
@@ -271,9 +416,16 @@ void GraphBuilder::Impl::build_raw_record(const TDesc &H) {
     npyfile_write(H, {path, count, true});
   } else if (s_.recording_format == "holo") {
     holofile_write(H, {path, count, settings_to_old_json(s_), true});
+  } else if (s_.recording_format == "png" || s_.recording_format == "jpg") {
+    using ImageSettings = tasks::sinks::AverageImageSettings;
+    build_average_image_record(H, {.path              = path,
+                                   .count             = count,
+                                   .format            = s_.recording_format,
+                                   .output_16bit      = H.dtype == holoflow::core::DType::U16,
+                                   .intensity_mapping = ImageSettings::IntensityMapping::Raw});
   } else {
     auto video = memcpy(H, {holotask::syncs::MemcpySettings::Target::Host});
-    ffmpeg_write(video, {path, count, static_cast<double>(s_.pp_fps), s_.recording_format,
+    ffmpeg_write(video, {path, count, s_.input_sampling_frequency_hz, s_.recording_format,
                          s_.recording_codec, true, s_.recording_resize_algorithm});
   }
 }
@@ -282,7 +434,7 @@ bool GraphBuilder::Impl::build_raw_view(const TDesc &H) {
   auto Host = holotask::syncs::MemcpySettings::Target::Host;
 
   auto H_disp = memcpy(H, {Host});
-  auto H_view = batched_queue(H_disp, {s_.cpu_out_size, 1, 1});
+  auto H_view = manual_batch_queue("raw display", H_disp, 8, 1, 1);
   if (s_.view_type == ViewType::RAW)
     H_view = measure_preview(H_view, 1, 1, 0, false);
 
@@ -298,111 +450,173 @@ bool GraphBuilder::Impl::build_raw_view(const TDesc &H) {
   return false;
 }
 
+void GraphBuilder::Impl::build_local_pca_view(const TDesc &H) {
+  using Target               = holotask::syncs::ConversionSettings::Target;
+  using Strat                = holotask::syncs::ConversionSettings::Strategy;
+  auto   frames              = build_spatial_contrast_input(H);
+  size_t source_cycle_frames = 0;
+  if (s_.import_source == ImportSource::HOLOFILE && s_.load_batch > 0 &&
+      s_.load_end > s_.load_begin) {
+    const int selected_frames = s_.load_end - s_.load_begin;
+    source_cycle_frames = static_cast<size_t>(selected_frames / s_.load_batch * s_.load_batch);
+  }
+  frames = temporal_window(frames, {.window_size         = static_cast<size_t>(s_.time_window),
+                                    .stride_size         = static_cast<size_t>(s_.time_stride),
+                                    .source_cycle_frames = source_cycle_frames});
+  frames = convert(frames, {Target::CF32, Strat::Real});
+  // Holovibes filters the complex field before Fresnel reconstruction.
+  if (s_.filter_2d && s_.spacial_method != SpacialMethod::ANGULAR_SPECTRUM)
+    frames = build_spatial_filter(frames);
+  if (s_.spacial_method != SpacialMethod::NONE) {
+    if (s_.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION)
+      frames = fresnel_diffraction(frames, {.lambda           = s_.spacial_lambda,
+                                            .dx               = s_.spacial_pixel_size,
+                                            .dy               = s_.spacial_pixel_size,
+                                            .z                = s_.spacial_z,
+                                            .axes             = {-2, -1},
+                                            .output_magnitude = false});
+    else
+      frames = build_spatial_propagation(frames);
+  }
+  frames      = ascontiguousarray(frames, {});
+  frames      = local_pca(frames, {.width_x     = s_.local_pca_width_x,
+                                   .width_y     = s_.local_pca_width_y,
+                                   .stride_x    = s_.local_pca_stride_x,
+                                   .stride_y    = s_.local_pca_stride_y,
+                                   .rank_factor = s_.local_pca_rank_factor});
+  frames      = slice(frames, {{holonp::SliceRange{s_.time_z_begin, s_.time_z_end}, {}, {}}});
+  auto result = mean_abs(frames, {{0}, true});
+  // Match the main XY path: center Fresnel output after temporal reduction.
+  if (s_.pp_fft_shift)
+    result = fftshift(result, {{-2, -1}});
+  build_xy_output(result, 0);
+}
+
 GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_preprocessing(TDesc H) {
   using MemLoc = holoflow::core::MemLoc;
   using Target = holotask::syncs::ConversionSettings::Target;
   using Strat  = holotask::syncs::ConversionSettings::Strategy;
   if (H.mem_loc != MemLoc::Device) {
     H = memcpy(H, {holotask::syncs::MemcpySettings::Target::Device});
-    H = batched_queue(H, {s_.gpu_in_size, s_.time_window, s_.time_window});
+  }
+  // Always queue this stage, including GPU-cached sources, so input batching and
+  // temporal stride scheduling stay identical for every load method.
+  H = manual_batch_queue("GPU input", H, 16, s_.time_window, s_.time_stride);
+
+  // FFT and RFFT read U8 and U16 samples through a cuFFT load callback, which saves a conversion
+  // pass and keeps the time-frequency queue in the camera format. PCA needs F32.
+  const bool fft_reads_samples =
+      (s_.time_method == TimeMethod::RFFT || s_.time_method == TimeMethod::FFT) &&
+      (H.dtype == holoflow::core::DType::U8 || H.dtype == holoflow::core::DType::U16);
+  if (fft_reads_samples) {
+    return H;
   }
   return convert(H, {Target::F32, Strat::Real});
 }
 
-GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_time_frequency_analysis(TDesc H, int64_t T) {
-  // H enters as [T, Hy, Hx] (F32 or U8 for fused PCA).
+GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_batched_pca(TDesc H) {
+  constexpr int N_pre = BatchedPcaQueues::packets;
+  const int64_t T     = s_.time_window;
+  const int64_t Hy    = static_cast<int64_t>(H.shape.at(1));
+  const int64_t Hx    = static_cast<int64_t>(H.shape.at(2));
+
+  using namespace holoflow::core;
+  const bool host_input = H.mem_loc == MemLoc::Host;
+  const auto [stride, capacity, depth, fused] =
+      batched_pca_queues(s_, H.dtype == DType::U8, H.shape.at(1), H.shape.at(2));
+  if (host_input || fused)
+    H = memcpy(H, {holotask::syncs::MemcpySettings::Target::Device});
+  if (!fused)
+    H = convert(H, {holotask::syncs::ConversionSettings::Target::F32,
+                    holotask::syncs::ConversionSettings::Strategy::Real});
+
+  auto readers = make_unary_async_node(
+      "pca_input", "MultiReaderBatchQueue", "MultiReaderBatchQueue", H,
+      holotask::asyncs::BatchQueueSettings{capacity, stride, stride, "drop", 2});
+  auto gram_input = reshape(readers[0], {{N_pre, T, Hy * Hx}, false});
+  if (fused)
+    gram_input = convert(gram_input, {holotask::syncs::ConversionSettings::Target::F32,
+                                      holotask::syncs::ConversionSettings::Strategy::Real});
+  const holonp::MatmulSettings math{fused ? "default" : "fast_f16"};
+  auto covariance = matmul(gram_input, transpose(gram_input, {{0, 2, 1}}), math);
+  covariance      = batched_queue(covariance, {depth, N_pre, N_pre});
+  auto vectors = make_nary_sync_node("pca_eigensolver", "Eigh", "Eigh", std::span(&covariance, 1),
+                                     nlohmann::json{{"uplo", "U"}})
+                     .at(1);
+  vectors      = batched_queue(vectors, {depth, N_pre, N_pre});
+  const int z0 = s_.time_z_begin;
+  const int z1 = s_.time_z_end;
+  auto      samples = reshape(readers[1], {{N_pre, T, Hy * Hx}, false});
+  if (fused) {
+    const holotask::syncs::ConversionSettings half{
+        holotask::syncs::ConversionSettings::Target::F16,
+        holotask::syncs::ConversionSettings::Strategy::Real};
+    samples = convert(samples, half);
+    vectors = convert(vectors, half);
+  }
+  auto coefficients =
+      slice(transpose(vectors, {{0, 2, 1}}),
+            {{holonp::SliceRange{}, holonp::SliceRange{z0, z1}, holonp::SliceRange{}}});
+  return reshape(matmul(coefficients, samples, math), {{N_pre, z1 - z0, Hy, Hx}, false});
+}
+
+GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_time_frequency_analysis(TDesc H) {
+  // H enters as [T, Hy, Hx]: F32, or the U8/U16 camera samples when the FFT reads them directly.
   // We first accumulate N_pre such windows into a batch, producing [N_pre, T, Hy, Hx].
   // Time-frequency analysis then operates along axis 1 (the T dimension).
   // The output is [N_pre, Nz, Hy, Hx], which feeds directly into the post-TFA queue.
 
-  int     N_pre = 4;
+  int     N_pre = 1;
+  int64_t T     = static_cast<int64_t>(H.shape.at(0));
   int64_t Hy    = static_cast<int64_t>(H.shape.at(1));
   int64_t Hx    = static_cast<int64_t>(H.shape.at(2));
 
-  if (s_.time_method == TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS) {
-    using namespace holoflow::core;
-    const bool host_input = H.mem_loc == MemLoc::Host;
-    const bool fused = enable_f16_pca && !s_.fresnel_use_numpy &&
-                       s_.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION &&
-                       s_.moment_type == MomentType::M0 && !s_.view_3d_cuts &&
-                       (!s_.filter_2d || enable_f16_filter2d) && H.dtype == DType::U8 && T == 32 &&
-                       Hy == 320 && Hx == 512 && s_.time_z_end - s_.time_z_begin <= 16;
-    if (host_input || fused)
-      H = memcpy(H, {holotask::syncs::MemcpySettings::Target::Device});
-    if (!fused)
-      H = convert(H, {holotask::syncs::ConversionSettings::Target::F32,
-                      holotask::syncs::ConversionSettings::Strategy::Real});
+  // Camera samples read by the FFT come straight from the GPU input queue, which owns its
+  // buffer. A view would give that buffer a second owner, the time-frequency queue, so copy it.
+  const bool from_queue = H.dtype != holoflow::core::DType::F32;
+  H                     = reshape(H, {{1, T, Hy, Hx}, from_queue});
+  H = manual_batch_queue("time-frequency input", H, N_pre * 2, N_pre, N_pre); // [N_pre, T, Hy, Hx]
 
-    const int stride  = N_pre * static_cast<int>(T);
-    auto      readers = make_unary_async_node(
-        "pca_input", "MultiReaderBatchQueue", "MultiReaderBatchQueue", H,
-        holotask::asyncs::BatchQueueSettings{std::max<int>(s_.gpu_in_size, 4 * stride), stride,
-                                             stride, "drop", 2});
-    auto gram_input = reshape(readers[0], {{N_pre, T, Hy * Hx}, false});
-    if (fused)
-      gram_input = convert(gram_input, {holotask::syncs::ConversionSettings::Target::F32,
-                                        holotask::syncs::ConversionSettings::Strategy::Real});
-    const holonp::MatmulSettings math{fused ? "default" : "fast_f16"};
-    auto covariance = matmul(gram_input, transpose(gram_input, {{0, 2, 1}}), math);
-    covariance      = batched_queue(covariance, {2 * N_pre, N_pre, N_pre});
-    auto vectors = make_nary_sync_node("pca_eigensolver", "Eigh", "Eigh", std::span(&covariance, 1),
-                                       nlohmann::json{{"uplo", "U"}})
-                       .at(1);
-    vectors      = batched_queue(vectors, {2 * N_pre, N_pre, N_pre});
-    const int z0 = s_.view_3d_cuts ? 0 : s_.time_z_begin;
-    const int z1 = s_.view_3d_cuts ? static_cast<int>(T) : s_.time_z_end;
-    auto      samples = reshape(readers[1], {{N_pre, T, Hy * Hx}, false});
-    if (fused) {
-      const holotask::syncs::ConversionSettings half{
-          holotask::syncs::ConversionSettings::Target::F16,
-          holotask::syncs::ConversionSettings::Strategy::Real};
-      samples = convert(samples, half);
-      vectors = convert(vectors, half);
-    }
-    auto coefficients =
-        slice(transpose(vectors, {{0, 2, 1}}),
-              {{holonp::SliceRange{}, holonp::SliceRange{z0, z1}, holonp::SliceRange{}}});
-    return reshape(matmul(coefficients, samples, math), {{N_pre, z1 - z0, Hy, Hx}, false});
-  }
+  if (s_.time_method == TimeMethod::RFFT || s_.time_method == TimeMethod::FFT) {
+    auto FH =
+        s_.time_method == TimeMethod::RFFT ? rfft(H, {kFrequencyAxis}) : fft(H, {kFrequencyAxis});
 
-  H = reshape(H, {{1, T, Hy, Hx}, false});
-
-  H = batched_queue(H, {N_pre * 2, N_pre, N_pre}); // [N_pre, T, Hy, Hx]
-
-  if (s_.time_method == TimeMethod::RFFT) {
-    auto FH = rfft(H, {1}); // axis 1 = T dimension
-
+    // 3D cuts need the whole spectrum; the band is then selected after propagation.
     if (s_.view_3d_cuts) {
       return FH;
     }
 
     // Optimization: slice relevant components early. The rest is not used therefore this saves
     // further computations.
-    FH = slice(FH, {{{}, holonp::SliceRange{s_.time_z_begin, s_.time_z_end}, {}, {}}});
-    FH = copy(FH, {});
-    return FH;
+    return select_frequency_band(FH);
   }
 
-  if (s_.time_method == TimeMethod::FFT) {
-    auto FH = fft(H, {1});
-
-    if (s_.view_3d_cuts) {
-      return FH;
-    }
-
-    // Optimization: slice relevant components early, including the symmetric negative band. The
-    // rest is not used therefore this saves further computations.
-    auto pos_range = holonp::SliceRange{s_.time_z_begin, s_.time_z_end};
-    auto FH_pos    = slice(FH, {{{}, pos_range, {}, {}}});
-
-    auto neg_range = holonp::SliceRange{T - s_.time_z_end, T - s_.time_z_begin};
-    auto FH_neg    = slice(FH, {{{}, neg_range, {}, {}}});
-
-    FH = concatenate(std::array<TDesc, 2>{FH_pos, FH_neg}, {1});
-    return FH;
+  if (s_.time_method == TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS) {
+    const int z0 = s_.view_3d_cuts ? 0 : s_.time_z_begin;
+    const int z1 = s_.view_3d_cuts ? static_cast<int>(T) : s_.time_z_end;
+    return pca(H, {z0, z1});
   }
 
   HOLOVIBES_UNREACHABLE();
+}
+
+GraphBuilder::Impl::TDesc GraphBuilder::Impl::select_frequency_band(const TDesc &FH) {
+  // FH is [N, Nz, Hy, Hx] and holds the whole time transform output along the frequency axis.
+  const auto band_slice = [this, &FH](holonp::SliceRange range) {
+    return slice(FH, {{{}, range, {}, {}}});
+  };
+  const auto positive_band = holonp::SliceRange{s_.time_z_begin, s_.time_z_end};
+
+  if (s_.time_method == TimeMethod::FFT) {
+    // Keep the symmetric negative band as well.
+    const auto spectrum_size = static_cast<int64_t>(FH.shape.at(kFrequencyAxis));
+    const auto negative_band =
+        holonp::SliceRange{spectrum_size - s_.time_z_end, spectrum_size - s_.time_z_begin};
+    return concatenate(std::array<TDesc, 2>{band_slice(positive_band), band_slice(negative_band)},
+                       {kFrequencyAxis});
+  }
+
+  return copy(band_slice(positive_band), {});
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -429,7 +643,7 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_aberration_correction(const 
   }
 
   // Decouple the final propagation so it can overlap the next Shack-Hartmann iteration.
-  return batched_queue(corrected, {2, 1, 1});
+  return manual_batch_queue("aberration correction", corrected, 2, 1, 1);
 }
 
 GraphBuilder::Impl::TDesc
@@ -562,7 +776,7 @@ void GraphBuilder::Impl::build_shack_hartmann_view(const TDesc                 &
   display      = transpose(display, {{0, 1, 3, 2, 4}});
   display      = reshape(display, {{1, height, width}});
   display      = convert(display, {Target::U8, Strat::Scaled});
-  display      = batched_queue(display, {s_.cpu_out_size, 1, 1});
+  display      = manual_batch_queue("Shack-Hartmann display", display, 4, 1, 1);
   shack_hartmann_display(display, {});
 }
 
@@ -580,7 +794,7 @@ void GraphBuilder::Impl::build_shack_hartmann_xcorr_view(const TDesc            
   display = convert(display, {Target::U8, Strat::Scaled});
   display = transpose(display, {{0, 1, 3, 2, 4}});
   display = reshape(display, {{1, height, width}});
-  display = batched_queue(display, {s_.cpu_out_size, 1, 1});
+  display = manual_batch_queue("Shack-Hartmann xcorr display", display, 4, 1, 1);
   shack_hartmann_xcorr_display(display, {});
 }
 
@@ -659,8 +873,8 @@ void GraphBuilder::Impl::build_zernike_outputs(const AberrationCorrectionState &
   const auto &phase  = *state.cumulative_phase_gpu;
 
   auto coeffs_reshaped = reshape(coeffs, {{1, static_cast<int64_t>(coeffs.shape.at(0))}});
-  auto queue           = batched_queue(coeffs_reshaped, {s_.cpu_out_size, 1, 1});
-  coeffs_reshaped      = reshape(queue, {{static_cast<int64_t>(coeffs.shape.at(0))}});
+  auto queue      = manual_batch_queue("Zernike coefficients display", coeffs_reshaped, 4, 1, 1);
+  coeffs_reshaped = reshape(queue, {{static_cast<int64_t>(coeffs.shape.at(0))}});
   zernike_coefficients_display(coeffs_reshaped, {s_.autofocus_zernike_orders});
 
   if (s_.view_zernike_metrics) {
@@ -687,7 +901,7 @@ void GraphBuilder::Impl::build_zernike_outputs(const AberrationCorrectionState &
     auto display = copy(phase, {});
     display      = wrap2pi(display, {});
     display      = reshape(display, {{1, height, width}});
-    display      = batched_queue(display, {s_.cpu_out_size, 1, 1});
+    display      = manual_batch_queue("Zernike phase display", display, 4, 1, 1);
     zernike_phase_display(display, {});
   }
 }
@@ -830,14 +1044,10 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_spatial_filter(const TDesc &
 
 GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_freq_weights() {
   auto N  = static_cast<double>(s_.time_window);
-  auto fs = 37e3;
+  auto fs = s_.input_sampling_frequency_hz;
   auto df = fs / N;
   auto f0 = s_.time_z_begin * df;
   auto f1 = s_.time_z_end * df;
-
-  if (s_.view_3d_cuts) {
-    throw std::logic_error{"Frequency weights are not supported when 3D cuts are enabled"};
-  }
 
   if (s_.time_method == TimeMethod::FFT) {
     auto freqs_pos = arange({f0, f1, df, holoflow::core::DType::F32});
@@ -855,15 +1065,44 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_freq_weights() {
   HOLOVIBES_UNREACHABLE();
 }
 
-void GraphBuilder::Impl::build_xy_view(const TDesc &FH_z, size_t frames_per_packet) {
-  using Target                 = holotask::syncs::ConversionSettings::Target;
-  using Strat                  = holotask::syncs::ConversionSettings::Strategy;
-  using SlidingAverageSettings = holotask::asyncs::SlidingAverageSettings;
-  using PctClipSettings        = holotask::syncs::PctClipSettings;
-  using Ellipse                = PctClipSettings::Ellipse;
-  using holotask::sinks::HolofileSettings;
-  auto Host = holotask::syncs::MemcpySettings::Target::Host;
+GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_spatial_contrast_input(TDesc H) {
+  using MemLoc = holoflow::core::MemLoc;
+  auto Device  = holotask::syncs::MemcpySettings::Target::Device;
 
+  if (H.mem_loc != MemLoc::Device) {
+    H = memcpy(H, {Device});
+  }
+
+  H = manual_batch_queue("spatial contrast GPU input", H, 64, 1, 1);
+  return ascontiguousarray(H, {});
+}
+
+void GraphBuilder::Impl::build_spatial_contrast_view(const TDesc &frames) {
+  const size_t temporal_window_size =
+      s_.pp_spatial_contrast_dimensions != 2 ? static_cast<size_t>(s_.time_window) : size_t{1};
+  if (frames.rank() != 3 || frames.shape.at(0) != temporal_window_size) {
+    throw std::logic_error{"Spatial LSCI input has an unexpected temporal window shape"};
+  }
+
+  auto result = spatial_contrast(
+      frames, {.window_size =
+                   s_.pp_spatial_contrast_dimensions == 1 ? 1 : s_.pp_spatial_contrast_window_size,
+               .temporal_window_size = static_cast<int>(temporal_window_size),
+               .method               = s_.pp_spatial_contrast_method == 1
+                                           ? holotask::syncs::SpatialContrastMethod::FFT
+                                           : holotask::syncs::SpatialContrastMethod::Kernel});
+  if (s_.pp_fft_shift)
+    result = fftshift(result, {{-2, -1}});
+  if (s_.pp_flatfield) {
+    // Spatial contrast uses the camera grid for flatfield filtering.
+    const auto pitch = s_.spacial_pixel_size;
+    result           = flatfield(result, flatfield_settings_from_cutoff_period(
+                                             s_.pp_flatfield_cutoff_period_m, pitch, pitch));
+  }
+  build_xy_output(result, 0, true);
+}
+
+void GraphBuilder::Impl::build_xy_view(const TDesc &FH_z) {
   TDesc      result;
   const bool is_magnitude = FH_z.dtype == holoflow::core::DType::F32;
 
@@ -898,77 +1137,176 @@ void GraphBuilder::Impl::build_xy_view(const TDesc &FH_z, size_t frames_per_pack
     result = fftshift(result, {{-2, -1}});
   }
 
+  build_xy_post_processing(result, FH_z);
+}
+
+void GraphBuilder::Impl::build_xy_post_processing(TDesc result, const TDesc &FH_z) {
+  // result is the [N, 1, H, W] moment, already shifted when pp_fft_shift is set.
   if (s_.pp_flatfield) {
     auto cutoff         = s_.pp_flatfield_cutoff_period_m;
     const auto [dy, dx] = post_propagation_pitch(s_, FH_z);
     result              = flatfield(result, flatfield_settings_from_cutoff_period(cutoff, dy, dx));
   }
 
-  // Average the small temporal batch first to reduce noise before estimating the eye motion.
-  // Registration must happen before the configurable (larger) preview accumulation below;
-  // otherwise the large average would blur frames that are still misaligned.
+  // Average the small temporal batch before registration and preview accumulation.
   result = mean(result, {{0}, false}); // [1, H, W]
 
+  const auto unregistered = result;
   if (s_.pp_registration) {
+    using Target        = holotask::syncs::ConversionSettings::Target;
+    using Strat         = holotask::syncs::ConversionSettings::Strategy;
     const auto outputs  = registration_outputs(result, {.radius = s_.pp_registration_radius});
     result              = outputs.at(0);
     auto output_display = fftshift(outputs.at(1), {{-2, -1}});
-    // Match the Shack-Hartmann correlation preview. The registration output is a raw F32
-    // correlation matrix and must be normalized before conversion to U8 for display.
-    output_display              = normalize(output_display, {{-2, -1}, 0.0f, 255.0f});
+    output_display      = normalize(output_display, {{-2, -1}, 0.0f, 255.0f});
     const auto output_converted = convert(output_display, {Target::U8, Strat::Scaled});
-
     registration_xcorr_display(output_converted, {});
   }
 
-  // auto target_capacity = static_cast<size_t>(std::max(1, s_.gpu_out_size));
-  auto target_capacity = 8ULL;
-  auto window_size     = static_cast<size_t>(s_.pp_accumulation);
-  auto discard_first   = s_.autofocus_enabled ? window_size - 1 : 0;
-  auto slide_settings  = SlidingAverageSettings{target_capacity, window_size, discard_first};
-  result               = slide_avg(result, slide_settings);
+  auto discard_first = s_.autofocus_enabled ? static_cast<size_t>(s_.pp_accumulation - 1) : 0;
+  build_xy_output(result, discard_first, false, &unregistered);
+}
+
+void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
+                                         bool fixed_contrast_range, const TDesc *unregistered) {
+  using Target                 = holotask::syncs::ConversionSettings::Target;
+  using Strat                  = holotask::syncs::ConversionSettings::Strategy;
+  using SlidingAverageSettings = holotask::asyncs::SlidingAverageSettings;
+  using PctClipSettings        = holotask::syncs::PctClipSettings;
+  using Ellipse                = PctClipSettings::Ellipse;
+  using holotask::sinks::HolofileSettings;
+  auto Host = holotask::syncs::MemcpySettings::Target::Host;
+
+  if (s_.pp_accumulation <= 0) {
+    throw std::invalid_argument{"pp_accumulation must be positive"};
+  }
+
+  // Export registration owns its reference and operates on individual processed frames.
+  const auto export_input = unregistered ? *unregistered : result;
+  auto window_size = static_cast<size_t>(s_.pp_accumulation);
+  const size_t target_capacity_frames = manual_queue_depth(s_, "sliding average", 8);
+
+  auto slide_settings =
+    SlidingAverageSettings{target_capacity_frames, window_size, discard_first};
+  result              = slide_avg(result, slide_settings);
 
   if (s_.pp_convolution) {
     throw std::logic_error{"Convolution is currently not supported"};
   }
 
+  // Clip the shared float result before it branches to display and processed recording.
   if (s_.pp_pctclip) {
     Ellipse         roi{0.5f, 0.5f, s_.pp_pctclip_radius, s_.pp_pctclip_radius, 0.0f};
     PctClipSettings pct_clip_settings{s_.pp_pctclip_lower, s_.pp_pctclip_upper, roi};
     result = pct_clip(result, pct_clip_settings);
   }
 
-  // Keep recording on an independent branch. Sharing the display queue with the writer makes
-  // the two consumers compete for the same temporal batches and can change the live preview.
-  if (s_.recording_method == RecordingMethod::PROCESSED) {
-    auto result_rec = convert(result, {Target::U8, Strat::Scaled});
-    result_rec      = memcpy(result_rec, {Host});
-    result_rec      = batched_queue(result_rec, {s_.cpu_out_size, 1, 1});
+  // Display and recording use independent queues so neither consumer drains the other.
+  auto convert_for_output = [&](const TDesc &input) {
+    if (fixed_contrast_range) {
+      return convert(input, {Target::U8, Strat::FixedRange, s_.pp_spatial_contrast_display_max,
+                             s_.pp_spatial_contrast_invert_display});
+    }
+    return convert(input, {Target::U8, Strat::Scaled});
+  };
 
+  // Recording needs its own branch so its reader cannot consume preview frames.
+  if (s_.recording_method == RecordingMethod::PROCESSED) {
     auto path  = s_.recording_path.string();
     auto count = s_.recording_count;
-    if (s_.recording_format == "npy") {
-      npyfile_write(result_rec, {path, count, true});
-    } else if (s_.recording_format == "holo") {
-      holofile_write(result_rec, {path, count, settings_to_old_json(s_), true});
+    if (s_.recording_format == "png" || s_.recording_format == "jpg") {
+      using ImageSettings = tasks::sinks::AverageImageSettings;
+      ImageSettings image_settings{.path = path, .count = count, .format = s_.recording_format};
+      if (fixed_contrast_range) {
+        image_settings.intensity_mapping = ImageSettings::IntensityMapping::FixedRange;
+        image_settings.range_max         = s_.pp_spatial_contrast_display_max;
+        image_settings.invert            = s_.pp_spatial_contrast_invert_display;
+      }
+      build_average_image_record(s_.recording_motion_compensation ? export_input : result,
+                                 image_settings);
     } else {
-      const bool resize_to_square = s_.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION;
-      ffmpeg_write(result_rec,
-                   {path, count, static_cast<double>(s_.pp_fps), s_.recording_format,
-                    s_.recording_codec, resize_to_square, s_.recording_resize_algorithm});
+      auto result_rec = convert_for_output(result);
+      result_rec      = memcpy(result_rec, {Host});
+      result_rec      = manual_batch_queue("processed recording", result_rec, 4, 1, 1);
+
+      if (s_.recording_format == "npy") {
+        npyfile_write(result_rec, {path, count, true});
+      } else if (s_.recording_format == "holo") {
+        holofile_write(result_rec, {path, count, settings_to_old_json(s_), true});
+      } else {
+        const bool resize_to_square = s_.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION;
+        ffmpeg_write(result_rec, {path, count, s_.input_sampling_frequency_hz / s_.time_stride,
+                                  s_.recording_format, s_.recording_codec, resize_to_square,
+                                  s_.recording_resize_algorithm});
+      }
     }
   }
 
-  result = convert(result, {Target::U8, Strat::Scaled});
-  result = batched_queue(result, {s_.gpu_out_size, 1, 1});
-  result = measure_preview(result, frames_per_packet, window_size, discard_first,
-                           s_.autofocus_enabled && !s_.autofocus_zernike_orders.empty());
-  xy_processed_display(result, {});
+  auto preview = processed_display_queue(convert_for_output(result));
+  const bool single_frame = s_.pp_spatial_contrast && s_.pp_spatial_contrast_dimensions == 2 &&
+                            !s_.pp_local_pca;
+  preview = measure_preview(preview, single_frame ? 1 : s_.time_window, window_size, discard_first,
+                            s_.autofocus_enabled && !s_.autofocus_zernike_orders.empty(),
+                            single_frame ? 1 : s_.time_stride);
+  xy_processed_display(preview, {});
+}
+
+GraphBuilder::Impl::TDesc GraphBuilder::Impl::processed_display_queue(const TDesc &frame) {
+  return manual_batch_queue("processed display", frame, kProcessedDisplayQueueDepth,
+                            kDisplayFramesPerRead, kDisplayFramesPerRead);
 }
 
 void GraphBuilder::Impl::build_3d_cuts(const TDesc &FH_z) {
-  (void)FH_z;
-  throw std::logic_error{"3D cuts are currently not supported in GraphBuilder"};
+  // FH_z is [N, Nz, Hy, Hx] and holds the whole time transform output. One node computes the XY
+  // moment of the Z band and the XZ and YZ cuts of the Y and X bands; it takes "set_cut_ranges"
+  // events, so moving a band does not rebuild the graph.
+  using Target = holotask::syncs::ConversionSettings::Target;
+  using Strat  = holotask::syncs::ConversionSettings::Strategy;
+
+  const auto check_range = [](int begin, int end, size_t extent, const char *axis) {
+    if (begin < 0 || begin >= end || static_cast<size_t>(end) > extent) {
+      throw std::invalid_argument{
+          std::format("3D cut {} range [{}, {}) must be non-empty and within [0, {})", axis, begin,
+                      end, extent)};
+    }
+  };
+  check_range(s_.time_y_begin, s_.time_y_end, FH_z.shape.at(kRowAxis), "Y");
+  check_range(s_.time_x_begin, s_.time_x_end, FH_z.shape.at(kColumnAxis), "X");
+
+  // The cuts node reads a complex FH_z as its magnitude and applies the Y/X fftshift itself, so
+  // no full-volume abs or fftshift copy is made. The shift keeps the cut ranges in the
+  // coordinates of the displayed XY image.
+  //
+  // Same weights as build_freq_weights: bin k is at k * df, and the mirrored FFT band is shifted
+  // down by the sampling frequency.
+  const double fs   = s_.input_sampling_frequency_hz;
+  const auto   cuts = spectral_cuts(
+      FH_z, kCutsNodeName,
+      {.ranges         = {s_.time_x_begin, s_.time_x_end, s_.time_y_begin, s_.time_y_end,
+                          s_.time_z_begin, s_.time_z_end},
+         .mirror_z_band  = s_.time_method == TimeMethod::FFT,
+         .weight_power   = s_.moment_type == MomentType::M0   ? 0
+                           : s_.moment_type == MomentType::M1 ? 1
+                                                                : 2,
+         .fft_shift_xy   = s_.pp_fft_shift,
+         .frequency_step = static_cast<float>(fs / static_cast<double>(s_.time_window)),
+         .mirror_shift   = static_cast<float>(fs)});
+
+  // Depth spans the whole transform output so the views map clicks to Z bins. The few DC rows
+  // would saturate a min/max scaling, so the cuts are always clipped to percentiles.
+  const auto to_display = [this](TDesc cut) {
+    const float lower = s_.pp_pctclip ? s_.pp_pctclip_lower : kCutContrastLowerPercentile;
+    const float upper = s_.pp_pctclip ? s_.pp_pctclip_upper : kCutContrastUpperPercentile;
+    cut               = pct_clip(cut, {lower, upper, kFullFrameRoi});
+    return processed_display_queue(convert(cut, {Target::U8, Strat::Scaled}));
+  };
+
+  // XZ: [1, Nz, Hx], depth along the rows. YZ: [1, Hy, Nz], depth along the columns so the view
+  // shares its Y axis with XY.
+  xz_processed_display(to_display(cuts.at(1)), {});
+  yz_processed_display(to_display(cuts.at(2)), {});
+
+  build_xy_post_processing(cuts.at(0), FH_z);
 }
 
 // -----------------------------------------------------------------------------

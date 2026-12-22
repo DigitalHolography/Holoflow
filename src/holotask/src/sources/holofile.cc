@@ -343,6 +343,23 @@ public:
     return true;
   }
 
+  void handle_events(holoflow::core::SyncCtx &ctx) {
+    if (!ctx.event_reader)
+      return;
+
+    while (auto event = ctx.event_reader->try_pop()) {
+      if (event->direction != holoflow_event::EventDirection::ToNode ||
+          event->data.value("type", std::string{}) != "restart_playback") {
+        continue;
+      }
+
+      frame_idx = settings.start_frame;
+      if (settings.load_kind == HolofileSettings::LoadKind::Live)
+        reader->seek(settings.start_frame);
+      next_batch_start.reset();
+    }
+  }
+
   // -- ISyncTask interface ------------------------------------------------------------------------
   bool supports_prequeued_execution() const noexcept override {
     return settings.load_kind != HolofileSettings::LoadKind::Live && !settings.max_fps.has_value();
@@ -364,6 +381,8 @@ public:
   }
 
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
+    handle_events(ctx);
+
     const auto last_start = settings.end_frame - settings.batch_size;
     if (!settings.loop && frame_idx > last_start)
       return holoflow::core::OpResult::Eof;
@@ -435,6 +454,12 @@ HolofileFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
   check(settings.batch_size > 0, "Batch size must be positive");
   check(!settings.window_stride || *settings.window_stride > 0, "Window stride must be positive");
   check(!settings.max_fps.has_value() || *settings.max_fps > 0, "max_fps must be positive when provided");
+  if (settings.end_frame > static_cast<int>(header.frame_count)) {
+    logger()->warn("[HolofileFactory::infer] start frame {} plus {} requested frames exceeds "
+                   "file size of {} frames",
+                   settings.start_frame, settings.end_frame - settings.start_frame,
+                   header.frame_count);
+  }
   check(settings.end_frame <= static_cast<int>(header.frame_count), "end_frame exceeds total frames in file");
   check(!settings.loop || settings.batch_size <= (settings.end_frame - settings.start_frame), "Batch size exceeds available frames");
   check(bpp_to_dtype.contains(header.bits_per_pixel), "Unsupported bits_per_pixel: " + std::to_string(header.bits_per_pixel));

@@ -99,9 +99,7 @@ using json = nlohmann::json;
 void write_advanced(json &j, const Settings &s) {
   auto &advanced = j["compute_settings"]["advanced"];
 
-  advanced["buffer_size"]["input"]  = s.gpu_in_size;
-  advanced["buffer_size"]["output"] = s.gpu_out_size;
-  advanced["buffer_size"]["record"] = s.cpu_rec_size;
+  advanced["buffer_size"]["manual_queue_depths"] = s.manual_queue_depths;
 
   advanced["filter2d_smooth"]["low"]  = s.filter_smooth_inner;
   advanced["filter2d_smooth"]["high"] = s.filter_smooth_outer;
@@ -141,7 +139,7 @@ void write_image_rendering(json &j, const Settings &s) {
   rendering["propagation_distance"] = s.spacial_z;
 
   rendering["space_transformation"]                   = to_legacy_space_transform(s.spacial_method);
-  rendering["fresnel_use_numpy"]                      = s.fresnel_use_numpy;
+  rendering["fresnel_use_numpy"]                       = s.fresnel_use_numpy;
   rendering["angular_spectrum"]["padding"]["enabled"] = s.asp_padding_enabled;
   rendering["angular_spectrum"]["padding"]["width"]   = s.asp_padded_width;
   rendering["angular_spectrum"]["padding"]["height"]  = s.asp_padded_height;
@@ -153,9 +151,23 @@ void write_image_rendering(json &j, const Settings &s) {
 void write_view(json &j, const Settings &s) {
   auto &view = j["compute_settings"]["view"];
 
-  view["fft_shift"]                    = s.pp_fft_shift;
-  view["flatfield"]["enabled"]         = s.pp_flatfield;
-  view["flatfield"]["cutoff_period_m"] = s.pp_flatfield_cutoff_period_m;
+  view["fft_shift"]                         = s.pp_fft_shift;
+  view["flatfield"]["enabled"]              = s.pp_flatfield;
+  view["flatfield"]["cutoff_period_m"]      = s.pp_flatfield_cutoff_period_m;
+  auto &spatial_contrast                    = view["spatial_contrast"];
+  spatial_contrast["enabled"]               = s.pp_spatial_contrast;
+  spatial_contrast["local_pca_enabled"]     = s.pp_local_pca;
+  spatial_contrast["local_pca_width_x"]     = s.local_pca_width_x;
+  spatial_contrast["local_pca_width_y"]     = s.local_pca_width_y;
+  spatial_contrast["local_pca_stride_x"]    = s.local_pca_stride_x;
+  spatial_contrast["local_pca_stride_y"]    = s.local_pca_stride_y;
+  spatial_contrast["local_pca_rank_factor"] = s.local_pca_rank_factor;
+  spatial_contrast["window_size"]           = s.pp_spatial_contrast_window_size;
+  spatial_contrast["dimensions"]            = s.pp_spatial_contrast_dimensions;
+  spatial_contrast["method"]                = s.pp_spatial_contrast_method == 1 ? "fft" : "kernel";
+  spatial_contrast["display_max"]           = s.pp_spatial_contrast_display_max;
+  spatial_contrast["invert_display"]        = s.pp_spatial_contrast_invert_display;
+  spatial_contrast.erase("temporal_frames");
 
   view["registration"]["registration_enabled"] = s.pp_registration;
   view["registration"]["registration_zone"]    = s.pp_registration_radius;
@@ -183,18 +195,25 @@ void write_view(json &j, const Settings &s) {
 void write_info(json &j, const Settings &s) {
   auto &info = j["info"];
 
-  info["contiguous"]       = s.cpu_rec_size;
   info["pixel_pitch"]["x"] = s.spacial_pixel_size;
   info["pixel_pitch"]["y"] = s.spacial_pixel_size;
+}
+
+void write_export(json &j, const Settings &s) {
+  auto &export_settings                  = j["compute_settings"]["export"];
+  export_settings["motion_compensation"] = s.recording_motion_compensation;
+  export_settings["motion_compensation_radius"] = s.recording_motion_compensation_radius;
 }
 
 void read_advanced(Settings &s, const json &advanced) {
   const auto &buffer_size = child_or_empty(advanced, "buffer_size");
   const auto &smooth      = child_or_empty(advanced, "filter2d_smooth");
 
-  s.gpu_in_size  = val(buffer_size, "input", s.gpu_in_size);
-  s.gpu_out_size = val(buffer_size, "output", s.gpu_out_size);
-  s.cpu_rec_size = val(buffer_size, "record", s.cpu_rec_size);
+  if (buffer_size.contains("manual_queue_depths") &&
+      buffer_size.at("manual_queue_depths").is_array() &&
+      buffer_size.at("manual_queue_depths").size() == s.manual_queue_depths.size())
+    s.manual_queue_depths =
+        buffer_size.at("manual_queue_depths").get<std::array<int, kManualQueueDepthCount>>();
 
   s.filter_smooth_inner = val(smooth, "low", s.filter_smooth_inner);
   s.filter_smooth_outer = val(smooth, "high", s.filter_smooth_outer);
@@ -210,9 +229,9 @@ void read_advanced(Settings &s, const json &advanced) {
 void read_image_rendering(Settings &s, const json &rendering) {
   s.load_batch = val(rendering, "batch_size", s.load_batch);
 
-  s.spacial_method    = from_legacy_space_transform(val(rendering, "space_transformation", "NONE"));
-  s.spacial_lambda    = val(rendering, "lambda", s.spacial_lambda);
-  s.spacial_z         = val(rendering, "propagation_distance", s.spacial_z);
+  s.spacial_method = from_legacy_space_transform(val(rendering, "space_transformation", "NONE"));
+  s.spacial_lambda = val(rendering, "lambda", s.spacial_lambda);
+  s.spacial_z      = val(rendering, "propagation_distance", s.spacial_z);
   s.fresnel_use_numpy = val(rendering, "fresnel_use_numpy", s.fresnel_use_numpy);
 
   const auto &angular_spectrum = child_or_empty(rendering, "angular_spectrum");
@@ -269,6 +288,33 @@ void read_view(Settings &s, const json &view) {
   s.pp_flatfield        = val(flatfield, "enabled", s.pp_flatfield);
   s.pp_flatfield_cutoff_period_m =
       val(flatfield, "cutoff_period_m", s.pp_flatfield_cutoff_period_m);
+  const auto &spatial_contrast = child_or_empty(view, "spatial_contrast");
+  s.pp_spatial_contrast        = val(spatial_contrast, "enabled", s.pp_spatial_contrast);
+  // Old configurations may contain both modes; only the former Holovibe mode survives.
+  s.pp_local_pca       = spatial_contrast.contains("holovibe_local_pca_enabled")
+                             ? val(spatial_contrast, "holovibe_local_pca_enabled", false)
+                             : val(spatial_contrast, "local_pca_enabled", s.pp_local_pca);
+  s.local_pca_width_x  = val(spatial_contrast, "local_pca_width_x",
+                             val(spatial_contrast, "holovibe_pca_width_x", s.local_pca_width_x));
+  s.local_pca_width_y  = val(spatial_contrast, "local_pca_width_y",
+                             val(spatial_contrast, "holovibe_pca_width_y", s.local_pca_width_y));
+  s.local_pca_stride_x = val(spatial_contrast, "local_pca_stride_x",
+                             val(spatial_contrast, "holovibe_pca_stride_x", s.local_pca_stride_x));
+  s.local_pca_stride_y = val(spatial_contrast, "local_pca_stride_y",
+                             val(spatial_contrast, "holovibe_pca_stride_y", s.local_pca_stride_y));
+  s.local_pca_rank_factor =
+      val(spatial_contrast, "local_pca_rank_factor",
+          val(spatial_contrast, "holovibe_pca_rank_factor", s.local_pca_rank_factor));
+  s.pp_spatial_contrast_window_size =
+      val(spatial_contrast, "window_size", s.pp_spatial_contrast_window_size);
+  s.pp_spatial_contrast_dimensions =
+      val(spatial_contrast, "dimensions", s.pp_spatial_contrast_dimensions);
+  const auto method            = val(spatial_contrast, "method", std::string{"kernel"});
+  s.pp_spatial_contrast_method = method == "fft" ? 1 : method == "kernel" ? 0 : -1;
+  s.pp_spatial_contrast_display_max =
+      val(spatial_contrast, "display_max", s.pp_spatial_contrast_display_max);
+  s.pp_spatial_contrast_invert_display =
+      val(spatial_contrast, "invert_display", s.pp_spatial_contrast_invert_display);
 
   const auto &window = child_or_empty(view, "window");
   const auto &xy     = child_or_empty(window, "xy");
@@ -299,6 +345,13 @@ void read_info(Settings &s, const json &info) {
   s.spacial_pixel_size    = val(pixel_pitch, "x", s.spacial_pixel_size);
 }
 
+void read_export(Settings &s, const json &export_settings) {
+  s.recording_motion_compensation =
+      val(export_settings, "motion_compensation", s.recording_motion_compensation);
+  s.recording_motion_compensation_radius =
+      val(export_settings, "motion_compensation_radius", s.recording_motion_compensation_radius);
+}
+
 } // namespace
 
 nlohmann::json settings_to_old_json(const Settings &settings) {
@@ -308,6 +361,7 @@ nlohmann::json settings_to_old_json(const Settings &settings) {
   write_image_rendering(j, settings);
   write_view(j, settings);
   write_info(j, settings);
+  write_export(j, settings);
 
   return j;
 }
@@ -315,16 +369,18 @@ nlohmann::json settings_to_old_json(const Settings &settings) {
 Settings old_json_to_settings(const nlohmann::json &j, const Settings &default_settings) {
   Settings settings = default_settings;
 
-  const auto &compute   = child_or_empty(j, "compute_settings");
-  const auto &advanced  = child_or_empty(compute, "advanced");
-  const auto &rendering = child_or_empty(compute, "image_rendering");
-  const auto &view      = child_or_empty(compute, "view");
-  const auto &info      = child_or_empty(j, "info");
+  const auto &compute         = child_or_empty(j, "compute_settings");
+  const auto &advanced        = child_or_empty(compute, "advanced");
+  const auto &rendering       = child_or_empty(compute, "image_rendering");
+  const auto &view            = child_or_empty(compute, "view");
+  const auto &info            = child_or_empty(j, "info");
+  const auto &export_settings = child_or_empty(compute, "export");
 
   read_advanced(settings, advanced);
   read_image_rendering(settings, rendering);
   read_view(settings, view);
   read_info(settings, info);
+  read_export(settings, export_settings);
 
   return settings;
 }

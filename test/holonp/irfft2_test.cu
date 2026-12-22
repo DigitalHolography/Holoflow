@@ -33,7 +33,6 @@ using holoflow::core::MemLoc;
 using holoflow::core::TaskKind;
 using holoflow::core::TDesc;
 
-
 static TDesc device_desc(std::vector<size_t> shape, DType dtype) {
   return TDesc(std::move(shape), dtype, MemLoc::Device);
 }
@@ -92,11 +91,11 @@ TEST_F(IRFFT2ReferenceTest, CF32DefaultAxes) {
                                                  std::vector<std::vector<std::byte>>{data}, j);
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "irfft2";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {d};
-  oi.input_bytes    = {data};
-  oi.settings       = j;
+  oi.op                = "irfft2";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {d};
+  oi.input_bytes       = {data};
+  oi.settings          = j;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_f32_near(run.output_bytes[0], reference.output_bytes[0]);
 }
@@ -118,11 +117,11 @@ TEST_F(IRFFT2UpdateTest, ReusesTaskWithSameConfig) {
       factory, std::vector<TDesc>{d}, std::vector<std::vector<std::byte>>{data}, j);
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "irfft2";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {d};
-  oi.input_bytes    = {data};
-  oi.settings       = j;
+  oi.op                = "irfft2";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {d};
+  oi.input_bytes       = {data};
+  oi.settings          = j;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_f32_near(run.output_bytes[0], reference.output_bytes[0]);
 }

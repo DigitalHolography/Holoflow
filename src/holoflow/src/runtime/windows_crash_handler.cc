@@ -28,10 +28,10 @@ namespace holoflow::runtime {
 namespace {
 
 #if defined(_WIN32)
-WindowsCrashHandler::Callback          callback;
-std::atomic_flag                       callback_invoked = ATOMIC_FLAG_INIT;
-LPTOP_LEVEL_EXCEPTION_FILTER           previous_filter = nullptr;
-bool                                    installed       = false;
+WindowsCrashHandler::Callback callback;
+std::atomic_flag              callback_invoked = ATOMIC_FLAG_INIT;
+LPTOP_LEVEL_EXCEPTION_FILTER  previous_filter  = nullptr;
+bool                          installed        = false;
 
 LONG WINAPI handle_unhandled_exception(EXCEPTION_POINTERS *exception_pointers) noexcept {
   if (callback && !callback_invoked.test_and_set(std::memory_order_acq_rel)) {

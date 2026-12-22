@@ -69,6 +69,10 @@ holoflow
 - **[Intel oneAPI Base Toolkit](https://www.intel.com/content/www/us/en/developer/tools/oneapi/base-toolkit-download.html)** add `C:\Program Files (x86)\Intel\oneAPI\mkl\latest\bin` and `C:\Program Files (x86)\Intel\oneAPI\compiler\latest\bin` to your `PATH`
 - **[LLVM](https://github.com/llvm/llvm-project/releases/tag/llvmorg-22.1.0) (22.2.0+ recommended)
 
+### FFmpeg archive pin
+
+When `ENABLE_FETCHCONTENT` is enabled on 64-bit Windows, CMake downloads a pinned FFmpeg archive from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds). The URL and SHA-256 are kept together so builds use the same archive and verify its contents. BtbN retains the last build of each month for two years, so update the pinned version, URL, and hash before the archive expires. The `latest` URL avoids dated links but points to a moving build, so it does not provide the same reproducibility with a fixed hash.
+
 ## Python dependencies
 The python dependencies are listed in `requirements.txt`. The recommended way to set up the Python environment is by using a virtual environment. You can create and activate a virtual environment using the following commands:
 
@@ -131,25 +135,26 @@ ctest --preset test-gpu
 ctest --preset test-Release
 ```
 
-`test-fast` contains deterministic host tests. `test-gpu` contains CUDA tests.
-`test-Release` runs every CTest-registered Release test except tests labelled `performance`.
+`test-fast` contains deterministic host tests. `test-gpu` contains CUDA tests and serializes
+access to the GPU by default. `test-Release` runs every CTest-registered Release test except tests labelled
+`performance`. It runs up to four jobs so host tests can run alongside GPU tests.
 `test-iteration` also excludes the Fresnel and PCA benchmark validators.
 
-CTest runs `holoflow_runtime_test`, `holonp_test`, and the regular `holotask_test` cases
-once per executable. GoogleTest prints the individual case results. To rerun a case from
-a batch, pass its name to the executable:
+CTest runs `holoflow_runtime_test`, `holonp_test`, and the regular `holotask_test`
+cases once per executable. GoogleTest reports individual case results in the
+console and writes a per-case XML report under the corresponding build test directory.
+Pass the case name to the executable to rerun it individually.
 
 ```powershell
 .\build\msvc-multi\Release\holonp_test.exe --gtest_filter=FFTOracleTest.F32Axis1ForwardNorm
 ```
 
 For per-case CTest reporting, configure with
-`cmake --preset msvc-multi -DHOLOFLOW_BATCH_GPU_TESTS=OFF` and rebuild. Coverage builds
-always use per-case reporting.
+`cmake --preset msvc-multi -DHOLOFLOW_BATCH_GPU_TESTS=OFF` and rebuild. Use the same
+option with `msvc-coverage` for individual CTest entries in a coverage run.
 
-Release tests run host checks alongside GPU checks. GPU checks have exclusive access by
-default. To let the regular `holotask_test` batch and `python::aberration` share the GPU
-in a batched Python-enabled build, configure with
+To let the regular `holotask_test` batch and `python::aberration` share the GPU in
+a batched Python-enabled build, configure with
 `cmake --preset msvc-multi -DHOLOFLOW_PARALLEL_GPU_TESTS=ON` and rebuild.
 
 ### Coverage
@@ -195,7 +200,9 @@ Generated artifacts are written under `build/coverage`:
 
 - `coverage.cobertura.xml`: source-line coverage grouped by production module
 - `coverage.raw.cobertura.xml`: ungrouped collector output
-- `test-results.junit.xml`: results from the instrumented CTest run
+- `test-results.junit.xml`: results from the instrumented CTest run. Batched GPU cases
+  also have individual results in the GoogleTest XML reports under `build/msvc-coverage/test/`.
+  Both are uploaded with the coverage job's test results.
 - `html/index.html`: interactive HTML report
 
 To print the files with the largest Holoflow gaps:
@@ -234,22 +241,23 @@ Before packaging, make sure these following tools are installed :
 
 ### Command
 
-To generate the installer, run:
+Build the Release configuration, then run the packaging script.
 
 ```powershell
-cmake --build --preset build-Release --target package -j
+cmake --build --preset build-Release -j
+pwsh -NoProfile -File tools/package_windows.ps1
 ```
 
-The package target generates an uncompressed installer in `build\msvc-multi\`.
-CI package checks use the same mode. Tagged GitHub releases use zlib compression.
-To build the release variant from an existing Release build, run:
+The script generates an uncompressed installer in `build\msvc-multi\` by default.
+PR package checks write their installer to `build\package\`. Tagged GitHub
+releases use zlib compression. You can also build a compressed installer locally.
 
 ```powershell
-cpack --config build/msvc-multi/CPackConfig.cmake -C Release -D CPACK_HOLOFLOW_PACKAGE_MODE=release
+pwsh -NoProfile -File tools/package_windows.ps1 -Mode release
 ```
 
-CPack stages files in a short directory under the Windows user profile. To override
-its parent directory, pass `-D CPACK_HOLOFLOW_STAGING_ROOT=C:/short-path` to CPack.
+The script uses a short directory under the Windows user profile and removes it
+after CPack exits. Use `-StagingRoot C:/short-path` to select an existing parent directory.
 
 Each version installs independently under
 `Program Files\Holovibes\<version>` and creates a versioned desktop shortcut.
@@ -331,11 +339,10 @@ pre-commit install --hook-type pre-commit --hook-type commit-msg
 
 ### Make a release
 
-[Windows Verification](.github/workflows/verify.yml) is an optional manual check
-on `main`. It confirms that the self-hosted Windows runner can build and test
-the project, validate the staged runtime, and create a check-mode installer.
-It has no publishing step. The Release workflow runs independently when you
-push the release tag.
+Windows Verification is an optional manual check on `main`. It builds and tests
+the project, validates the staged runtime, and creates a check-mode installer.
+Pushing the release tag starts the separate publishing workflow.
+[Windows Verification workflow](.github/workflows/verify.yml)
 
 **1. Open a release pull request.** Start with a clean working tree and an
 authenticated GitHub CLI (`gh`). Enter an unused version without the `v`
@@ -348,17 +355,20 @@ the tag local until the PR merges.
 $version = Read-Host "Release version"
 $branch = "release/$version"
 git fetch origin main --tags
+if ($LASTEXITCODE -ne 0) { throw "Could not fetch origin/main and release tags." }
 git switch -c $branch origin/main
+if ($LASTEXITCODE -ne 0) { throw "Could not create the release branch." }
 cz bump $version --check-consistency
+if ($LASTEXITCODE -ne 0) { throw "Could not bump the version." }
 git push --no-follow-tags -u origin $branch
+if ($LASTEXITCODE -ne 0) { throw "Could not push the release branch." }
 gh pr create --base main --head $branch --fill
 ```
 
 **2. Merge the PR and publish the tag.** Wait for `PR Gate` to pass and merge
-the PR. In the same PowerShell session, enter the merged PR number. Use the
-commit recorded by GitHub so the tag points to the merged code even after a
-squash or rebase merge. The `git tag --force` command moves the unpublished
-local tag.
+the PR. In the same PowerShell session, enter the merged PR number. GitHub's
+recorded merge commit identifies the released code for merge, squash, and
+rebase strategies. `git tag --force` moves the unpublished local tag.
 
 ```powershell
 $pr = Read-Host "Merged release PR number"
@@ -370,17 +380,18 @@ git fetch origin main
 if ($LASTEXITCODE -ne 0) { throw "Could not fetch origin/main." }
 git merge-base --is-ancestor $sha origin/main
 if ($LASTEXITCODE -ne 0) { throw "Release commit is missing from origin/main." }
-if ((git show "${sha}:VERSION") -ne $version) { throw "VERSION does not match $tag." }
+$taggedVersion = git show "${sha}:VERSION"
+if ($LASTEXITCODE -ne 0 -or $taggedVersion -cne $version) { throw "VERSION does not match $tag." }
 
 git tag --force --annotate $tag $sha --message $tag
 if ($LASTEXITCODE -ne 0) { throw "Could not create the local release tag." }
 git push --no-follow-tags origin "refs/tags/$tag"
 ```
 
-The [Release workflow](.github/workflows/release.yml) validates the `v*` tag,
-builds and tests the tagged commit, and publishes the Windows installer on
-GitHub. If a tag was pushed early and its commit has since landed on `main`,
-rerun the failed Release job using the existing tag.
+The Release workflow validates the protected `v*` tag, builds and tests the
+tagged commit, and publishes the Windows installer on GitHub. If a tag was
+pushed early and its commit has since landed on `main`, rerun the failed Release
+job using the existing tag. [Release workflow](.github/workflows/release.yml)
 
 ### CI and coverage
 
@@ -388,6 +399,14 @@ Internal pull requests run Release builds and tests on the persistent
 self-hosted Windows runner. Pull request workflows from forks must never be
 approved. Review their changes first, then move trusted commits to a branch in
 this repository before running Windows CI.
+
+Internal PRs on the same runner share Release build files and dependency
+objects under `C:\.fc\pr-builds`. The cache is keyed by repository, runner,
+workspace, toolchain, and CMake inputs. Each run configures again and Ninja
+rebuilds affected targets. The first run for a key builds from scratch.
+Checkout cleanup gives each run fresh NumPy reference fixtures, test artifacts,
+and an installer staging directory. A runner maintainer can remove unused
+cache directories between jobs.
 
 Native coverage runs on `main` after merge and is published with the
 documentation. Packaging is additionally checked on pull requests that change

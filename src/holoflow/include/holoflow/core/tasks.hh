@@ -271,8 +271,14 @@ public:
   [[nodiscard]] virtual bool supports_prequeued_execution() const noexcept {
     return supports_cuda_graph();
   }
+  /// Called on the owning section thread before each section graph launch. Use this hook to
+  /// enqueue prerequisite updates; do not execute the task's ordinary per-frame computation here.
+  virtual void prepare_cuda_graph_launch(SyncCtx &ctx) { (void)ctx; }
   /// Append work to the current top-level graph, never launch or embed a task-local graph.
   virtual void record_cuda_graph(CudaGraphCtx &ctx);
+
+  /// Called on the owning section thread when the scheduler pauses.
+  virtual void pause(SyncCtx &ctx) { (void)ctx; }
 
   // handle cancel properly
   // It is called for each task after a cancel request
@@ -313,6 +319,8 @@ public:
 
   /// Producer-side closure. Publication must follow all successful pushes.
   virtual void close_input() { throw std::runtime_error("Task does not support stream closure"); }
+  /// Called on the owning section thread when the scheduler pauses.
+  virtual void pause() {}
 
   // handle cancel properly
   // It is called for each task after a cancel request

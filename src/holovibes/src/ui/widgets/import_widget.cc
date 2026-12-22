@@ -15,20 +15,30 @@
 #include "ui/widgets/import_widget.hh"
 #include "ui/widgets/validation_style.hh"
 
+#include <filesystem>
+#include <fstream>
+
 #include <QCoreApplication>
 #include <QDir>
 #include <QDoubleSpinBox>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QMessageBox>
 #include <QSpinBox>
 #include <QStackedLayout>
 #include <QStandardPaths>
 #include <QVBoxLayout>
+
+#include "holocam/camera_info.hh"
+#include "holofile/holofile.hh"
+#include "logger.hh"
+#include "pipeline/settings.hh"
 
 namespace holovibes::ui {
 
@@ -66,6 +76,7 @@ std::optional<int> ImportWidget::get_fps_limit() const {
   return fps_spin_->value();
 }
 double ImportWidget::get_sampling_frequency_hz() const { return sampling_frequency_spin_->value(); }
+double ImportWidget::get_pixel_space_size() const { return pixel_space_size_spin_->value(); }
 int    ImportWidget::get_start_index() const { return start_index_spin_->value(); }
 int    ImportWidget::get_end_index() const { return end_index_spin_->value(); }
 QString ImportWidget::get_load_method() const { return load_method_combo_->currentText(); }
@@ -84,9 +95,11 @@ void ImportWidget::set_end_index_range(int min, int max) { end_index_spin_->setR
 void ImportWidget::set_load_method(const QString &method) {
   load_method_combo_->setCurrentText(method);
 }
-void ImportWidget::set_camera_type(const QString &type) { camera_combo_->setCurrentText(type); }
+void ImportWidget::set_camera_type(const QString &type) {
+  camera_combo_->setCurrentText(type);
+  update_source();
+}
 void ImportWidget::set_camera_mode(bool enabled) { cam_check_->setChecked(enabled); }
-
 void ImportWidget::set_start_enabled(bool enabled) { start_button_->setEnabled(enabled); }
 void ImportWidget::set_stop_enabled(bool enabled) { stop_button_->setEnabled(enabled); }
 bool ImportWidget::is_stop_enabled() const { return stop_button_->isEnabled(); }
@@ -106,12 +119,29 @@ QPushButton    *ImportWidget::start_button() { return start_button_; }
 QPushButton    *ImportWidget::stop_button() { return stop_button_; }
 QSpinBox       *ImportWidget::fps_spin() { return fps_spin_; }
 QDoubleSpinBox *ImportWidget::sampling_frequency_spin() { return sampling_frequency_spin_; }
+QDoubleSpinBox *ImportWidget::pixel_space_size_spin() { return pixel_space_size_spin_; }
 QSpinBox       *ImportWidget::start_index_spin() { return start_index_spin_; }
 QSpinBox       *ImportWidget::end_index_spin() { return end_index_spin_; }
 QComboBox      *ImportWidget::load_method_combo() { return load_method_combo_; }
 QCheckBox      *ImportWidget::cam_check() { return cam_check_; }
 QComboBox      *ImportWidget::camera_combo() { return camera_combo_; }
 QComboBox      *ImportWidget::camera_config_combo() { return camera_config_combo_; }
+
+namespace {
+bool is_readable(const std::filesystem::path &p) {
+  std::ifstream file(p);
+  return file.good();
+}
+} // namespace
+
+bool ImportWidget::is_source_valid() {
+  if (!is_camera_mode()) {
+    const std::filesystem::path fp = get_file_path().toStdString();
+    return std::filesystem::exists(fp) && is_readable(fp);
+  }
+
+  return true;
+}
 
 void ImportWidget::setup_ui() {
   auto *main_layout = new QVBoxLayout(this);
@@ -127,7 +157,9 @@ void ImportWidget::setup_ui() {
   stack_->addWidget(create_file_page());
   stack_->addWidget(create_camera_page());
 
-  auto *frequency_layout = new QHBoxLayout();
+  auto *sampling_frequency_row = new QWidget(this);
+  auto *frequency_layout       = new QHBoxLayout(sampling_frequency_row);
+  frequency_layout->setContentsMargins(0, 0, 0, 0);
   frequency_layout->addWidget(new QLabel("Input sampling frequency", this));
   sampling_frequency_spin_ = new QDoubleSpinBox(this);
   sampling_frequency_spin_->setRange(0.001, 1.0e9);
@@ -135,7 +167,19 @@ void ImportWidget::setup_ui() {
   sampling_frequency_spin_->setValue(1.0e6 / 27.0);
   sampling_frequency_spin_->setSuffix(" Hz");
   frequency_layout->addWidget(sampling_frequency_spin_);
-  main_layout->addLayout(frequency_layout);
+  main_layout->addWidget(sampling_frequency_row);
+
+  auto *pixel_space_size_row = new QWidget(this);
+  auto *pixel_pitch_layout   = new QHBoxLayout(pixel_space_size_row);
+  pixel_pitch_layout->setContentsMargins(0, 0, 0, 0);
+  pixel_pitch_layout->addWidget(new QLabel("Pixel space size", this));
+  pixel_space_size_spin_ = new QDoubleSpinBox(this);
+  pixel_space_size_spin_->setRange(1.0e-3, 1.0e3);
+  pixel_space_size_spin_->setDecimals(2);
+  pixel_space_size_spin_->setValue(20);
+  pixel_space_size_spin_->setSuffix(" um");
+  pixel_pitch_layout->addWidget(pixel_space_size_spin_);
+  main_layout->addWidget(pixel_space_size_row);
 
   auto *button_layout = new QHBoxLayout();
   start_button_       = new QPushButton("Start", this);
@@ -156,18 +200,22 @@ void ImportWidget::connect_signals() {
     if (checked) {
       update_sampling_frequency_from_camera_config();
     }
-    emit settings_changed();
+    update_source();
   });
 
   connect(start_button_, &QPushButton::clicked, this, &ImportWidget::start_clicked);
   connect(stop_button_, &QPushButton::clicked, this, &ImportWidget::stop_clicked);
   connect(browse_button_, &QPushButton::clicked, this, &ImportWidget::browse_clicked);
+  connect(camera_config_browse_button_, &QPushButton::clicked, this,
+          &ImportWidget::browse_camera_config);
 
   // Emit settings_changed for all control changes
-  connect(file_line_edit_, &QLineEdit::editingFinished, this, &ImportWidget::settings_changed);
+  connect(file_line_edit_, &QLineEdit::editingFinished, this, &ImportWidget::update_source);
   connect(fps_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
           &ImportWidget::settings_changed);
   connect(sampling_frequency_spin_, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+          &ImportWidget::settings_changed);
+  connect(pixel_space_size_spin_, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
           &ImportWidget::settings_changed);
   connect(start_index_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
           &ImportWidget::settings_changed);
@@ -176,7 +224,7 @@ void ImportWidget::connect_signals() {
   connect(load_method_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
           &ImportWidget::settings_changed);
   connect(camera_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
-          &ImportWidget::settings_changed);
+          &ImportWidget::update_source);
   connect(camera_config_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
     if (is_camera_mode()) {
       update_sampling_frequency_from_camera_config();
@@ -244,13 +292,70 @@ QWidget *ImportWidget::create_camera_page() {
   ++row;
 
   grid->addWidget(new QLabel("Config File", page), row, 0);
-  camera_config_combo_ = create_combo_box(page, load_available_camera_configs());
-  grid->addWidget(camera_config_combo_, row, 1);
+  auto *config_row    = new QWidget(page);
+  auto *config_layout = new QHBoxLayout(config_row);
+  config_layout->setContentsMargins(0, 0, 0, 0);
+  config_layout->setSpacing(4);
+  camera_config_combo_ = create_combo_box(config_row, load_available_camera_configs());
+  config_layout->addWidget(camera_config_combo_, 1);
+  camera_config_browse_button_ = new QPushButton("...", config_row);
+  camera_config_browse_button_->setFixedWidth(30);
+  camera_config_browse_button_->setToolTip("Browse for a camera configuration JSON file");
+  config_layout->addWidget(camera_config_browse_button_);
+  grid->addWidget(config_row, row, 1);
   ++row;
 
   grid->setRowStretch(row, 1);
 
   return page;
+}
+
+void ImportWidget::browse_camera_config() {
+  const QString app_data_base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+  const QString config_directory =
+      QDir(app_data_base)
+          .filePath(QCoreApplication::applicationVersion() + QStringLiteral("/camera_configs"));
+  QDir().mkpath(config_directory);
+  const QString source_path = QFileDialog::getOpenFileName(
+      this, tr("Select Camera Configuration"), config_directory, tr("JSON files (*.json)"));
+  if (source_path.isEmpty()) {
+    return;
+  }
+
+  const QFileInfo source_info(source_path);
+  const QString   target_path =
+      QDir(config_directory).filePath(source_info.completeBaseName() + QStringLiteral(".json"));
+  const QString source_canonical = source_info.canonicalFilePath();
+  const QString target_canonical = QFileInfo(target_path).canonicalFilePath();
+  const bool    same_file = !source_canonical.isEmpty() && source_canonical == target_canonical;
+  if (!same_file) {
+    if (QFileInfo::exists(target_path)) {
+      const auto answer =
+          QMessageBox::question(this, tr("Replace Camera Configuration"),
+                                tr("A camera configuration named '%1' already exists. Replace it?")
+                                    .arg(QFileInfo(target_path).fileName()),
+                                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+      if (answer != QMessageBox::Yes) {
+        return;
+      }
+      if (!QFile::remove(target_path)) {
+        QMessageBox::warning(this, tr("Camera Configuration"),
+                             tr("Could not replace the existing camera configuration."));
+        return;
+      }
+    }
+    if (!QFile::copy(source_path, target_path)) {
+      QMessageBox::warning(this, tr("Camera Configuration"),
+                           tr("Could not copy the selected camera configuration."));
+      return;
+    }
+  }
+
+  const QString config_name = QFileInfo(target_path).completeBaseName();
+  if (camera_config_combo_->findText(config_name) < 0) {
+    camera_config_combo_->addItem(config_name);
+  }
+  camera_config_combo_->setCurrentText(config_name);
 }
 
 QStringList ImportWidget::load_available_camera_configs() {
@@ -303,7 +408,10 @@ void ImportWidget::update_sampling_frequency_from_camera_config() {
   }
 }
 
-void ImportWidget::set_file_path(const QString &path) { file_line_edit_->setText(path); }
+void ImportWidget::set_file_path(const QString &path) {
+  file_line_edit_->setText(path);
+  update_source();
+}
 
 void ImportWidget::clear_validation_styles() {
   clear_validation_error(file_line_edit_);
@@ -314,4 +422,44 @@ void ImportWidget::clear_validation_styles() {
   clear_validation_error(camera_config_combo_);
 }
 
+void ImportWidget::update_source() {
+  constexpr double default_spacial_pixel_size = 20.0;
+
+  std::map<std::string, pipeline::ImportSource> source_from_str{
+      {"Ametek S710 Euresys Coaxlink Octo",
+       pipeline::ImportSource::AMETEK_S710_EURESYS_COAXLINK_OCTO},
+      {"Ametek S711 Euresys Coaxlink QSFP+",
+       pipeline::ImportSource::AMETEK_S711_EURESYS_COAXLINK_QSFP},
+      {"Ametek S991 Euresys Coaxlink QSFP+",
+       pipeline::ImportSource::AMETEK_S991_EURESYS_COAXLINK_QSFP},
+  };
+
+  auto spacial_pixel_size = default_spacial_pixel_size;
+  if (!is_camera_mode()) {
+    if (is_source_valid()) {
+      auto load_path = get_file_path().toStdString();
+      try {
+        auto reader = holofile::Reader(load_path);
+        auto footer = reader.footer();
+        spacial_pixel_size =
+            footer->pipeline_settings.at("info").at("pixel_pitch").at("x").get<float>();
+        logger()->debug("[ImportWidget::update_source] read spacial_pixel_size from file {}um ",
+                        spacial_pixel_size);
+      } catch (const std::exception &error) {
+        logger()->warn("[ImportWidget::update_source] could not read pixel pitch from {}: {}; "
+                       "using default={}",
+                       load_path, error.what(), default_spacial_pixel_size);
+      }
+    }
+  } else {
+    QString source      = get_camera_type();
+    auto    name        = pipeline::to_string(source_from_str.at(source.toStdString()));
+    auto    pixel_pitch = holocam::name_to_info.at(name).pixel_size;
+
+    spacial_pixel_size = pixel_pitch;
+  }
+
+  pixel_space_size_spin_->setValue(spacial_pixel_size);
+  emit settings_changed();
+}
 } // namespace holovibes::ui

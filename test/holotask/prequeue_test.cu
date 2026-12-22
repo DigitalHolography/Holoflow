@@ -371,6 +371,7 @@ struct PipelineState {
   size_t                      target       = 128;
   unsigned long long          delay_cycles = 0;
   std::atomic<bool>           hold_source{false};
+  size_t                      prepared = 0, paused = 0;
   std::vector<float>          results;
   std::function<void(size_t)> hook;
 };
@@ -380,6 +381,13 @@ public:
   PipelineTask(int kind, cudaStream_t stream, std::shared_ptr<PipelineState> state)
       : kind_(kind), stream_(stream), state_(std::move(state)) {}
   bool supports_cuda_graph() const noexcept override { return kind_ == 1; }
+  void prepare_cuda_graph_launch(SyncCtx &) override { ++state_->prepared; }
+  void pause(SyncCtx &ctx) override {
+    if (kind_ == 1)
+      ++state_->paused;
+    if (kind_ == 2)
+      EXPECT_EQ(sink_ctx_, &ctx);
+  }
   void record_cuda_graph(CudaGraphCtx &ctx) override {
     transform_frame<<<1, 1, 0, ctx.stream>>>(reinterpret_cast<float *>(ctx.inputs[0].data()),
                                              reinterpret_cast<float *>(ctx.outputs[0].data()),
@@ -400,6 +408,8 @@ public:
                                             reinterpret_cast<float *>(ctx.outputs[0].data()),
                                             state_->delay_cycles);
     } else {
+      // Recording sinks retain the scheduler context for callbacks between calls.
+      sink_ctx_ = &ctx;
       float value;
       CUDA_CHECK(cudaMemcpyAsync(&value, ctx.inputs[0].data(), sizeof(float),
                                  cudaMemcpyDeviceToHost, stream_));
@@ -417,6 +427,7 @@ private:
   int                            kind_;
   cudaStream_t                   stream_;
   std::shared_ptr<PipelineState> state_;
+  SyncCtx                       *sink_ctx_ = nullptr;
   size_t                         next_ = 0;
 };
 
@@ -561,6 +572,9 @@ void run_pipeline(size_t graph_limit, bool prequeue, size_t output_capacity, boo
       continue;
     const auto &graphs = *out->resources.section_cuda_graphs.at(section.id);
     const auto  report = graphs.snapshot();
+    EXPECT_EQ(state->prepared, graphs.launches.load());
+    if (pause)
+      EXPECT_EQ(state->paused, stop_paused ? 1U : 2U);
     if (prequeue && !validity) {
       EXPECT_EQ(report["prequeue_depth"], 2);
       EXPECT_GT(graphs.prequeue_submissions.load(), 0U);

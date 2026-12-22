@@ -14,8 +14,13 @@
 
 #include "ui/widgets/system_monitor_widget.hh"
 
+#include <QFrame>
+#include <QGridLayout>
 #include <QLabel>
+#include <QScrollArea>
 #include <QVBoxLayout>
+#include <QWidget>
+#include <algorithm>
 
 namespace holovibes::ui {
 
@@ -36,13 +41,67 @@ void SystemMonitorWidget::set_gpu_throughput(const QString &text) {
 }
 void SystemMonitorWidget::set_ram_usage(const QString &text) { ram_usage_value_->setText(text); }
 void SystemMonitorWidget::set_vram_usage(const QString &text) { vram_usage_value_->setText(text); }
+void SystemMonitorWidget::set_vram_warning(qulonglong used_vram, qulonglong total_vram) {
+  constexpr double warning_threshold = 0.90;
+  constexpr double clear_threshold   = 0.85;
+  constexpr double full_threshold    = 0.98;
+
+  if (total_vram == 0) {
+    vram_warning_->hide();
+    return;
+  }
+
+  const double usage = static_cast<double>(used_vram) / static_cast<double>(total_vram);
+  if (usage < clear_threshold) {
+    vram_warning_->hide();
+  } else if (usage >= warning_threshold || !vram_warning_->isHidden()) {
+    vram_warning_->setText(
+        usage >= full_threshold
+            ? tr("WARNING: GPU VRAM is full, RAM will be used as fallback GPU memory.")
+            : tr("WARNING: GPU VRAM is close to full. RAM may be used as fallback GPU memory."));
+    vram_warning_->show();
+  }
+}
+void SystemMonitorWidget::set_batch_info(double batch_bytes, qulonglong frames_per_batch) {
+  if (batch_bytes <= 0.0 || frames_per_batch == 0) {
+    batch_info_value_->setText("N/A");
+    return;
+  }
+
+  constexpr const char *units[]    = {"B", "KiB", "MiB", "GiB"};
+  int                   unit_index = 0;
+  while (batch_bytes >= 1024.0 && unit_index < 3) {
+    batch_bytes /= 1024.0;
+    ++unit_index;
+  }
+  batch_info_value_->setText(QStringLiteral("%1 frames / %2 %3")
+                                 .arg(frames_per_batch)
+                                 .arg(batch_bytes, 0, 'f', 2)
+                                 .arg(QString::fromLatin1(units[unit_index])));
+  batch_info_value_->setMinimumWidth(batch_info_value_->sizeHint().width());
+}
 void SystemMonitorWidget::set_dropped_frames(const QString &text) {
   dropped_frames_value_->setText(text);
 }
 
 void SystemMonitorWidget::setup_ui() {
-  auto *layout = new QVBoxLayout(this);
-  layout->setContentsMargins(0, 0, 0, 0);
+  auto *outer_layout = new QVBoxLayout(this);
+  outer_layout->setContentsMargins(4, 4, 4, 4);
+  vram_warning_ = new QLabel(this);
+  vram_warning_->setObjectName("gpuMemoryFallbackWarning");
+  vram_warning_->setWordWrap(true);
+  vram_warning_->setToolTip(tr("To disable RAM fallback, open NVIDIA Control Panel and set "
+                               "CUDA - Sysmem Fallback Policy to Prefer No Sysmem Fallback."));
+  outer_layout->addWidget(vram_warning_);
+  vram_warning_->hide();
+
+  auto *scroll_area = new QScrollArea(this);
+  scroll_area->setWidgetResizable(true);
+  scroll_area->setFrameShape(QFrame::NoFrame);
+  scroll_area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  auto *content = new QWidget(scroll_area);
+  auto *layout  = new QVBoxLayout(content);
+  layout->setContentsMargins(2, 2, 2, 2);
   layout->setSpacing(8);
 
   // Line metrics
@@ -55,13 +114,15 @@ void SystemMonitorWidget::setup_ui() {
   auto add_metric_row = [&](int row, const QString &label, QLabel **value_label,
                             const QString &tooltip = {}) {
     auto *name_label = new QLabel(label, this);
-    name_label->setMinimumWidth(0);
-    name_label->setWordWrap(true);
+    name_label->setMinimumWidth(116);
+    name_label->setMinimumHeight(24);
+    name_label->setWordWrap(false);
     metrics_layout->addWidget(name_label, row, 0);
     *value_label = new QLabel("N/A", this);
     name_label->setToolTip(tooltip);
     (*value_label)->setToolTip(tooltip);
-    (*value_label)->setMinimumWidth(0);
+    (*value_label)->setMinimumWidth(110);
+    (*value_label)->setMinimumHeight(24);
     (*value_label)->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     metrics_layout->addWidget(*value_label, row, 1);
   };
@@ -84,11 +145,13 @@ void SystemMonitorWidget::setup_ui() {
   add_metric_row(9, "RAM Usage:", &ram_usage_value_);
   add_metric_row(10, "VRAM Usage:", &vram_usage_value_);
   add_metric_row(11, "Dropped Frames:", &dropped_frames_value_);
+  add_metric_row(12, "Batch Size:", &batch_info_value_);
+  metrics_layout->itemAtPosition(12, 0)->widget()->hide();
+  batch_info_value_->hide();
 
   layout->addLayout(metrics_layout);
 
-  // Queue metrics
-  auto *queue_group  = new QGroupBox("QUEUES", this);
+  auto *queue_group  = new QGroupBox("Pipeline Status", this);
   auto *queue_layout = new QVBoxLayout(queue_group);
   queue_layout->setContentsMargins(0, 0, 0, 0);
   queue_layout->setSpacing(6);
@@ -103,8 +166,6 @@ void SystemMonitorWidget::setup_ui() {
     queue_layout->addWidget(*bar);
   };
 
-  configure_bar(&input_queue_bar_, "Input Queue", 48, 64, "%v / %m");
-  configure_bar(&output_queue_bar_, "Output Queue", 22, 64, "%v / %m");
   configure_bar(&pipeline_start_bar_, "Pipeline Start Progress", 0, 1,
                 "Click start to start the pipeline");
 
@@ -125,6 +186,9 @@ void SystemMonitorWidget::setup_ui() {
   });
 
   layout->addWidget(queue_group);
+  content->setMinimumWidth(245);
+  scroll_area->setWidget(content);
+  outer_layout->addWidget(scroll_area);
 }
 
 void SystemMonitorWidget::start_pipeline_progress_bar(int estimated_time) {
@@ -150,8 +214,7 @@ void SystemMonitorWidget::pipeline_progress_bar_finished() {
   pipeline_start_bar_->setFormat("Pipeline started!");
 }
 
-void SystemMonitorWidget::reset_pipeline_progress_bar()
-{
+void SystemMonitorWidget::reset_pipeline_progress_bar() {
   pipeline_start_timer_->stop();
   pipeline_start_bar_->setMaximum(1);
   pipeline_start_bar_->setValue(0);

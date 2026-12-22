@@ -43,12 +43,12 @@ private:
   void fit_graph();
   void render_finished(int exit_code, QProcess::ExitStatus exit_status);
 
-  QGraphicsView  *view_     = nullptr;
-  QGraphicsScene *scene_    = nullptr;
-  QLabel         *status_   = nullptr;
-  QProcess       *process_  = nullptr;
-  QSvgRenderer   *renderer_ = nullptr;
-  QToolButton    *reload_button_ = nullptr;
+  QGraphicsView  *view_           = nullptr;
+  QGraphicsScene *scene_          = nullptr;
+  QLabel         *status_         = nullptr;
+  QProcess       *process_        = nullptr;
+  QSvgRenderer   *renderer_       = nullptr;
+  QToolButton    *reload_button_  = nullptr;
   bool            reload_enabled_ = false;
 };
 

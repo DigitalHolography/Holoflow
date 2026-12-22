@@ -15,7 +15,6 @@
 #include "holotask/syncs/registration.hh"
 
 #include <cub/cub.cuh>
-#include <math_constants.h>
 
 #include <algorithm>
 #include <cmath>
@@ -27,6 +26,7 @@
 #include "curaii/cuda.hh"
 #include "curaii/cufft.hh"
 #include "logger.hh"
+#include "syncs/registration_common.cuh"
 
 template <typename T> using DevPtr = curaii::unique_device_ptr<T>;
 
@@ -39,16 +39,26 @@ namespace holotask::syncs {
 // -------------------------------------------------------------------------------------------------
 
 void to_json(nlohmann::json &j, const RegistrationSettings &s) {
-  j = nlohmann::json{{"radius", s.radius}, {"max_shift_fraction", s.max_shift_fraction}};
+  j = nlohmann::json{{"radius", s.radius},
+                     {"max_shift_fraction", s.max_shift_fraction},
+                     {"reference_frames", s.reference_frames},
+                     {"min_score", s.min_score}};
 }
 
 void from_json(const nlohmann::json &j, RegistrationSettings &s) {
+  const RegistrationSettings defaults{};
   j.at("radius").get_to(s.radius);
-  // Preserve the settings-struct default for older configs that predate this option.
-  s.max_shift_fraction = j.value("max_shift_fraction", 0.25f);
+  // Preserve the settings-struct defaults for older configs that predate these options.
+  s.max_shift_fraction = j.value("max_shift_fraction", defaults.max_shift_fraction);
+  s.reference_frames   = j.value("reference_frames", defaults.reference_frames);
+  s.min_score          = j.value("min_score", defaults.min_score);
 }
 
 namespace {
+
+using registration_detail::Estimate;
+using registration_detail::kBlockSize;
+using registration_detail::kMinimumEnergy;
 
 void check(bool condition, const std::string &message) {
   if (!condition) {
@@ -72,221 +82,57 @@ bool is_c_contiguous(const holoflow::core::TDesc &desc) {
   return true;
 }
 
-__global__ void cf32_conjugate_kernel(cuFloatComplex *odata, const cuFloatComplex *idata,
-                                      int size) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= size) {
-    return;
-  }
-
-  auto c     = idata[idx];
-  c.y        = -c.y;
-  odata[idx] = c;
-}
-
-__global__ void cf32_hadamard_kernel(cuFloatComplex *odata, const cuFloatComplex *idata1,
-                                     const cuFloatComplex *idata2, int size) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= size) {
-    return;
-  }
-
-  odata[idx] = cuCmulf(idata1[idx], idata2[idx]);
-}
-
-__global__ void cf32_normalize_kernel(cuFloatComplex *data, int size) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= size)
-    return;
-
-  cuFloatComplex val = data[idx];
-  float          mag = sqrtf(val.x * val.x + val.y * val.y);
-  if (mag > 1e-12f) {
-    data[idx].x = val.x / mag;
-    data[idx].y = val.y / mag;
-  } else {
-    data[idx].x = 0.0f;
-    data[idx].y = 0.0f;
-  }
-}
-
-__global__ void f32_shift_subpixel_kernel(float *odata, const float *idata, float shift_x,
-                                          float shift_y, int w, int h) {
-  int x = blockIdx.x * blockDim.x + threadIdx.x;
-  int y = blockIdx.y * blockDim.y + threadIdx.y;
-  if (x >= w || y >= h)
-    return;
-
-  float src_x = static_cast<float>(x) + shift_x;
-  float src_y = static_cast<float>(y) + shift_y;
-
-  int x0 = static_cast<int>(floor(src_x));
-  int y0 = static_cast<int>(floor(src_y));
-  int x1 = x0 + 1;
-  int y1 = y0 + 1;
-
-  float dx = src_x - static_cast<float>(x0);
-  float dy = src_y - static_cast<float>(y0);
-
-  int dst_idx = y * w + x;
-
-  auto wrap_coord = [](int coord, int size) {
-    coord = coord % size;
-    if (coord < 0)
-      coord += size;
-    return coord;
-  };
-
-  int x0_wrap = wrap_coord(x0, w);
-  int x1_wrap = wrap_coord(x1, w);
-  int y0_wrap = wrap_coord(y0, h);
-  int y1_wrap = wrap_coord(y1, h);
-
-  float i00 = idata[y0_wrap * w + x0_wrap];
-  float i10 = idata[y0_wrap * w + x1_wrap];
-  float i01 = idata[y1_wrap * w + x0_wrap];
-  float i11 = idata[y1_wrap * w + x1_wrap];
-
-  odata[dst_idx] = (1.0f - dx) * (1.0f - dy) * i00 + dx * (1.0f - dy) * i10 +
-                   (1.0f - dx) * dy * i01 + dx * dy * i11;
-}
-
-__device__ bool in_ellipse(int x, int y, int width, int height, float radius) {
-  const float cx     = 0.5f * (width - 1);
-  const float cy     = 0.5f * (height - 1);
-  const float minDim = static_cast<float>(min(width, height));
-  const float r      = radius * 0.5f * minDim;
-  const float r2     = r * r;
-  const float sx     = minDim / static_cast<float>(width);
-  const float sy     = minDim / static_cast<float>(height);
-  const float dx     = static_cast<float>(x) - cx;
-  const float dy     = static_cast<float>(y) - cy;
-  const float dxs    = dx * sx;
-  const float dys    = dy * sy;
-  return (dxs * dxs + dys * dys) <= r2;
-}
-
-__global__ void f32_preprocess_kernel(float *odata, const float *idata, int width, int height,
-                                      float mean, float radius) {
-  const int x = blockIdx.x * blockDim.x + threadIdx.x;
-  const int y = blockIdx.y * blockDim.y + threadIdx.y;
-  if (x >= width || y >= height) {
-    return;
-  }
-
-  const float cx     = 0.5f * static_cast<float>(width - 1);
-  const float cy     = 0.5f * static_cast<float>(height - 1);
-  const float minDim = static_cast<float>(min(width, height));
-  const float r      = radius * 0.5f * minDim;
-  const float sx     = minDim / static_cast<float>(width);
-  const float sy     = minDim / static_cast<float>(height);
-  const float dx     = (static_cast<float>(x) - cx) * sx;
-  const float dy     = (static_cast<float>(y) - cy) * sy;
-  const size_t idx   = static_cast<size_t>(y) * static_cast<size_t>(width) +
-                     static_cast<size_t>(x);
-
-  if (r <= 0.0f) {
-    odata[idx] = 0.0f;
-    return;
-  }
-
-  const float d2 = (dx * dx + dy * dy) / (r * r);
-
-  if (d2 > 1.0f) {
-    odata[idx] = 0.0f;
-    return;
-  }
-
-  const float taper = 0.5f * (1.0f + cosf(CUDART_PI_F * sqrtf(d2)));
-  odata[idx]        = (idata[idx] - mean) * taper;
-}
-
-__global__ void f32_ema_kernel(float *state, const float *sample, int count, float sample_weight) {
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < count) {
-    state[idx] = (1.0f - sample_weight) * state[idx] + sample_weight * sample[idx];
-  }
-}
-
-__global__ void f32_add_kernel(float *data, int count, float value) {
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < count) {
-    data[idx] += value;
-  }
-}
-
-__global__ void ellipse_mask_kernel(uint8_t *oroi, int width, int height, float radius) {
-  const int x = blockIdx.x * blockDim.x + threadIdx.x;
-  const int y = blockIdx.y * blockDim.y + threadIdx.y;
-  if (x >= width || y >= height)
-    return;
-
-  const bool   inside = in_ellipse(x, y, width, height, radius);
-  const size_t idx    = static_cast<size_t>(y) * width + static_cast<size_t>(x);
-  oroi[idx]           = inside;
-}
-
-__global__ void limit_xcorr_shift_kernel(float *xcorr, int width, int height,
-                                         float max_shift_fraction) {
-  const int x = blockIdx.x * blockDim.x + threadIdx.x;
-  const int y = blockIdx.y * blockDim.y + threadIdx.y;
-  if (x >= width || y >= height) {
-    return;
-  }
-
-  const int signed_x = x < (width + 1) / 2 ? x : x - width;
-  const int signed_y = y < (height + 1) / 2 ? y : y - height;
-  const int max_x = static_cast<int>(max_shift_fraction * static_cast<float>(width));
-  const int max_y = static_cast<int>(max_shift_fraction * static_cast<float>(height));
-  if (abs(signed_x) > max_x || abs(signed_y) > max_y) {
-    xcorr[y * width + x] = -CUDART_INF_F;
-  }
-}
-
-__global__ void extract_3x3_kernel(float *d_output, const float *d_input, int peak_x, int peak_y,
-                                   int w, int h) {
-  int idx = threadIdx.y * 3 + threadIdx.x;
-  if (threadIdx.x < 3 && threadIdx.y < 3) {
-    int dx = threadIdx.x - 1;
-    int dy = threadIdx.y - 1;
-
-    int x = max(0, min(w - 1, peak_x + dx));
-    int y = max(0, min(h - 1, peak_y + dy));
-
-    d_output[idx] = d_input[y * w + x];
-  }
-}
-
 } // namespace
 
 // -------------------------------------------------------------------------------------------------
 // Registration task implementation
 // -------------------------------------------------------------------------------------------------
 
+// Live (preview) registration. Every frame is matched against a reference built from the first
+// reference_frames registered frames and then frozen. A low-confidence match keeps the last
+// accepted shift so a noisy frame cannot make the display jump or corrupt the reference.
 class Registration : public holoflow::core::ISyncTask {
 public:
   Registration(RegistrationSettings settings, holoflow::core::TDesc input_desc,
-               cudaStream_t stream, DevPtr<float> d_mean_centered, bool ref_initialized,
-               size_t freq_size,
-               curaii::CufftHandle r2c_handle, curaii::CufftHandle c2r_handle, DevPtr<float> d_ref,
-               DevPtr<float> d_xcorr, DevPtr<float> d_xcorr_smoothed,
-               DevPtr<cuFloatComplex> d_freq1,
-               DevPtr<cuFloatComplex> d_freq2, size_t sum_tmp_bytes, DevPtr<uint8_t> d_sum_tmp,
-               DevPtr<float> d_sum, size_t amax_tmp_bytes, DevPtr<uint8_t> d_amax_tmp,
-               DevPtr<float> d_max, DevPtr<int64_t> d_max_idx, size_t select_tmp_bytes,
-               DevPtr<uint8_t> d_select_tmp, DevPtr<int> d_select_count,
-               DevPtr<uint8_t> d_select_roi, DevPtr<float> d_selected)
-      : settings_(std::move(settings)), input_desc_(std::move(input_desc)), stream_(stream),
-        d_mean_centered_(std::move(d_mean_centered)), ref_initialized_(ref_initialized),
-        freq_size_(freq_size), r2c_handle_(std::move(r2c_handle)),
-        c2r_handle_(std::move(c2r_handle)), d_ref_(std::move(d_ref)), d_xcorr_(std::move(d_xcorr)),
-        d_xcorr_smoothed_(std::move(d_xcorr_smoothed)),
-        d_freq1_(std::move(d_freq1)), d_freq2_(std::move(d_freq2)), sum_tmp_bytes_(sum_tmp_bytes),
-        d_sum_tmp_(std::move(d_sum_tmp)), d_sum_(std::move(d_sum)), amax_tmp_bytes_(amax_tmp_bytes),
-        d_amax_tmp_(std::move(d_amax_tmp)), d_max_(std::move(d_max)),
-        d_max_idx_(std::move(d_max_idx)), select_tmp_bytes_(select_tmp_bytes),
-        d_select_tmp_(std::move(d_select_tmp)), d_select_count_(std::move(d_select_count)),
-        d_select_roi_(std::move(d_select_roi)), d_selected_(std::move(d_selected)) {}
+               cudaStream_t stream)
+      : settings_(settings), input_desc_(std::move(input_desc)), stream_(stream) {
+    const auto pixels = width() * height();
+    freq_size_        = height() * (width() / 2 + 1);
+
+    d_moving_         = make_unique_device_ptr<float>(pixels);
+    d_reference_      = make_unique_device_ptr<float>(pixels);
+    d_reference_avg_  = make_unique_device_ptr<float>(pixels);
+    d_xcorr_          = make_unique_device_ptr<float>(pixels);
+    d_freq_moving_    = make_unique_device_ptr<cuFloatComplex>(freq_size_);
+    d_freq_reference_ = make_unique_device_ptr<cuFloatComplex>(freq_size_);
+    d_roi_            = make_unique_device_ptr<uint8_t>(pixels);
+    d_roi_count_      = make_unique_device_ptr<int>(1);
+    d_stats_          = make_unique_device_ptr<float>(kStatCount);
+    d_max_            = make_unique_device_ptr<float>(1);
+    d_max_idx_        = make_unique_device_ptr<int64_t>(1);
+    d_reference_count_ = make_unique_device_ptr<int>(1);
+    d_estimate_       = make_unique_device_ptr<Estimate>(1);
+
+    // cuFFT stores the second plan dimension contiguously. Our tensors are row-major [H][W], so
+    // H is the slow dimension (nx) and W is the fast dimension (ny).
+    size_t work_size = 0;
+    CUFFT_CHECK(cufftMakePlan2d(r2c_handle_.get(), static_cast<int>(height()),
+                                static_cast<int>(width()), CUFFT_R2C, &work_size));
+    CUFFT_CHECK(cufftMakePlan2d(c2r_handle_.get(), static_cast<int>(height()),
+                                static_cast<int>(width()), CUFFT_C2R, &work_size));
+    update_stream(stream);
+
+    CUDA_CHECK(cub::DeviceReduce::ArgMax(nullptr, amax_tmp_bytes_, d_xcorr_.get(), d_max_.get(),
+                                         d_max_idx_.get(), pixels, stream_));
+    d_amax_tmp_ = make_unique_device_ptr<uint8_t>(amax_tmp_bytes_);
+
+    CUDA_CHECK(cudaMemsetAsync(d_roi_count_.get(), 0, sizeof(int), stream_));
+    registration_detail::roi_mask_kernel<<<grid_2d(), block_2d(), 0, stream_>>>(
+        d_roi_.get(), d_roi_count_.get(), static_cast<int>(width()), static_cast<int>(height()),
+        settings_.radius);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemsetAsync(d_estimate_.get(), 0, sizeof(Estimate), stream_));
+  }
 
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
     if (ctx.cancelled && ctx.cancelled->load(std::memory_order_acquire)) {
@@ -297,96 +143,57 @@ public:
       return holoflow::core::OpResult::NotReady;
     }
 
-    auto &input_view  = ctx.inputs[0];
-    auto &output_view = ctx.outputs[0];
+    const float *input_data  = reinterpret_cast<const float *>(ctx.inputs[0].data());
+    float       *output_data = reinterpret_cast<float *>(ctx.outputs[0].data());
+    float       *debug_data =
+        ctx.outputs.size() > 1 ? reinterpret_cast<float *>(ctx.outputs[1].data()) : nullptr;
 
-    float *input_data  = reinterpret_cast<float *>(input_view.data());
-    float *output_data = reinterpret_cast<float *>(output_view.data());
-
-    const auto width  = input_desc_.shape.back();
-    const auto height = input_desc_.shape[input_desc_.shape.size() - 2];
-    const auto batch  = input_desc_.rank() == 3 ? input_desc_.shape[0] : 1;
-
-    const float input_mean = center_mean(d_mean_centered_.get(), input_data, batch, height, width);
-
+    // A new stream epoch (source restarted or looped) starts a new reference.
     if (ctx.stream_epoch != nullptr) {
       const auto epoch = ctx.stream_epoch->load(std::memory_order_acquire);
       if (epoch != stream_epoch_) {
-        CUDA_CHECK(cudaMemcpyAsync(d_ref_.get(), d_mean_centered_.get(), input_desc_.num_bytes(),
-                                   cudaMemcpyDeviceToDevice, stream_));
-        CUDA_CHECK(cudaMemcpyAsync(output_data, input_data, input_desc_.num_bytes(),
-                                   cudaMemcpyDeviceToDevice, stream_));
-        if (ctx.outputs.size() > 1) {
-          CUDA_CHECK(cudaMemsetAsync(ctx.outputs[1].data(), 0, input_desc_.num_bytes(), stream_));
-        }
-        ref_initialized_ = true;
-        xcorr_smoothed_initialized_ = false;
-        stream_epoch_ = epoch;
-        return holoflow::core::OpResult::Ok;
+        ref_initialized_ = false;
+        stream_epoch_    = epoch;
       }
     }
 
+    // Reset only the moving-frame statistics; the reference ones persist between frames.
+    CUDA_CHECK(cudaMemsetAsync(moving_sum(), 0, 2 * sizeof(float), stream_));
+    preprocess(d_moving_.get(), moving_energy(), moving_sum(), input_data);
+
     if (!ref_initialized_) {
-      CUDA_CHECK(cudaMemcpyAsync(d_ref_.get(), d_mean_centered_.get(), input_desc_.num_bytes(),
-                                 cudaMemcpyDeviceToDevice, stream_));
-      ref_initialized_ = true;
-    }
-
-    xcorr(d_xcorr_.get(), d_mean_centered_.get());
-
-    // Average correlation maps over time so noise cannot move the selected peak from frame to
-    // frame. The reference and this state are reset when a source loops.
-    constexpr float kCorrelationSampleWeight = 0.25f;
-    const int       correlation_pixel_count  = static_cast<int>(width * height);
-    if (!xcorr_smoothed_initialized_) {
-      CUDA_CHECK(cudaMemcpyAsync(d_xcorr_smoothed_.get(), d_xcorr_.get(), input_desc_.num_bytes(),
-                                 cudaMemcpyDeviceToDevice, stream_));
-      xcorr_smoothed_initialized_ = true;
-    } else {
-      f32_ema_kernel<<<(correlation_pixel_count + 255) / 256, 256, 0, stream_>>>(
-          d_xcorr_smoothed_.get(), d_xcorr_.get(), correlation_pixel_count,
-          kCorrelationSampleWeight);
-      CUDA_CHECK(cudaGetLastError());
-    }
-
-    // Expose the complete correlation matrix for debugging. The display graph applies the FFT
-    // shift and converts the values for visualization; do not replace the matrix with an argmax
-    // marker here, since that hides the shape and quality of the correlation peak.
-    if (ctx.outputs.size() > 1) {
-      // Keep the debug view on the raw finite correlation result. The filtered map is used for
-      // displacement estimation only; exposing it here can make the preview appear black while
-      // its state is being initialized or reset at a stream boundary.
-      CUDA_CHECK(cudaMemcpyAsync(ctx.outputs[1].data(), d_xcorr_.get(), input_desc_.num_bytes(),
-                                 cudaMemcpyDeviceToDevice, stream_));
-    }
-
-    // Keep the search constraint for displacement estimation, but do not expose its -INF mask to
-    // the display. Min/max normalization of a matrix containing -INF produces NaNs and a black UI.
-    limit_xcorr(d_xcorr_smoothed_.get(), width, height);
-    auto [shift_x, shift_y] = get_shifts_subpixel(d_xcorr_smoothed_.get(), width, height);
-
-    // A looped file has no explicit epoch marker in the task protocol. If the new first frame
-    // cannot be matched to the previous loop's reference inside the allowed search window, the
-    // peak is forced onto its boundary. Re-seed the reference and pass this frame through without
-    // applying a spurious correction; subsequent frames can then be registered normally.
-    const float max_shift_x = settings_.max_shift_fraction * static_cast<float>(width);
-    const float max_shift_y = settings_.max_shift_fraction * static_cast<float>(height);
-    const bool  boundary_peak = shift_x >= max_shift_x - 1.0f || shift_x <= -max_shift_x + 1.0f ||
-                               shift_y >= max_shift_y - 1.0f || shift_y <= -max_shift_y + 1.0f;
-    if (boundary_peak) {
-      CUDA_CHECK(cudaMemcpyAsync(d_ref_.get(), d_mean_centered_.get(), input_desc_.num_bytes(),
-                                 cudaMemcpyDeviceToDevice, stream_));
+      // Only synchronizes until a usable reference frame has been seen.
+      ref_initialized_ = try_initialize_reference(input_data);
       CUDA_CHECK(cudaMemcpyAsync(output_data, input_data, input_desc_.num_bytes(),
                                  cudaMemcpyDeviceToDevice, stream_));
+      if (debug_data != nullptr) {
+        CUDA_CHECK(cudaMemsetAsync(debug_data, 0, input_desc_.num_bytes(), stream_));
+      }
       return holoflow::core::OpResult::Ok;
     }
 
-    apply_shifts(output_data, input_data, shift_x, shift_y, batch, height, width);
-    const float output_mean = mean_in_roi(output_data, width * height);
-    const int   pixel_count = static_cast<int>(width * height);
-    f32_add_kernel<<<(pixel_count + 255) / 256, 256, 0, stream_>>>(
-        output_data, pixel_count, input_mean - output_mean);
+    correlate();
+
+    // Expose the complete correlation matrix for debugging. The display graph applies the FFT
+    // shift and converts the values for visualization.
+    if (debug_data != nullptr) {
+      CUDA_CHECK(cudaMemcpyAsync(debug_data, d_xcorr_.get(), input_desc_.num_bytes(),
+                                 cudaMemcpyDeviceToDevice, stream_));
+    }
+
+    estimate_translation();
+
+    // Integer shifts copy pixels exactly, as Holovibes' circ_shift does: bilinear subpixel
+    // interpolation blurs each frame by a different amount and makes the preview flicker.
+    registration_detail::warp_kernel<<<grid_2d(), block_2d(), 0, stream_>>>(
+        output_data, nullptr, input_data, d_estimate_.get(), static_cast<int>(width()),
+        static_cast<int>(height()), true, true);
     CUDA_CHECK(cudaGetLastError());
+
+    if (reference_updates_ < settings_.reference_frames) {
+      add_to_reference(output_data);
+      ++reference_updates_;
+    }
     return holoflow::core::OpResult::Ok;
   }
 
@@ -400,186 +207,125 @@ public:
   const holoflow::core::TDesc &input_desc() const { return input_desc_; }
 
 private:
-  void xcorr(float *odata, const float *idata) {
-    auto *idata_nc = const_cast<float *>(idata);
-    CUFFT_CHECK(cufftExecR2C(r2c_handle_.get(), idata_nc, d_freq1_.get()));
-    CUFFT_CHECK(cufftExecR2C(r2c_handle_.get(), d_ref_.get(), d_freq2_.get()));
+  // d_stats_ layout: moving ROI sum, moving energy, reference ROI sum, reference energy.
+  static constexpr int kStatCount = 4;
 
-    int block_size = 256;
-    int grid_size  = (static_cast<int>(freq_size_) + block_size - 1) / block_size;
+  float *moving_sum() { return d_stats_.get() + 0; }
+  float *moving_energy() { return d_stats_.get() + 1; }
+  float *reference_sum() { return d_stats_.get() + 2; }
+  float *reference_energy() { return d_stats_.get() + 3; }
 
-    cf32_conjugate_kernel<<<grid_size, block_size, 0, stream_>>>(d_freq2_.get(), d_freq2_.get(),
-                                                                 static_cast<int>(freq_size_));
-    cf32_hadamard_kernel<<<grid_size, block_size, 0, stream_>>>(
-        d_freq1_.get(), d_freq2_.get(), d_freq1_.get(), static_cast<int>(freq_size_));
-    cf32_normalize_kernel<<<grid_size, block_size, 0, stream_>>>(d_freq1_.get(),
-                                                                 static_cast<int>(freq_size_));
+  size_t width() const { return input_desc_.shape.back(); }
+  size_t height() const { return input_desc_.shape[input_desc_.shape.size() - 2]; }
 
-    CUFFT_CHECK(cufftExecC2R(c2r_handle_.get(), d_freq1_.get(), odata));
+  static dim3 block_2d() { return dim3(16, 16); }
+  dim3        grid_2d() const {
+    return dim3(static_cast<unsigned int>((width() + 15) / 16),
+                static_cast<unsigned int>((height() + 15) / 16));
+  }
+  unsigned int grid_1d() const {
+    return static_cast<unsigned int>((width() * height() + kBlockSize - 1) / kBlockSize);
+  }
+
+  // Writes the mean-centered, tapered frame; sum and energy must be zeroed beforehand.
+  void preprocess(float *odata, float *energy, float *sum, const float *idata) {
+    const int pixels = static_cast<int>(width() * height());
+    const int center = static_cast<int>((height() / 2) * width() + width() / 2);
+    registration_detail::roi_sum_kernel<<<grid_1d(), kBlockSize, 0, stream_>>>(
+        sum, idata, d_roi_.get(), pixels, center);
+    registration_detail::preprocess_kernel<<<grid_1d(), kBlockSize, 0, stream_>>>(
+        odata, energy, idata, d_roi_.get(), sum, d_roi_count_.get(), static_cast<int>(width()),
+        static_cast<int>(height()), settings_.radius);
     CUDA_CHECK(cudaGetLastError());
   }
 
-  void limit_xcorr(float *xcorr, std::size_t width, std::size_t height) {
-    constexpr dim3 block_size(16, 16);
-    const dim3 grid_size(static_cast<unsigned int>((width + block_size.x - 1) / block_size.x),
-                         static_cast<unsigned int>((height + block_size.y - 1) / block_size.y));
-    limit_xcorr_shift_kernel<<<grid_size, block_size, 0, stream_>>>(
-        xcorr, static_cast<int>(width), static_cast<int>(height), settings_.max_shift_fraction);
-    CUDA_CHECK(cudaGetLastError());
-  }
-
-  float mean_in_roi(const float *idata, std::size_t num_pixels) {
-    CUDA_CHECK(cudaMemsetAsync(d_selected_.get(), 0, num_pixels * sizeof(float), stream_));
-    CUDA_CHECK(cub::DeviceSelect::Flagged(d_select_tmp_.get(), select_tmp_bytes_, idata,
-                                          d_select_roi_.get(), d_selected_.get(),
-                                          d_select_count_.get(), num_pixels, stream_));
-
-    int select_count = 0;
-    CUDA_CHECK(cudaMemcpyAsync(&select_count, d_select_count_.get(), sizeof(int),
-                               cudaMemcpyDeviceToHost, stream_));
+  bool try_initialize_reference(const float *input_data) {
+    float energy = 0.0f;
+    CUDA_CHECK(cudaMemcpyAsync(&energy, moving_energy(), sizeof(float), cudaMemcpyDeviceToHost,
+                               stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    if (select_count == 0) {
-      return 0.0f;
+    // Wait for a usable frame rather than locking onto a blank or non-finite one.
+    if (!std::isfinite(energy) || energy <= kMinimumEnergy) {
+      return false;
     }
 
-    CUDA_CHECK(cub::DeviceReduce::Sum(d_sum_tmp_.get(), sum_tmp_bytes_, d_selected_.get(),
-                                      d_sum_.get(), select_count, stream_));
-
-    float sum_val = 0.0f;
+    const int one = 1;
+    CUDA_CHECK(cudaMemcpyAsync(d_reference_avg_.get(), input_data, input_desc_.num_bytes(),
+                               cudaMemcpyDeviceToDevice, stream_));
     CUDA_CHECK(
-        cudaMemcpyAsync(&sum_val, d_sum_.get(), sizeof(float), cudaMemcpyDeviceToHost, stream_));
+        cudaMemcpyAsync(d_reference_count_.get(), &one, sizeof(int), cudaMemcpyHostToDevice,
+                        stream_));
+    CUDA_CHECK(cudaMemsetAsync(d_estimate_.get(), 0, sizeof(Estimate), stream_));
+    rebuild_reference();
+    // The first frame is the start of the average, so it counts as one reference frame.
+    reference_updates_ = 1;
+    // `one` lives on the stack; make sure the copy has completed before returning.
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    return sum_val / static_cast<float>(select_count);
+    return true;
   }
 
-  float center_mean(float *odata, const float *idata, std::size_t b, std::size_t h,
-                    std::size_t w) {
-    if (b != 1) {
-      return 0.0f;
-    }
+  void rebuild_reference() {
+    CUDA_CHECK(cudaMemsetAsync(reference_sum(), 0, 2 * sizeof(float), stream_));
+    preprocess(d_reference_.get(), reference_energy(), reference_sum(), d_reference_avg_.get());
+    CUFFT_CHECK(cufftExecR2C(r2c_handle_.get(), d_reference_.get(), d_freq_reference_.get()));
+  }
 
-    const size_t num_pixels = w * h;
-    const float mean = mean_in_roi(idata, num_pixels);
-    int select_count = 0;
-    CUDA_CHECK(cudaMemcpyAsync(&select_count, d_select_count_.get(), sizeof(int),
-                               cudaMemcpyDeviceToHost, stream_));
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
-    if (select_count == 0) {
-      return mean;
-    }
-    constexpr dim3 block_dim(16, 16);
-    const dim3     grid_dim(static_cast<unsigned int>((w + block_dim.x - 1) / block_dim.x),
-                        static_cast<unsigned int>((h + block_dim.y - 1) / block_dim.y));
-
-    f32_preprocess_kernel<<<grid_dim, block_dim, 0, stream_>>>(
-        odata, idata, static_cast<int>(w), static_cast<int>(h), mean, settings_.radius);
+  void add_to_reference(const float *registered) {
+    registration_detail::accumulate_reference_kernel<<<grid_1d(), kBlockSize, 0, stream_>>>(
+        d_reference_avg_.get(), registered, d_estimate_.get(), d_reference_count_.get(),
+        static_cast<int>(width() * height()));
+    registration_detail::increment_reference_count_kernel<<<1, 1, 0, stream_>>>(
+        d_reference_count_.get(), d_estimate_.get());
     CUDA_CHECK(cudaGetLastError());
-    return mean;
+    rebuild_reference();
   }
 
-  std::pair<int64_t, int64_t> get_shifts(float *xcorr, std::size_t b, std::size_t h,
-                                         std::size_t w) {
-    if (b != 1) {
-      return {0, 0};
-    }
-
-    CUDA_CHECK(cub::DeviceReduce::ArgMax(d_amax_tmp_.get(), amax_tmp_bytes_, xcorr, d_max_.get(),
-                                         d_max_idx_.get(), w * h, stream_));
-
-    int64_t h_max_idx = 0;
-    CUDA_CHECK(cudaMemcpyAsync(&h_max_idx, d_max_idx_.get(), sizeof(int64_t),
-                               cudaMemcpyDeviceToHost, stream_));
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
-
-    int64_t x = h_max_idx % static_cast<int64_t>(w);
-    int64_t y = h_max_idx / static_cast<int64_t>(w);
-
-    int half_h = static_cast<int>(h) / 2;
-    int half_w = static_cast<int>(w) / 2;
-    int dy     = (y < half_h) ? static_cast<int>(y) : static_cast<int>(y) - static_cast<int>(h);
-    int dx     = (x < half_w) ? static_cast<int>(x) : static_cast<int>(x) - static_cast<int>(w);
-
-    return {dx, dy};
-  }
-
-  std::pair<float, float> get_shifts_subpixel(float *xcorr, std::size_t w, std::size_t h) {
-    auto [shift_x, shift_y] = get_shifts(xcorr, 1, h, w);
-
-    int peak_x = static_cast<int>((shift_x < 0) ? shift_x + static_cast<int64_t>(w) : shift_x);
-    int peak_y = static_cast<int>((shift_y < 0) ? shift_y + static_cast<int64_t>(h) : shift_y);
-
-    float *d_samples = nullptr;
-    float  h_samples[9];
-    CUDA_CHECK(cudaMalloc(&d_samples, 9 * sizeof(float)));
-
-    dim3 block_size(3, 3);
-    extract_3x3_kernel<<<1, block_size, 0, stream_>>>(d_samples, xcorr, peak_x, peak_y,
-                                                      static_cast<int>(w), static_cast<int>(h));
+  void correlate() {
+    CUFFT_CHECK(cufftExecR2C(r2c_handle_.get(), d_moving_.get(), d_freq_moving_.get()));
+    const int grid = (static_cast<int>(freq_size_) + kBlockSize - 1) / kBlockSize;
+    registration_detail::cross_power_kernel<<<grid, kBlockSize, 0, stream_>>>(
+        d_freq_moving_.get(), d_freq_reference_.get(), static_cast<int>(freq_size_));
     CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(
-        cudaMemcpyAsync(h_samples, d_samples, 9 * sizeof(float), cudaMemcpyDeviceToHost, stream_));
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
-    CUDA_CHECK(cudaFree(d_samples));
-
-    float refined_dx = (h_samples[5] - h_samples[3]) /
-                       (2.0f * (h_samples[3] + h_samples[5] - 2.0f * h_samples[4] + 1e-12f));
-    float refined_dy = (h_samples[7] - h_samples[1]) /
-                       (2.0f * (h_samples[1] + h_samples[7] - 2.0f * h_samples[4] + 1e-12f));
-
-    // A parabolic fit is only valid for a well-defined local maximum. Keep a bad fit from
-    // turning into an invalid interpolation coordinate and corrupting the displayed frame.
-    if (!std::isfinite(refined_dx)) {
-      refined_dx = 0.0f;
-    }
-    if (!std::isfinite(refined_dy)) {
-      refined_dy = 0.0f;
-    }
-    refined_dx = std::clamp(refined_dx, -0.5f, 0.5f);
-    refined_dy = std::clamp(refined_dy, -0.5f, 0.5f);
-
-    return {shift_x + refined_dx, shift_y + refined_dy};
+    CUFFT_CHECK(cufftExecC2R(c2r_handle_.get(), d_freq_moving_.get(), d_xcorr_.get()));
   }
 
-  void apply_shifts(float *odata, const float *idata, float shift_x, float shift_y, std::size_t b,
-                    std::size_t h, std::size_t w) {
-    if (b != 1) {
-      return;
-    }
-
-    dim3 block_size(16, 16);
-    dim3 grid_size(static_cast<unsigned int>((w + block_size.x - 1) / block_size.x),
-                   static_cast<unsigned int>((h + block_size.y - 1) / block_size.y));
-    f32_shift_subpixel_kernel<<<grid_size, block_size, 0, stream_>>>(
-        odata, idata, shift_x, shift_y, static_cast<int>(w), static_cast<int>(h));
+  void estimate_translation() {
+    CUDA_CHECK(cub::DeviceReduce::ArgMax(d_amax_tmp_.get(), amax_tmp_bytes_, d_xcorr_.get(),
+                                         d_max_.get(), d_max_idx_.get(), width() * height(),
+                                         stream_));
+    const float max_translation =
+        settings_.max_shift_fraction * static_cast<float>(std::min(width(), height()));
+    registration_detail::finalize_translation_kernel<<<1, 1, 0, stream_>>>(
+        d_estimate_.get(), d_xcorr_.get(), d_max_.get(), d_max_idx_.get(), moving_energy(),
+        reference_energy(), static_cast<int>(width()), static_cast<int>(height()),
+        max_translation, settings_.min_score, true);
+    CUDA_CHECK(cudaGetLastError());
   }
 
   RegistrationSettings   settings_;
   holoflow::core::TDesc  input_desc_;
   cudaStream_t           stream_;
-  DevPtr<float>          d_mean_centered_;
-  bool                   ref_initialized_;
-  uint64_t               stream_epoch_ = 0;
-  size_t                 freq_size_;
+  bool                   ref_initialized_   = false;
+  int                    reference_updates_ = 0;
+  uint64_t               stream_epoch_      = 0;
+  size_t                 freq_size_         = 0;
   curaii::CufftHandle    r2c_handle_;
   curaii::CufftHandle    c2r_handle_;
-  DevPtr<float>          d_ref_;
+  DevPtr<float>          d_moving_;
+  DevPtr<float>          d_reference_;
+  DevPtr<float>          d_reference_avg_;
   DevPtr<float>          d_xcorr_;
-  DevPtr<float>          d_xcorr_smoothed_;
-  bool                   xcorr_smoothed_initialized_ = false;
-  DevPtr<cuFloatComplex> d_freq1_;
-  DevPtr<cuFloatComplex> d_freq2_;
-  size_t                 sum_tmp_bytes_;
-  DevPtr<uint8_t>        d_sum_tmp_;
-  DevPtr<float>          d_sum_;
-  size_t                 amax_tmp_bytes_;
+  DevPtr<cuFloatComplex> d_freq_moving_;
+  DevPtr<cuFloatComplex> d_freq_reference_;
+  DevPtr<uint8_t>        d_roi_;
+  DevPtr<int>            d_roi_count_;
+  DevPtr<float>          d_stats_;
+  size_t                 amax_tmp_bytes_ = 0;
   DevPtr<uint8_t>        d_amax_tmp_;
   DevPtr<float>          d_max_;
   DevPtr<int64_t>        d_max_idx_;
-  size_t                 select_tmp_bytes_;
-  DevPtr<uint8_t>        d_select_tmp_;
-  DevPtr<int>            d_select_count_;
-  DevPtr<uint8_t>        d_select_roi_;
-  DevPtr<float>          d_selected_;
+  DevPtr<int>            d_reference_count_;
+  DevPtr<Estimate>       d_estimate_;
 };
 
 // -------------------------------------------------------------------------------------------------
@@ -601,6 +347,8 @@ RegistrationFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
   check(settings.radius >= 0.0f && settings.radius <= 1.0f, "radius not in [0, 1]");
   check(settings.max_shift_fraction > 0.0f && settings.max_shift_fraction < 0.5f,
         "max_shift_fraction not in (0, 0.5)");
+  check(settings.reference_frames >= 1, "reference_frames must be at least 1");
+  check(settings.min_score >= 0.0f && settings.min_score <= 1.0f, "min_score not in [0, 1]");
   check(is_c_contiguous(input_desc), "Input must be C-contiguous");
   if (input_desc.rank() == 3) {
     check(input_desc.shape[0] == 1, "Only batch size 1 is supported");
@@ -624,91 +372,8 @@ RegistrationFactory::create(std::span<const holoflow::core::TDesc> input_descs,
                             const holoflow::core::SyncCreateCtx   &ctx) const {
   logger()->info("Creating Registration sync task");
   (void)infer(input_descs, jsettings);
-  auto settings = jsettings.get<RegistrationSettings>();
-
-  const auto &input_desc = input_descs[0];
-
-  const auto H = input_desc.shape[input_desc.shape.size() - 2];
-  const auto W = input_desc.shape.back();
-
-  auto d_mean_centered = make_unique_device_ptr<float>(W * H);
-
-  bool   ref_initialized = false;
-  // cuFFT's 2D real-to-complex layout stores only W / 2 + 1 complex values per row.
-  // Using H * W here makes the frequency kernels read/write past the valid R2C spectrum and
-  // produces an invalid correlation matrix.
-  size_t freq_size = H * (W / 2 + 1);
-
-  auto r2c_handle = curaii::CufftHandle();
-  auto c2r_handle = curaii::CufftHandle();
-
-  size_t r2c_ws = 0;
-  size_t c2r_ws = 0;
-  // cuFFT stores the second plan dimension contiguously. Our tensors are row-major [H][W], so
-  // H is the slow dimension (nx) and W is the fast dimension (ny). Reversing these dimensions
-  // produces a transposed/striped correlation map.
-  CUFFT_CHECK(cufftMakePlan2d(r2c_handle.get(), static_cast<int>(H), static_cast<int>(W), CUFFT_R2C,
-                              &r2c_ws));
-  CUFFT_CHECK(cufftMakePlan2d(c2r_handle.get(), static_cast<int>(H), static_cast<int>(W), CUFFT_C2R,
-                              &c2r_ws));
-  CUFFT_CHECK(cufftSetStream(r2c_handle.get(), ctx.stream));
-  CUFFT_CHECK(cufftSetStream(c2r_handle.get(), ctx.stream));
-
-  auto d_ref   = make_unique_device_ptr<float>(W * H);
-  auto d_xcorr = make_unique_device_ptr<float>(W * H);
-  auto d_xcorr_smoothed = make_unique_device_ptr<float>(W * H);
-  auto d_freq1 = make_unique_device_ptr<cuFloatComplex>(freq_size);
-  auto d_freq2 = make_unique_device_ptr<cuFloatComplex>(freq_size);
-
-  size_t amax_tmp_bytes = 0;
-  auto   d_max          = make_unique_device_ptr<float>(1);
-  auto   d_max_idx      = make_unique_device_ptr<int64_t>(1);
-  CUDA_CHECK(cub::DeviceReduce::ArgMax((void *)nullptr, amax_tmp_bytes, (float *)nullptr,
-                                       d_max.get(), d_max_idx.get(), W * H, ctx.stream));
-  auto d_amax_tmp = make_unique_device_ptr<uint8_t>(amax_tmp_bytes);
-
-  size_t select_tmp_bytes = 0;
-  auto   d_select_count   = make_unique_device_ptr<int>(1);
-  auto   d_select_roi     = make_unique_device_ptr<uint8_t>(W * H);
-  auto   d_selected       = make_unique_device_ptr<float>(W * H);
-
-  dim3 block_size(16, 16);
-  dim3 grid_size(static_cast<unsigned int>((W + block_size.x - 1) / block_size.x),
-                 static_cast<unsigned int>((H + block_size.y - 1) / block_size.y));
-
-  ellipse_mask_kernel<<<grid_size, block_size, 0, ctx.stream>>>(
-      d_select_roi.get(), static_cast<int>(W), static_cast<int>(H), settings.radius);
-  CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
-  CUDA_CHECK(cudaGetLastError());
-
-  CUDA_CHECK(cub::DeviceSelect::Flagged(static_cast<void *>(nullptr), select_tmp_bytes,
-                                        static_cast<float *>(nullptr), d_select_roi.get(),
-                                        d_selected.get(), d_select_count.get(), W * H, ctx.stream));
-  auto d_select_tmp = make_unique_device_ptr<uint8_t>(select_tmp_bytes);
-
-  CUDA_CHECK(cub::DeviceSelect::Flagged(d_select_tmp.get(), select_tmp_bytes, d_mean_centered.get(),
-                                        d_select_roi.get(), d_selected.get(), d_select_count.get(),
-                                        W * H, ctx.stream));
-
-  int select_count = 0;
-  CUDA_CHECK(cudaMemcpyAsync(&select_count, d_select_count.get(), sizeof(int),
-                             cudaMemcpyDeviceToHost, ctx.stream));
-  CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
-
-  size_t sum_tmp_bytes = 0;
-  auto   d_sum         = make_unique_device_ptr<float>(1);
-  CUDA_CHECK(cub::DeviceReduce::Sum(nullptr, sum_tmp_bytes, static_cast<float *>(nullptr),
-                                    d_sum.get(), select_count, ctx.stream));
-  auto d_sum_tmp = make_unique_device_ptr<uint8_t>(sum_tmp_bytes);
-
-  return std::make_unique<Registration>(
-      settings, input_desc, ctx.stream, std::move(d_mean_centered), ref_initialized, freq_size,
-      std::move(r2c_handle), std::move(c2r_handle), std::move(d_ref),
-      std::move(d_xcorr), std::move(d_xcorr_smoothed), std::move(d_freq1), std::move(d_freq2),
-      sum_tmp_bytes,
-      std::move(d_sum_tmp), std::move(d_sum), amax_tmp_bytes, std::move(d_amax_tmp),
-      std::move(d_max), std::move(d_max_idx), select_tmp_bytes, std::move(d_select_tmp),
-      std::move(d_select_count), std::move(d_select_roi), std::move(d_selected));
+  return std::make_unique<Registration>(jsettings.get<RegistrationSettings>(), input_descs[0],
+                                        ctx.stream);
 }
 
 std::unique_ptr<holoflow::core::ISyncTask>

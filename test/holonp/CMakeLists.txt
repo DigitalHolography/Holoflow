@@ -69,11 +69,14 @@ target_include_directories(${TARGET}
     ${CMAKE_CURRENT_SOURCE_DIR}/support
 )
 
+set(HOLONP_ORACLE_CACHE_DIR "${CMAKE_CURRENT_BINARY_DIR}/oracle_cache" CACHE PATH
+    "Directory for generated NumPy reference fixtures")
+
 target_compile_definitions(${TARGET}
     PRIVATE
     "HOLONP_TEST_ORACLE_SCRIPT=\"${CMAKE_CURRENT_SOURCE_DIR}/python/oracle.py\""
     "HOLOFLOW_TEST_PYTHON_EXECUTABLE=\"${Python3_EXECUTABLE}\""
-    "HOLONP_ORACLE_CACHE_DIR=\"${CMAKE_CURRENT_BINARY_DIR}/oracle_cache\""
+    "HOLONP_ORACLE_CACHE_DIR=\"${HOLONP_ORACLE_CACHE_DIR}\""
 )
 
 target_link_libraries(${TARGET}

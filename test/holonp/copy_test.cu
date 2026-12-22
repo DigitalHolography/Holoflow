@@ -37,7 +37,6 @@ using holoflow::core::MemLoc;
 using holoflow::core::TaskKind;
 using holoflow::core::TDesc;
 
-
 static TDesc device_desc(std::vector<size_t> shape, DType dtype) {
   return TDesc(std::move(shape), dtype, MemLoc::Device);
 }
@@ -67,8 +66,8 @@ static std::vector<std::byte> make_strided_2d_bytes(const std::vector<T> &logica
 }
 
 static void expect_near_reference(const std::vector<std::byte> &actual,
-                               const std::vector<std::byte> &expected, DType dtype,
-                               float rtol = 1e-5f) {
+                                  const std::vector<std::byte> &expected, DType dtype,
+                                  float rtol = 1e-5f) {
   ASSERT_EQ(actual.size(), expected.size());
   const size_t n = actual.size() / holoflow::core::size_of(dtype);
   if (dtype == DType::U8) {
@@ -131,10 +130,10 @@ TEST_F(CopyReferenceTest, U8Contiguous) {
       holonp_test::run_sync_factory(factory, {&in, 1}, {&ibytes, 1}, nlohmann::json::object());
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "copy";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {in};
-  oi.input_bytes    = {ibytes};
+  oi.op                = "copy";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {in};
+  oi.input_bytes       = {ibytes};
   const auto reference = holonp_test::invoke_reference(oi);
   expect_near_reference(run.output_bytes[0], reference.output_bytes[0], DType::U8);
 }
@@ -146,10 +145,10 @@ TEST_F(CopyReferenceTest, F32Strided) {
       holonp_test::run_sync_factory(factory, {&in, 1}, {&ibytes, 1}, nlohmann::json::object());
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "copy";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {in};
-  oi.input_bytes    = {ibytes};
+  oi.op                = "copy";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {in};
+  oi.input_bytes       = {ibytes};
   const auto reference = holonp_test::invoke_reference(oi);
   expect_near_reference(run.output_bytes[0], reference.output_bytes[0], DType::F32);
 }
@@ -166,10 +165,10 @@ TEST_F(CopyUpdateTest, ReusesCopyTask) {
                                                             nlohmann::json::object());
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "copy";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {in};
-  oi.input_bytes    = {ibytes};
+  oi.op                = "copy";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {in};
+  oi.input_bytes       = {ibytes};
   const auto reference = holonp_test::invoke_reference(oi);
   expect_near_reference(run.output_bytes[0], reference.output_bytes[0], DType::U16);
 }
@@ -208,11 +207,11 @@ TEST_F(CopyUpdateTest, RecreatesOnWrongTaskType) {
   CUDA_CHECK(cudaStreamSynchronize(stream.get()));
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "copy";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {in};
-  oi.input_bytes    = {ibytes};
+  oi.op                = "copy";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {in};
+  oi.input_bytes       = {ibytes};
   const auto reference = holonp_test::invoke_reference(oi);
-  const auto actual = out_buf.download();
+  const auto actual    = out_buf.download();
   expect_near_reference(actual, reference.output_bytes[0], DType::F32);
 }

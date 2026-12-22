@@ -12,12 +12,12 @@ int main(int argc, char **argv) {
 
   holoflow::runtime::WindowsCrashHandler::install(
       [path = std::string{argv[1]}](unsigned long exception_code) {
-    std::ofstream output(path, std::ios::trunc);
-    output << std::hex << exception_code;
-    output.flush();
+        std::ofstream output(path, std::ios::trunc);
+        output << std::hex << exception_code;
+        output.flush();
       });
 
   volatile int *null_pointer = nullptr;
-  *null_pointer = 42;
+  *null_pointer              = 42;
   return 0;
 }

@@ -72,12 +72,11 @@
 #include "holotask/asyncs/dual_reader_batch_queue.hh"
 #include "holotask/asyncs/pca_decomposition_queue.hh"
 #include "holotask/asyncs/slide_avg.hh"
+#include "holotask/asyncs/temporal_window.hh"
 #include "holotask/sinks/ffmpeg.hh"
 #include "holotask/sinks/holofile.hh"
 #include "holotask/sinks/npyfile.hh"
-#include "holotask/sources/ametek_s710_euresys_coaxlink_octo.hh"
-#include "holotask/sources/ametek_s711_euresys_coaxlink_qsfp+.hh"
-#include "holotask/sources/ametek_s991_euresys_coaxlink_qsfp+.hh"
+#include "holotask/sources/camera.hh"
 #include "holotask/sources/fresnel_qin.hh"
 #include "holotask/sources/fresnel_qout.hh"
 #include "holotask/sources/holofile.hh"
@@ -91,6 +90,7 @@
 #include "holotask/syncs/filter2d.hh"
 #include "holotask/syncs/flatfield.hh"
 #include "holotask/syncs/fresnel_diffraction.hh"
+#include "holotask/syncs/local_pca.hh"
 #include "holotask/syncs/mean_abs.hh"
 #include "holotask/syncs/memcpy.hh"
 #include "holotask/syncs/normalize.hh"
@@ -100,6 +100,8 @@
 #include "holotask/syncs/resize.hh"
 #include "holotask/syncs/shack_hartmann_slopes.hh"
 #include "holotask/syncs/short_time_fresnel_diffraction.hh"
+#include "holotask/syncs/spatial_contrast.hh"
+#include "holotask/syncs/spectral_cuts.hh"
 #include "holotask/syncs/unfold2d.hh"
 #include "holotask/syncs/wrap2pi.hh"
 #include "holotask/syncs/zernike_defocus_z_prop.hh"
@@ -108,6 +110,7 @@
 #include "tasks/sinks/display_signal_history.hh"
 #include "tasks/sinks/display_tensor.hh"
 #include "tasks/sinks/display_zernike_coefficients.hh"
+#include "tasks/sinks/average_image.hh"
 
 namespace holovibes::pipeline {
 
@@ -118,25 +121,28 @@ class GraphBuilderTasks : public GraphBuilderTracer {
 protected:
   using GraphBuilderTracer::GraphBuilderTracer;
 
-  TDesc              holofile_read(holotask::sources::HolofileSettings s);
-  TDesc              empty(holonp::EmptySettings s);
-  TDesc              zeros(holonp::ZerosSettings s);
-  TDesc              asarray(holonp::AsArraySettings s);
-  TDesc              arange(holonp::ArangeSettings s);
+  // clang-format off
+  TDesc holofile_read(holotask::sources::HolofileSettings s);
+  TDesc empty(holonp::EmptySettings s);
+  TDesc zeros(holonp::ZerosSettings s);
+  TDesc asarray(holonp::AsArraySettings s);
+  TDesc arange(holonp::ArangeSettings s);
   std::vector<TDesc> meshgrid(std::span<const TDesc> Xs, holonp::MeshgridSettings s);
-  TDesc              ascontiguousarray(const TDesc &X, holonp::AsContiguousArraySettings s);
-  TDesc              copy(const TDesc &X, holonp::CopySettings s);
-  TDesc              memcpy(const TDesc &X, holotask::syncs::MemcpySettings s);
-  TDesc              batched_queue(const TDesc &X, holotask::asyncs::BatchQueueSettings s);
-  std::vector<TDesc> dual_reader_batch_queue(const TDesc                                   &X,
-                                             holotask::asyncs::DualReaderBatchQueueSettings s);
-  TDesc              convert(const TDesc &X, holotask::syncs::ConversionSettings s);
-  TDesc              pca(const TDesc &X, holotask::syncs::PcaSettings s);
+  TDesc ascontiguousarray(const TDesc &X, holonp::AsContiguousArraySettings s);
+  TDesc copy(const TDesc &X, holonp::CopySettings s);
+  TDesc memcpy(const TDesc &X, holotask::syncs::MemcpySettings s);
+  TDesc batched_queue(const TDesc &X, holotask::asyncs::BatchQueueSettings s);
+  TDesc temporal_window(const TDesc &X, holotask::asyncs::TemporalWindowSettings s);
+  std::vector<TDesc> dual_reader_batch_queue(const TDesc &X, holotask::asyncs::DualReaderBatchQueueSettings s);
+  TDesc convert(const TDesc &X, holotask::syncs::ConversionSettings s);
+  TDesc pca(const TDesc &X, holotask::syncs::PcaSettings s);
   std::vector<TDesc> pca_decomposition_queue(const TDesc                                    &X,
                                              holotask::asyncs::PcaDecompositionQueueSettings s);
   TDesc pca_projection(const TDesc &X, const TDesc &Eigenvectors, holotask::syncs::PcaSettings s);
   TDesc flatfield(const TDesc &X, holotask::syncs::FlatfieldSettings s);
   TDesc filter_2d(const TDesc &X, holotask::syncs::Filter2DSettings s);
+  TDesc spatial_contrast(const TDesc &X, holotask::syncs::SpatialContrastSettings s);
+  TDesc local_pca(const TDesc &X, holotask::syncs::LocalPcaSettings s);
   TDesc fresnel_diffraction(const TDesc &X, holotask::syncs::FresnelDiffractionSettings s);
   TDesc fresnel_qin(const TDesc &Z, holotask::sources::FresnelQinSettings s);
   TDesc fresnel_qout(const TDesc &Z, holotask::sources::FresnelQoutSettings s);
@@ -154,6 +160,8 @@ protected:
   void  yz_processed_display(const TDesc &X, tasks::sinks::DisplayTensorSettings s);
   void  shack_hartmann_display(const TDesc &X, tasks::sinks::DisplayTensorSettings s);
   void  shack_hartmann_xcorr_display(const TDesc &X, tasks::sinks::DisplayTensorSettings s);
+  std::vector<TDesc> shack_hartmann_slopes(const TDesc                                &X,
+                                           holotask::syncs::ShackHartmannSlopeSettings s);
   void  registration_xcorr_display(const TDesc &X, tasks::sinks::DisplayTensorSettings s);
   void  zernike_phase_display(const TDesc &X, tasks::sinks::DisplayTensorSettings s);
   void  zernike_coefficients_display(const TDesc                                     &X,
@@ -161,24 +169,22 @@ protected:
   void  zernike_history_display(const TDesc &X, tasks::sinks::DisplaySignalHistorySettings s);
   void  zernike_defocus_z_prop(const TDesc &X, holotask::syncs::ZernikeDefocusZPropSettings s);
   void  holofile_write(const TDesc &X, holotask::sinks::HolofileSettings s);
-  TDesc
-  ametek_s710_euresys_coaxlink_octo(holotask::sources::AmetekS710EuresysCoaxlinkOctoSettings s);
-  TDesc ametek_s711_euresys_coaxlink_qsfp_plus(
-      holotask::sources::AmetekS711EuresysCoaxlinkQSFPSettings s);
-  TDesc ametek_s991_euresys_coaxlink_qsfp_plus(
-      holotask::sources::AmetekS991EuresysCoaxlinkQSFPSettings s);
-  TDesc              convolution(const TDesc &X, holotask::syncs::ConvolutionSettings s);
-  TDesc              correct_phase(const TDesc &X, const TDesc &PhaseMask,
-                                   holotask::syncs::CorrectPhaseSettings s);
-  TDesc              pct_clip(const TDesc &X, holotask::syncs::PctClipSettings s);
-  TDesc              registration(const TDesc &X, holotask::syncs::RegistrationSettings s);
-  TDesc              wrap2pi(const TDesc &X, holotask::syncs::Wrap2PiSettings s);
-  std::vector<TDesc> shack_hartmann_slopes(const TDesc                                &X,
-                                           holotask::syncs::ShackHartmannSlopeSettings s);
-  void               npyfile_write(const TDesc &X, holotask::sinks::NpyfileSettings s);
-  void               ffmpeg_write(const TDesc &X, holotask::sinks::FfmpegSettings s);
-  TDesc              resize(const TDesc &X, holotask::syncs::ResizeSettings s);
+  void  npyfile_write(const TDesc &X, holotask::sinks::NpyfileSettings s);
+  void  ffmpeg_write(const TDesc &X, holotask::sinks::FfmpegSettings s);
+  void  average_image_write(std::span<const TDesc> inputs, tasks::sinks::AverageImageSettings settings);
+  TDesc camera(holotask::sources::CameraSettings s);
+  TDesc convolution(const TDesc &X, holotask::syncs::ConvolutionSettings s);
+  TDesc correct_phase(const TDesc &X, const TDesc &PhaseMask,
+                      holotask::syncs::CorrectPhaseSettings s);
+  TDesc pct_clip(const TDesc &X, holotask::syncs::PctClipSettings s);
+  std::vector<TDesc> registration_for_export(const TDesc &X,
+                                             holotask::syncs::RegistrationSettings s);
+  TDesc registration(const TDesc &X, holotask::syncs::RegistrationSettings s);
+  TDesc wrap2pi(const TDesc &X, holotask::syncs::Wrap2PiSettings s);
+  TDesc resize(const TDesc &X, holotask::syncs::ResizeSettings s);
   std::vector<TDesc> registration_outputs(const TDesc &X, holotask::syncs::RegistrationSettings s);
+  std::vector<TDesc> spectral_cuts(const TDesc &X, std::string_view node_name,
+                                   holotask::syncs::SpectralCutsSettings s);
   TDesc zernike_from_slopes(const TDesc &X, holotask::syncs::ZernikeFromSlopesSettings s);
   TDesc zernike_phase(const TDesc &X, holotask::syncs::ZernikePhaseSettings s);
   TDesc concatenate(std::span<const TDesc> Xs, holonp::ConcatenateSettings s);

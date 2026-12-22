@@ -35,7 +35,6 @@ using holoflow::core::MemLoc;
 using holoflow::core::TaskKind;
 using holoflow::core::TDesc;
 
-
 static nlohmann::json make_jsettings(std::vector<size_t> shape) {
   return nlohmann::json{{"shape", shape}};
 }
@@ -47,8 +46,8 @@ static nlohmann::json make_jsettings(std::vector<size_t> shape, const std::strin
 }
 
 static void expect_near_reference(const std::vector<std::byte> &actual,
-                               const std::vector<std::byte> &expected, DType dtype,
-                               float rtol = 1e-5f) {
+                                  const std::vector<std::byte> &expected, DType dtype,
+                                  float rtol = 1e-5f) {
   ASSERT_EQ(actual.size(), expected.size());
   const size_t n = actual.size() / holoflow::core::size_of(dtype);
   if (dtype == DType::U8) {
@@ -109,23 +108,23 @@ protected:
 };
 
 TEST_F(ZerosReferenceTest, F32) {
-  const auto               j   = make_jsettings({2, 3});
-  const auto               run = holonp_test::run_sync_factory(factory, no_inputs, no_data, j);
+  const auto                  j   = make_jsettings({2, 3});
+  const auto                  run = holonp_test::run_sync_factory(factory, no_inputs, no_data, j);
   holonp_test::ReferenceInput oi;
-  oi.op             = "zeros";
-  oi.n_outputs      = 1;
-  oi.settings       = j;
+  oi.op                = "zeros";
+  oi.n_outputs         = 1;
+  oi.settings          = j;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_near_reference(run.output_bytes[0], reference.output_bytes[0], DType::F32);
 }
 
 TEST_F(ZerosReferenceTest, CF32) {
-  const auto               j   = make_jsettings({3}, "CF32");
-  const auto               run = holonp_test::run_sync_factory(factory, no_inputs, no_data, j);
+  const auto                  j   = make_jsettings({3}, "CF32");
+  const auto                  run = holonp_test::run_sync_factory(factory, no_inputs, no_data, j);
   holonp_test::ReferenceInput oi;
-  oi.op             = "zeros";
-  oi.n_outputs      = 1;
-  oi.settings       = j;
+  oi.op                = "zeros";
+  oi.n_outputs         = 1;
+  oi.settings          = j;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_near_reference(run.output_bytes[0], reference.output_bytes[0], DType::CF32);
 }
@@ -141,9 +140,9 @@ TEST_F(ZerosUpdateTest, ReusesZerosTask) {
   const auto j   = make_jsettings({4}, "U8");
   const auto run = holonp_test::run_sync_factory_update(factory, no_inputs, no_data, j);
   holonp_test::ReferenceInput oi;
-  oi.op             = "zeros";
-  oi.n_outputs      = 1;
-  oi.settings       = j;
+  oi.op                = "zeros";
+  oi.n_outputs         = 1;
+  oi.settings          = j;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_near_reference(run.output_bytes[0], reference.output_bytes[0], DType::U8);
 }
@@ -177,9 +176,9 @@ TEST_F(ZerosUpdateTest, RecreatesOnWrongTaskType) {
   CUDA_CHECK(cudaStreamSynchronize(stream.get()));
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "zeros";
-  oi.n_outputs      = 1;
-  oi.settings       = j;
+  oi.op                = "zeros";
+  oi.n_outputs         = 1;
+  oi.settings          = j;
   const auto reference = holonp_test::invoke_reference(oi);
   expect_near_reference(out_buf.download(), reference.output_bytes[0], DType::F32);
 }

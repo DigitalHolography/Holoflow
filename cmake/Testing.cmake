@@ -19,13 +19,14 @@ function(holoflow_discover_tests TARGET)
     cmake_parse_arguments(
         PARSE_ARGV 1 TEST
         ""
-        "TIMEOUT;RESOURCE_LOCK;FILTER;PREFIX;BATCH_TIMEOUT"
+        "TIMEOUT;RESOURCE_LOCK;FILTER;PREFIX;BATCH_TIMEOUT;DISCOVERY_MODE"
         "LABELS"
     )
 
-    if(TEST_BATCH_TIMEOUT AND HOLOFLOW_BATCH_GPU_TESTS AND NOT ENABLE_COVERAGE)
+    if(TEST_BATCH_TIMEOUT AND HOLOFLOW_BATCH_GPU_TESTS)
         set(batch_name "${TEST_PREFIX}${TARGET}")
-        set(batch_arguments)
+        string(MAKE_C_IDENTIFIER "${batch_name}" batch_file)
+        set(batch_arguments "--gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/${batch_file}-$<CONFIG>.gtest.xml")
         if(TEST_FILTER)
             list(APPEND batch_arguments "--gtest_filter=${TEST_FILTER}")
         endif()
@@ -49,6 +50,10 @@ function(holoflow_discover_tests TARGET)
     set(DISCOVERY_ARGUMENTS
         DISCOVERY_TIMEOUT 30
     )
+
+    if(TEST_DISCOVERY_MODE)
+        list(APPEND DISCOVERY_ARGUMENTS DISCOVERY_MODE "${TEST_DISCOVERY_MODE}")
+    endif()
 
     if(TEST_FILTER)
         list(APPEND DISCOVERY_ARGUMENTS TEST_FILTER "${TEST_FILTER}")

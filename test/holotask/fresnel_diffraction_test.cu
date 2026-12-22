@@ -33,6 +33,7 @@
 #include "curaii/cuda.hh"
 #include "holoflow/core/tasks.hh"
 #include "holoflow/core/tensor.hh"
+#include "holoflow_event/router.hh"
 #include "holotask/syncs/fresnel_diffraction.hh"
 #include "holotask/syncs/short_time_fresnel_diffraction.hh"
 
@@ -251,7 +252,7 @@ TEST(ShortTimeFresnelDiffractionMagnitudeTest, LazilyUpdatesChangingOutputPointe
 
 void expect_outer_graph_distance_update(const holoflow::core::ISyncTaskFactory &factory,
                                         const TDesc &desc, nlohmann::json initial,
-                                        nlohmann::json updated) {
+                                        nlohmann::json updated, bool test_focus = false) {
   using namespace holoflow::core;
   curaii::CudaStream          stream;
   const std::array            descriptors{desc};
@@ -304,6 +305,19 @@ void expect_outer_graph_distance_update(const holoflow::core::ISyncTaskFactory &
     EXPECT_NEAR(a, e, 1e-4F * std::max(1.F, std::abs(e)));
   }
   EXPECT_NE(actual, original);
+  if (test_focus) {
+    // Refocus the captured graph back to the distance of the fresh task.
+    holoflow_event::Router router;
+    auto                   node = router.bind_node("fresnel");
+    ASSERT_TRUE(router.ui_try_send("fresnel", {{"type", "focus_update"}, {"z", initial.at("z")}}));
+    router.tick();
+    std::atomic<bool> cancelled{false};
+    SyncCtx           ctx{inputs, outputs, &cancelled, &node.out, &node.in};
+    task->prepare_cuda_graph_launch(ctx);
+    CUDA_CHECK(cudaGraphLaunch(executable, stream.get()));
+    CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+    EXPECT_EQ(output.download(), original);
+  }
   CUDA_CHECK(cudaGraphExecDestroy(executable));
   CUDA_CHECK(cudaGraphDestroy(graph));
 }
@@ -313,7 +327,8 @@ TEST(FresnelDiffractionUpdateTest, OuterGraphReplaysUpdatedDistanceWithoutRecapt
   for (bool magnitude : {false, true}) {
     auto initial = fresnel_settings(0.01F), updated = fresnel_settings(0.02F);
     initial["output_magnitude"] = updated["output_magnitude"] = magnitude;
-    expect_outer_graph_distance_update(factory, device_desc({4, 4}, DType::CF32), initial, updated);
+    expect_outer_graph_distance_update(factory, device_desc({4, 4}, DType::CF32), initial, updated,
+                                       true);
   }
 }
 
@@ -476,7 +491,7 @@ TEST(FresnelF16Production, DistanceUpdatesReuseTaskAndOuterGraph) {
       // The shared helper compares a replayed outer graph with a fresh task at the new distance.
       auto updated = settings;
       updated["z"] = .65f;
-      expect_outer_graph_distance_update(factory, desc, settings, updated);
+      expect_outer_graph_distance_update(factory, desc, settings, updated, true);
     }
   }
 }

@@ -11,7 +11,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -24,6 +28,7 @@ extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/mathematics.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
@@ -36,6 +41,17 @@ extern "C" {
 
 namespace holotask::sinks {
 namespace {
+
+constexpr int kMpeg4MaxFps             = 65535;
+constexpr int kMaxFrameRateDenominator = 100000;
+constexpr int kAviMaxFps               = 1000;
+constexpr int kVp9ThreadCount          = 8;
+constexpr int kVp9TileColumns          = 2;
+constexpr int kVp9CpuUsed              = 8;
+
+const std::map<std::string, int> kMaxFpsByFormat = {
+    {"avi", kAviMaxFps},
+};
 
 std::string ffmpeg_error(const char *operation, int error) {
   char message[AV_ERROR_MAX_STRING_SIZE]{};
@@ -62,6 +78,93 @@ AVPixelFormat input_pixel_format(const detail::RecordingGeometry &geometry) {
   return geometry.bits_per_pixel == 8 ? AV_PIX_FMT_GRAY8 : AV_PIX_FMT_GRAY16LE;
 }
 
+// ---- H.264 helpers ----
+bool is_h264_codec(const AVCodec *codec) {
+  return codec != nullptr && codec->id == AV_CODEC_ID_H264;
+}
+
+bool is_requested_h264(const FfmpegSettings &settings) {
+  return settings.codec == "libopenh264" ||
+         is_h264_codec(avcodec_find_encoder_by_name(settings.codec.c_str()));
+}
+
+constexpr const char *kH264FallbackNames[] = {"h264_nvenc", "h264_qsv", "h264_amf",
+                                              "libx264",    "h264_mf",  "libopenh264"};
+
+struct H264Limits {
+  std::uint64_t max_macroblocks;
+  const char   *level;
+};
+
+H264Limits h264_limits(const AVCodec *codec) {
+  // Max frame size in 16x16 macroblocks (ceil(w/16) * ceil(h/16)).
+  // libopenh264: library cap, Level 5.2 MaxFS (36864 MB, e.g. 4096x2304).
+  // Others: H.264 spec MaxFS for Levels 6-6.2 (139264 MB, e.g. 8192x4352).
+  constexpr H264Limits kLibOpenH264Limits{36864, "5.2"};
+  constexpr H264Limits kDefaultLimits{139264, "6.2"};
+  return std::strcmp(codec->name, "libopenh264") == 0 ? kLibOpenH264Limits : kDefaultLimits;
+}
+
+std::uint64_t h264_macroblocks(int width, int height) {
+  const auto mb_width  = (static_cast<std::uint64_t>(width) + 15) / 16;
+  const auto mb_height = (static_cast<std::uint64_t>(height) + 15) / 16;
+  return mb_width * mb_height;
+}
+
+std::uint64_t h264_max_macroblocks_per_side(const AVCodec *codec) {
+  const auto max_fs = h264_limits(codec).max_macroblocks;
+  return static_cast<std::uint64_t>(std::sqrt(8.0L * max_fs));
+}
+
+bool h264_dimensions_supported(const AVCodec *codec, int width, int height) {
+  if (!is_h264_codec(codec))
+    return true;
+  const auto max_side = h264_max_macroblocks_per_side(codec);
+  return h264_macroblocks(width, height) <= h264_limits(codec).max_macroblocks &&
+         (static_cast<std::uint64_t>(width) + 15) / 16 <= max_side &&
+         (static_cast<std::uint64_t>(height) + 15) / 16 <= max_side;
+}
+
+bool h264_exceeds_level_5_2(int width, int height) {
+  constexpr std::uint64_t max_fs   = 36864;
+  const auto              max_side = static_cast<std::uint64_t>(std::sqrt(8.0L * max_fs));
+  return h264_macroblocks(width, height) > max_fs ||
+         (static_cast<std::uint64_t>(width) + 15) / 16 > max_side ||
+         (static_cast<std::uint64_t>(height) + 15) / 16 > max_side;
+}
+
+std::string h264_size_error(const AVCodec *codec, int width, int height) {
+  const auto limits = h264_limits(codec);
+  return "H.264 encoder " + std::string(codec->name) + " supports at most " +
+         std::to_string(limits.max_macroblocks) + " macroblocks per frame (Level " + limits.level +
+         "); " + std::to_string(width) + "x" + std::to_string(height) + " = " +
+         std::to_string(h264_macroblocks(width, height)) + " macroblocks; per-side limit " +
+         std::to_string(h264_max_macroblocks_per_side(codec)) + " macroblocks";
+}
+
+const AVCodec *find_h264_fallback_encoder() {
+  for (const auto *name : kH264FallbackNames) {
+    const auto *codec = avcodec_find_encoder_by_name(name);
+    if (is_h264_codec(codec))
+      return codec;
+  }
+  return nullptr;
+}
+
+int output_dimension(const FfmpegSettings &settings, const detail::RecordingGeometry &geometry,
+                     bool width) {
+  const auto dimension = settings.resize_to_square
+                             ? std::max(geometry.frame_width, geometry.frame_height)
+                             : (width ? geometry.frame_width : geometry.frame_height);
+  auto       result    = dimension;
+  if (is_requested_h264(settings) && (result & 1U) != 0) {
+    check(result < static_cast<std::size_t>(std::numeric_limits<int>::max()),
+          "H.264 output dimension is too large to round up to an even value");
+    ++result;
+  }
+  return static_cast<int>(result);
+}
+
 AVPixelFormat choose_pixel_format(const AVCodec *codec, const detail::RecordingGeometry &geometry) {
   const void *configurations      = nullptr;
   int         configuration_count = 0;
@@ -86,8 +189,43 @@ AVPixelFormat choose_pixel_format(const AVCodec *codec, const detail::RecordingG
     throw std::invalid_argument("FfmpegFactory error: codec does not support 16-bit grayscale");
   }
 
+  if (codec->id == AV_CODEC_ID_MPEG4) {
+    if (pixel_formats == nullptr || supports(AV_PIX_FMT_YUV420P))
+      return AV_PIX_FMT_YUV420P;
+    throw std::invalid_argument("FfmpegFactory error: MPEG-4 encoder does not support YUV 4:2:0");
+  }
+
+  if (codec->id == AV_CODEC_ID_MJPEG) {
+    if (pixel_formats == nullptr)
+      throw std::invalid_argument("FfmpegFactory error: MJPEG pixel formats are unspecified");
+
+    constexpr AVPixelFormat full_range_formats[] = {
+        AV_PIX_FMT_YUVJ420P,
+        AV_PIX_FMT_YUVJ422P,
+        AV_PIX_FMT_YUVJ444P,
+    };
+    for (const auto format : full_range_formats) {
+      if (supports(format))
+        return format;
+    }
+    throw std::invalid_argument(
+        "FfmpegFactory error: MJPEG has no supported full-range YUV format");
+  }
+
   if (pixel_formats == nullptr)
     return AV_PIX_FMT_YUV420P;
+
+  if (is_h264_codec(codec)) {
+    constexpr AVPixelFormat h264_formats[] = {
+        AV_PIX_FMT_YUV420P, AV_PIX_FMT_NV12,  AV_PIX_FMT_YUV422P,
+        AV_PIX_FMT_YUV444P, AV_PIX_FMT_GRAY8,
+    };
+    for (const auto format : h264_formats) {
+      if (supports(format))
+        return format;
+    }
+    throw std::invalid_argument("FfmpegFactory error: H.264 encoder has no supported pixel format");
+  }
 
   constexpr AVPixelFormat preferred_formats[] = {
       AV_PIX_FMT_GRAY8,   AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV422P,
@@ -100,10 +238,37 @@ AVPixelFormat choose_pixel_format(const AVCodec *codec, const detail::RecordingG
   throw std::invalid_argument("FfmpegFactory error: codec has no supported 8-bit pixel format");
 }
 
+AVRational encoder_frame_rate(const AVCodec *codec, double fps) {
+  if (codec->id == AV_CODEC_ID_MPEG4) {
+    // The inverse frame rate becomes the time base. MPEG-4 limits its denominator
+    // (the frame-rate numerator) to 16 bits, including for fractional frame rates.
+    check(fps <= kMpeg4MaxFps,
+          "MPEG-4 export supports at most " + std::to_string(kMpeg4MaxFps) +
+              " fps; choose another codec (current export fps: " + std::to_string(fps) + ")");
+    const auto rate = av_d2q(fps, kMpeg4MaxFps);
+    check(rate.num > 0 && rate.den > 0, "frame rate is too small for MPEG-4 export");
+    check(rate.num <= kMpeg4MaxFps, "MPEG-4 export time-base denominator must not exceed " +
+                                        std::to_string(kMpeg4MaxFps) +
+                                        " (current frame rate: " + std::to_string(fps) + ")");
+    return rate;
+  }
+  return av_d2q(fps, kMaxFrameRateDenominator);
+}
+
 void validate_ffmpeg_settings(const FfmpegSettings            &settings,
                               const detail::RecordingGeometry &geometry) {
   check(settings.count > 0, "count must be positive");
   check(std::isfinite(settings.fps) && settings.fps > 0.0, "fps must be finite and positive");
+  // FFmpeg's AVI muxer replaces rates above its limit with 600 fps, which collapses
+  // consecutive packet timestamps. Reject this before opening the recording file.
+  if (const auto max_fps = kMaxFpsByFormat.find(settings.format);
+      max_fps != kMaxFpsByFormat.end()) {
+    check(settings.fps <= max_fps->second,
+          settings.format + " export supports at most " + std::to_string(max_fps->second) +
+              " fps; increase the time stride or choose another output format (current export "
+              "fps: " +
+              std::to_string(settings.fps) + ")");
+  }
   check(!settings.format.empty(), "format must not be empty");
   check(!settings.codec.empty(), "codec must not be empty");
   check(!settings.resize_to_square || settings.resize_algorithm == "CpuBilinear" ||
@@ -116,89 +281,89 @@ void validate_ffmpeg_settings(const FfmpegSettings            &settings,
   const auto *output_format = av_guess_format(settings.format.c_str(), nullptr, nullptr);
   check(output_format != nullptr, "unknown output format: " + settings.format);
 
+  check(settings.format != "webm" || settings.codec == "libvpx-vp9",
+        "WebM only supports the VP9 codec exposed by this sink");
+
   const auto *codec = avcodec_find_encoder_by_name(settings.codec.c_str());
-  check(codec != nullptr, "unknown video encoder: " + settings.codec);
+  if (codec == nullptr && is_requested_h264(settings))
+    codec = find_h264_fallback_encoder();
+  check(codec != nullptr, "video encoder is unavailable in this FFmpeg build: " + settings.codec);
   check(codec->type == AVMEDIA_TYPE_VIDEO, "codec is not a video encoder: " + settings.codec);
+  // ---- H.264 level limits ----
+  if (is_h264_codec(codec)) {
+    const auto width  = output_dimension(settings, geometry, true);
+    const auto height = output_dimension(settings, geometry, false);
+    if (!h264_dimensions_supported(codec, width, height)) {
+      const auto *primary = codec;
+      for (const auto *name : kH264FallbackNames) {
+        const auto *fallback = avcodec_find_encoder_by_name(name);
+        if (is_h264_codec(fallback) && h264_dimensions_supported(fallback, width, height)) {
+          codec = fallback;
+          break;
+        }
+      }
+      check(h264_dimensions_supported(codec, width, height),
+            h264_size_error(primary, width, height));
+    }
+  }
+  if (codec->id == AV_CODEC_ID_MPEG4) {
+    const auto width  = output_dimension(settings, geometry, true);
+    const auto height = output_dimension(settings, geometry, false);
+    check(width <= 8191 && height <= 8191,
+          "MPEG-4 output dimensions must not exceed 8191 pixels: " + std::to_string(width) + "x" +
+              std::to_string(height));
+    check((width & 1) == 0 && (height & 1) == 0,
+          "MPEG-4 output dimensions must be even for YUV 4:2:0: " + std::to_string(width) + "x" +
+              std::to_string(height));
+  }
+  (void)encoder_frame_rate(codec, settings.fps);
   check(avformat_query_codec(output_format, codec->id, FF_COMPLIANCE_NORMAL) > 0,
         "codec '" + settings.codec + "' is incompatible with format '" + settings.format + "'");
   (void)choose_pixel_format(codec, geometry);
 }
 
-class FfmpegWriter final : public detail::RecordingSink {
+class FfmpegSinkWriter {
+public:
+  using FrameFn   = std::function<void(const std::uint8_t *, std::size_t)>;
+  using FooterFn  = std::function<void()>;
+  using CleanupFn = std::function<void()>;
+  FfmpegSinkWriter(FrameFn frames, FooterFn footer, CleanupFn cleanup)
+      : frames_(std::move(frames)), footer_(std::move(footer)), cleanup_(std::move(cleanup)) {}
+  ~FfmpegSinkWriter() { cleanup_(); }
+  void write_frames(const std::uint8_t *data, std::size_t count) { frames_(data, count); }
+  void write_footer() { footer_(); }
+  // Trailer writing and AVIO teardown are performed by the footer callback.
+  void flush() noexcept {}
+
+private:
+  FrameFn   frames_;
+  FooterFn  footer_;
+  CleanupFn cleanup_;
+};
+
+class FfmpegWriter final : public detail::Sink<FfmpegSinkWriter> {
 public:
   FfmpegWriter(FfmpegSettings settings, detail::RecordingGeometry geometry,
                holoflow::core::TDesc input_desc, cudaStream_t stream)
       : settings_(std::move(settings)), geometry_(geometry), input_desc_(std::move(input_desc)),
-        cuda_stream_(stream),
-        output_width_(
-            settings_.resize_to_square
-                ? static_cast<int>(std::max(geometry_.frame_width, geometry_.frame_height))
-                : static_cast<int>(geometry_.frame_width)),
-        output_height_(
-            settings_.resize_to_square
-                ? static_cast<int>(std::max(geometry_.frame_width, geometry_.frame_height))
-                : static_cast<int>(geometry_.frame_height)) {}
+        cuda_stream_(stream), output_width_(output_dimension(settings_, geometry_, true)),
+        output_height_(output_dimension(settings_, geometry_, false)),
+        buffer_row_stride_(
+            settings_.resize_to_square && settings_.resize_algorithm == "CudaBilinear"
+                ? static_cast<std::size_t>(output_width_) * (geometry_.bits_per_pixel / 8)
+                : static_cast<std::size_t>(geometry_.frame_width) * (geometry_.bits_per_pixel / 8)),
+        buffer_frame_stride_(
+            buffer_row_stride_ *
+            (settings_.resize_to_square && settings_.resize_algorithm == "CudaBilinear"
+                 ? static_cast<std::size_t>(output_height_)
+                 : static_cast<std::size_t>(geometry_.frame_height))),
+        frame_buffer_(static_cast<std::size_t>(settings_.count) * buffer_frame_stride_) {
+    set_recording_count(settings_.count);
+  }
 
-  ~FfmpegWriter() override { release(); }
-
-  holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
-    handle_events(ctx);
-    if (!is_recording())
-      return holoflow::core::OpResult::Ok;
-
-    try {
-      initialize();
-      auto       &input       = ctx.inputs[0];
-      const auto  batch_size  = static_cast<int>(input.desc.shape[0]);
-      const auto  frame_count = std::min(settings_.count - frames_buffered_, batch_size);
-      const auto *data        = reinterpret_cast<const std::uint8_t *>(input.data());
-      std::vector<std::uint8_t> resized;
-      std::size_t               frame_stride = input.desc.strides[0];
-      std::size_t               row_stride   = input.desc.strides[1];
-
-      if (settings_.resize_to_square && settings_.resize_algorithm == "CudaBilinear") {
-        const auto bytes_per_pixel = geometry_.bits_per_pixel / 8;
-        const auto output_frame_bytes =
-            static_cast<std::size_t>(output_width_) * output_height_ * bytes_per_pixel;
-        resized.resize(static_cast<std::size_t>(batch_size) * output_frame_bytes);
-        if (!device_input_ || !device_output_)
-          throw std::runtime_error("CUDA resize buffers are not initialized");
-        check_cuda(cudaMemcpyAsync(device_input_->data(), input.data(), input.desc.num_bytes(),
-                                   cudaMemcpyHostToDevice, cuda_stream_),
-                   "cudaMemcpyAsync (resize input)");
-        holotask::syncs::detail::launch_resize_bilinear_cuda(
-            device_input_->data(), device_output_->data(), static_cast<std::size_t>(batch_size),
-            geometry_.frame_height, geometry_.frame_width, input.desc.strides[0],
-            input.desc.strides[1], output_height_, output_width_, bytes_per_pixel, cuda_stream_);
-        check_cuda(cudaMemcpyAsync(resized.data(), device_output_->data(), resized.size(),
-                                   cudaMemcpyDeviceToHost, cuda_stream_),
-                   "cudaMemcpyAsync (resize output)");
-        check_cuda(cudaStreamSynchronize(cuda_stream_), "cudaStreamSynchronize (resize output)");
-        data         = resized.data();
-        frame_stride = output_frame_bytes;
-        row_stride   = static_cast<std::size_t>(output_width_) * bytes_per_pixel;
-      }
-
-      for (int index = 0; index < frame_count; ++index) {
-        encode_frame(data + static_cast<std::size_t>(index) * frame_stride, row_stride);
-        ++frames_buffered_;
-      }
-
-      monitor_.update(ctx, frames_buffered_, frames_buffered_);
-      if (frames_buffered_ >= settings_.count) {
-        finalize();
-        emit_finished_event(ctx);
-        reset();
-      }
-    } catch (const std::exception &error) {
-      release();
-      if (!recording_path().empty())
-        (void)std::remove(recording_path().c_str());
-      emit_failed_event(ctx, error.what());
-      reset();
-    }
-
-    return holoflow::core::OpResult::Ok;
+  ~FfmpegWriter() override {
+    shutdown_async_writer();
+    release();
   }
 
   bool can_reuse(const FfmpegSettings &settings, detail::RecordingGeometry geometry,
@@ -213,34 +378,103 @@ public:
   }
 
   void update_settings(FfmpegSettings settings) {
+    // The worker reads settings during encoder construction and footer writing.
+    // Reconfigure only while idle to avoid races with worker access.
+    if (recording_)
+      return;
     settings_ = std::move(settings);
+    set_recording_count(settings_.count);
     update_recording_path(settings_.path);
   }
 
   void update_stream(cudaStream_t stream) { cuda_stream_ = stream; }
 
 protected:
-  void recording_stopped_callback() override { release(); }
-  void recording_reset_callback() override { release(); }
+  void on_sink_reset() override { release(); }
   void recording_path_update_callback() override { settings_.path = recording_path(); }
 
 private:
+  void ensure_cuda_resize_buffers() {
+    if (device_input_ && device_output_)
+      return;
+    auto input_device_desc    = input_desc_;
+    input_device_desc.mem_loc = holoflow::core::MemLoc::Device;
+    device_input_             = std::make_unique<holoflow::core::Tensor>(input_device_desc);
+    device_output_            = std::make_unique<holoflow::core::Tensor>(
+        holoflow::core::TDesc({input_desc_.shape[0], static_cast<std::size_t>(output_height_),
+                               static_cast<std::size_t>(output_width_)},
+                              input_desc_.dtype, holoflow::core::MemLoc::Device));
+  }
+
+  int buffer_input(holoflow::core::SyncCtx &ctx, int max_frames) override {
+    auto       &input        = ctx.inputs[0];
+    const auto  batch_size   = static_cast<int>(input.desc.shape[0]);
+    const auto  frame_count  = std::min(max_frames, batch_size);
+    const auto *data         = reinterpret_cast<const std::uint8_t *>(input.data());
+    std::size_t frame_stride = input.desc.strides[0];
+    std::size_t row_stride   = input.desc.strides[1];
+    const bool  cuda_resized =
+        settings_.resize_to_square && settings_.resize_algorithm == "CudaBilinear";
+    if (frame_count > 0 && cuda_resized) {
+      ensure_cuda_resize_buffers();
+      const auto bpp          = geometry_.bits_per_pixel / 8;
+      const auto output_bytes = static_cast<std::size_t>(output_width_) * output_height_ * bpp;
+      if (!device_input_ || !device_output_)
+        throw std::runtime_error("CUDA resize buffers are not initialized");
+      check_cuda(cudaMemcpyAsync(device_input_->data(), input.data(), input.desc.num_bytes(),
+                                 cudaMemcpyHostToDevice, cuda_stream_),
+                 "cudaMemcpyAsync (resize input)");
+      holotask::syncs::detail::launch_resize_bilinear_cuda(
+          device_input_->data(), device_output_->data(), static_cast<std::size_t>(frame_count),
+          geometry_.frame_height, geometry_.frame_width, input.desc.strides[0],
+          input.desc.strides[1], output_height_, output_width_, bpp, cuda_stream_);
+      auto *destination =
+          frame_buffer_.data() + static_cast<std::size_t>(frames_buffered_) * buffer_frame_stride_;
+      check_cuda(cudaMemcpyAsync(destination, device_output_->data(),
+                                 static_cast<std::size_t>(frame_count) * output_bytes,
+                                 cudaMemcpyDeviceToHost, cuda_stream_),
+                 "cudaMemcpyAsync (resize output)");
+      check_cuda(cudaStreamSynchronize(cuda_stream_), "cudaStreamSynchronize (resize output)");
+      return frame_count;
+    }
+    const auto source_height = cuda_resized ? static_cast<std::size_t>(output_height_)
+                                            : static_cast<std::size_t>(geometry_.frame_height);
+    for (int index = 0; index < frame_count; ++index) {
+      auto *destination = frame_buffer_.data() +
+                          static_cast<std::size_t>(frames_buffered_ + index) * buffer_frame_stride_;
+      const auto *source = data + static_cast<std::size_t>(index) * frame_stride;
+      for (std::size_t row = 0; row < source_height; ++row)
+        std::memcpy(destination + row * buffer_row_stride_, source + row * row_stride,
+                    buffer_row_stride_);
+    }
+    return frame_count;
+  }
+  std::size_t         buffered_frame_size() const override { return buffer_frame_stride_; }
+  const std::uint8_t *buffered_data(std::size_t index) const override {
+    return frame_buffer_.data() + index * buffer_frame_stride_;
+  }
+  void make_writer() override {
+    encoded_frames_ = 0;
+    emplace_writer(
+        [this](const std::uint8_t *data, std::size_t count) { encode_frames(data, count); },
+        [this]() { finish_encoding(); }, [this]() { release(); });
+  }
+  void writer_start() override { initialize(); }
+  void on_execute_error(holoflow::core::SyncCtx &ctx, const std::exception &error) override {
+    reset(); // Stop/join the writer before releasing FFmpeg state.
+    remove_recording_file();
+    emit_failed_event(ctx, error.what());
+  }
+
   void initialize() {
     if (format_context_ != nullptr)
       return;
 
+    footer_completed_ = false;
     validate_ffmpeg_settings(settings_, geometry_);
-    if (settings_.resize_to_square && settings_.resize_algorithm == "CudaBilinear") {
-      auto input_device_desc    = input_desc_;
-      input_device_desc.mem_loc = holoflow::core::MemLoc::Device;
-      device_input_             = std::make_unique<holoflow::core::Tensor>(input_device_desc);
-      device_output_            = std::make_unique<holoflow::core::Tensor>(
-          holoflow::core::TDesc({input_desc_.shape[0], static_cast<std::size_t>(output_height_),
-                                 static_cast<std::size_t>(output_width_)},
-                                input_desc_.dtype, holoflow::core::MemLoc::Device));
-    }
-    const auto *codec    = avcodec_find_encoder_by_name(settings_.codec.c_str());
-    output_pixel_format_ = choose_pixel_format(codec, geometry_);
+    const auto *codec = avcodec_find_encoder_by_name(settings_.codec.c_str());
+    if (codec == nullptr && is_requested_h264(settings_))
+      codec = find_h264_fallback_encoder();
 
     check_ffmpeg(avformat_alloc_output_context2(&format_context_, nullptr, settings_.format.c_str(),
                                                 recording_path().c_str()),
@@ -249,32 +483,110 @@ private:
     if (stream_ == nullptr)
       throw std::runtime_error("avformat_new_stream failed");
 
-    codec_context_ = avcodec_alloc_context3(codec);
-    if (codec_context_ == nullptr)
-      throw std::runtime_error("avcodec_alloc_context3 failed");
-
-    codec_context_->codec_id     = codec->id;
-    codec_context_->codec_type   = AVMEDIA_TYPE_VIDEO;
-    codec_context_->width        = static_cast<int>(output_width_);
-    codec_context_->height       = static_cast<int>(output_height_);
-    codec_context_->pix_fmt      = output_pixel_format_;
-    codec_context_->framerate    = av_d2q(settings_.fps, 100000);
-    codec_context_->time_base    = av_inv_q(codec_context_->framerate);
-    codec_context_->gop_size     = 12;
-    codec_context_->max_b_frames = 0;
-    if (codec->id == AV_CODEC_ID_MPEG4) {
-      // MPEG-4's defaults are tuned for small bandwidth, which is too destructive for
-      // scientific images. Use a bounded quality range instead of an arbitrary bitrate.
-      codec_context_->qmin = 2;
-      codec_context_->qmax = 5;
+    std::vector<const AVCodec *> encoders{codec};
+    if (is_h264_codec(codec)) {
+      for (const auto *name : kH264FallbackNames) {
+        const auto *fallback = avcodec_find_encoder_by_name(name);
+        if (fallback != nullptr && fallback->id == AV_CODEC_ID_H264 &&
+            std::find(encoders.begin(), encoders.end(), fallback) == encoders.end() &&
+            avformat_query_codec(format_context_->oformat, fallback->id, FF_COMPLIANCE_NORMAL) > 0)
+          encoders.push_back(fallback);
+      }
     }
-    if ((format_context_->oformat->flags & AVFMT_GLOBALHEADER) != 0)
-      codec_context_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 
-    check_ffmpeg(avcodec_open2(codec_context_, codec, nullptr), "avcodec_open2");
+    std::string open_errors;
+    bool        encoder_opened = false;
+    for (const auto *candidate : encoders) {
+      if (is_h264_codec(candidate) &&
+          !h264_dimensions_supported(candidate, output_width_, output_height_)) {
+        open_errors += h264_size_error(candidate, output_width_, output_height_) + "; ";
+        continue;
+      }
+      AVPixelFormat candidate_pixel_format = AV_PIX_FMT_NONE;
+      try {
+        candidate_pixel_format = choose_pixel_format(candidate, geometry_);
+      } catch (const std::exception &error) {
+        open_errors += std::string(candidate->name) + ": " + error.what() + "; ";
+        continue;
+      }
+      codec_context_ = avcodec_alloc_context3(candidate);
+      if (codec_context_ == nullptr)
+        throw std::runtime_error("avcodec_alloc_context3 failed");
+
+      codec_context_->codec_id     = candidate->id;
+      codec_context_->codec_type   = AVMEDIA_TYPE_VIDEO;
+      codec_context_->width        = output_width_;
+      codec_context_->height       = output_height_;
+      codec_context_->pix_fmt      = candidate_pixel_format;
+      codec_context_->framerate    = encoder_frame_rate(candidate, settings_.fps);
+      codec_context_->time_base    = av_inv_q(codec_context_->framerate);
+      codec_context_->gop_size     = 12;
+      codec_context_->max_b_frames = 0;
+      if (is_h264_codec(candidate) || candidate->id == AV_CODEC_ID_VP9) {
+        const long double target_bitrate =
+            static_cast<long double>(output_width_) * output_height_ * settings_.fps * 0.1L;
+        codec_context_->bit_rate = static_cast<std::int64_t>(
+            std::clamp(target_bitrate, 1.0L,
+                       static_cast<long double>(std::numeric_limits<std::int64_t>::max() / 2)));
+      }
+      if (candidate->id == AV_CODEC_ID_MJPEG) {
+        codec_context_->color_range = AVCOL_RANGE_JPEG;
+        codec_context_->flags |= AV_CODEC_FLAG_QSCALE;
+        codec_context_->global_quality = FF_QP2LAMBDA;
+        codec_context_->qmin           = 1;
+        codec_context_->qmax           = 1;
+      }
+      if (candidate->id == AV_CODEC_ID_MPEG4) {
+        // MPEG-4's defaults are tuned for small bandwidth, which is too destructive for
+        // scientific images. Use a bounded quality range instead of an arbitrary bitrate.
+        codec_context_->flags |= AV_CODEC_FLAG_QSCALE;
+        codec_context_->global_quality = 3 * FF_QP2LAMBDA;
+        codec_context_->qmin           = 2;
+        codec_context_->qmax           = 5;
+      }
+      if (candidate->id == AV_CODEC_ID_VP9 && std::strcmp(candidate->name, "libvpx-vp9") == 0) {
+        // Large hologram frames make libvpx's default quality preset look like a stalled flush.
+        codec_context_->thread_count = kVp9ThreadCount;
+        check_ffmpeg(av_opt_set(codec_context_->priv_data, "deadline", "realtime", 0),
+                     "av_opt_set (libvpx-vp9 deadline)");
+        check_ffmpeg(av_opt_set_int(codec_context_->priv_data, "cpu-used", kVp9CpuUsed, 0),
+                     "av_opt_set (libvpx-vp9 cpu-used)");
+        check_ffmpeg(av_opt_set_int(codec_context_->priv_data, "row-mt", 1, 0),
+                     "av_opt_set (libvpx-vp9 row-mt)");
+        check_ffmpeg(av_opt_set_int(codec_context_->priv_data, "tile-columns", kVp9TileColumns, 0),
+                     "av_opt_set (libvpx-vp9 tile-columns)");
+      }
+      if ((format_context_->oformat->flags & AVFMT_GLOBALHEADER) != 0)
+        codec_context_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+      if (is_h264_codec(candidate) && h264_exceeds_level_5_2(output_width_, output_height_) &&
+          codec_context_->priv_data != nullptr &&
+          (std::strcmp(candidate->name, "libx264") == 0 ||
+           std::strcmp(candidate->name, "h264_nvenc") == 0))
+        (void)av_opt_set(codec_context_->priv_data, "level", "6.2", 0);
+
+      const int open_result = avcodec_open2(codec_context_, candidate, nullptr);
+      if (open_result >= 0) {
+        codec                = candidate;
+        output_pixel_format_ = candidate_pixel_format;
+        encoder_opened       = true;
+        break;
+      }
+      char error_message[AV_ERROR_MAX_STRING_SIZE]{};
+      av_strerror(open_result, error_message, sizeof(error_message));
+      const char *pixel_name = av_get_pix_fmt_name(candidate_pixel_format);
+      open_errors += std::string(candidate->name) + " (" + std::to_string(output_width_) + "x" +
+                     std::to_string(output_height_) + ", " +
+                     (pixel_name != nullptr ? pixel_name : "unknown pixel format") +
+                     "): " + error_message + "; ";
+      avcodec_free_context(&codec_context_);
+    }
+    if (!encoder_opened) {
+      throw std::runtime_error("avcodec_open2 failed for encoder candidates: " + open_errors);
+    }
     check_ffmpeg(avcodec_parameters_from_context(stream_->codecpar, codec_context_),
                  "avcodec_parameters_from_context");
-    stream_->time_base = codec_context_->time_base;
+    stream_->time_base      = codec_context_->time_base;
+    stream_->avg_frame_rate = codec_context_->framerate;
 
     if ((format_context_->oformat->flags & AVFMT_NOFILE) == 0)
       check_ffmpeg(avio_open(&format_context_->pb, recording_path().c_str(), AVIO_FLAG_WRITE),
@@ -285,9 +597,13 @@ private:
     packet_ = av_packet_alloc();
     if (frame_ == nullptr || packet_ == nullptr)
       throw std::runtime_error("Failed to allocate FFmpeg frame or packet");
-    frame_->format = output_pixel_format_;
-    frame_->width  = codec_context_->width;
-    frame_->height = codec_context_->height;
+    frame_->format      = output_pixel_format_;
+    frame_->width       = codec_context_->width;
+    frame_->height      = codec_context_->height;
+    frame_->color_range = codec_context_->color_range;
+    // Frame properties survive av_frame_make_writable(), so set quality only once.
+    frame_->quality  = codec_context_->global_quality;
+    frame_->duration = 1; // Each frame spans one encoder time-base tick.
     check_ffmpeg(av_frame_get_buffer(frame_, 32), "av_frame_get_buffer");
 
     const bool cuda_resized =
@@ -315,7 +631,7 @@ private:
                   frame_->linesize) <= 0)
       throw std::runtime_error("sws_scale failed");
 
-    frame_->pts = frames_buffered_;
+    frame_->pts = encoded_frames_++;
     check_ffmpeg(avcodec_send_frame(codec_context_, frame_), "avcodec_send_frame");
     write_packets();
   }
@@ -334,11 +650,41 @@ private:
     }
   }
 
-  void finalize() {
+  void encode_frames(const std::uint8_t *data, std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) {
+      encode_frame(data + i * buffer_frame_stride_, buffer_row_stride_);
+    }
+  }
+
+  void finish_encoding() {
+    if (footer_completed_)
+      return;
+    if (codec_context_ == nullptr || format_context_ == nullptr) {
+      // No encoder/output was opened (e.g. an empty or partially initialized writer).
+      // release() is still safe and repeated calls remain harmless.
+      release();
+      footer_completed_ = true;
+      return;
+    }
+
     check_ffmpeg(avcodec_send_frame(codec_context_, nullptr), "avcodec_send_frame (flush)");
-    write_packets();
+    while (true) {
+      const auto result = avcodec_receive_packet(codec_context_, packet_);
+      if (result == AVERROR_EOF)
+        break;
+      if (result == AVERROR(EAGAIN))
+        throw std::runtime_error("FFmpeg encoder requested input while draining");
+      check_ffmpeg(result, "avcodec_receive_packet (flush)");
+      av_packet_rescale_ts(packet_, codec_context_->time_base, stream_->time_base);
+      packet_->stream_index = stream_->index;
+      check_ffmpeg(av_interleaved_write_frame(format_context_, packet_),
+                   "av_interleaved_write_frame (flush)");
+      av_packet_unref(packet_);
+    }
+
     check_ffmpeg(av_write_trailer(format_context_), "av_write_trailer");
     release();
+    footer_completed_ = true;
   }
 
   void release() noexcept {
@@ -365,6 +711,11 @@ private:
   cudaStream_t                            cuda_stream_ = static_cast<cudaStream_t>(0);
   int                                     output_width_;
   int                                     output_height_;
+  std::size_t                             buffer_row_stride_;
+  std::size_t                             buffer_frame_stride_;
+  std::vector<std::uint8_t>               frame_buffer_;
+  bool                                    footer_completed_ = false;
+  int                                     encoded_frames_   = 0;
   std::unique_ptr<holoflow::core::Tensor> device_input_;
   std::unique_ptr<holoflow::core::Tensor> device_output_;
   AVFormatContext                        *format_context_      = nullptr;

@@ -240,12 +240,29 @@ public:
     graphs_.clear();
   }
   bool supports_cuda_graph() const noexcept override { return true; }
+  void prepare_cuda_graph_launch(holoflow::core::SyncCtx &ctx) override {
+    if (!ctx.event_reader || !lens_)
+      return;
+    auto distance = settings_.z;
+    while (auto event = ctx.event_reader->try_pop()) {
+      if (event->direction == holoflow_event::EventDirection::ToNode &&
+          event->data.value("type", std::string{}) == "focus_update")
+        distance = event->data.at("z").get<float>();
+    }
+    if (distance != settings_.z) {
+      auto settings = settings_;
+      settings.z    = distance;
+      if (!update(input_, settings, stream_))
+        throw std::runtime_error("Fused Fresnel focus update failed");
+    }
+  }
   void record_cuda_graph(holoflow::core::CudaGraphCtx &ctx) override {
     std::atomic<bool>       cancelled{false};
     holoflow::core::SyncCtx call{ctx.inputs, ctx.outputs, &cancelled, nullptr, nullptr};
     execute(call);
   }
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override {
+    prepare_cuda_graph_launch(ctx);
     if (stream_ == nullptr)
       return enqueue(ctx);
 

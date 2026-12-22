@@ -29,9 +29,10 @@ namespace {
 
 std::string fixture_key(const OracleInput &input) {
   uint64_t hash = 1469598103934665603ull;
-  auto mix = [&hash](const void *data, size_t size) {
+  auto     mix  = [&hash](const void *data, size_t size) {
     const auto *bytes = static_cast<const unsigned char *>(data);
-    for (size_t i = 0; i < size; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+    for (size_t i = 0; i < size; ++i)
+      hash = (hash ^ bytes[i]) * 1099511628211ull;
   };
   mix(input.op.data(), input.op.size());
   const auto settings = input.settings.dump();
@@ -101,7 +102,8 @@ OracleOutput invoke_oracle(const OracleInput &input, const std::filesystem::path
     OracleOutput result;
     for (size_t i = 0; i < input.n_outputs; ++i) {
       std::ifstream f(fixture.string() + "." + std::to_string(i), std::ios::binary | std::ios::ate);
-      if (!f) throw std::runtime_error("Could not read oracle cache entry: " + fixture.string());
+      if (!f)
+        throw std::runtime_error("Could not read oracle cache entry: " + fixture.string());
       const auto size = static_cast<size_t>(f.tellg());
       f.seekg(0);
       std::vector<std::byte> bytes(size);

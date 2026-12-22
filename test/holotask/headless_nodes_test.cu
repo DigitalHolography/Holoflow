@@ -9,26 +9,30 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include "curaii/cuda.hh"
+#include "holofile/holofile.hh"
 #include "holoflow/core/tasks.hh"
 #include "holoflow/core/tensor.hh"
 #include "holoflow_event/router.hh"
-#include "holofile/holofile.hh"
-#include "holotask/sources/holofile.hh"
+#include "holotask/sinks/holofile.hh"
 #include "holotask/sources/fresnel_qin.hh"
 #include "holotask/sources/fresnel_qout.hh"
+#include "holotask/sources/holofile.hh"
 #include "holotask/syncs/convolution.hh"
 #include "holotask/syncs/correct_phase.hh"
 #include "holotask/syncs/cross_correlation2.hh"
@@ -38,7 +42,6 @@
 #include "holotask/syncs/registration.hh"
 #include "holotask/syncs/unfold2d.hh"
 #include "holotask/syncs/wrap2pi.hh"
-#include "holotask/sinks/holofile.hh"
 
 #include "sync_task_runner.hh"
 #include "tensor_test_buffer.hh"
@@ -89,18 +92,18 @@ struct ComplexValue {
 } // namespace
 
 TEST(HoloTaskHeadlessTest, MemcpyRoundTripsBetweenHostAndDevice) {
-  const TDesc host_input = host_desc({4}, DType::F32);
+  const TDesc              host_input = host_desc({4}, DType::F32);
   const std::vector<float> expected{1.25F, -2.5F, 3.75F, 4.0F};
-  const auto input_bytes = as_bytes(expected);
+  const auto               input_bytes = as_bytes(expected);
 
   holotask::syncs::MemcpyFactory factory;
-  const auto to_device = holonp_test::run_sync_factory(
+  const auto                     to_device = holonp_test::run_sync_factory(
       factory, std::vector<TDesc>{host_input}, std::vector<std::vector<std::byte>>{input_bytes},
       holotask::syncs::MemcpySettings{.target = holotask::syncs::MemcpySettings::Target::Device});
 
   ASSERT_EQ(to_device.output_descs[0].mem_loc, MemLoc::Device);
   const TDesc device_input = device_desc({4}, DType::F32);
-  const auto to_host = holonp_test::run_sync_factory(
+  const auto  to_host      = holonp_test::run_sync_factory(
       factory, std::vector<TDesc>{device_input},
       std::vector<std::vector<std::byte>>{to_device.output_bytes[0]},
       holotask::syncs::MemcpySettings{.target = holotask::syncs::MemcpySettings::Target::Host});
@@ -136,18 +139,18 @@ TEST(HoloTaskHeadlessTest, MemcpyBoundsForwardViewAndRejectsReversedInput) {
 
 TEST(HoloTaskHeadlessTest, CudaStreamSynchronizePreservesTensorValues) {
   holotask::syncs::CudaStreamSynchronizeFactory factory;
-  const TDesc desc = device_desc({2, 3}, DType::F32);
-  const std::vector<float> expected{1.F, 2.F, 3.F, 4.F, 5.F, 6.F};
-  curaii::CudaStream stream;
+  const TDesc                                   desc = device_desc({2, 3}, DType::F32);
+  const std::vector<float>                      expected{1.F, 2.F, 3.F, 4.F, 5.F, 6.F};
+  curaii::CudaStream                            stream;
   auto task = factory.create(std::vector<TDesc>{desc},
                              holotask::syncs::CudaStreamSynchronizeSettings{}, {stream.get()});
   holonp_test::TensorTestBuffer buffer(desc);
   buffer.upload(as_bytes(expected));
-  auto view = buffer.view();
-  std::atomic<bool> cancelled{false};
-  holoflow::core::SyncCtx ctx{.inputs = {&view, 1},
-                              .outputs = {&view, 1},
-                              .cancelled = &cancelled,
+  auto                    view = buffer.view();
+  std::atomic<bool>       cancelled{false};
+  holoflow::core::SyncCtx ctx{.inputs       = {&view, 1},
+                              .outputs      = {&view, 1},
+                              .cancelled    = &cancelled,
                               .event_writer = nullptr,
                               .event_reader = nullptr};
   task->bind_logger(spdlog::default_logger());
@@ -158,8 +161,8 @@ TEST(HoloTaskHeadlessTest, CudaStreamSynchronizePreservesTensorValues) {
 
 TEST(HoloTaskHeadlessTest, MeanAbsReducesSelectedAxisAndKeepsDimensions) {
   holotask::syncs::MeanAbsFactory factory;
-  const TDesc desc = device_desc({2, 3}, DType::F32);
-  const std::vector<float> input{-1.F, 2.F, -3.F, 4.F, -5.F, 6.F};
+  const TDesc                     desc = device_desc({2, 3}, DType::F32);
+  const std::vector<float>        input{-1.F, 2.F, -3.F, 4.F, -5.F, 6.F};
 
   const auto reduced = holonp_test::run_sync_factory(
       factory, std::vector<TDesc>{desc}, std::vector<std::vector<std::byte>>{as_bytes(input)},
@@ -176,10 +179,10 @@ TEST(HoloTaskHeadlessTest, MeanAbsReducesSelectedAxisAndKeepsDimensions) {
 
 TEST(HoloTaskHeadlessTest, Wrap2PiHandlesNegativeAndMultipleTurns) {
   holotask::syncs::Wrap2PiFactory factory;
-  const TDesc desc = device_desc({4}, DType::F32);
-  const float pi = std::acos(-1.0F);
-  const std::vector<float> input{-0.5F, 0.5F, 2.0F * pi + 0.25F, -2.0F * pi - 0.75F};
-  const auto result = holonp_test::run_sync_factory(
+  const TDesc                     desc = device_desc({4}, DType::F32);
+  const float                     pi   = std::acos(-1.0F);
+  const std::vector<float>        input{-0.5F, 0.5F, 2.0F * pi + 0.25F, -2.0F * pi - 0.75F};
+  const auto                      result = holonp_test::run_sync_factory(
       factory, std::vector<TDesc>{desc}, std::vector<std::vector<std::byte>>{as_bytes(input)},
       holotask::syncs::Wrap2PiSettings{});
 
@@ -189,25 +192,24 @@ TEST(HoloTaskHeadlessTest, Wrap2PiHandlesNegativeAndMultipleTurns) {
 
 TEST(HoloTaskHeadlessTest, Unfold2DExtractsOverlappingWindowsInRowMajorOrder) {
   holotask::syncs::Unfold2DFactory factory;
-  const TDesc desc = device_desc({3, 3}, DType::F32);
-  const std::vector<float> input{1.F, 2.F, 3.F, 4.F, 5.F, 6.F, 7.F, 8.F, 9.F};
-  const auto result = holonp_test::run_sync_factory(
+  const TDesc                      desc = device_desc({3, 3}, DType::F32);
+  const std::vector<float>         input{1.F, 2.F, 3.F, 4.F, 5.F, 6.F, 7.F, 8.F, 9.F};
+  const auto                       result = holonp_test::run_sync_factory(
       factory, std::vector<TDesc>{desc}, std::vector<std::vector<std::byte>>{as_bytes(input)},
       holotask::syncs::Unfold2DSettings{.win_h = 2, .win_w = 2, .stride_y = 1, .stride_x = 1});
 
   ASSERT_EQ(result.output_descs[0].shape, (std::vector<size_t>{2, 2, 2, 2}));
-  expect_near_values<float>(result.output_bytes[0],
-                            {1.F, 2.F, 4.F, 5.F, 2.F, 3.F, 5.F, 6.F,
-                             4.F, 5.F, 7.F, 8.F, 5.F, 6.F, 8.F, 9.F},
-                            0.0F);
+  expect_near_values<float>(
+      result.output_bytes[0],
+      {1.F, 2.F, 4.F, 5.F, 2.F, 3.F, 5.F, 6.F, 4.F, 5.F, 7.F, 8.F, 5.F, 6.F, 8.F, 9.F}, 0.0F);
 }
 
 TEST(HoloTaskHeadlessTest, CorrectPhaseAppliesTheNegativePhaseConvention) {
   holotask::syncs::CorrectPhaseFactory factory;
-  const TDesc input_desc = device_desc({1, 2}, DType::F32);
-  const TDesc phase_desc = device_desc({1, 2}, DType::F32);
-  const float pi = std::acos(-1.0F);
-  const auto result = holonp_test::run_sync_factory(
+  const TDesc                          input_desc = device_desc({1, 2}, DType::F32);
+  const TDesc                          phase_desc = device_desc({1, 2}, DType::F32);
+  const float                          pi         = std::acos(-1.0F);
+  const auto                           result     = holonp_test::run_sync_factory(
       factory, std::vector<TDesc>{input_desc, phase_desc},
       std::vector<std::vector<std::byte>>{as_bytes(std::vector<float>{1.F, 2.F}),
                                           as_bytes(std::vector<float>{0.F, 0.5F * pi})},
@@ -223,21 +225,21 @@ TEST(HoloTaskHeadlessTest, CorrectPhaseAppliesTheNegativePhaseConvention) {
 
 TEST(HoloTaskHeadlessTest, FresnelQuadraticInputAndOutputProduceFiniteFields) {
   const TDesc z_desc = device_desc({1}, DType::F32);
-  const float z = 1.0F;
-  const auto input = std::vector<std::vector<std::byte>>{as_bytes(std::vector<float>{z})};
+  const float z      = 1.0F;
+  const auto  input  = std::vector<std::vector<std::byte>>{as_bytes(std::vector<float>{z})};
 
   holotask::sources::FresnelQinFactory qin;
-  const auto qin_result = holonp_test::run_sync_factory(
+  const auto                           qin_result = holonp_test::run_sync_factory(
       qin, std::vector<TDesc>{z_desc}, input,
-      holotask::sources::FresnelQinSettings{.lambda = 1.0F, .dx = 0.25F, .dy = 0.25F,
-                                            .nx = 2, .ny = 2});
+      holotask::sources::FresnelQinSettings{
+          .lambda = 1.0F, .dx = 0.25F, .dy = 0.25F, .nx = 2, .ny = 2});
   ASSERT_EQ(qin_result.output_descs[0].shape, (std::vector<size_t>{2, 2}));
 
   holotask::sources::FresnelQoutFactory qout;
-  const auto qout_result = holonp_test::run_sync_factory(
+  const auto                            qout_result = holonp_test::run_sync_factory(
       qout, std::vector<TDesc>{z_desc}, input,
-      holotask::sources::FresnelQoutSettings{.lambda = 1.0F, .dx = 0.25F, .dy = 0.25F,
-                                             .nx = 2, .ny = 2});
+      holotask::sources::FresnelQoutSettings{
+          .lambda = 1.0F, .dx = 0.25F, .dy = 0.25F, .nx = 2, .ny = 2});
   const auto output = from_bytes<ComplexValue>(qout_result.output_bytes[0]);
   ASSERT_EQ(output.size(), 4U);
   for (const auto value : output) {
@@ -267,14 +269,15 @@ TEST(HoloTaskHeadlessTest, HolofileSourceReadsAValidTinyRecording) {
   }
 
   holotask::sources::HolofileFactory factory;
-  const auto result = holonp_test::run_sync_factory(
+  const auto                         result = holonp_test::run_sync_factory(
       factory, std::vector<TDesc>{}, std::vector<std::vector<std::byte>>{},
       holotask::sources::HolofileSettings{.path = path.string(),
-                                          .load_kind = holotask::sources::HolofileSettings::LoadKind::Live,
+                                          .load_kind =
+                                              holotask::sources::HolofileSettings::LoadKind::Live,
                                           .start_frame = 0,
-                                          .end_frame = 1,
-                                          .batch_size = 1,
-                                          .max_fps = std::nullopt,
+                                          .end_frame   = 1,
+                                          .batch_size  = 1,
+                                          .max_fps     = std::nullopt,
                                           .keep_cursor = true});
 
   ASSERT_EQ(result.output_descs[0].shape, (std::vector<size_t>{1, 2, 2}));
@@ -283,35 +286,107 @@ TEST(HoloTaskHeadlessTest, HolofileSourceReadsAValidTinyRecording) {
   std::filesystem::remove(path);
 }
 
+TEST(HoloTaskHeadlessTest, HolofileCachedSourceUsesStartFrameAsBufferOrigin) {
+  const auto path = std::filesystem::temp_directory_path() / "holoflow_cached_source_test.holo";
+  const holofile::Header header{
+      .magic_number       = holofile::Header::MAGIC_NUMBER_LE,
+      .version            = holofile::Header::CURRENT_VERSION,
+      .bits_per_pixel     = 8,
+      .frame_width        = 2,
+      .frame_height       = 2,
+      .frame_count        = 3,
+      .data_size_in_bytes = 12,
+      .endianness         = holofile::Header::LITTLE_ENDIAN,
+  };
+  const std::vector<std::uint8_t> pixels{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  {
+    holofile::Writer writer(path.string(), header, holofile::Footer{.pipeline_settings = {}});
+    writer.write_frames(pixels.data(), 3);
+    writer.write_footer();
+  }
+
+  holotask::sources::HolofileFactory        factory;
+  const holotask::sources::HolofileSettings settings{
+      .path        = path.string(),
+      .load_kind   = holotask::sources::HolofileSettings::LoadKind::CPUCached,
+      .start_frame = 1,
+      .end_frame   = 3,
+      .batch_size  = 1,
+      .max_fps     = std::nullopt,
+      .keep_cursor = true};
+  const auto         infer = factory.infer({}, settings);
+  curaii::CudaStream stream;
+  auto               task = factory.create({}, settings, {stream.get()});
+  task->bind_logger(spdlog::default_logger());
+
+  class StorageAccess final : public holoflow::core::IOStorageAccess {
+  public:
+    holoflow::core::Storage  output{MemLoc::Host, 4, nullptr};
+    holoflow::core::Storage &owned_input_storage(size_t) override { return output; }
+    holoflow::core::Storage &owned_output_storage(size_t) override { return output; }
+  } access;
+  task->bind_storage_access(&access);
+
+  std::array              outputs{holoflow::core::TView{infer.output_descs[0], &access.output}};
+  std::atomic<bool>       cancelled{false};
+  holoflow::core::SyncCtx ctx{.inputs = {}, .outputs = outputs, .cancelled = &cancelled};
+  ASSERT_EQ(task->execute(ctx), holoflow::core::OpResult::Ok);
+
+  std::vector<std::uint8_t> actual(4);
+  std::memcpy(actual.data(), ctx.outputs[0].data(), actual.size());
+  EXPECT_EQ(actual, (std::vector<std::uint8_t>{5, 6, 7, 8}));
+  task.reset();
+  std::filesystem::remove(path);
+}
+
 TEST(HoloTaskHeadlessTest, HolofileWriterWritesAValidTinyRecording) {
-  const auto path = std::filesystem::temp_directory_path() / "holoflow_tiny_writer_test.holo";
+  const auto  path = std::filesystem::temp_directory_path() / "holoflow_tiny_writer_test.holo";
   const TDesc desc = host_desc({1, 2, 2}, DType::U8);
   const std::vector<std::uint8_t> pixels{9, 8, 7, 6};
 
   holotask::sinks::HolofileFactory factory;
-  const auto settings = holotask::sinks::HolofileSettings{
-      .path = path.string(), .count = 1, .pipeline_settings = nlohmann::json{{"test", true}},
-      .use_buffer = true};
+  const auto                       settings =
+      holotask::sinks::HolofileSettings{.path              = path.string(),
+                                        .count             = 1,
+                                        .pipeline_settings = nlohmann::json{{"test", true}},
+                                        .use_buffer        = true};
   const std::vector<TDesc> input_descs{desc};
-  auto task = factory.create(input_descs, settings, {});
+  auto                     task = factory.create(input_descs, settings, {});
   task->bind_logger(spdlog::default_logger());
 
   holoflow_event::Router router;
-  auto                    handles = router.bind_node("writer");
+  auto                   handles = router.bind_node("writer");
   ASSERT_TRUE(router.ui_try_send(
       "writer", nlohmann::json{{"type", "start_recording"}, {"record_path", path.string()}}));
   router.tick();
 
   holonp_test::TensorTestBuffer input(desc);
   input.upload(as_bytes(pixels));
-  auto view = input.view();
-  std::atomic<bool> cancelled{false};
-  holoflow::core::SyncCtx ctx{.inputs = {&view, 1},
-                              .outputs = {},
-                              .cancelled = &cancelled,
+  auto                    view = input.view();
+  std::atomic<bool>       cancelled{false};
+  holoflow::core::SyncCtx ctx{.inputs       = {&view, 1},
+                              .outputs      = {},
+                              .cancelled    = &cancelled,
                               .event_writer = &handles.out,
                               .event_reader = &handles.in};
-  ASSERT_EQ(task->execute(ctx), holoflow::core::OpResult::Ok);
+  using Clock             = std::chrono::steady_clock;
+  constexpr auto timeout  = std::chrono::seconds(10);
+  const auto     start    = Clock::now();
+  bool           finished = false;
+  bool           failed   = false;
+  while (Clock::now() - start < timeout && !finished && !failed) {
+    ASSERT_EQ(task->execute(ctx), holoflow::core::OpResult::Ok);
+    router.tick();
+    while (auto event = router.ui_try_receive()) {
+      const auto &type = event->data.at("type");
+      finished |= type == "recording_finished";
+      failed |= type == "recording_failed";
+    }
+    if (!finished && !failed)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(finished) << (failed ? "Recording failed"
+                                   : "Recording did not finish before timeout");
   task.reset();
 
   {
@@ -334,9 +409,9 @@ TEST(HoloTaskHeadlessTest, ConvolutionAcceptsAOneByOneKernel) {
   }
 
   holotask::syncs::ConvolutionFactory factory;
-  const TDesc desc = device_desc({2, 2}, DType::F32);
-  const std::vector<float> input{1.F, 2.F, 3.F, 4.F};
-  const auto result = holonp_test::run_sync_factory(
+  const TDesc                         desc = device_desc({2, 2}, DType::F32);
+  const std::vector<float>            input{1.F, 2.F, 3.F, 4.F};
+  const auto                          result = holonp_test::run_sync_factory(
       factory, std::vector<TDesc>{desc}, std::vector<std::vector<std::byte>>{as_bytes(input)},
       holotask::syncs::ConvolutionSettings{.kernel_file = path.string(), .divide = false});
 
@@ -356,13 +431,13 @@ TEST(HoloTaskHeadlessTest, ConvolutionAcceptsAOneByOneKernel) {
 
 TEST(HoloTaskHeadlessTest, CorrectPhaseAcceptsComplexInput) {
   holotask::syncs::CorrectPhaseFactory factory;
-  const TDesc input_desc = device_desc({1, 1}, DType::CF32);
-  const TDesc phase_desc = device_desc({1, 1}, DType::F32);
-  const float pi = std::acos(-1.0F);
-  const auto result = holonp_test::run_sync_factory(
+  const TDesc                          input_desc = device_desc({1, 1}, DType::CF32);
+  const TDesc                          phase_desc = device_desc({1, 1}, DType::F32);
+  const float                          pi         = std::acos(-1.0F);
+  const auto                           result     = holonp_test::run_sync_factory(
       factory, std::vector<TDesc>{input_desc, phase_desc},
-      std::vector<std::vector<std::byte>>{
-          as_bytes(std::vector<ComplexValue>{{1.F, 2.F}}), as_bytes(std::vector<float>{0.5F * pi})},
+      std::vector<std::vector<std::byte>>{as_bytes(std::vector<ComplexValue>{{1.F, 2.F}}),
+                                          as_bytes(std::vector<float>{0.5F * pi})},
       holotask::syncs::CorrectPhaseSettings{});
 
   const auto output = from_bytes<ComplexValue>(result.output_bytes[0]);
@@ -373,7 +448,7 @@ TEST(HoloTaskHeadlessTest, CorrectPhaseAcceptsComplexInput) {
 
 TEST(HoloTaskHeadlessTest, Unfold2DRejectsAnOversizedWindow) {
   holotask::syncs::Unfold2DFactory factory;
-  const TDesc desc = device_desc({2, 2}, DType::F32);
+  const TDesc                      desc = device_desc({2, 2}, DType::F32);
   EXPECT_THROW(factory.infer(std::vector<TDesc>{desc},
                              holotask::syncs::Unfold2DSettings{
                                  .win_h = 3, .win_w = 2, .stride_y = 1, .stride_x = 1}),
@@ -382,9 +457,9 @@ TEST(HoloTaskHeadlessTest, Unfold2DRejectsAnOversizedWindow) {
 
 TEST(HoloTaskHeadlessTest, CrossCorrelation2PreservesTheMovingShape) {
   holotask::syncs::CrossCorrelation2Factory factory;
-  const TDesc desc = device_desc({2, 2}, DType::F32);
-  const std::vector<float> image{1.F, 2.F, 3.F, 4.F};
-  const auto result = holonp_test::run_sync_factory(
+  const TDesc                               desc = device_desc({2, 2}, DType::F32);
+  const std::vector<float>                  image{1.F, 2.F, 3.F, 4.F};
+  const auto                                result = holonp_test::run_sync_factory(
       factory, std::vector<TDesc>{desc, desc},
       std::vector<std::vector<std::byte>>{as_bytes(image), as_bytes(image)},
       holotask::syncs::CrossCorrelation2Settings{});
@@ -399,9 +474,9 @@ TEST(HoloTaskHeadlessTest, CrossCorrelation2PreservesTheMovingShape) {
 
 TEST(HoloTaskHeadlessTest, RegistrationKeepsAConstantFrameFinite) {
   holotask::syncs::RegistrationFactory factory;
-  const TDesc desc = device_desc({4, 4}, DType::F32);
-  const std::vector<float> image(16, 1.0F);
-  const auto result = holonp_test::run_sync_factory(
+  const TDesc                          desc = device_desc({4, 4}, DType::F32);
+  const std::vector<float>             image(16, 1.0F);
+  const auto                           result = holonp_test::run_sync_factory(
       factory, std::vector<TDesc>{desc}, std::vector<std::vector<std::byte>>{as_bytes(image)},
       holotask::syncs::RegistrationSettings{.radius = 0.9F});
 

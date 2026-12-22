@@ -19,6 +19,11 @@
 #include <QStandardPaths>
 #include <QThread>
 #include <QTimer>
+#include <cuda_runtime.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 #include <algorithm>
 #include <chrono>
@@ -97,12 +102,11 @@
 #include "holotask/asyncs/dual_reader_batch_queue.hh"
 #include "holotask/asyncs/pca_decomposition_queue.hh"
 #include "holotask/asyncs/slide_avg.hh"
+#include "holotask/asyncs/temporal_window.hh"
 #include "holotask/sinks/ffmpeg.hh"
 #include "holotask/sinks/holofile.hh"
 #include "holotask/sinks/npyfile.hh"
-#include "holotask/sources/ametek_s710_euresys_coaxlink_octo.hh"
-#include "holotask/sources/ametek_s711_euresys_coaxlink_qsfp+.hh"
-#include "holotask/sources/ametek_s991_euresys_coaxlink_qsfp+.hh"
+#include "holotask/sources/camera.hh"
 #include "holotask/sources/fresnel_qin.hh"
 #include "holotask/sources/fresnel_qout.hh"
 #include "holotask/sources/holofile.hh"
@@ -117,6 +121,7 @@
 #include "holotask/syncs/flatfield.hh"
 #include "holotask/syncs/fresnel_diffraction.hh"
 #include "holotask/syncs/matmul_lowering.hh"
+#include "holotask/syncs/local_pca.hh"
 #include "holotask/syncs/mean_abs.hh"
 #include "holotask/syncs/memcpy.hh"
 #include "holotask/syncs/normalize.hh"
@@ -126,6 +131,8 @@
 #include "holotask/syncs/resize.hh"
 #include "holotask/syncs/shack_hartmann_slopes.hh"
 #include "holotask/syncs/short_time_fresnel_diffraction.hh"
+#include "holotask/syncs/spatial_contrast.hh"
+#include "holotask/syncs/spectral_cuts.hh"
 #include "holotask/syncs/unfold2d.hh"
 #include "holotask/syncs/wrap2pi.hh"
 #include "holotask/syncs/zernike_defocus_z_prop.hh"
@@ -134,10 +141,12 @@
 #include "logger.hh"
 #include "pipeline/validation.hh"
 #include "settings_loader.hh"
+#include "tasks/sinks/average_image.hh"
 #include "tasks/sinks/display_signal_history.hh"
 #include "tasks/sinks/display_tensor.hh"
 #include "tasks/sinks/display_zernike_coefficients.hh"
 #include "ui/widgets/auto_focus_widget.hh"
+#include "ui/widgets/tensor_display_widget.hh"
 #include "ui/widgets/zernike_history_widget.hh"
 #include <QPointer>
 
@@ -262,6 +271,7 @@ void Manager::register_components() {
   reg_async<asyncs::DualReaderBatchQueueFactory>(registry_, "DualReaderBatchQueue");
   reg_async<asyncs::PcaDecompositionQueueFactory>(registry_, "PcaDecompositionQueue");
   reg_async<asyncs::SlidingAverageFactory>(registry_, "SlidingAverage");
+  reg_async<asyncs::TemporalWindowFactory>(registry_, "TemporalWindow");
   reg_sync<holovibes::tasks::sinks::DisplayTensorFactory>(registry_, "DisplayTensorXY",
                                                           xy_processed_widget_);
   reg_sync<holovibes::tasks::sinks::DisplayTensorFactory>(registry_, "DisplayTensorXZ",
@@ -289,13 +299,9 @@ void Manager::register_components() {
   reg_sync<sinks::HolofileFactory>(registry_, "HolofileWriter");
   reg_sync<sinks::NpyfileFactory>(registry_, "NpyfileWriter");
   reg_sync<sinks::FfmpegFactory>(registry_, "FfmpegWriter");
+  reg_sync<holovibes::tasks::sinks::AverageImageFactory>(registry_, "AverageImageWriter");
   reg_sync<sources::HolofileFactory>(registry_, "Holofile");
-  reg_sync<sources::AmetekS710EuresysCoaxlinkOctoFactory>(registry_,
-                                                          "AmetekS710EuresysCoaxlinkOcto");
-  reg_sync<sources::AmetekS711EuresysCoaxlinkQSFPFactory>(registry_,
-                                                          "AmetekS711EuresysCoaxlinkQSFP+");
-  reg_sync<sources::AmetekS991EuresysCoaxlinkQSFPFactory>(registry_,
-                                                          "AmetekS991EuresysCoaxlinkQSFP+");
+  reg_sync<sources::CameraFactory>(registry_, "Camera");
   reg_sync<sources::FresnelQinFactory>(registry_, "FresnelQin");
   reg_sync<sources::FresnelQoutFactory>(registry_, "FresnelQout");
   reg_sync<syncs::AngularSpectrumFactory>(registry_, "AngularSpectrum");
@@ -307,11 +313,15 @@ void Manager::register_components() {
   reg_sync<syncs::PcaFactory>(registry_, "Pca");
   reg_sync<syncs::PcaProjectionFactory>(registry_, "PcaProjection");
   reg_sync<syncs::PctClipFactory>(registry_, "PctClip");
+  reg_sync<syncs::SpectralCutsFactory>(registry_, "SpectralCuts");
   reg_sync<syncs::CorrectPhaseFactory>(registry_, "CorrectPhase");
   reg_sync<syncs::ConvolutionFactory>(registry_, "Convolution");
   reg_sync<syncs::FlatfieldFactory>(registry_, "Flatfield");
   reg_sync<syncs::Filter2DFactory>(registry_, "Filter2D");
+  reg_sync<syncs::SpatialContrastFactory>(registry_, "SpatialContrast");
+  reg_sync<syncs::LocalPcaFactory>(registry_, "LocalPca");
   reg_sync<PlaybackRegistrationFactory>(registry_, "Registration");
+  reg_sync<syncs::ExportRegistrationFactory>(registry_, "ExportRegistration");
   reg_sync<syncs::ResizeFactory>(registry_, "Resize");
   reg_sync<syncs::ShortTimeFresnelDiffractionFactory>(registry_, "ShortTimeFresnelDiffraction");
   reg_sync<syncs::Unfold2DFactory>(registry_, "Unfold2D");
@@ -505,9 +515,71 @@ void Manager::stop_pipeline() {
     lock.lock();
   }
 
-  if (!scheduler_ || !scheduler_->is_running()) {
+  if (!scheduler_) {
     const QString msg = "Pipeline is not running";
     logger()->error("[Manager::stop_pipeline] {}", msg.toStdString());
+    operation.set_outcome(holoflow::runtime::tracing::Outcome::Failure);
+    emit stop_pipeline_failure(msg);
+    return;
+  }
+
+  try {
+    // A paused scheduler still holds reservations and camera buffers until a full stop.
+    stop_live_pipeline();
+    raw_recording_active_ = false;
+    scheduler_.reset();
+    probes_.clear();
+    latency_.reset();
+    compiler_output_.reset();
+
+    logger()->info("[Manager::stop_pipeline] Pipeline stopped successfully");
+    operation.set_outcome(holoflow::runtime::tracing::Outcome::Success);
+    emit stop_pipeline_success();
+  } catch (const std::exception &e) {
+    stop_zernike_history();
+    const QString msg = QString("Failed to stop pipeline: %1").arg(e.what());
+    logger()->error("[Manager::stop_pipeline] {}", msg.toStdString());
+    operation.set_outcome(holoflow::runtime::tracing::Outcome::Failure);
+    emit stop_pipeline_failure(msg);
+  }
+}
+
+void Manager::stop_live_pipeline() {
+  {
+    ScopedTrace scope("Request Scheduler Stop");
+    scheduler_->request_stop();
+  }
+  {
+    ScopedTrace scope("Wait for Scheduler Stop");
+    scheduler_->wait();
+  }
+#if defined(_WIN32)
+  uninstall_windows_crash_handler();
+#endif
+  stop_zernike_history();
+
+  {
+    ScopedTrace scope("Stop Metrics Updates");
+    stop_metrics_updates();
+  }
+  {
+    ScopedTrace scope("Stop Event Polling");
+    stop_event_polling();
+  }
+}
+
+void Manager::pause_pipeline() {
+  OperationTrace operation("pause");
+  logger()->info("[Manager::pause_pipeline] Stopping pipeline...");
+  std::unique_lock lock(mtx_, std::defer_lock);
+  {
+    ScopedTrace scope("Acquire Manager Lock");
+    lock.lock();
+  }
+
+  if (!scheduler_ || !scheduler_->is_running()) {
+    const QString msg = "Pipeline is not running";
+    logger()->error("[Manager::pause_pipeline] {}", msg.toStdString());
     operation.set_outcome(holoflow::runtime::tracing::Outcome::Failure);
     emit stop_pipeline_failure(msg);
     return;
@@ -537,13 +609,13 @@ void Manager::stop_pipeline() {
       stop_event_polling();
     }
 
-    logger()->info("[Manager::stop_pipeline] Pipeline stopped successfully");
+    logger()->info("[Manager::pause_pipeline] Pipeline stopped successfully");
     operation.set_outcome(holoflow::runtime::tracing::Outcome::Success);
     emit stop_pipeline_success();
   } catch (const std::exception &e) {
     stop_zernike_history();
-    const QString msg = QString("Failed to stop pipeline: %1").arg(e.what());
-    logger()->error("[Manager::stop_pipeline] {}", msg.toStdString());
+    const QString msg = QString("Failed to pause pipeline: %1").arg(e.what());
+    logger()->error("[Manager::pause_pipeline] {}", msg.toStdString());
     operation.set_outcome(holoflow::runtime::tracing::Outcome::Failure);
     emit stop_pipeline_failure(msg);
   }
@@ -589,7 +661,7 @@ void Manager::resume_pipeline() {
 }
 
 void Manager::update_recording_path(const std::string &new_path) {
-  if (!scheduler_)
+  if (!scheduler_ || !scheduler_->is_running())
     return;
 
   logger()->info("[Manager::update_recording_path] updating recording path: {}", new_path);
@@ -598,11 +670,73 @@ void Manager::update_recording_path(const std::string &new_path) {
       {"record_path", new_path},
   };
 
+  if (!scheduler_ || !scheduler_->is_running()) {
+    return;
+  }
   if (!scheduler_->ui_try_send(get_record_node_name(), std::move(payload))) {
     logger()->error("[Manager::update_recording_path] Failed to update recording path");
     // TODO change event type
     emit raw_record_started_failure("Failed to update recording path");
     return;
+  }
+}
+
+void Manager::update_cut_ranges(const Settings &settings) {
+  if (!scheduler_ || !scheduler_->is_running() || !s_.view_3d_cuts ||
+      !only_cut_ranges_changed(s_, settings)) {
+    update_pipeline(settings);
+    return;
+  }
+
+  auto payload    = nlohmann::json(holotask::syncs::SpectralCutsRanges{
+      settings.time_x_begin, settings.time_x_end, settings.time_y_begin, settings.time_y_end,
+      settings.time_z_begin, settings.time_z_end});
+  payload["type"] = "set_cut_ranges";
+  if (!scheduler_->ui_try_send(kCutsNodeName, std::move(payload))) {
+    logger()->warn("[Manager::update_cut_ranges] cuts node unreachable, rebuilding the graph");
+    update_pipeline(settings);
+    return;
+  }
+
+  // The running graph now holds these bands: later rebuilds and resumes must keep them.
+  std::lock_guard lock(mtx_);
+  s_ = settings;
+}
+
+void Manager::update_focus(float z) {
+  if (!scheduler_ || !scheduler_->is_running())
+    return;
+
+  std::vector<std::string> nodes;
+  bool                     has_focus_method = false;
+  {
+    std::lock_guard lock(mtx_);
+    s_.spacial_z = z;
+    const std::string_view kind =
+        s_.spacial_method == SpacialMethod::ANGULAR_SPECTRUM      ? "AngularSpectrum"
+        : s_.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION ? "FresnelDiffraction"
+                                                                  : "";
+    has_focus_method = !kind.empty();
+    if (has_focus_method) {
+      const auto [begin, end] = boost::vertices(spec_);
+      for (auto vertex = begin; vertex != end; ++vertex) {
+        const auto &node = spec_[*vertex];
+        if (node.kind == kind)
+          nodes.push_back(node.name);
+      }
+    }
+  }
+
+  if (nodes.empty()) {
+    if (has_focus_method)
+      logger()->warn("[Manager::update_focus] no focus node found for the current spatial method");
+    return;
+  }
+
+  for (const auto &node : nodes) {
+    auto payload = nlohmann::json{{"type", "focus_update"}, {"z", z}};
+    if (!scheduler_->ui_try_send(node, std::move(payload)))
+      logger()->warn("[Manager::update_focus] focus node '{}' unreachable", node);
   }
 }
 
@@ -663,23 +797,15 @@ void Manager::update_pipeline(const Settings &settings) {
   } catch (const std::exception &e) {
     stop_zernike_history(true);
     settings_dirty_ = true;
-    if (compiler_output_ != nullptr) {
-      try {
-        run_compiled_graph();
-        logger()->warn("[Manager::update_pipeline] New graph failed; resumed previous graph: {}",
-                       e.what());
-      } catch (const std::exception &resume_error) {
-        logger()->error("[Manager::update_pipeline] Failed to resume previous graph: {}",
-                        resume_error.what());
-      }
-    } else {
-      // Compilation consumes the previous graph, so a failed compile leaves playback stopped.
-      stop_metrics_updates();
-      stop_event_polling();
-#if defined(_WIN32)
-      uninstall_windows_crash_handler();
-#endif
+    if (scheduler_ && scheduler_->is_running()) {
+      scheduler_->request_stop();
+      scheduler_->wait();
     }
+    stop_metrics_updates();
+    stop_event_polling();
+#if defined(_WIN32)
+    uninstall_windows_crash_handler();
+#endif
 
     const QString msg = QString("Failed to update pipeline: %1").arg(e.what());
     logger()->error("[Manager::update_pipeline] {}", msg.toStdString());
@@ -717,13 +843,32 @@ void Manager::start_raw_record(std::filesystem::path record_path) {
     return;
   }
 
+  if (s_.import_source == ImportSource::HOLOFILE) {
+    nlohmann::json restart_payload{{"type", "restart_playback"}};
+    if (!scheduler_->ui_try_send("source_0", std::move(restart_payload))) {
+      logger()->error("[Manager::start_raw_record] Failed to enqueue playback restart event");
+      emit raw_record_started_failure("Failed to enqueue playback restart event");
+      return;
+    }
+  }
+
   auto payload = nlohmann::json{
       {"type", "start_recording"},
       {"record_path", record_path},
   };
 
+  if (s_.recording_motion_compensation &&
+      !scheduler_->ui_try_send("registration", nlohmann::json{{"type", "start_recording"},
+                                                              {"record_path", record_path}})) {
+    logger()->error("[Manager::start_raw_record] Failed to enqueue registration start event");
+    emit raw_record_started_failure("Failed to start motion compensation");
+    return;
+  }
+
   // Send the recording event to the UI message queue inside the scheduler
   if (!scheduler_->ui_try_send(get_record_node_name(), std::move(payload))) {
+    if (s_.recording_motion_compensation)
+      (void)scheduler_->ui_try_send("registration", nlohmann::json{{"type", "stop_recording"}});
     logger()->error("[Manager::start_raw_record] Failed to enqueue start_recording event");
     emit raw_record_started_failure("Failed to enqueue start_recording event");
     return;
@@ -738,21 +883,24 @@ void Manager::start_raw_record(std::filesystem::path record_path) {
 void Manager::stop_raw_record() {
   std::lock_guard lock(mtx_);
   if (!scheduler_ || !scheduler_->is_running()) {
-    emit raw_record_stopped_failure("Pipeline is not running");
+    emit raw_record_stopped_failure("Pipeline is not running", std::nullopt);
     return;
   }
 
   if (!raw_recording_active_) {
-    emit raw_record_stopped_failure("No active recording to stop");
+    emit raw_record_stopped_failure("No active recording to stop", std::nullopt);
     return;
   }
 
   nlohmann::json payload{{"type", "stop_recording"}};
   if (!scheduler_->ui_try_send(get_record_node_name(), std::move(payload))) {
     logger()->error("[Manager::stop_raw_record] Failed to enqueue stop_recording event");
-    emit raw_record_stopped_failure("Failed to enqueue stop_recording event");
+    emit raw_record_stopped_failure("Failed to enqueue stop_recording event", std::nullopt);
     return;
   }
+  if (s_.recording_motion_compensation &&
+      !scheduler_->ui_try_send("registration", nlohmann::json{{"type", "stop_recording"}}))
+    logger()->error("[Manager::stop_raw_record] Failed to enqueue registration stop event");
 
   raw_recording_active_ = false;
   logger()->info("[Manager::stop_raw_record] Stop request enqueued");
@@ -792,6 +940,14 @@ void Manager::stop_metrics_updates() {
 }
 
 void Manager::poll_metrics() {
+  size_t free_vram = 0, total_vram = 0;
+  if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) {
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = static_cast<DWORD>(sizeof(memory));
+    if (GlobalMemoryStatusEx(&memory))
+      emit memory_metrics_updated(total_vram - free_vram, total_vram,
+                                  memory.ullTotalPhys - memory.ullAvailPhys, memory.ullTotalPhys);
+  }
   if (!scheduler_ || !scheduler_->is_running()) {
     emit metrics_updated(0.0, 0.0, -1.0, -1.0);
     return;
@@ -803,6 +959,10 @@ void Manager::poll_metrics() {
   const auto  fps      = [&](const std::string &id) {
     return probes_.at(id)->sample(counts.at(id).get<uint64_t>(), now).at("fps").get<double>();
   };
+  if (!s_.has_regular_preview_stride()) {
+    emit metrics_updated(fps("input_fps"), fps("output_fps"), -1.0, -1.0);
+    return;
+  }
   const auto latency = latency_->sample(now);
   const auto mean_ms = [&](const char *key) {
     const auto &stats = latency.at(key);
@@ -842,7 +1002,7 @@ void Manager::poll_events() {
       size_t elapsed_time   = event->data.value("elapsed_time", 0);
       emit   update_record(id, frame_recorded, writing_speed, elapsed_time);
     } else if (type == "acquisition_update") {
-      size_t frame_acquired = event->data.value("frame_acquired", 0);
+      size_t frame_acquired = event->data.value("frame_acquired", size_t{0});
       size_t id             = event->data.value("id", 0); // assume that the id exists and is valid
       emit   update_acquisition(id, frame_acquired);
     } else if (type == "record_flushing_finished") {
@@ -860,6 +1020,10 @@ void Manager::poll_events() {
       }
 
       if (should_emit) {
+        if (s_.recording_motion_compensation &&
+            !scheduler_->ui_try_send("registration", nlohmann::json{{"type", "stop_recording"}}))
+          logger()->error(
+              "[Manager::poll_events] Failed to enqueue registration stop after completion");
         logger()->info("[Manager::poll_events] Recording finished successfully");
         emit raw_record_stopped_success();
       }
@@ -868,21 +1032,22 @@ void Manager::poll_events() {
           event->data.value("message", std::string{"Recording failed for an unknown reason"});
       size_t            id = event->data.value("id", 0); // assume that the id exists and is valid
       const std::string path_str = event->data.value("path", std::string{});
-      bool              should_emit{false};
 
       {
         std::lock_guard lock(mtx_);
         if (raw_recording_active_) {
           raw_recording_active_ = false;
-          should_emit           = true;
         }
       }
 
-      logger()->error("[Manager::poll_events] Recording {} failed: {}", id, path_str, message);
+      logger()->error("[Manager::poll_events] Recording {} at {} failed: {}", id, path_str,
+                      message);
 
-      if (should_emit) {
-        emit raw_record_stopped_failure(QString::fromStdString(message));
+      if (s_.recording_motion_compensation &&
+          !scheduler_->ui_try_send("registration", nlohmann::json{{"type", "stop_recording"}})) {
+        logger()->error("[Manager::poll_events] Failed to enqueue registration stop after failure");
       }
+      emit raw_record_stopped_failure(QString::fromStdString(message), id);
     }
   }
 }
@@ -961,8 +1126,10 @@ void Manager::build_and_run(bool reuse_file_graph) {
   Compiler compiler(registry_, config);
   {
     ScopedTrace scope("Compile Pipeline");
-    auto        previous = reuse_file_graph ? std::move(compiler_output_) : nullptr;
-    compiler_output_     = compiler.compile(spec_, std::move(previous));
+    if (!reuse_file_graph)
+      compiler_output_.reset(); // Release exclusive camera handles before creating the next graph.
+    compiler_output_        = compiler.compile(spec_, std::move(compiler_output_));
+    effective_source_batch_ = planned_source_batch_;
   }
   if (compiler_output_ && !log_root_.empty()) {
     ScopedTrace dump("Dump Compiled Graph");
@@ -1140,7 +1307,9 @@ void Manager::build_graph_spec(const std::filesystem::path &log_dir) {
     }
     {
       ScopedTrace scope("Build Graph Nodes");
-      spec_ = builder->build();
+      spec_                 = builder->build();
+      planned_frame_bytes_  = builder->frame_bytes();
+      planned_source_batch_ = std::max<std::size_t>(1, builder->effective_source_batch());
     }
   } catch (const std::exception &e) {
     std::string diagnostic_status;

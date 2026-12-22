@@ -24,7 +24,7 @@ file(GLOB_RECURSE HOLOTASK_PRIVATE_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.hxx
 )
 
-file(GLOB_RECURSE HOLOTASK_SOURCES
+file(GLOB_RECURSE HOLOTASK_SOURCES CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu
 )
@@ -71,6 +71,7 @@ target_link_libraries(${TARGET}
     curaii
     holofile
     holoflow
+    holocam
     spdlog::spdlog
     nlohmann_json::nlohmann_json
     Boost::graph

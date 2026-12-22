@@ -41,7 +41,10 @@ GraphBuilderTracer::TDesc GraphBuilderTracer::measure_preview(const TDesc &image
                                                               size_t       frames_per_packet,
                                                               size_t       average_packets,
                                                               size_t       discard_first,
-                                                              bool         sensor_correction) {
+                                                              bool         sensor_correction,
+                                                              size_t       stride_frames) {
+  if (!stride_frames)
+    stride_frames = frames_per_packet;
   const auto output =
       probe("output_fps", "Throughput", image, {{"axis", nullptr}, {"interval_ms", 1000}});
   // Warmup packets contribute to the first causal correction. With no
@@ -52,16 +55,17 @@ GraphBuilderTracer::TDesc GraphBuilderTracer::measure_preview(const TDesc &image
   // Keep the entire window (including any delayed-reader lag) plus room for
   // queued batches. Bound timestamp storage at 64 MiB for extreme settings.
   HOLOVIBES_CHECK(input_batch_size_ > 0);
-  const size_t history_frames  = (average_packets + discard_first - first) * frames_per_packet;
+  const size_t history_frames =
+      frames_per_packet + (average_packets + discard_first - first - 1) * stride_frames;
   const size_t history_batches = 1 + (history_frames - 1) / input_batch_size_;
   g_[ingress_vertex_].settings["history_batches"] =
       std::min<size_t>(history_batches + 8192, 8 * 1024 * 1024);
 
   return probe("latency", "LatencyEnd", output,
                {{"source_node_id", "ingress"},
-                {"first_frame", first * frames_per_packet},
-                {"window_frames", span * frames_per_packet},
-                {"stride_frames", frames_per_packet},
+                {"first_frame", first * stride_frames},
+                {"window_frames", frames_per_packet + (span - 1) * stride_frames},
+                {"stride_frames", stride_frames},
                 {"interval_ms", 1000}});
 }
 
@@ -90,18 +94,18 @@ std::vector<holoflow::core::TDesc> GraphBuilderTracer::to_core_descs(std::span<c
   return out;
 }
 
-std::string GraphBuilderTracer::failure_graph_dot(
-    const holoflow::core::GraphSpecDumpPreferences &prefs) const {
+std::string
+GraphBuilderTracer::failure_graph_dot(const holoflow::core::GraphSpecDumpPreferences &prefs) const {
   if (!inference_failure_) {
     return {};
   }
 
-  const auto &failure = *inference_failure_;
-  const auto &node    = g_[failure.vertex];
+  const auto        &failure = *inference_failure_;
+  const auto        &node    = g_[failure.vertex];
   std::ostringstream label;
   label << node.name << " (" << node.kind << ")\nInference failed: " << failure.message;
   for (size_t i = 0; i < failure.inputs.size(); ++i) {
-    const auto &input = failure.inputs[i];
+    const auto                 &input = failure.inputs[i];
     const holoflow::core::TDesc contiguous{input.shape, input.dtype, input.mem_loc, input.offset};
     label << "\nInput " << i << ": shape=" << nlohmann::json(input.shape)
           << ", dtype=" << holoflow::core::to_string(input.dtype)
@@ -111,7 +115,7 @@ std::string GraphBuilderTracer::failure_graph_dot(
           << ", offset=" << input.offset;
   }
 
-  auto dot = holoflow::core::to_dot(g_, prefs);
+  auto       dot = holoflow::core::to_dot(g_, prefs);
   const auto end = dot.rfind('}');
   if (end == std::string::npos) {
     return {};

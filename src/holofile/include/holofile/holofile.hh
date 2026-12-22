@@ -136,10 +136,10 @@ public:
   Writer(Writer &&) noexcept;
   Writer &operator=(Writer &&) noexcept;
 
-  void   write_frames(const uint8_t *data, std::size_t frame_count);
-  void   write_footer();
+  void write_frames(const uint8_t *data, std::size_t frame_count);
+  void write_footer();
 
-  void flush();
+  void   flush();
   size_t tell() const;
 
 private:

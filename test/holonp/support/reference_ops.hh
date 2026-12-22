@@ -23,11 +23,11 @@ namespace holonp_test {
 // -------------------------------------------------------------------------------------------------
 
 struct ReferenceInput {
-  std::string                        op;
-  size_t                             n_outputs = 1;
-  std::vector<holoflow::core::TDesc> input_descs;
+  std::string                         op;
+  size_t                              n_outputs = 1;
+  std::vector<holoflow::core::TDesc>  input_descs;
   std::vector<std::vector<std::byte>> input_bytes;
-  nlohmann::json                     settings = nlohmann::json::object();
+  nlohmann::json                      settings = nlohmann::json::object();
 };
 
 struct ReferenceOutput {

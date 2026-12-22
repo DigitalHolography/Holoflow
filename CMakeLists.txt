@@ -88,9 +88,11 @@ project_options(
 
 find_package(EGrabber)
 find_package(Qt6 REQUIRED COMPONENTS Core Widgets Gui Network OpenGL OpenGLWidgets Graphs Svg SvgWidgets)
-qt_standard_project_setup()
 
 add_subdirectory(external)
+
+# The Qt dependency sets up its own code generation. Apply Qt defaults to our targets.
+qt_standard_project_setup()
 add_subdirectory(src)
 
 if(ENABLE_TESTING)

@@ -15,6 +15,8 @@
 #pragma once
 
 #include <QObject>
+#include <QStringList>
+#include <atomic>
 #include <concepts>
 #include <filesystem>
 #include <map>
@@ -70,6 +72,9 @@ public:
   /// @brief Requests a stop and waits for the pipeline to halt cleanly.
   void stop_pipeline();
 
+  /// @brief Requests a pause and waits for the pipeline to halt cleanly.
+  void pause_pipeline();
+
   /// @brief Restarts execution from the retained compiled graph and task state.
   void resume_pipeline();
 
@@ -107,7 +112,16 @@ public:
   /// @brief Emits Graphviz DOT for the current compiled pipeline graph.
   void request_compiled_graph_visualization();
 
-  void update_recording_path(const std::string& new_path);
+  void update_recording_path(const std::string &new_path);
+
+  /// @brief Moves the 3D cut bands of the running graph without rebuilding it.
+  ///
+  /// Only valid when `settings` differs from the running ones by its cut ranges and the 3D cuts
+  /// are open. Falls back to update_pipeline() when the graph cannot take the new bands.
+  void update_cut_ranges(const Settings &settings);
+
+  /// @brief Updates propagation distance without rebuilding the running pipeline.
+  void update_focus(float z);
 
 signals:
   // Lifecycle signals
@@ -123,12 +137,14 @@ signals:
   // Metric signals
   // A negative latency indicates there were no matched outputs this interval.
   void metrics_updated(double input_fps, double output_fps, double oldest_ms, double newest_ms);
+  void memory_metrics_updated(qulonglong used_vram, qulonglong total_vram, qulonglong used_ram,
+                              qulonglong total_ram);
 
   // Recording signals
   void raw_record_started_success();
   void raw_record_started_failure(const QString &error);
   void raw_record_stopped_success();
-  void raw_record_stopped_failure(const QString &error);
+  void raw_record_stopped_failure(const QString &error, std::optional<size_t> id);
 
   // record monitor signals
   void update_record(size_t id, size_t recorded_frames, size_t writing_speed, size_t elapsed_time);
@@ -175,31 +191,37 @@ private:
   void dump_windows_crash_graph(unsigned long exception_code) noexcept;
 #endif
 
-  const std::string& get_record_node_name();
+  const std::string &get_record_node_name();
+
+  /// Stop the running live graph and its polling; the compiled graph is kept for a resume.
+  void stop_live_pipeline();
 
   // --- UI Elements ---
-  ui::AutoFocusWidget      *autofocus_widget_;
-  ui::TensorDisplayWidget  *xy_processed_widget_;
-  ui::TensorDisplayWidget  *xz_processed_widget_;
-  ui::TensorDisplayWidget  *yz_processed_widget_;
-  ui::TensorDisplayWidget  *xy_raw_widget_;
-  ui::TensorDisplayWidget  *raw_spectrum_widget_;
-  ui::TensorDisplayWidget  *processed_spectrum_widget_;
-  ui::TensorDisplayWidget  *shack_hartmann_widget_;
-  ui::TensorDisplayWidget  *shack_hartmann_xcorr_widget_;
-  ui::TensorDisplayWidget  *registration_xcorr_widget_;
-  ui::TensorDisplayWidget  *zernike_phase_widget_;
-  ui::ZernikeHistoryWidget *zernike_history_widget_;
+  ui::AutoFocusWidget                                 *autofocus_widget_;
+  ui::TensorDisplayWidget                             *xy_processed_widget_;
+  ui::TensorDisplayWidget                             *xz_processed_widget_;
+  ui::TensorDisplayWidget                             *yz_processed_widget_;
+  ui::TensorDisplayWidget                             *xy_raw_widget_;
+  ui::TensorDisplayWidget                             *raw_spectrum_widget_;
+  ui::TensorDisplayWidget                             *processed_spectrum_widget_;
+  ui::TensorDisplayWidget                             *shack_hartmann_widget_;
+  ui::TensorDisplayWidget                             *shack_hartmann_xcorr_widget_;
+  ui::TensorDisplayWidget                             *registration_xcorr_widget_;
+  ui::TensorDisplayWidget                             *zernike_phase_widget_;
+  ui::ZernikeHistoryWidget                            *zernike_history_widget_;
   std::shared_ptr<ui::SignalHistoryDispatcherProvider> history_dispatchers_;
 
   // --- State & Configuration ---
-  Settings s_;
-  int      src_width_  = 0;
-  int      src_height_ = 0;
+  Settings    s_;
+  std::size_t planned_frame_bytes_    = 0;
+  std::size_t effective_source_batch_ = 1;
+  std::size_t planned_source_batch_   = 1;
+  int         src_width_              = 0;
+  int         src_height_             = 0;
 
   GraphSpecDumpPreferences     graph_spec_dump_prefs_     = {};
   GraphCompiledDumpPreferences graph_compiled_dump_prefs_ = {};
-  std::filesystem::path         log_root_;
+  std::filesystem::path        log_root_;
 
   /// @brief Enables the main branch's pipeline debug dumps and compiler tracing.
   bool dump_debug_graphs_ = true;

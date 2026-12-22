@@ -14,9 +14,13 @@
 
 #pragma once
 
+#include <array>
 #include <filesystem>
+#include <numeric>
 #include <optional>
+#include <string>
 #include <variant>
+#include <vector>
 
 namespace holovibes::pipeline {
 
@@ -26,6 +30,8 @@ enum class ImportSource {
   AMETEK_S991_EURESYS_COAXLINK_QSFP,
   HOLOFILE,
 };
+
+const char *to_string(ImportSource src);
 
 enum class LoadMethod {
   READ_LIVE,
@@ -63,14 +69,29 @@ enum class MomentType {
   M2,
 };
 
+enum class ManualQueueIndex : std::size_t {
+  RawDisplay,
+  GpuInput,
+  TimeFrequencyInput,
+  TimingDualReader,
+  AberrationCorrection,
+  ShackHartmannDisplay,
+  ShackHartmannXcorrDisplay,
+  ZernikeCoefficientsDisplay,
+  ZernikePhaseDisplay,
+  SpatialContrastGpuInput,
+  ProcessedRecording,
+  ProcessedDisplay,
+  SlidingAverage,
+  Count,
+};
+inline constexpr std::size_t kManualQueueDepthCount =
+    static_cast<std::size_t>(ManualQueueIndex::Count);
+
 struct Settings {
   // Advanced
-  int cpu_in_size;
-  int gpu_in_size;
-  int cpu_rec_size;
-  int cpu_out_size;
-  int gpu_out_size;
-  int time_accumulation;
+  std::array<int, kManualQueueDepthCount> manual_queue_depths{};
+  int                                     time_accumulation;
 
   // Import
   ImportSource          import_source;
@@ -127,9 +148,21 @@ struct Settings {
 
   // Post-processing
   int         pp_fps;
-  bool        pp_fft_shift;
+  bool        pp_fft_shift = false;
   bool        pp_flatfield;
   float       pp_flatfield_cutoff_period_m;
+  bool        pp_spatial_contrast;
+  bool        pp_local_pca          = false;
+  int         local_pca_width_x     = 32;
+  int         local_pca_width_y     = 32;
+  int         local_pca_stride_x    = 16;
+  int         local_pca_stride_y    = 16;
+  float       local_pca_rank_factor = 1.f;
+  int         pp_spatial_contrast_window_size;
+  int         pp_spatial_contrast_dimensions     = 2;
+  int         pp_spatial_contrast_method         = 0;
+  float       pp_spatial_contrast_display_max    = 0.75f;
+  bool        pp_spatial_contrast_invert_display = false;
   int         pp_accumulation;
   bool        pp_convolution;
   std::string pp_convolution_path;
@@ -145,10 +178,12 @@ struct Settings {
   RecordingMethod       recording_method;
   std::filesystem::path recording_path;
   int                   recording_count;
-  std::string           recording_format           = "holo";
-  std::string           recording_codec            = "mpeg4";
-  std::string           recording_resize_algorithm = "CpuBilinear";
-  int                   recording_queue_count;
+  std::string           recording_format              = "holo";
+  std::string           recording_codec               = "mpeg4";
+  bool                  recording_motion_compensation = false;
+  float                 recording_motion_compensation_radius = 0.9f;
+  std::string           recording_resize_algorithm    = "CpuBilinear";
+  int                   recording_queue_count         = 3;
 
   // Auto-focus
   bool             autofocus_enabled;
@@ -165,11 +200,31 @@ struct Settings {
     return static_cast<double>(time_stride) / input_sampling_frequency_hz;
   }
 
+  // TemporalWindow skips windows crossing a file wrap. Its reachable start offsets
+  // are multiples of gcd(cycle, stride). A fixed-stride latency probe is accurate
+  // only if even the last reachable offset leaves room for a complete window.
+  [[nodiscard]] bool has_regular_preview_stride() const {
+    if (view_type == ViewType::RAW || import_source != ImportSource::HOLOFILE ||
+        !(pp_local_pca || (pp_spatial_contrast && pp_spatial_contrast_dimensions != 2)) ||
+        load_batch <= 0 || load_end <= load_begin)
+      return true;
+    const auto cycle = (load_end - load_begin) / load_batch * load_batch;
+    return !cycle || std::gcd(cycle, time_stride) >= time_window;
+  }
+
   [[nodiscard]] bool can_use_camera_record() const {
     return recording_format == "holo" && recording_method == RecordingMethod::RAW &&
-           (import_source == ImportSource::AMETEK_S711_EURESYS_COAXLINK_QSFP ||
-            import_source == ImportSource::AMETEK_S991_EURESYS_COAXLINK_QSFP);
+           (import_source != ImportSource::HOLOFILE);
   }
+
+  bool operator==(const Settings &) const = default;
 };
+
+/// True when `before` and `after` differ only in the X, Y and Z ranges of the cuts.
+bool only_cut_ranges_changed(const Settings &before, const Settings &after);
+
+/// Number of planes along the time transform output axis, which is the depth axis of the 3D cuts:
+/// the frequency bins of an FFT or RFFT, or the components of a Global PCA.
+int time_transform_depth(const Settings &settings);
 
 } // namespace holovibes::pipeline

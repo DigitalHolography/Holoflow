@@ -13,12 +13,16 @@
 // limitations under the License.
 
 #include "holonp/rfft.hh"
+#include "utils/fft_common.hh"
 #include "utils/tensor_common.hh"
 
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 #include <cuComplex.h>
 
@@ -69,6 +73,20 @@ inline float norm_scale(FftNorm norm, size_t n_fft) {
   return static_cast<float>(1.0 / std::sqrt(n));
 }
 
+/// Load callback reading a U8 or U16 sample as a float, so camera integers go into the RFFT
+/// without a separate conversion pass.
+std::vector<char> load_integer_as_real_lto(holoflow::core::DType dtype) {
+  const std::string src = R"(
+__device__ float load_integer_as_real_callback(
+    void *data, unsigned long long offset, void *callerInfo, void *sharedPtr) {
+  return static_cast<float>(((const )" +
+                          std::string{real_sample_type(dtype)} + R"( *)data)[offset]);
+}
+)";
+
+  return compile_fft_callback_lto(src, "load_integer_as_real_callback.cu");
+}
+
 __global__ void scale_cf32_kernel(cuFloatComplex *__restrict__ data, std::int64_t n, float scale) {
   const std::int64_t idx =
       static_cast<std::int64_t>(blockIdx.x) * blockDim.x + static_cast<std::int64_t>(threadIdx.x);
@@ -82,10 +100,11 @@ class RFFT : public holoflow::core::ISyncTask {
 public:
   RFFT(RFFTSettings settings, holoflow::core::TDesc idesc, curaii::CufftHandle &&plan,
        size_t total_out, size_t n_fft, size_t exec_count, size_t exec_in_stride,
-       size_t exec_out_stride, cudaStream_t stream)
+       size_t exec_out_stride, cudaStream_t stream, std::vector<char> load_lto)
       : settings_(std::move(settings)), idesc_(std::move(idesc)), plan_(std::move(plan)),
         total_out_(total_out), n_fft_(n_fft), exec_count_(exec_count),
-        exec_in_stride_(exec_in_stride), exec_out_stride_(exec_out_stride), stream_(stream) {}
+        exec_in_stride_(exec_in_stride), exec_out_stride_(exec_out_stride), stream_(stream),
+        load_lto_(std::move(load_lto)) {}
 
   holoflow::core::OpResult execute(holoflow::core::SyncCtx &ctx) override;
 
@@ -108,6 +127,7 @@ private:
   size_t                exec_in_stride_;
   size_t                exec_out_stride_;
   cudaStream_t          stream_;
+  std::vector<char>     load_lto_;
 };
 
 } // namespace
@@ -116,11 +136,13 @@ holoflow::core::OpResult RFFT::execute(holoflow::core::SyncCtx &ctx) {
   auto *idata = ctx.inputs[0].data();
   auto *odata = ctx.outputs[0].data();
 
-  auto *in  = reinterpret_cast<float *>(idata);
-  auto *out = reinterpret_cast<cuFloatComplex *>(odata);
+  // U8 and U16 inputs are read by the load callback, which casts the pointer back to its type.
+  auto      *in   = static_cast<std::byte *>(idata);
+  auto      *out  = reinterpret_cast<cuFloatComplex *>(odata);
+  const auto item = holoflow::core::size_of(idesc_.dtype);
 
   for (size_t i = 0; i < exec_count_; ++i) {
-    auto *in_ptr  = in + i * exec_in_stride_;
+    auto *in_ptr  = reinterpret_cast<cufftReal *>(in + i * exec_in_stride_ * item);
     auto *out_ptr = out + i * exec_out_stride_;
     CUFFT_CHECK(cufftExecR2C(plan_.get(), in_ptr, out_ptr));
   }
@@ -146,7 +168,7 @@ holoflow::core::InferResult RFFTFactory::infer(std::span<const holoflow::core::T
 
   check(idesc.mem_loc == holoflow::core::MemLoc::Device, "only Device tensors are supported");
   check(utils::is_c_contiguous(idesc), "input must be C-contiguous");
-  check(idesc.dtype == holoflow::core::DType::F32, "input dtype must be F32");
+  check(is_real_fft_input(idesc.dtype), "input dtype must be U8, U16 or F32");
 
   const int ndim = static_cast<int>(idesc.shape.size());
   check(ndim > 0, "input ndim must be > 0");
@@ -157,6 +179,15 @@ holoflow::core::InferResult RFFTFactory::infer(std::span<const holoflow::core::T
 
   const auto total = utils::product_shape(idesc.shape);
   check(total > 0, "input tensor has zero elements");
+
+  // cuFFT needs aligned input pointers, so integer samples are transformed in one call from the
+  // start of the buffer: every axis before the transform axis must have size 1.
+  if (idesc.dtype == holoflow::core::DType::U8 || idesc.dtype == holoflow::core::DType::U16) {
+    for (int i = 0; i < axis; ++i) {
+      check(idesc.shape[static_cast<size_t>(i)] == 1,
+            "U8/U16 input needs size 1 on every axis before the transform axis");
+    }
+  }
 
   const auto n_fft = idesc.shape[static_cast<size_t>(axis)];
   check(n_fft > 0, "invalid FFT length");
@@ -253,6 +284,12 @@ RFFTFactory::create(std::span<const holoflow::core::TDesc> input_descs,
 
   curaii::CufftHandle plan;
   CUFFT_CHECK(cufftSetStream(plan.get(), ctx.stream));
+  std::vector<char> load_lto;
+  if (idesc.dtype != holoflow::core::DType::F32) {
+    load_lto = load_integer_as_real_lto(idesc.dtype);
+    CUFFT_CHECK(cufftXtSetJITCallback(plan.get(), "load_integer_as_real_callback", load_lto.data(),
+                                      load_lto.size(), CUFFT_CB_LD_REAL, nullptr));
+  }
   CUFFT_CHECK(cufftMakePlanMany(plan.get(), rank, n, inembed, istride, idist, onembed, ostride,
                                 odist, CUFFT_R2C, batch_i, &work_size));
 
@@ -260,7 +297,7 @@ RFFTFactory::create(std::span<const holoflow::core::TDesc> input_descs,
 
   return std::unique_ptr<holoflow::core::ISyncTask>(
       new RFFT(settings, idesc, std::move(plan), total_out, n_fft, exec_count, exec_in_stride,
-               exec_out_stride, ctx.stream));
+               exec_out_stride, ctx.stream, std::move(load_lto)));
 }
 
 std::unique_ptr<holoflow::core::ISyncTask>

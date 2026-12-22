@@ -37,6 +37,14 @@ if(NOT _locked STREQUAL "0")
 endif()
 
 set(CPACK_HOLOFLOW_PACKAGE_OUTPUT "${CPACK_PACKAGE_DIRECTORY}")
+# Separate staging directories can still publish to the same installer path.
+file(MAKE_DIRECTORY "${CPACK_HOLOFLOW_PACKAGE_OUTPUT}")
+set(_output_lock "${CPACK_HOLOFLOW_PACKAGE_OUTPUT}/${CPACK_PACKAGE_FILE_NAME}.lock")
+file(LOCK "${_output_lock}" GUARD PROCESS TIMEOUT 0 RESULT_VARIABLE _locked)
+if(NOT _locked STREQUAL "0")
+    message(FATAL_ERROR "Could not lock installer output '${_output_lock}': ${_locked}")
+endif()
+
 set(CPACK_PACKAGE_DIRECTORY "${_work_directory}")
 list(APPEND CPACK_PRE_BUILD_SCRIPTS "${CMAKE_CURRENT_LIST_DIR}/CheckNSISPaths.cmake")
 list(APPEND CPACK_POST_BUILD_SCRIPTS "${CMAKE_CURRENT_LIST_DIR}/CopyNSISPackage.cmake")

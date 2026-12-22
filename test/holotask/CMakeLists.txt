@@ -31,17 +31,30 @@ set(SOURCES
     pca_test.cu
     pca_pipeline_test.cu
     pct_clip_test.cu
+    registration_test.cu
     shack_hartmann_test.cu
     sliding_average_test.cu
     prequeue_test.cu
+    spatial_contrast_test.cu
+    local_pca_test.cu
     section_cuda_graph_reference_test.cu
     zernike_defocus_z_prop_test.cc
+    spectral_cuts_test.cu
+    volume_slice_test.cu
     zernike_phase_test.cu
     ../holonp/support/tensor_test_buffer.cc
     ../holonp/support/sync_task_runner.cc
 )
 
 add_executable(${TARGET} ${SOURCES})
+
+if(EGrabber_FOUND)
+    target_sources(${TARGET} PRIVATE camera_buffer_queue_test.cc)
+    set_source_files_properties(camera_buffer_queue_test.cc PROPERTIES
+        COMPILE_DEFINITIONS HOLOCAM_HAS_EGRABBER
+        INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/src/holocam/src"
+    )
+endif()
 
 target_include_directories(${TARGET}
     PRIVATE
@@ -83,10 +96,12 @@ holoflow_discover_tests(${TARGET}
     FILTER "-*Performance*"
 )
 
+# Refresh performance discovery when batching changes the registration order.
 holoflow_discover_tests(${TARGET}
     LABELS performance
     TIMEOUT 180
     RESOURCE_LOCK "${HOLOFLOW_GPU_RESOURCE_LOCKS}"
     FILTER "*Performance*"
     PREFIX "performance::"
+    DISCOVERY_MODE PRE_TEST
 )

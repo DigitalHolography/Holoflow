@@ -15,6 +15,9 @@
 #pragma once
 
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "holoflow/core/graph_spec.hh"
 #include "holoflow/runtime/graph_display.hh"
@@ -26,6 +29,9 @@ class Registry;
 namespace holovibes::pipeline {
 
 struct Settings;
+
+/// Node of the 3D cuts: it takes "set_cut_ranges" events, so the X, Y and Z bands move live.
+inline constexpr const char *kCutsNodeName = "cuts";
 
 // GraphBuilder defines the holographic computation pipeline.
 //
@@ -43,10 +49,12 @@ public:
   GraphBuilder &operator=(const GraphBuilder &) = delete;
 
   holoflow::core::GraphSpec build();
+  [[nodiscard]] std::size_t frame_bytes() const noexcept;
+  [[nodiscard]] std::size_t effective_source_batch() const noexcept;
 
   /// Return the partial graph when a task rejects its input during graph construction.
-  [[nodiscard]] std::string failure_graph_dot(
-      const holoflow::core::GraphSpecDumpPreferences &prefs) const;
+  [[nodiscard]] std::string
+  failure_graph_dot(const holoflow::core::GraphSpecDumpPreferences &prefs) const;
 
 private:
   class Impl;

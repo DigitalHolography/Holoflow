@@ -16,9 +16,12 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDoubleSpinBox>
 #include <QGroupBox>
+#include <QLabel>
 #include <QSlider>
 #include <QSpinBox>
+#include <limits>
 
 #include "ui/widgets/auto_focus_widget.hh"
 
@@ -32,7 +35,6 @@ public:
 
   // Getters
   QString get_image_mode() const;
-  int     get_batch_size() const;
   int     get_time_stride() const;
   bool    is_filter_2d_enabled() const;
   int     get_filter_inner() const;
@@ -47,9 +49,24 @@ public:
   int     get_asp_padded_height() const;
   QString get_convolution() const;
   bool    is_convolution_divide() const;
+  bool    is_spatial_contrast_enabled() const;
+  bool    is_local_pca_enabled() const;
+  bool    is_3d_cuts_supported() const;
+  int     get_local_pca_kernel() const;
+  int     get_local_pca_stride() const;
+  double  get_local_pca_rank_factor() const;
+  bool    is_local_pca_rectangular() const;
+  int     get_local_pca_kernel_width() const;
+  int     get_local_pca_kernel_height() const;
+  int     get_local_pca_step_width() const;
+  int     get_local_pca_step_height() const;
+  int     get_spatial_contrast_window_size() const;
+  int     get_spatial_contrast_dimensions() const;
+  QString get_spatial_contrast_method() const;
+  double  get_spatial_contrast_display_max() const;
+  bool    is_spatial_contrast_display_inverted() const;
 
   // Setters
-  void set_batch_size(int value);
   void set_time_stride(int value);
   void set_filter_2d_enabled(bool enabled);
   void set_filter_inner(int value);
@@ -59,15 +76,29 @@ public:
   void set_time_window(int value);
   void set_lambda(int value);
   void set_focus(int value);
+  void set_focus_slider_range(int minimum, int maximum);
   void set_asp_padding_enabled(bool enabled);
   void set_asp_padded_width(int value);
   void set_asp_padded_height(int value);
   void set_convolution(const QString &kernel);
   void set_convolution_divide(bool enabled);
+  void set_spatial_contrast_mode(bool enabled, int dimensions);
+  void set_local_pca_mode(bool enabled);
+  void set_local_pca_parameters(int kernel, int stride, double rank_factor);
+  void set_local_pca_rectangular(bool value);
+  void set_local_pca_kernel_width(int value);
+  void set_local_pca_kernel_height(int value);
+  void set_local_pca_step_width(int value);
+  void set_local_pca_step_height(int value);
+  void set_spatial_contrast_window_size(int value);
+  void set_time_window_max_for_temporal_lscsi(int value);
+  void set_spatial_contrast_method(const QString &method);
+  void set_spatial_contrast_display_max(double value);
+  void set_spatial_contrast_display_inverted(bool inverted);
+  void set_spatial_contrast_appearance_locked(bool locked);
 
   // Validation
   void clear_validation_styles();
-  void mark_batch_size_invalid();
   void mark_time_stride_invalid();
   void mark_filter_2d_invalid();
   void mark_filter_inner_invalid();
@@ -77,10 +108,12 @@ public:
   void mark_asp_padding_invalid();
   void mark_time_transform_invalid();
   void mark_convolution_invalid();
+  void mark_spatial_contrast_window_invalid();
+  void mark_spatial_contrast_dimensions_invalid();
+  void mark_spatial_contrast_method_invalid();
 
   // Access to widgets for connection setup
   QComboBox       *image_combo();
-  QSpinBox        *batch_size_spin();
   QSpinBox        *time_stride_spin();
   QCheckBox       *filter_2d_check();
   QSpinBox        *filter_2d_inner_spin();
@@ -88,6 +121,11 @@ public:
   QComboBox       *space_transform_combo();
   QComboBox       *time_transform_combo();
   QSpinBox        *time_window_spin();
+  QSpinBox        *local_pca_kernel_width_spin();
+  QSpinBox        *local_pca_kernel_height_spin();
+  QSpinBox        *local_pca_step_width_spin();
+  QSpinBox        *local_pca_step_height_spin();
+  QDoubleSpinBox  *local_pca_rank_factor_spin();
   QSpinBox        *lambda_spin();
   QSpinBox        *focus_spin();
   QSlider         *focus_slider();
@@ -96,10 +134,16 @@ public:
   QSpinBox        *asp_padded_height_spin();
   QComboBox       *convolution_combo();
   QCheckBox       *convolution_divide_check();
+  QSpinBox        *spatial_contrast_window_size();
+  QComboBox       *spatial_contrast_method();
+  QDoubleSpinBox  *spatial_contrast_display_max();
   AutoFocusWidget *autofocus_widget();
 
 signals:
   void settings_changed();
+  void focus_update(int value);
+  void spatial_contrast_enabled_changed(bool enabled);
+  void spatial_contrast_display_range_changed(float minimum, float maximum);
 
 private:
   void        setup_ui();
@@ -107,9 +151,12 @@ private:
   QStringList load_available_kernels();
   void        set_angular_spectrum_enabled(bool enabled);
   void        update_asp_padding_visibility();
+  void        update_spatial_contrast_controls();
+  void        update_spatial_contrast_display_range();
+  void        update_time_window_limits();
+  void        update_pca_transform_option();
 
   QComboBox       *image_combo_;
-  QSpinBox        *batch_size_spin_;
   QSpinBox        *time_stride_spin_;
   QCheckBox       *filter_2d_check_;
   QSpinBox        *filter_2d_inner_spin_;
@@ -126,7 +173,31 @@ private:
   QWidget         *asp_padding_controls_;
   QComboBox       *convolution_combo_;
   QCheckBox       *convolution_divide_check_;
+  QLabel          *spatial_contrast_window_label_;
+  QSpinBox        *spatial_contrast_window_size_;
+  QLabel          *spatial_contrast_method_label_;
+  QComboBox       *spatial_contrast_method_;
+  QCheckBox       *local_pca_rectangular_;
+  QLabel          *local_pca_square_kernel_label_;
+  QSpinBox        *local_pca_square_kernel_;
+  QLabel          *local_pca_square_stride_label_;
+  QSpinBox        *local_pca_square_stride_;
+  QLabel          *local_pca_rank_label_;
+  QDoubleSpinBox  *local_pca_rank_;
+  QLabel          *local_pca_kernel_width_label_;
+  QSpinBox        *local_pca_kernel_width_;
+  QLabel          *local_pca_kernel_height_label_;
+  QSpinBox        *local_pca_kernel_height_;
+  QLabel          *local_pca_step_width_label_;
+  QSpinBox        *local_pca_step_width_;
+  QLabel          *local_pca_step_height_label_;
+  QSpinBox        *local_pca_step_height_;
+  QLabel          *spatial_contrast_display_max_label_;
+  QDoubleSpinBox  *spatial_contrast_display_max_;
+  QCheckBox       *spatial_contrast_invert_display_;
+  bool             spatial_contrast_appearance_locked_ = false;
   AutoFocusWidget *autofocus_widget_;
+  int              max_temporal_lscsi_frames_ = std::numeric_limits<int>::max();
 };
 
 } // namespace holovibes::ui

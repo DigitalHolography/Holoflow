@@ -43,15 +43,26 @@ enum class SettingsField {
   TimeMethod,
   TimeWindow,
   TimeStride,
+  LocalPcaKernelWidth,
+  LocalPcaKernelHeight,
+  LocalPcaStepWidth,
+  LocalPcaStepHeight,
+  LocalPcaRankFactor,
   TimeZBegin,
   TimeZEnd,
   View3DCuts,
   PpAccumulation,
   PpFlatfieldCutoffPeriod,
+  PpSpatialContrastWindowSize,
+  PpSpatialContrastDimensions,
+  PpSpatialContrastMethod,
   PpConvolution,
   PpRegistration,
   RecordingPath,
   RecordingCount,
+  RecordingFormat,
+  RecordingCodec,
+  RecordingMotionCompensation,
   AutofocusNbSubaps,
   AutofocusNbIter,
   SignalPlotTimeWindow,
@@ -80,6 +91,7 @@ struct ValidationContext {
   std::optional<int>         source_width;
   std::optional<int>         source_height;
   std::optional<int>         source_frame_count;
+  std::optional<int>         source_bits_per_pixel;
 };
 
 std::optional<std::string> validate_recording_path(const std::filesystem::path &record_path);

@@ -84,8 +84,7 @@ GraphVisualizerWidget::GraphVisualizerWidget(QWidget *parent) : QWidget(parent) 
     show_error(tr("Graphviz could not be started: %1").arg(process_->errorString()));
   });
   connect(fit_button, &QToolButton::clicked, this, &GraphVisualizerWidget::fit_graph);
-  connect(open_button, &QToolButton::clicked, this,
-          &GraphVisualizerWidget::open_file_requested);
+  connect(open_button, &QToolButton::clicked, this, &GraphVisualizerWidget::open_file_requested);
   connect(reload_button_, &QToolButton::clicked, this, [this]() {
     reload_button_->setEnabled(false);
     status_->setText(tr("Reloading pipeline graph…"));

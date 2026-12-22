@@ -1,0 +1,255 @@
+{
+  "compute_settings": {
+    "advanced": {
+      "buffer_size": {
+        "manual_queue_depths": [
+          8,
+          64,
+          2,
+          8,
+          2,
+          8,
+          8,
+          8,
+          8,
+          64,
+          8,
+          4,
+          8
+        ]
+      },
+      "filter2d_smooth": {
+        "high": 1,
+        "low": 0
+      },
+      "input_sampling_frequency_hz": 1000.037037,
+      "nb_frames_to_record": 4096
+    },
+    "export": {
+      "motion_compensation": false,
+      "motion_compensation_radius": 0.8999999761581421
+    },
+    "image_rendering": {
+      "angular_spectrum": {
+        "padding": {
+          "enabled": false,
+          "height": 1024,
+          "width": 1024
+        }
+      },
+      "autofocus": {
+        "a4_history": {
+          "time_window_seconds": 8.0
+        },
+        "enabled": false,
+        "nb_iter": 1,
+        "nb_subaps": 5,
+        "skip_subapertures_outside_pupil": true,
+        "slope_mode": "single_reference"
+      },
+      "batch_size": 4,
+      "convolution": {
+        "divide": false,
+        "type": ""
+      },
+      "filter2d": {
+        "enabled": false,
+        "inner_radius": 0,
+        "outer_radius": 1
+      },
+      "fresnel_use_numpy": false,
+      "image_mode": "HOLOGRAM",
+      "lambda": 8.509999815942138e-07,
+      "propagation_distance": 0.4790000319480896,
+      "space_transformation": "NONE",
+      "time_transformation": "NONE",
+      "time_transformation_size": 3,
+      "time_transformation_stride": 32
+    },
+    "view": {
+      "fft_shift": false,
+      "flatfield": {
+        "cutoff_period_m": 0.017999999225139618,
+        "enabled": false
+      },
+      "registration": {
+        "registration_enabled": false,
+        "registration_zone": 0.05000000074505806
+      },
+      "spatial_contrast": {
+        "dimensions": 3,
+        "display_max": 0.75,
+        "enabled": true,
+        "invert_display": false,
+        "local_pca_enabled": false,
+        "local_pca_rank_factor": 1.0,
+        "local_pca_stride_x": 16,
+        "local_pca_stride_y": 16,
+        "local_pca_width_x": 32,
+        "local_pca_width_y": 32,
+        "method": "kernel",
+        "window_size": 5
+      },
+      "window": {
+        "filter2d": {
+          "contrast": {
+            "enabled": true
+          }
+        },
+        "xy": {
+          "contrast": {
+            "enabled": true,
+            "max": 99.9800033569336,
+            "min": 0.019999999552965164
+          },
+          "output_image_accumulation": 4
+        },
+        "xz": {
+          "enabled": false
+        },
+        "yz": {
+          "enabled": false
+        }
+      },
+      "x": {
+        "start": 0,
+        "width": 1
+      },
+      "y": {
+        "start": 0,
+        "width": 1
+      },
+      "z": {
+        "start": 1,
+        "width": 1
+      }
+    }
+  },
+  "holoflow_settings_file": {
+    "export_image_type": "Raw Image",
+    "image_mode": "Processed",
+    "load_method": "Load in CPU RAM",
+    "recording_codec": "",
+    "recording_format": "holo",
+    "recording_resize_algorithm": "CpuBilinear",
+    "ui_settings": {
+      "autofocus/enabled": "false",
+      "autofocus/nb_iter": 1,
+      "autofocus/nb_subaps": 5,
+      "autofocus/skip_subapertures_outside_pupil": "true",
+      "autofocus/use_graph_laplacian": "false",
+      "autofocus/z10_enabled": "false",
+      "autofocus/z2_enabled": "false",
+      "autofocus/z3_enabled": "false",
+      "autofocus/z4_enabled": "false",
+      "autofocus/z5_enabled": "false",
+      "autofocus/z6_enabled": "false",
+      "autofocus/z7_enabled": "false",
+      "autofocus/z8_enabled": "false",
+      "autofocus/z9_enabled": "false",
+      "export/codec": "",
+      "export/enabled": "false",
+      "export/file_name_template": "{patient}_{eye}_{date}",
+      "export/format": "holo",
+      "export/frame_count": 4096,
+      "export/frame_count_enabled": "true",
+      "export/image_type": "Raw Image",
+      "export/motion_compensation": "false",
+      "export/motion_compensation_radius": "0.9",
+      "export/resize_algorithm": "CpuBilinear",
+      "export/tag": "None",
+      "import/camera_mode": "false",
+      "import/camera_type": "Ametek S991 Euresys Coaxlink QSFP+",
+      "import/end_index": 4096,
+      "import/fps_limit": 0,
+      "import/load_method": "Load in CPU RAM",
+      "import/sampling_frequency_hz": "1000.037037",
+      "import/start_index": 0,
+      "pipeline_queues/manual_depths": [
+        8,
+        64,
+        2,
+        8,
+        2,
+        8,
+        8,
+        8,
+        8,
+        64,
+        8,
+        4,
+        8
+      ],
+      "rendering/asp_padded_height": 1024,
+      "rendering/asp_padded_width": 1024,
+      "rendering/asp_padding_enabled": "false",
+      "rendering/batch_size": 4,
+      "rendering/convolution": "None",
+      "rendering/convolution_divide": "false",
+      "rendering/filter_2d": "false",
+      "rendering/filter_inner": 0,
+      "rendering/filter_outer": 1,
+      "rendering/focus_mm": 479,
+      "rendering/image_mode": "Processed",
+      "rendering/lambda_nm": 851,
+      "rendering/space_transform": "None",
+      "rendering/time_stride": 32,
+      "rendering/time_transform": "LSCI (3D)",
+      "rendering/time_window": 3,
+      "view/accumulation": 4,
+      "view/flatfield": "false",
+      "view/flatfield_cutoff_period_um": "18000",
+      "view/image_type": "M0",
+      "view/local_pca_kernel": 32,
+      "view/local_pca_rank_factor": "1",
+      "view/local_pca_rectangular": "false",
+      "view/local_pca_stride": 16,
+      "view/local_pca_stride_x": 16,
+      "view/local_pca_stride_y": 16,
+      "view/local_pca_width_x": 32,
+      "view/local_pca_width_y": 32,
+      "view/pct": "true",
+      "view/pct_radius": "0.9",
+      "view/range_end": 255,
+      "view/range_start": 1,
+      "view/registration": "false",
+      "view/registration_ellipse": "false",
+      "view/registration_radius": "0.05",
+      "view/reticle": "false",
+      "view/reticle_radius": "1",
+      "view/spatial_contrast_display_max": "0.75",
+      "view/spatial_contrast_invert_display": "false",
+      "view/spatial_contrast_method": "Kernel",
+      "view/spatial_contrast_window_size": 5,
+      "view/xy_processed_flip_x": "false",
+      "view/xy_processed_flip_y": "true",
+      "view/z_origin": 1,
+      "view/z_width": 1,
+      "visualization_workspace/view_preferences/pipeline_graph": "false",
+      "visualization_workspace/view_preferences/processed_spectrum": "false",
+      "visualization_workspace/view_preferences/raw_spectrum": "false",
+      "visualization_workspace/view_preferences/registration_xcorr": "false",
+      "visualization_workspace/view_preferences/shack_hartmann": "false",
+      "visualization_workspace/view_preferences/shack_hartmann_xcorr": "false",
+      "visualization_workspace/view_preferences/xy_processed": "true",
+      "visualization_workspace/view_preferences/xy_raw": "false",
+      "visualization_workspace/view_preferences/xz_processed": "false",
+      "visualization_workspace/view_preferences/yz_processed": "false",
+      "visualization_workspace/view_preferences/zernike_a4": "false",
+      "visualization_workspace/view_preferences/zernike_phase": "false",
+      "zernike_history_display/manual_y_maximum": "1",
+      "zernike_history_display/manual_y_minimum": "-1",
+      "zernike_history_display/show_statistics": "true",
+      "zernike_history_display/time_window_seconds": "8",
+      "zernike_history_display/y_scaling_mode": 0
+    },
+    "version": 1,
+    "view_image_type": "M0"
+  },
+  "info": {
+    "pixel_pitch": {
+      "x": 6.750000011379598e-06,
+      "y": 6.750000011379598e-06
+    }
+  }
+}

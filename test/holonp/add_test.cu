@@ -37,7 +37,6 @@ using holoflow::core::MemLoc;
 using holoflow::core::TaskKind;
 using holoflow::core::TDesc;
 
-
 // -------------------------------------------------------------------------------------------------
 // Helpers
 // -------------------------------------------------------------------------------------------------
@@ -54,8 +53,8 @@ template <typename T> static std::vector<std::byte> as_bytes(const std::vector<T
 
 // Element-wise comparison: exact for integer types, toleranced for F32/CF32.
 static void expect_near_reference(const std::vector<std::byte> &actual,
-                               const std::vector<std::byte> &expected, DType dtype,
-                               float rtol = 1e-5f) {
+                                  const std::vector<std::byte> &expected, DType dtype,
+                                  float rtol = 1e-5f) {
   ASSERT_EQ(actual.size(), expected.size());
   const size_t n = actual.size() / holoflow::core::size_of(dtype);
 
@@ -238,10 +237,10 @@ protected:
         holonp_test::run_sync_factory(factory, input_descs, input_data, nlohmann::json::object());
 
     holonp_test::ReferenceInput oi;
-    oi.op             = "add";
-    oi.n_outputs      = 1;
-    oi.input_descs    = {da, db};
-    oi.input_bytes    = {ibytes_a, ibytes_b};
+    oi.op                = "add";
+    oi.n_outputs         = 1;
+    oi.input_descs       = {da, db};
+    oi.input_bytes       = {ibytes_a, ibytes_b};
     const auto reference = holonp_test::invoke_reference(oi);
 
     ASSERT_EQ(run.output_bytes.size(), 1u);
@@ -299,10 +298,10 @@ TEST_F(AddReferenceTest, CF32SameShape) {
       holonp_test::run_sync_factory(factory, input_descs, input_data, nlohmann::json::object());
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "add";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {da, db};
-  oi.input_bytes    = {ibytes_a, ibytes_b};
+  oi.op                = "add";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {da, db};
+  oi.input_bytes       = {ibytes_a, ibytes_b};
   const auto reference = holonp_test::invoke_reference(oi);
 
   ASSERT_EQ(run.output_bytes.size(), 1u);
@@ -333,10 +332,10 @@ TEST_F(AddUpdateTest, ReusesAddTask) {
   const auto run = holonp_test::run_sync_factory_update(factory, input_descs, input_data, settings);
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "add";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {idesc, idesc};
-  oi.input_bytes    = {abytes, bbytes};
+  oi.op                = "add";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {idesc, idesc};
+  oi.input_bytes       = {abytes, bbytes};
   const auto reference = holonp_test::invoke_reference(oi);
 
   ASSERT_EQ(run.output_bytes.size(), 1u);
@@ -393,10 +392,10 @@ TEST_F(AddUpdateTest, RecreatesOnWrongTaskType) {
   const auto actual = out_buf.download();
 
   holonp_test::ReferenceInput oi;
-  oi.op             = "add";
-  oi.n_outputs      = 1;
-  oi.input_descs    = {idesc, idesc};
-  oi.input_bytes    = {abytes, bbytes};
+  oi.op                = "add";
+  oi.n_outputs         = 1;
+  oi.input_descs       = {idesc, idesc};
+  oi.input_bytes       = {abytes, bbytes};
   const auto reference = holonp_test::invoke_reference(oi);
 
   expect_near_reference(actual, reference.output_bytes[0], DType::F32);

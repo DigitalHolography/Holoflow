@@ -48,14 +48,39 @@ namespace holovibes::pipeline {
     make_unary_async_node(node_name_str, kind_str, kind_str, X, s);                                \
   }
 
-DEFINE_SOURCE_SYNC_NODE(holofile_read, "source", "Holofile", holotask::sources::HolofileSettings)
-DEFINE_SOURCE_SYNC_NODE(empty, "empty", "Empty", holonp::EmptySettings)
-DEFINE_SOURCE_SYNC_NODE(zeros, "zeros", "Zeros", holonp::ZerosSettings)
-DEFINE_SOURCE_SYNC_NODE(asarray, "asarray", "AsArray", holonp::AsArraySettings)
-DEFINE_SOURCE_SYNC_NODE(arange, "arange", "Arange", holonp::ArangeSettings)
-DEFINE_UNARY_SYNC_NODE(ascontiguousarray, "ascontiguousarray", "AsContiguousArray",
-                       holonp::AsContiguousArraySettings)
-DEFINE_UNARY_SYNC_NODE(copy, "copy", "Copy", holonp::CopySettings)
+// clang-format off
+DEFINE_SOURCE_SYNC_NODE(holofile_read,                          "source",                              "Holofile",                        holotask::sources::HolofileSettings)
+DEFINE_SOURCE_SYNC_NODE(empty,                                  "empty",                               "Empty",                           holonp::EmptySettings)
+DEFINE_SOURCE_SYNC_NODE(zeros,                                  "zeros",                               "Zeros",                           holonp::ZerosSettings)
+DEFINE_SOURCE_SYNC_NODE(asarray,                                "asarray",                             "AsArray",                         holonp::AsArraySettings)
+DEFINE_SOURCE_SYNC_NODE(arange,                                 "arange",                              "Arange",                          holonp::ArangeSettings)
+DEFINE_UNARY_SYNC_NODE (ascontiguousarray,                      "ascontiguousarray",                   "AsContiguousArray",               holonp::AsContiguousArraySettings)
+DEFINE_UNARY_SYNC_NODE (copy,                                   "copy",                                "Copy",                            holonp::CopySettings)
+DEFINE_SOURCE_SYNC_NODE(camera,                                 "source",                              "Camera",                          holotask::sources::CameraSettings)
+DEFINE_UNARY_SYNC_NODE (fresnel_qin,                            "fresnel_qin",                         "FresnelQin",                      holotask::sources::FresnelQinSettings)
+DEFINE_UNARY_SYNC_NODE (fresnel_qout,                           "fresnel_qout",                        "FresnelQout",                     holotask::sources::FresnelQoutSettings)
+DEFINE_UNARY_SYNC_NODE (short_time_fresnel_diffraction,         "short_time_fresnel_diffraction",      "ShortTimeFresnelDiffraction",      holotask::syncs::ShortTimeFresnelDiffractionSettings)
+DEFINE_UNARY_SYNC_NODE (unfold2d,                               "unfold2d",                            "Unfold2D",                         holotask::syncs::Unfold2DSettings)
+DEFINE_UNARY_SYNC_NODE (memcpy,                                 "memcpy",                              "Memcpy",                          holotask::syncs::MemcpySettings)
+DEFINE_UNARY_SYNC_NODE (convert,                                "conversion",                          "Conversion",                      holotask::syncs::ConversionSettings)
+DEFINE_UNARY_SYNC_NODE (pca,                                    "pca",                                 "Pca",                             holotask::syncs::PcaSettings)
+DEFINE_UNARY_SYNC_NODE (flatfield,                              "flatfield",                           "Flatfield",                       holotask::syncs::FlatfieldSettings)
+DEFINE_UNARY_SYNC_NODE (filter_2d,                              "filter_2d",                           "Filter2D",                        holotask::syncs::Filter2DSettings)
+DEFINE_UNARY_SYNC_NODE (spatial_contrast,                       "spatial_contrast",                    "SpatialContrast",                 holotask::syncs::SpatialContrastSettings)
+DEFINE_UNARY_SYNC_NODE (local_pca,                     "local_pca",                  "LocalPca",                holotask::syncs::LocalPcaSettings)
+DEFINE_UNARY_SYNC_NODE (fresnel_diffraction,                    "fresnel_diffraction",                 "FresnelDiffraction",              holotask::syncs::FresnelDiffractionSettings)
+DEFINE_UNARY_SYNC_NODE (angular_spectrum,                       "angular_spectrum",                    "AngularSpectrum",                 holotask::syncs::AngularSpectrumSettings)
+DEFINE_UNARY_SYNC_NODE (cuda_stream_synchronize,                "cuda_stream_synchronize",             "CudaStreamSynchronize",           holotask::syncs::CudaStreamSynchronizeSettings)
+DEFINE_UNARY_SYNC_NODE (causal_slide_avg,                       "causal_slide_avg",                     "CausalSlidingAverage",             holotask::syncs::CausalSlidingAverageSettings)
+DEFINE_UNARY_SYNC_NODE (reshape,                                "reshape",                             "Reshape",                         holonp::ReshapeSettings)
+DEFINE_UNARY_SYNC_NODE (convolution,                            "convolution",                         "Convolution",                     holotask::syncs::ConvolutionSettings)
+DEFINE_UNARY_SYNC_NODE (pct_clip,                               "pct_clip",                            "PctClip",                         holotask::syncs::PctClipSettings)
+DEFINE_UNARY_SYNC_NODE (registration,                           "registration",                        "Registration",                    holotask::syncs::RegistrationSettings)
+DEFINE_UNARY_SYNC_NODE (resize,                                  "resize",                              "Resize",                           holotask::syncs::ResizeSettings)
+DEFINE_UNARY_SYNC_NODE (wrap2pi,                                "wrap2pi",                             "Wrap2Pi",                         holotask::syncs::Wrap2PiSettings)
+DEFINE_UNARY_SYNC_NODE (zernike_from_slopes,                    "zernike_from_slopes",                 "ZernikeFromSlopes",               holotask::syncs::ZernikeFromSlopesSettings)
+DEFINE_UNARY_SYNC_NODE (zernike_phase,                          "zernike_phase",                       "ZernikePhase",                    holotask::syncs::ZernikePhaseSettings)
+DEFINE_SINK_ASYNC_NODE (zernike_defocus_z_prop,                 "zernike_defocus_z_prop",              "ZernikeDefocusZProp",             holotask::syncs::ZernikeDefocusZPropSettings)
 DEFINE_UNARY_SYNC_NODE(square, "square", "Square", holonp::SquareSettings)
 DEFINE_UNARY_SYNC_NODE(sum, "sum", "Sum", holonp::SumSettings)
 DEFINE_UNARY_SYNC_NODE(std, "std", "Std", holonp::StdSettings)
@@ -69,51 +94,6 @@ DEFINE_UNARY_SYNC_NODE(angle, "angle", "Angle", holonp::AngleSettings)
 DEFINE_UNARY_SYNC_NODE(log, "log", "Log", holonp::LogSettings)
 DEFINE_UNARY_SYNC_NODE(isfinite, "isfinite", "Isfinite", holonp::IsfiniteSettings)
 DEFINE_UNARY_SYNC_NODE(clip, "clip", "Clip", holonp::ClipSettings)
-DEFINE_SOURCE_SYNC_NODE(ametek_s710_euresys_coaxlink_octo, "source",
-                        "AmetekS710EuresysCoaxlinkOcto",
-                        holotask::sources::AmetekS710EuresysCoaxlinkOctoSettings)
-DEFINE_SOURCE_SYNC_NODE(ametek_s711_euresys_coaxlink_qsfp_plus, "source",
-                        "AmetekS711EuresysCoaxlinkQSFP+",
-                        holotask::sources::AmetekS711EuresysCoaxlinkQSFPSettings)
-DEFINE_SOURCE_SYNC_NODE(ametek_s991_euresys_coaxlink_qsfp_plus, "source",
-                        "AmetekS991EuresysCoaxlinkQSFP+",
-                        holotask::sources::AmetekS991EuresysCoaxlinkQSFPSettings)
-DEFINE_UNARY_SYNC_NODE(fresnel_qin, "fresnel_qin", "FresnelQin",
-                       holotask::sources::FresnelQinSettings)
-DEFINE_UNARY_SYNC_NODE(fresnel_qout, "fresnel_qout", "FresnelQout",
-                       holotask::sources::FresnelQoutSettings)
-DEFINE_UNARY_SYNC_NODE(short_time_fresnel_diffraction, "short_time_fresnel_diffraction",
-                       "ShortTimeFresnelDiffraction",
-                       holotask::syncs::ShortTimeFresnelDiffractionSettings)
-DEFINE_UNARY_SYNC_NODE(unfold2d, "unfold2d", "Unfold2D", holotask::syncs::Unfold2DSettings)
-DEFINE_UNARY_SYNC_NODE(memcpy, "memcpy", "Memcpy", holotask::syncs::MemcpySettings)
-DEFINE_UNARY_SYNC_NODE(convert, "conversion", "Conversion", holotask::syncs::ConversionSettings)
-DEFINE_UNARY_SYNC_NODE(pca, "pca", "Pca", holotask::syncs::PcaSettings)
-DEFINE_UNARY_SYNC_NODE(flatfield, "flatfield", "Flatfield", holotask::syncs::FlatfieldSettings)
-DEFINE_UNARY_SYNC_NODE(filter_2d, "filter_2d", "Filter2D", holotask::syncs::Filter2DSettings)
-DEFINE_UNARY_SYNC_NODE(fresnel_diffraction, "fresnel_diffraction", "FresnelDiffraction",
-                       holotask::syncs::FresnelDiffractionSettings)
-DEFINE_UNARY_SYNC_NODE(angular_spectrum, "angular_spectrum", "AngularSpectrum",
-                       holotask::syncs::AngularSpectrumSettings)
-DEFINE_UNARY_SYNC_NODE(cuda_stream_synchronize, "cuda_stream_synchronize", "CudaStreamSynchronize",
-                       holotask::syncs::CudaStreamSynchronizeSettings)
-DEFINE_UNARY_SYNC_NODE(causal_slide_avg, "causal_slide_avg", "CausalSlidingAverage",
-                       holotask::syncs::CausalSlidingAverageSettings)
-DEFINE_UNARY_SYNC_NODE(reshape, "reshape", "Reshape", holonp::ReshapeSettings)
-DEFINE_UNARY_SYNC_NODE(convolution, "convolution", "Convolution",
-                       holotask::syncs::ConvolutionSettings)
-DEFINE_UNARY_SYNC_NODE(pct_clip, "pct_clip", "PctClip", holotask::syncs::PctClipSettings)
-DEFINE_UNARY_SYNC_NODE(registration, "registration", "Registration",
-                       holotask::syncs::RegistrationSettings)
-DEFINE_UNARY_SYNC_NODE(resize, "resize", "Resize", holotask::syncs::ResizeSettings)
-DEFINE_UNARY_SYNC_NODE(wrap2pi, "wrap2pi", "Wrap2Pi", holotask::syncs::Wrap2PiSettings)
-DEFINE_UNARY_SYNC_NODE(zernike_from_slopes, "zernike_from_slopes", "ZernikeFromSlopes",
-                       holotask::syncs::ZernikeFromSlopesSettings)
-DEFINE_UNARY_SYNC_NODE(zernike_phase, "zernike_phase", "ZernikePhase",
-                       holotask::syncs::ZernikePhaseSettings)
-DEFINE_SINK_ASYNC_NODE(zernike_defocus_z_prop, "zernike_defocus_z_prop", "ZernikeDefocusZProp",
-                       holotask::syncs::ZernikeDefocusZPropSettings)
-
 DEFINE_SINK_SYNC_NODE(xy_raw_display, "xy_raw_display", "DisplayTensorXYRaw",
                       tasks::sinks::DisplayTensorSettings)
 DEFINE_SINK_SYNC_NODE(xy_processed_display, "xy_processed_display", "DisplayTensorXY",
@@ -164,6 +144,8 @@ DEFINE_UNARY_SYNC_NODE(percentile, "percentile", "Percentile", holonp::Percentil
 DEFINE_UNARY_SYNC_NODE(normalize, "normalize", "Normalize", holotask::syncs::NormalizeSettings)
 DEFINE_UNARY_ASYNC_NODE(batched_queue, "batch_queue", "BatchQueue",
                         holotask::asyncs::BatchQueueSettings)
+DEFINE_UNARY_ASYNC_NODE(temporal_window, "temporal_window", "TemporalWindow",
+                        holotask::asyncs::TemporalWindowSettings)
 DEFINE_UNARY_ASYNC_NODE(slide_avg, "slide_avg", "SlidingAverage",
                         holotask::asyncs::SlidingAverageSettings)
 std::vector<GraphBuilderTasks::TDesc> GraphBuilderTasks::histogram(const TDesc              &X,
@@ -200,6 +182,34 @@ GraphBuilderTasks::TDesc GraphBuilderTasks::slide_avg(const TDesc &X, const TDes
   return std::move(make_nary_async_node("slide_avg", "SlidingAverage", "SlidingAverage",
                                         std::span<const TDesc>{inputs}, s)
                        .at(0));
+}
+
+std::vector<GraphBuilderTasks::TDesc>
+GraphBuilderTasks::registration_for_export(const TDesc &X,
+                                           holotask::syncs::RegistrationSettings s) {
+  // Registration receives recording lifecycle events from Manager using this stable node id.
+  // The generic tracer appends a unique suffix to node names, which would make those events
+  // address a non-existent node (and leave the registration task permanently inactive).
+  HOLOVIBES_CHECK(X.producer.has_value());
+  HOLOVIBES_CHECK(reg_.is_sync_registered("ExportRegistration"));
+
+  constexpr std::string_view node_name = "registration";
+  holoflow::core::NodeSpec node_spec{
+      .name = std::string{node_name}, .kind = "ExportRegistration", .settings = nlohmann::json(s),
+      .debug = true};
+  auto v = boost::add_vertex(node_spec, g_);
+  boost::add_edge(X.producer->vertex, v, {X.producer->out_idx, 0}, g_);
+
+  const auto &factory = reg_.get_sync("ExportRegistration");
+  const auto core_inputs = to_core_descs(std::span{&X, 1});
+  const auto infer = factory.infer(core_inputs, nlohmann::json(s));
+  return wrap_infer_outputs(node_name, v, infer);
+}
+
+std::vector<GraphBuilderTasks::TDesc>
+GraphBuilderTasks::registration_outputs(const TDesc &X,
+                                       holotask::syncs::RegistrationSettings s) {
+  return make_unary_sync_node("registration", "Registration", "Registration", X, s);
 }
 
 std::vector<GraphBuilderTasks::TDesc>
@@ -274,8 +284,27 @@ std::vector<GraphBuilderTasks::TDesc> GraphBuilderTasks::meshgrid(std::span<cons
 }
 
 std::vector<GraphBuilderTasks::TDesc>
-GraphBuilderTasks::registration_outputs(const TDesc &X, holotask::syncs::RegistrationSettings s) {
-  return make_unary_sync_node("registration", "Registration", "Registration", X, s);
+GraphBuilderTasks::spectral_cuts(const TDesc &X, std::string_view node_name,
+                                 holotask::syncs::SpectralCutsSettings s) {
+  // Fixed node name, without the unique suffix, so the Manager can send it events.
+  constexpr auto kind = "SpectralCuts";
+  HOLOVIBES_CHECK(X.producer.has_value());
+  HOLOVIBES_CHECK(reg_.is_sync_registered(kind));
+
+  holoflow::core::NodeSpec node_spec{
+      .name     = std::string{node_name},
+      .kind     = kind,
+      .settings = nlohmann::json(s),
+      .debug    = false,
+  };
+  auto v = boost::add_vertex(node_spec, g_);
+  boost::add_edge(X.producer->vertex, v, {X.producer->out_idx, 0}, g_);
+
+  auto      &factory     = reg_.get_sync(kind);
+  const auto core_inputs = to_core_descs(std::span{&X, 1});
+  const auto infer       = infer_node(v, std::span{&X, 1},
+                                      [&] { return factory.infer(core_inputs, nlohmann::json(s)); });
+  return wrap_infer_outputs(node_name, v, infer);
 }
 
 GraphBuilderTasks::TDesc
@@ -394,6 +423,21 @@ void GraphBuilderTasks::ffmpeg_write(const TDesc &X, holotask::sinks::FfmpegSett
   const auto &factory = reg_.get_sync(node_kind);
   const auto  inputs  = to_core_descs(std::span{&X, 1});
   (void)factory.checked_infer(node_kind, inputs, nlohmann::json(s));
+}
+
+void GraphBuilderTasks::average_image_write(std::span<const TDesc> inputs,
+                                            tasks::sinks::AverageImageSettings settings) {
+  constexpr auto node_kind = "AverageImageWriter";
+  HOLOVIBES_CHECK(reg_.is_sync_registered(node_kind));
+  const holoflow::core::NodeSpec spec{
+      .name = "record", .kind = node_kind, .settings = nlohmann::json(settings), .debug = false};
+  const auto v = boost::add_vertex(spec, g_);
+  for (size_t port = 0; port < inputs.size(); ++port) {
+    const auto &producer = inputs[port].producer.value();
+    boost::add_edge(producer.vertex, v, {producer.out_idx, static_cast<int>(port)}, g_);
+  }
+  const auto core_inputs = to_core_descs(inputs);
+  (void)infer_node(v, inputs, [&] { return reg_.get_sync(node_kind).infer(core_inputs, spec.settings); });
 }
 
 } // namespace holovibes::pipeline
