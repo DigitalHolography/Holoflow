@@ -248,7 +248,7 @@ public:
 
   [[nodiscard]] std::optional<holoflow_event::Event> ui_try_receive() noexcept;
 
-  void prepare_cuda_graph_launch(const Section &section);
+  void               prepare_cuda_graph_launch(const Section &section);
   void               prepare_parameters(const Section &section, core::ParameterSnapshot &snapshot);
   size_t             prepared_mode(const Section &section, const SectionCudaGraphs &graphs);
   [[nodiscard]] bool has_parameter(std::string_view key) const noexcept {
@@ -414,8 +414,8 @@ private:
     InFlight                &operator=(const InFlight &) = delete;
     cudaEvent_t              done                        = nullptr;
     std::vector<Reservation> pushes, pops;
-    bool                     acquired  = false;
-    bool                     prepared  = false;
+    bool                     acquired = false;
+    bool                     prepared = false;
     core::ParameterSnapshot  parameter;
     size_t                   next_sync = 0;
     size_t                   mode      = 0;
@@ -955,8 +955,8 @@ void Scheduler::Impl::build_nodes_rts() {
   metric_accumulators_.resize(num_vertices);
 
   for (auto v : boost::make_iterator_range(boost::vertices(graph_))) {
-    const auto idx      = boost::get(boost::vertex_index, graph_, v);
-    const auto &np       = graph_[v];
+    const auto  idx = boost::get(boost::vertex_index, graph_, v);
+    const auto &np  = graph_[v];
     // GraphPlan uses vecS, so vertices are visited in runtime index order.
     HOLOFLOW_CHECK(idx == node_rts_.size());
     node_names_.at(idx) = np.spec.name;
@@ -991,11 +991,11 @@ void Scheduler::Impl::build_nodes_rts() {
       node_rts_.emplace_back(std::move(srt));
     } else if (auto *at = dynamic_cast<core::IAsyncTask *>(task)) {
       AsyncRt art{np.spec};
-      art.task            = at;
-      art.in_views        = in_views;
-      art.out_views       = out_views;
-      art.pctx.inputs     = art.in_views;
-      art.pctx.cancelled  = &stop_;
+      art.task           = at;
+      art.in_views       = in_views;
+      art.out_views      = out_views;
+      art.pctx.inputs    = art.in_views;
+      art.pctx.cancelled = &stop_;
       for (const auto &group : np.infer.output_groups) {
         auto &views = art.group_views.emplace_back();
         for (const auto port : group)
@@ -1243,7 +1243,7 @@ bool Scheduler::Impl::run_prequeued_section(int section_id) {
   // Under CUDA tracing each unsuccessful query can generate multiple records.
   // Limit only idle retries. Queue acquisition and mandatory retirement stay immediate.
   const bool limit_queries = GetEnvironmentVariableA("HOLOFLOW_NSYS_LIMIT_QUERIES", nullptr, 0) > 0;
-  using Clock = std::chrono::steady_clock;
+  using Clock              = std::chrono::steady_clock;
   Clock::time_point next_query{};
   try {
     while (!stop_.load()) {
@@ -2142,7 +2142,7 @@ void Scheduler::Impl::cancel_sync(GraphPlan::vertex_descriptor v) {
   auto &srt = std::get<SyncRt>(nrt);
 
   logger()->trace("[Scheduler::cancel_sync] Cancelling node '{}'", np.spec.name);
-  auto       t0         = clock::now();
+  auto t0 = clock::now();
   {
     nvtx3::scoped_range task_range{srt.cancel_trace};
     srt.task->cancel(srt.ctx);
@@ -2163,7 +2163,7 @@ void Scheduler::Impl::cancel_async(GraphPlan::vertex_descriptor v) {
   auto &art = std::get<AsyncRt>(nrt);
 
   logger()->trace("[Scheduler::cancel_async] Cancelling node '{}'", np.spec.name);
-  auto       t0         = clock::now();
+  auto t0 = clock::now();
   {
     nvtx3::scoped_range task_range{art.cancel_trace};
     art.task->cancel();

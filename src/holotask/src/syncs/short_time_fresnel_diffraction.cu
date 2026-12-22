@@ -15,13 +15,13 @@
 #include "distance_input.hh"
 #include "holotask/syncs/short_time_fresnel_diffraction.hh"
 
-#include <utility>
 #include <algorithm>
 #include <cstdlib>
 #include <list>
 #include <ranges>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <math_constants.h>
@@ -595,7 +595,7 @@ holoflow::core::OpResult ShortTimeFresnelDiffraction::execute(holoflow::core::Sy
   const detail::FresnelCudaGraph::Addresses addresses{
       ctx.inputs[0].data(), ctx.outputs[0].data(),
       detail::has_external_lens(ctx.inputs) ? ctx.inputs[1].data() : nullptr};
-  cudaStreamCaptureStatus                   capture_status = cudaStreamCaptureStatusNone;
+  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
   CUDA_CHECK(cudaStreamIsCapturing(im.stream, &capture_status));
   if (capture_status != cudaStreamCaptureStatusNone)
     return enqueue(ctx);

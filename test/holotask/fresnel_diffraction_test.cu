@@ -38,9 +38,9 @@
 #include "holotask/syncs/fresnel_diffraction.hh"
 #include "holotask/syncs/short_time_fresnel_diffraction.hh"
 
-#include "tensor_test_buffer.hh"
-#include "sync_task_runner.hh"
 #include "holotask/syncs/correct_phase.hh"
+#include "sync_task_runner.hh"
+#include "tensor_test_buffer.hh"
 
 using holoflow::core::DType;
 using holoflow::core::MemLoc;
@@ -296,9 +296,9 @@ void expect_outer_graph_distance_update(const holoflow::core::ISyncTaskFactory &
                                         nlohmann::json updated, bool test_focus = false,
                                         bool tensor_focus = false) {
   using namespace holoflow::core;
-  curaii::CudaStream          stream;
-  const TDesc                 z_desc({1}, DType::F32, MemLoc::Host);
-  std::vector<TDesc>          descriptors{desc};
+  curaii::CudaStream stream;
+  const TDesc        z_desc({1}, DType::F32, MemLoc::Host);
+  std::vector<TDesc> descriptors{desc};
   if (tensor_focus)
     descriptors.push_back(z_desc);
   const auto                  infer = factory.infer(descriptors, initial);
@@ -560,24 +560,25 @@ TEST(FresnelF16Production, DistanceUpdatesReuseTaskAndOuterGraph) {
   holotask::syncs::FresnelDiffractionFactory factory;
   for (auto dtype : {DType::F16, DType::F32}) {
     for (bool reduce : {false, true}) {
-      auto settings = fresnel_settings(.49f);
-      settings["use_fused_f16"] = true;
+      auto settings                = fresnel_settings(.49f);
+      settings["use_fused_f16"]    = true;
       settings["output_magnitude"] = true;
       settings["reduce_magnitude"] = reduce;
-      const TDesc desc({1, 4, 320, 512}, dtype, MemLoc::Device);
+      const TDesc        desc({1, 4, 320, 512}, dtype, MemLoc::Device);
       curaii::CudaStream stream;
-      auto task = holotask::syncs::create_fused_f16_fresnel(
+      auto               task = holotask::syncs::create_fused_f16_fresnel(
           desc, settings.get<holotask::syncs::FresnelDiffractionSettings>(), {stream.get()});
       auto *original = task.get();
       for (int i = 0; i < 5; ++i) {
         settings["z"] = .50f + .01f * i;
-        auto start = std::chrono::steady_clock::now();
-        task = factory.update(std::move(task), std::array{desc}, settings, {stream.get()});
+        auto start    = std::chrono::steady_clock::now();
+        task          = factory.update(std::move(task), std::array{desc}, settings, {stream.get()});
         CUDA_CHECK(cudaStreamSynchronize(stream.get()));
         EXPECT_EQ(task.get(), original);
-        std::fprintf(stderr, "Fresnel synchronized distance update: %.3f ms\n",
-                     std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - start).count());
+        std::fprintf(
+            stderr, "Fresnel synchronized distance update: %.3f ms\n",
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                .count());
       }
       // The shared helper compares a replayed outer graph with a fresh task at the new distance.
       auto updated = settings;
@@ -589,60 +590,60 @@ TEST(FresnelF16Production, DistanceUpdatesReuseTaskAndOuterGraph) {
 
 TEST(AutofocusF16, SensorMatchesWidenedInput) {
   holotask::syncs::ShortTimeFresnelDiffractionFactory factory;
-  const auto input = device_desc({2, 3, 32, 32}, DType::F16);
-  const auto widened = device_desc(input.shape, DType::F32);
-  std::vector<float> values(input.num_elements());
+  const auto          input   = device_desc({2, 3, 32, 32}, DType::F16);
+  const auto          widened = device_desc(input.shape, DType::F32);
+  std::vector<float>  values(input.num_elements());
   std::vector<__half> half(values.size());
   for (size_t i = 0; i < values.size(); ++i) {
     values[i] = float(int(i % 31) - 15) / 8;
-    half[i] = __float2half(values[i]);
+    half[i]   = __float2half(values[i]);
   }
-  auto settings = short_time_fresnel_settings(0.01f);
+  auto settings                = short_time_fresnel_settings(0.01f);
   settings["output_magnitude"] = true;
-  settings["phase_ref"] = holotask::syncs::STFDPhaseReference::GLOBAL;
-  const auto reference = run_task(factory, widened, as_bytes(values), settings);
-  const auto result = run_task(factory, input, as_bytes(half), settings);
+  settings["phase_ref"]        = holotask::syncs::STFDPhaseReference::GLOBAL;
+  const auto reference         = run_task(factory, widened, as_bytes(values), settings);
+  const auto result            = run_task(factory, input, as_bytes(half), settings);
   EXPECT_EQ(result.bytes, reference.bytes);
 }
 
 TEST(AutofocusF16, ComplexHalfCorrectionAndPropagation) {
-  constexpr size_t height = 320, width = 512;
-  const auto input = device_desc({1, 3, height, width}, DType::F16);
-  const auto mask = device_desc({1, height, width}, DType::F32);
-  std::vector<float> phase(height * width);
+  constexpr size_t    height = 320, width = 512;
+  const auto          input = device_desc({1, 3, height, width}, DType::F16);
+  const auto          mask  = device_desc({1, height, width}, DType::F32);
+  std::vector<float>  phase(height * width);
   std::vector<__half> values(input.num_elements());
   for (size_t i = 0; i < phase.size(); ++i) {
     const float x = float(i % width) / width - 0.5f;
     const float y = float(i / width) / height - 0.5f;
-    phase[i] = 4 * x * x + 2 * y * y;
+    phase[i]      = 4 * x * x + 2 * y * y;
   }
   for (size_t i = 0; i < values.size(); ++i)
     values[i] = __float2half(i < height * width ? 0.f : float(30000 + i % 201));
   holotask::syncs::CorrectPhaseFactory correction;
-  const auto correct = [&](bool cf16) {
+  const auto                           correct = [&](bool cf16) {
     return holonp_test::run_sync_factory(
         correction, std::vector<TDesc>{input, mask},
         std::vector<std::vector<std::byte>>{as_bytes(values), as_bytes(phase)},
         holotask::syncs::CorrectPhaseSettings{.output_cf16 = cf16});
   };
-  const auto reference = correct(false);
-  const auto candidate = correct(true);
-  const auto cf32 = device_desc(input.shape, DType::CF32);
-  const auto cf16 = device_desc(input.shape, DType::CF16);
+  const auto           reference = correct(false);
+  const auto           candidate = correct(true);
+  const auto           cf32      = device_desc(input.shape, DType::CF32);
+  const auto           cf16      = device_desc(input.shape, DType::CF16);
   std::vector<__half2> field(values.size());
   ASSERT_EQ(candidate.output_bytes[0].size(), field.size() * sizeof(__half2));
   std::memcpy(field.data(), candidate.output_bytes[0].data(), candidate.output_bytes[0].size());
   double phase_error = 0;
   for (size_t i = phase.size(); i < field.size(); ++i) {
-    const auto v = __half22float2(field[i]);
+    const auto v     = __half22float2(field[i]);
     const auto delta = std::atan2(v.y, v.x) + phase[i % phase.size()];
     phase_error += double(delta) * delta;
   }
   EXPECT_LT(std::sqrt(phase_error / (field.size() - phase.size())), 0.02);
   holotask::syncs::FresnelDiffractionFactory factory;
-  auto settings = fresnel_settings(0.01f);
-  settings["output_magnitude"] = true;
-  settings["reduce_magnitude"] = true;
+  auto                                       settings = fresnel_settings(0.01f);
+  settings["output_magnitude"]                        = true;
+  settings["reduce_magnitude"]                        = true;
   const auto expected = run_task(factory, cf32, reference.output_bytes[0], settings);
   for (bool native : {false, true}) {
     settings["use_fused_f16"] = native;
@@ -652,15 +653,15 @@ TEST(AutofocusF16, ComplexHalfCorrectionAndPropagation) {
     // Force the native backend in this branch so a setup failure cannot pass via fallback.
     class NativeFactory : public holotask::syncs::FresnelDiffractionFactory {
     public:
-      std::unique_ptr<holoflow::core::ISyncTask>
-      create(std::span<const TDesc> inputs, const nlohmann::json &configuration,
-             const SyncCreateCtx &ctx) const override {
+      std::unique_ptr<holoflow::core::ISyncTask> create(std::span<const TDesc> inputs,
+                                                        const nlohmann::json  &configuration,
+                                                        const SyncCreateCtx   &ctx) const override {
         return holotask::syncs::create_fused_f16_fresnel(
             inputs[0], configuration.get<holotask::syncs::FresnelDiffractionSettings>(), ctx);
       }
     } native_factory;
     const auto &backend = native ? native_factory : factory;
-    const auto result = run_task(backend, cf16, candidate.output_bytes[0], settings);
+    const auto  result  = run_task(backend, cf16, candidate.output_bytes[0], settings);
     ASSERT_EQ(result.desc.shape, expected.desc.shape);
     ASSERT_EQ(result.bytes.size(), expected.bytes.size());
     double error = 0, energy = 0;

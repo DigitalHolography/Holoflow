@@ -173,14 +173,14 @@ template <bool inverse> struct RealTransform {
     const auto  &a = r.input_descs[0], &out = r.output_descs[0];
     const auto  &spatial = inverse ? out : a;
     const size_t h = spatial.shape[spatial.rank() - 2], w = spatial.shape.back();
-    const auto   batches   = spatial.num_elements() / (h * w);
-    const auto   norm      = j.value("norm", std::string("backward"));
-    const double n         = static_cast<double>(h * w);
-    const float  scale     = static_cast<float>(norm == "ortho" ? 1.0 / std::sqrt(n)
-                                                : norm == (inverse ? "backward" : "forward") ? 1.0 / n
-                                                                                             : 1.0);
-    auto         plan      = std::make_shared<curaii::CufftHandle>();
-    long long    dims[]    = {static_cast<long long>(h), static_cast<long long>(w)};
+    const auto   batches = spatial.num_elements() / (h * w);
+    const auto   norm    = j.value("norm", std::string("backward"));
+    const double n       = static_cast<double>(h * w);
+    const float  scale   = static_cast<float>(norm == "ortho" ? 1.0 / std::sqrt(n)
+                                              : norm == (inverse ? "backward" : "forward") ? 1.0 / n
+                                                                                           : 1.0);
+    auto         plan    = std::make_shared<curaii::CufftHandle>();
+    long long    dims[]  = {static_cast<long long>(h), static_cast<long long>(w)};
     size_t       workspace = 0;
     // Default embeddings use the packed last axis on the complex side.
     CUFFT_CHECK(cufftMakePlanMany64(plan->get(), 2, dims, nullptr, 1, 0, nullptr, 1, 0,

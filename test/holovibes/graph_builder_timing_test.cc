@@ -26,8 +26,8 @@
 #include <vector>
 
 #include "graph_builder_fakes.hh"
-#include "pipeline/graph_builder.hh"
 #include "holoflow/runtime/probes.hh"
+#include "pipeline/graph_builder.hh"
 #include "pipeline/graph_builder_tasks.hh"
 #include "pipeline/settings.hh"
 
@@ -98,24 +98,24 @@ graph_registry(std::unique_ptr<holoflow::core::ISyncTaskFactory> source =
 
 Settings processed_settings() {
   Settings settings{};
-  settings.import_source      = ImportSource::HOLOFILE;
-  settings.load_method        = LoadMethod::READ_LIVE;
-  settings.load_batch         = 16;
-  settings.time_window        = 32;
-  settings.time_stride        = 32;
-  settings.time_method        = TimeMethod::FFT;
-  settings.time_z_begin       = 1;
-  settings.time_z_end         = 2;
-  settings.spacial_method     = SpacialMethod::FRESNEL_DIFFRACTION;
-  settings.spacial_lambda     = 850e-9f;
-  settings.pixel_pitch_x      = 20e-6f;
-  settings.pixel_pitch_y      = 20e-6f;
-  settings.spacial_z          = 0.1f;
-  settings.pp_accumulation    = 1;
-  settings.recording_method   = RecordingMethod::PROCESSED;
-  settings.recording_format   = "png";
-  settings.recording_path     = "average.png";
-  settings.recording_count    = 32;
+  settings.import_source    = ImportSource::HOLOFILE;
+  settings.load_method      = LoadMethod::READ_LIVE;
+  settings.load_batch       = 16;
+  settings.time_window      = 32;
+  settings.time_stride      = 32;
+  settings.time_method      = TimeMethod::FFT;
+  settings.time_z_begin     = 1;
+  settings.time_z_end       = 2;
+  settings.spacial_method   = SpacialMethod::FRESNEL_DIFFRACTION;
+  settings.spacial_lambda   = 850e-9f;
+  settings.pixel_pitch_x    = 20e-6f;
+  settings.pixel_pitch_y    = 20e-6f;
+  settings.spacial_z        = 0.1f;
+  settings.pp_accumulation  = 1;
+  settings.recording_method = RecordingMethod::PROCESSED;
+  settings.recording_format = "png";
+  settings.recording_path   = "average.png";
+  settings.recording_count  = 32;
   return settings;
 }
 
@@ -487,18 +487,18 @@ TEST(GraphBuilderTest, LiveRegistrationDisplaysCorrelationDuringCompensatedExpor
 TEST(GraphBuilderTest, CompensatedProcessedRecordingUsesPreviewPercentiles) {
   auto registry =
       graph_registry(std::make_unique<SourceFactory>(holoflow::core::DType::U8, 16, 16));
-  auto settings = processed_settings();
-  settings.pp_pctclip = true;
-  settings.pp_pctclip_radius = 0.9f;
-  settings.pp_pctclip_lower = 1.0f;
-  settings.pp_pctclip_upper = 99.0f;
+  auto settings                          = processed_settings();
+  settings.pp_pctclip                    = true;
+  settings.pp_pctclip_radius             = 0.9f;
+  settings.pp_pctclip_lower              = 1.0f;
+  settings.pp_pctclip_upper              = 99.0f;
   settings.recording_motion_compensation = true;
-  const auto graph = GraphBuilder(settings, registry).build();
-  const auto preview = node_of_kind(graph, "DisplayTensorXY").value();
-  const auto writer = node_of_kind(graph, "AverageImageWriter").value();
-  const auto capture = node_of_kind(graph, "ExportRegistration").value();
-  const auto preview_clip = upstream_port(graph, preview, "PctClip").first;
-  const auto export_clip = upstream_port(graph, writer, "PctClip").first;
+  const auto graph                       = GraphBuilder(settings, registry).build();
+  const auto preview                     = node_of_kind(graph, "DisplayTensorXY").value();
+  const auto writer                      = node_of_kind(graph, "AverageImageWriter").value();
+  const auto capture                     = node_of_kind(graph, "ExportRegistration").value();
+  const auto preview_clip                = upstream_port(graph, preview, "PctClip").first;
+  const auto export_clip                 = upstream_port(graph, writer, "PctClip").first;
   EXPECT_EQ(graph[export_clip].settings, graph[preview_clip].settings);
   EXPECT_EQ(producer(graph, export_clip), std::make_pair(capture, 0));
   EXPECT_EQ(upstream_port(graph, writer, "ExportRegistration", 1), std::make_pair(capture, 1));
@@ -507,7 +507,7 @@ TEST(GraphBuilderTest, CompensatedProcessedRecordingUsesPreviewPercentiles) {
 TEST(GraphBuilderTest, RawImagesUseSensorRangeWithAndWithoutMotionCompensation) {
   auto registry =
       graph_registry(std::make_unique<SourceFactory>(holoflow::core::DType::U16, 16, 16));
-  auto settings = processed_settings();
+  auto settings             = processed_settings();
   settings.recording_method = RecordingMethod::RAW;
   settings.view_type        = ViewType::RAW;
   for (bool compensate : {false, true}) {
@@ -626,32 +626,32 @@ TEST(GraphBuilderTimingTest, BatchedPcaHonorsQueueDepthsAndFallsBackForStridedWi
   registry.register_sync("Pca", std::make_unique<holotask::syncs::PcaFactory>());
   registry.register_async("MultiReaderBatchQueue",
                           std::make_unique<holotask::asyncs::MultiReaderBatchQueueFactory>());
-  auto settings = processed_settings();
+  auto settings        = processed_settings();
   settings.time_method = TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS;
   settings.manual_queue_depths[static_cast<size_t>(ManualQueueIndex::TimeFrequencyInput)] = 2;
   for (int target : {64, 768}) {
     settings.manual_queue_depths[static_cast<size_t>(ManualQueueIndex::GpuInput)] = target;
-    const auto graph = GraphBuilder(settings, registry).build();
+    const auto  graph = GraphBuilder(settings, registry).build();
     const auto &queue = graph[node_of_kind(graph, "MultiReaderBatchQueue").value()].settings;
     EXPECT_EQ(queue.at("output_stride"), 128);
     EXPECT_EQ(queue.at("target_capacity"), (std::max)(512, target));
     EXPECT_TRUE(node_of_kind(graph, "Eigh").has_value());
   }
   settings.time_stride = 64;
-  const auto graph = GraphBuilder(settings, registry).build();
+  const auto graph     = GraphBuilder(settings, registry).build();
   EXPECT_FALSE(node_of_kind(graph, "MultiReaderBatchQueue").has_value());
   EXPECT_TRUE(node_of_kind(graph, "Pca").has_value());
 }
 
 TEST(GraphBuilderTimingTest, SuppressesFixedStrideLatencyWhenPlaybackSkipsWindows) {
-  auto settings = processed_settings();
+  auto settings         = processed_settings();
   settings.pp_local_pca = true;
   settings.time_window = settings.time_stride = 4;
-  settings.load_batch = 1;
-  settings.load_end = 10;
+  settings.load_batch                         = 1;
+  settings.load_end                           = 10;
   EXPECT_FALSE(settings.has_regular_preview_stride());
-  settings.pp_local_pca = false;
-  settings.pp_spatial_contrast = true;
+  settings.pp_local_pca                   = false;
+  settings.pp_spatial_contrast            = true;
   settings.pp_spatial_contrast_dimensions = 3;
   EXPECT_FALSE(settings.has_regular_preview_stride());
   settings.load_end = 12;
@@ -680,12 +680,12 @@ TEST(GraphBuilderTimingTest, MatchesProcessingStrideAndExportRateForEveryLoadMet
       settings.recording_path              = "timing.mkv";
       settings.recording_count             = 8;
 
-      const auto graph           = GraphBuilder(settings, registry).build();
+      const auto  graph   = GraphBuilder(settings, registry).build();
       const auto &latency = graph[node_of_kind(graph, "LatencyEnd").value()].settings;
       EXPECT_EQ(latency.at("stride_frames"), stride);
       EXPECT_EQ(latency.at("window_frames"), settings.time_window);
-      bool       found_window    = false;
-      bool       found_recording = false;
+      bool found_window    = false;
+      bool found_recording = false;
       for (auto [vertex, end] = boost::vertices(graph); vertex != end; ++vertex) {
         const auto &node = graph[*vertex];
         if (node.kind == "BatchQueue" && !found_window) {
@@ -711,29 +711,29 @@ constexpr int kCutsTimeWindow = 32;
 
 Settings cuts_settings() {
   Settings settings{};
-  settings.import_source               = ImportSource::HOLOFILE;
-  settings.load_method                 = LoadMethod::READ_LIVE;
-  settings.load_batch                  = kCutsTimeWindow;
-  settings.time_window                 = kCutsTimeWindow;
-  settings.time_stride                 = kCutsTimeWindow;
-  settings.time_method                 = TimeMethod::FFT;
-  settings.time_z_begin                = 1;
-  settings.time_z_end                  = 2;
-  settings.time_x_begin                = 0;
-  settings.time_x_end                  = static_cast<int>(kFrameSize);
-  settings.time_y_begin                = 1;
-  settings.time_y_end                  = 2;
-  settings.view_3d_cuts                = true;
-  settings.spacial_method              = SpacialMethod::FRESNEL_DIFFRACTION;
-  settings.spacial_lambda              = 850e-9f;
+  settings.import_source  = ImportSource::HOLOFILE;
+  settings.load_method    = LoadMethod::READ_LIVE;
+  settings.load_batch     = kCutsTimeWindow;
+  settings.time_window    = kCutsTimeWindow;
+  settings.time_stride    = kCutsTimeWindow;
+  settings.time_method    = TimeMethod::FFT;
+  settings.time_z_begin   = 1;
+  settings.time_z_end     = 2;
+  settings.time_x_begin   = 0;
+  settings.time_x_end     = static_cast<int>(kFrameSize);
+  settings.time_y_begin   = 1;
+  settings.time_y_end     = 2;
+  settings.view_3d_cuts   = true;
+  settings.spacial_method = SpacialMethod::FRESNEL_DIFFRACTION;
+  settings.spacial_lambda = 850e-9f;
   settings.pixel_pitch_x = settings.pixel_pitch_y = 20e-6f;
-  settings.spacial_z                   = 0.1f;
-  settings.pp_accumulation             = 1;
-  settings.pp_pctclip                  = true;
-  settings.pp_pctclip_lower            = 0.5f;
-  settings.pp_pctclip_upper            = 99.5f;
-  settings.pp_pctclip_radius           = 0.9f;
-  settings.input_sampling_frequency_hz = 32000.0;
+  settings.spacial_z                              = 0.1f;
+  settings.pp_accumulation                        = 1;
+  settings.pp_pctclip                             = true;
+  settings.pp_pctclip_lower                       = 0.5f;
+  settings.pp_pctclip_upper                       = 99.5f;
+  settings.pp_pctclip_radius                      = 0.9f;
+  settings.input_sampling_frequency_hz            = 32000.0;
   return settings;
 }
 

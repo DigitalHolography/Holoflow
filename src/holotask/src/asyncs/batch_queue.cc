@@ -54,8 +54,8 @@ void to_json(nlohmann::json &j, const BatchQueueSettings &bqs) {
 
 void from_json(const nlohmann::json &j, BatchQueueSettings &bqs) {
   bqs.discard_on_change = j.value("discard_on_change", size_t{0});
-  bqs.reader_count = j.value("reader_count", size_t{1});
-  bqs.tail         = j.value("tail", std::string{"error"});
+  bqs.reader_count      = j.value("reader_count", size_t{1});
+  bqs.tail              = j.value("tail", std::string{"error"});
   j.at("target_capacity").get_to(bqs.target_capacity);
   j.at("output_size").get_to(bqs.output_size);
   j.at("output_stride").get_to(bqs.output_stride);
@@ -86,11 +86,11 @@ public:
                       holoflow::core::ParameterSnapshot parameter) override {
     pending_writes_.get(ticket).parameter = parameter;
   }
-  void                                 commit_push(holoflow::core::AsyncTicket ticket) override;
-  void                                 cancel_push(holoflow::core::AsyncTicket ticket) override;
-  holoflow::core::OpResult             reserve_pop(holoflow::core::AsyncPopCtx &,
-                                                   holoflow::core::AsyncTicket &) override;
-  void                                 release_pop(holoflow::core::AsyncTicket ticket) override;
+  void                     commit_push(holoflow::core::AsyncTicket ticket) override;
+  void                     cancel_push(holoflow::core::AsyncTicket ticket) override;
+  holoflow::core::OpResult reserve_pop(holoflow::core::AsyncPopCtx &,
+                                       holoflow::core::AsyncTicket &) override;
+  void                     release_pop(holoflow::core::AsyncTicket ticket) override;
   void cancel_pop(holoflow::core::AsyncTicket ticket) override { cancel_output_group(0, ticket); }
   holoflow::core::OpResult reserve_output_group(size_t, holoflow::core::AsyncPopCtx &,
                                                 holoflow::core::AsyncTicket &) override;
@@ -173,8 +173,8 @@ private:
     detail::ReservationQueue<size_t> pending;
   };
   struct PendingWrite {
-    size_t next;
-    bool   submitted = false;
+    size_t                            next;
+    bool                              submitted = false;
     holoflow::core::ParameterSnapshot parameter;
   };
   alignas(CACHE_LINE_SIZE) detail::ReservationQueue<PendingWrite> pending_writes_;
@@ -257,7 +257,7 @@ holoflow::core::OpResult BatchQueue::reserve_output_group(size_t                
   ctx.outputs[0] = {odesc_, &storage};
   if (!parameters_.empty())
     ctx.parameter = parameters_[read / input_size_];
-  ticket         = reader.pending.push((read + settings_.output_stride) % nb_slots_);
+  ticket = reader.pending.push((read + settings_.output_stride) % nb_slots_);
   return OpResult::Ok;
 }
 

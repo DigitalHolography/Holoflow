@@ -170,7 +170,7 @@ CachedLto compile_source_to_lto(const std::string &source, const std::string &na
 }
 
 CachedLto highpass_callback_lto(int width, int height) {
-  const int filter_width = width / 2 + 1;
+  const int   filter_width = width / 2 + 1;
   std::string src = "#define WIDTH " + std::to_string(width) + "ull\n" + "#define HEIGHT " +
                     std::to_string(height) + "ull\n" + "#define FILTER_WIDTH " +
                     std::to_string(filter_width) + "ull\n" +
@@ -556,7 +556,7 @@ private:
   // The FFT graph's opaque cuFFT nodes embed buffer addresses, so cache the finite set of rotating
   // pipeline buffers instead of attempting node-parameter updates.
   std::optional<FocusGeometry> geometry_;
-  static constexpr size_t fft_graph_cache_capacity = 128;
+  static constexpr size_t      fft_graph_cache_capacity = 128;
 
   void update_spatial_settings(const FlatfieldSettings &settings) {
     const auto kernel_y = make_gaussian_kernel(settings.sigma_y);

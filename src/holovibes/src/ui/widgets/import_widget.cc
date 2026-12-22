@@ -93,8 +93,8 @@ void ImportWidget::set_pixel_pitch_um(double dx, double dy) {
   set_axis(pitch_y_spin_, dy);
   emit settings_changed();
 }
-int    ImportWidget::get_start_index() const { return start_index_spin_->value(); }
-int    ImportWidget::get_end_index() const { return end_index_spin_->value(); }
+int     ImportWidget::get_start_index() const { return start_index_spin_->value(); }
+int     ImportWidget::get_end_index() const { return end_index_spin_->value(); }
 QString ImportWidget::get_load_method() const { return load_method_combo_->currentText(); }
 QString ImportWidget::get_camera_type() const { return camera_combo_->currentText(); }
 QString ImportWidget::get_camera_config() const { return camera_config_combo_->currentText(); }
@@ -185,8 +185,8 @@ void ImportWidget::setup_ui() {
   main_layout->addWidget(sampling_frequency_row);
 
   main_layout->addWidget(new QLabel(tr("Pixel pitch (\u00b5m)"), this));
-  auto *pitch_layout = new QHBoxLayout();
-  const auto add_pitch = [&](const QString &axis) {
+  auto      *pitch_layout = new QHBoxLayout();
+  const auto add_pitch    = [&](const QString &axis) {
     auto *spin = new QDoubleSpinBox(this);
     spin->setDecimals(6);
     spin->setRange(1.0e-6, 1.0e3);

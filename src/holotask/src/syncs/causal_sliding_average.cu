@@ -68,10 +68,10 @@ __global__ void causal_sliding_average_kernel(const float *input, float *output,
     output[idx]          = sum;
     return;
   }
-  const float  new_sum     = running_sum[idx] + new_value - old_value;
-  history[history_idx]     = new_value;
-  running_sum[idx]         = new_sum;
-  output[idx]              = new_sum / divisor;
+  const float new_sum  = running_sum[idx] + new_value - old_value;
+  history[history_idx] = new_value;
+  running_sum[idx]     = new_sum;
+  output[idx]          = new_sum / divisor;
 }
 
 __global__ void increment_sample_count_kernel(size_t *sample_count) {

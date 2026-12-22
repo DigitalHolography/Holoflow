@@ -127,7 +127,8 @@ DevPtr<float> make_quadratic_r2(const FresnelQinSettings &settings, cudaStream_t
 
   dim3 block_size(16, 16);
   dim3 grid_size((nx + block_size.x - 1) / block_size.x, (ny + block_size.y - 1) / block_size.y);
-  quadratic_r2_kernel<<<grid_size, block_size, 0, stream>>>(d_r2.get(), nx, ny, settings.dx, settings.dy);
+  quadratic_r2_kernel<<<grid_size, block_size, 0, stream>>>(d_r2.get(), nx, ny, settings.dx,
+                                                            settings.dy);
   return d_r2;
 }
 

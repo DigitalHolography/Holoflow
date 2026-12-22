@@ -98,13 +98,13 @@ using IndexTupleSet = std::set<IndexTuple>;
 // `tuples` contains pointer *indices*, not addresses. Concrete addresses are resolved only during
 // preparation after every storage domain has been validated and enumerated.
 struct SectionPlan {
-  std::vector<StorageDomain> domains;
-  std::vector<IndexTuple>    tuples;
+  std::vector<StorageDomain>                 domains;
+  std::vector<IndexTuple>                    tuples;
   std::vector<SectionCudaGraphs::ModeDomain> mode_domains;
   size_t                                     modes_per_address = 1;
-  nlohmann::json             report;
-  std::string                fatal;
-  bool                       cache_was_enabled = false;
+  nlohmann::json                             report;
+  std::string                                fatal;
+  bool                                       cache_was_enabled = false;
 
   void invalid(const std::string &message) {
     block(message);
@@ -416,8 +416,8 @@ std::optional<size_t> SectionCudaGraphs::variant(const StorageMap &storages) con
 nlohmann::json SectionCudaGraphs::snapshot() const {
   std::lock_guard lock(diagnostic_mutex);
 
-  auto result                      = diagnostics;
-  result["launches"]               = launches.load(std::memory_order_relaxed);
+  auto result        = diagnostics;
+  result["launches"] = launches.load(std::memory_order_relaxed);
   if (!mode_launches.empty()) {
     auto &counts = result["mode_launches"] = nlohmann::json::array();
     for (const auto &count : mode_launches)
@@ -480,8 +480,8 @@ void SectionCudaGraphs::clear() noexcept {
   tuple_indices.clear();
   mode_domains.clear(); // Tasks can be destroyed immediately after invalidation.
   modes_per_address = 1;
-  node_count = 0;
-  enabled    = false;
+  node_count        = 0;
+  enabled           = false;
 }
 
 namespace {
@@ -1263,7 +1263,7 @@ std::vector<PointerTuple> resolve_pointer_tuples(const SectionPlan &plan) {
 size_t discard_obsolete_variants(SectionCudaGraphs &current, const SectionCudaGraphs &replacement,
                                  const std::set<PointerTuple> &desired) {
   tracing::ScopedTrace trace("Discard Obsolete CUDA Graph Variants", "detail");
-  size_t               discarded    = 0;
+  size_t               discarded = 0;
   if (current.storage_ids != replacement.storage_ids ||
       current.mode_domains != replacement.mode_domains) {
     const auto count = current.executables.size();
@@ -1377,7 +1377,8 @@ void record_variant(GraphContext &context, const Section &section, SectionCudaGr
 void record_section_tasks(GraphContext &context, const Section &section, StorageBindings &bindings,
                           cudaGraph_t graph, size_t mode, size_t mode_count, TaskTraceNames names,
                           nlohmann::json &report) {
-  tracing::ScopedTrace trace("Record CUDA Graph Tasks", "detail", tracing::TraceTarget::PerfettoOnly);
+  tracing::ScopedTrace trace("Record CUDA Graph Tasks", "detail",
+                             tracing::TraceTarget::PerfettoOnly);
   for (size_t i = 0; i < section.sync_topo.size(); ++i) {
     const auto          &node = context.graph[section.sync_topo[i]];
     tracing::ScopedTrace task_trace(names[i], "detail");

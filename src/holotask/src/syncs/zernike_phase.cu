@@ -33,12 +33,8 @@ constexpr int kMaxSupportedModes = 9; // Noll indices 2..10
 
 void to_json(nlohmann::json &j, const ZernikePhaseSettings &s) {
   j = nlohmann::json{
-      {"indexes", s.indexes},
-      {"ny", s.ny},
-      {"nx", s.nx},
-      {"dx", s.dx},
-      {"dy", s.dy},
-      {"output", s.output},
+      {"indexes", s.indexes}, {"ny", s.ny}, {"nx", s.nx},
+      {"dx", s.dx},           {"dy", s.dy}, {"output", s.output},
   };
 }
 
@@ -130,10 +126,10 @@ float eval_zernike_noll_value(int noll_index, float x_n, float y_n) {
 }
 
 struct ZernikePhaseKernelSettings {
-  int indexes[kMaxSupportedModes]{};
-  int n_modes = 0;
-  int ny      = 0;
-  int nx      = 0;
+  int   indexes[kMaxSupportedModes]{};
+  int   n_modes = 0;
+  int   ny      = 0;
+  int   nx      = 0;
   float radius_x;
   float radius_y;
 };
@@ -144,9 +140,9 @@ ZernikePhaseKernelSettings make_kernel_settings(const ZernikePhaseSettings &sett
   const double radius = 0.5 * std::min(settings.nx * static_cast<double>(settings.dx),
                                        settings.ny * static_cast<double>(settings.dy));
   ZernikePhaseKernelSettings kernel_settings{
-      .n_modes = static_cast<int>(settings.indexes.size()),
-      .ny      = settings.ny,
-      .nx      = settings.nx,
+      .n_modes  = static_cast<int>(settings.indexes.size()),
+      .ny       = settings.ny,
+      .nx       = settings.nx,
       .radius_x = static_cast<float>(radius / settings.dx),
       .radius_y = static_cast<float>(radius / settings.dy),
   };
@@ -207,10 +203,10 @@ __global__ void zernike_phase_kernel(const float *coefficients, float *phase,
   const int y_idx = idx / settings.nx;
   const int x_idx = idx % settings.nx;
 
-  const float center_y     = (static_cast<float>(settings.ny) - 1.0f) * 0.5f;
-  const float center_x     = (static_cast<float>(settings.nx) - 1.0f) * 0.5f;
-  const float x_n          = (static_cast<float>(x_idx) - center_x) / settings.radius_x;
-  const float y_n          = (static_cast<float>(y_idx) - center_y) / settings.radius_y;
+  const float center_y = (static_cast<float>(settings.ny) - 1.0f) * 0.5f;
+  const float center_x = (static_cast<float>(settings.nx) - 1.0f) * 0.5f;
+  const float x_n      = (static_cast<float>(x_idx) - center_x) / settings.radius_x;
+  const float y_n      = (static_cast<float>(y_idx) - center_y) / settings.radius_y;
 
   const float r2        = x_n * x_n + y_n * y_n;
   float       phase_rad = 0.0f;
@@ -264,8 +260,8 @@ public:
     const int ny = settings_.ny;
     const int nx = settings_.nx;
 
-    const float center_y     = (static_cast<float>(ny) - 1.0f) * 0.5f;
-    const float center_x     = (static_cast<float>(nx) - 1.0f) * 0.5f;
+    const float center_y = (static_cast<float>(ny) - 1.0f) * 0.5f;
+    const float center_x = (static_cast<float>(nx) - 1.0f) * 0.5f;
 
     for (int y_idx = 0; y_idx < ny; ++y_idx) {
       for (int x_idx = 0; x_idx < nx; ++x_idx) {

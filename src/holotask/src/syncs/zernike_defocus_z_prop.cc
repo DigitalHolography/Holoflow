@@ -135,7 +135,7 @@ public:
   }
 
   holoflow::core::OpResult try_push(holoflow::core::AsyncPushCtx &ctx) override {
-    const auto now            = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
     if (revision_ != ctx.input_revision) {
       revision_       = ctx.input_revision;
       remaining_      = warmup_;

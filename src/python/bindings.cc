@@ -347,12 +347,11 @@ public:
                     fuse_tasks && fuse_specialized_tasks
                         ? holoflow::python::lower_spatial_flatfield_tasks
                         : nullptr,
-                .lower_slope_tasks       = fuse_tasks && fuse_specialized_tasks
-                                               ? holoflow::python::lower_slope_tasks
-                                               : nullptr,
-                .lower_cooperative_tasks = fuse_tasks && cooperative_fusion
-                                               ? numpy::lower_cooperative
-                                               : nullptr,
+                .lower_slope_tasks = fuse_tasks && fuse_specialized_tasks
+                                         ? holoflow::python::lower_slope_tasks
+                                         : nullptr,
+                .lower_cooperative_tasks =
+                    fuse_tasks && cooperative_fusion ? numpy::lower_cooperative : nullptr,
                 .simplify_tasks =
                     [enabled = algebraic_simplification.value_or(fuse_tasks && cooperative_fusion),
                      cooperative = fuse_tasks && cooperative_fusion](
@@ -649,21 +648,21 @@ private:
   std::map<std::string, std::string>              cooperative_paths_;
   std::map<std::string, std::vector<std::string>> cooperative_stages_;
   // Destruction order matters: scheduler borrows output; compiler borrows registry.
-  std::unique_ptr<ProfileCapture>                           capture_;
-  std::string                                               log_dir_;
-  std::unique_ptr<hc::Registry>                             registry_;
-  std::unique_ptr<hr::Compiler>                             compiler_;
-  std::unique_ptr<hr::CompilerOutput>                       output_;
-  std::shared_ptr<hr::LatencyMeasurement>                   latency_;
-  std::unique_ptr<hr::Scheduler>                            scheduler_;
-  std::set<std::string>                                     node_ids_;
-  std::vector<std::string>                                  names_;
-  std::map<std::string, hr::ThroughputTask *>               probes_;
-  std::mutex                                                events_mutex_;
-  std::map<std::string, Json>                               pending_events_;
-  std::string                                               last_reported_;
-  std::exception_ptr                                        reporting_failure_;
-  std::jthread                                              reporter_;
+  std::unique_ptr<ProfileCapture>             capture_;
+  std::string                                 log_dir_;
+  std::unique_ptr<hc::Registry>               registry_;
+  std::unique_ptr<hr::Compiler>               compiler_;
+  std::unique_ptr<hr::CompilerOutput>         output_;
+  std::shared_ptr<hr::LatencyMeasurement>     latency_;
+  std::unique_ptr<hr::Scheduler>              scheduler_;
+  std::set<std::string>                       node_ids_;
+  std::vector<std::string>                    names_;
+  std::map<std::string, hr::ThroughputTask *> probes_;
+  std::mutex                                  events_mutex_;
+  std::map<std::string, Json>                 pending_events_;
+  std::string                                 last_reported_;
+  std::exception_ptr                          reporting_failure_;
+  std::jthread                                reporter_;
 };
 
 class Graph {

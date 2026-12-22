@@ -24,8 +24,9 @@ struct Offer {
 
 // Optional backend offers use the same boundary, conflict and cycle checks as host offers.
 struct OfferProvider {
-  virtual ~OfferProvider() = default;
-  virtual void propose_regions(const Graph &, std::span<const Vertex>, std::vector<Offer> &) const = 0;
+  virtual ~OfferProvider()                                 = default;
+  virtual void propose_regions(const Graph &, std::span<const Vertex>,
+                               std::vector<Offer> &) const = 0;
 };
 
 void discover_tiles(const Graph &, const core::Registry &, std::span<const Vertex>,
@@ -117,7 +118,7 @@ inline std::vector<Offer> discover(const Graph &graph, const core::Registry &reg
   using Position = core::fusion::Host::Position;
   for (auto start : order) {
     const bool host_start = hosts.contains(start) && hosts.at(start)->position() != Position::Last;
-    const bool reduce = hosts.contains(start) && hosts.at(start)->supports_reduction_epilogue();
+    const bool reduce     = hosts.contains(start) && hosts.at(start)->supports_reduction_epilogue();
     if (!host_start && !reduce && !scalars.contains(start))
       continue;
     std::vector<Vertex> path{start};
@@ -137,8 +138,7 @@ inline std::vector<Offer> discover(const Graph &graph, const core::Registry &reg
           path.pop_back();
         }
         if (anchor >= 0 && hosts.at(path[anchor])->supports_reduction_epilogue() &&
-            hosts.contains(next) &&
-            dynamic_cast<const core::fusion::Reduction *>(hosts.at(next))) {
+            hosts.contains(next) && dynamic_cast<const core::fusion::Reduction *>(hosts.at(next))) {
           path.push_back(next);
           propose(path, anchor);
           path.pop_back();

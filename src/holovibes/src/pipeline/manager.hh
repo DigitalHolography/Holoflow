@@ -241,8 +241,8 @@ private:
   bool opti_gpu_stride_ = false;
 
   // --- Holoflow Core Components ---
-  holoflow::core::Registry                           registry_;
-  holoflow::core::GraphSpec                          spec_;
+  holoflow::core::Registry                                   registry_;
+  holoflow::core::GraphSpec                                  spec_;
   std::unique_ptr<holoflow::runtime::CompilerOutput>         compiler_output_;
   std::map<std::string, holoflow::runtime::ThroughputTask *> probes_;
   std::shared_ptr<holoflow::runtime::LatencyMeasurement>     latency_;

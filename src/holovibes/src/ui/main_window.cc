@@ -474,7 +474,7 @@ void MainWindow::setup_main_layout() {
   main_layout->setContentsMargins(8, 6, 8, 8);
   main_layout->setSpacing(4);
 
-  render_widget_         = new ImageRenderingWidget(this);
+  render_widget_          = new ImageRenderingWidget(this);
   pipeline_queues_widget_ = new PipelineQueuesWidget(this);
   view_widget_            = new ViewWidget(this);
   import_widget_          = new ImportWidget(this);
@@ -775,9 +775,8 @@ void MainWindow::on_selected_visualization_changed(const QString &visualization_
 }
 
 QString MainWindow::recording_file_name(int acquisition_id) const {
-  return holovibes::ui::recording_file_name(
-      export_widget_->get_file_name_template(), session_date_, export_widget_->get_format(),
-      acquisition_id);
+  return holovibes::ui::recording_file_name(export_widget_->get_file_name_template(), session_date_,
+                                            export_widget_->get_format(), acquisition_id);
 }
 
 void MainWindow::update_recording_path_preview() {
@@ -1513,7 +1512,7 @@ void MainWindow::connect_manager_signals() {
   connect(pipeline_manager_, &pipeline::Manager::resume_requires_rebuild, this, [this] {
     if (!pipeline_paused_ || !resume_in_progress_)
       return;
-    resume_in_progress_ = false;
+    resume_in_progress_    = false;
     paused_settings_dirty_ = true;
     import_widget_->set_start_enabled(true);
     import_widget_->set_stop_enabled(true);

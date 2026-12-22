@@ -346,7 +346,7 @@ holoflow::core::GraphSpec GraphBuilder::Impl::build() {
   }
 
   TDesc FH = use_batched_pca(s_) ? build_batched_pca(H)
-                                : build_time_frequency_analysis(build_preprocessing(H));
+                                 : build_time_frequency_analysis(build_preprocessing(H));
 
   bool filter_2d_standalone = s_.spacial_method != SpacialMethod::ANGULAR_SPECTRUM;
   if (s_.filter_2d && filter_2d_standalone) {
@@ -445,11 +445,13 @@ void GraphBuilder::Impl::build_average_image_record(const TDesc                 
   using Target = holotask::syncs::MemcpySettings::Target;
   if (s_.recording_motion_compensation) {
     const auto device_frames = memcpy(frames, {Target::Device});
-    auto registered = motion_compensated_export(device_frames);
+    auto       registered    = motion_compensated_export(device_frames);
     if (s_.recording_method == RecordingMethod::PROCESSED && s_.pp_pctclip) {
       using Clip = holotask::syncs::PctClipSettings;
-      registered[0] = pct_clip(registered[0], {s_.pp_pctclip_lower, s_.pp_pctclip_upper,
-          Clip::Ellipse{0.5f, 0.5f, s_.pp_pctclip_radius, s_.pp_pctclip_radius, 0.0f}});
+      registered[0] =
+          pct_clip(registered[0],
+                   {s_.pp_pctclip_lower, s_.pp_pctclip_upper,
+                    Clip::Ellipse{0.5f, 0.5f, s_.pp_pctclip_radius, s_.pp_pctclip_radius, 0.0f}});
     }
     const std::array inputs{memcpy(registered.at(0), {Target::Host}),
                             memcpy(registered.at(1), {Target::Host})};
@@ -949,7 +951,7 @@ void GraphBuilder::Impl::build_zernike_outputs(const AberrationCorrectionState &
 
   auto coeffs_reshaped = reshape(coeffs, {{1, static_cast<int64_t>(coeffs.shape.at(0))}});
   auto queue           = correction_queue("Zernike coefficients display", coeffs_reshaped, 4);
-  coeffs_reshaped = reshape(queue, {{static_cast<int64_t>(coeffs.shape.at(0))}});
+  coeffs_reshaped      = reshape(queue, {{static_cast<int64_t>(coeffs.shape.at(0))}});
   zernike_coefficients_display(coeffs_reshaped, {s_.autofocus_zernike_orders});
 
   if (s_.view_zernike_metrics) {
@@ -1243,14 +1245,14 @@ void GraphBuilder::Impl::build_xy_post_processing(TDesc result, const TDesc &FH_
 
   const auto unregistered = result;
   if (s_.pp_registration) {
-    using Target        = holotask::syncs::ConversionSettings::Target;
-    using Strat         = holotask::syncs::ConversionSettings::Strategy;
+    using Target = holotask::syncs::ConversionSettings::Target;
+    using Strat  = holotask::syncs::ConversionSettings::Strategy;
     const auto outputs =
         optical_node("registration", "Registration", result,
                      holotask::syncs::RegistrationSettings{.radius = s_.pp_registration_radius});
-    result              = outputs.at(0);
-    auto output_display = fftshift(outputs.at(1), {{-2, -1}});
-    output_display      = normalize(output_display, {{-2, -1}, 0.0f, 255.0f});
+    result                      = outputs.at(0);
+    auto output_display         = fftshift(outputs.at(1), {{-2, -1}});
+    output_display              = normalize(output_display, {{-2, -1}, 0.0f, 255.0f});
     const auto output_converted = convert(output_display, {Target::U8, Strat::Scaled});
     registration_xcorr_display(output_converted, {});
   }
@@ -1274,12 +1276,11 @@ void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
   }
 
   // Export registration owns its reference and operates on individual processed frames.
-  const auto export_input = unregistered ? *unregistered : result;
-  auto window_size = static_cast<size_t>(s_.pp_accumulation);
+  const auto   export_input           = unregistered ? *unregistered : result;
+  auto         window_size            = static_cast<size_t>(s_.pp_accumulation);
   const size_t target_capacity_frames = manual_queue_depth(s_, "sliding average", 8);
 
-  auto slide_settings =
-    SlidingAverageSettings{target_capacity_frames, window_size, discard_first};
+  auto slide_settings = SlidingAverageSettings{target_capacity_frames, window_size, discard_first};
   if (s_.live_fresnel()) {
     // Each revision starts with empty private history. Older committed results remain readable.
     if (window_size > 1)
@@ -1352,9 +1353,9 @@ void GraphBuilder::Impl::build_xy_output(TDesc result, size_t discard_first,
     }
   }
 
-  auto preview = processed_display_queue(convert_for_output(result));
-  const bool single_frame = s_.pp_spatial_contrast && s_.pp_spatial_contrast_dimensions == 2 &&
-                            !s_.pp_local_pca;
+  auto       preview = processed_display_queue(convert_for_output(result));
+  const bool single_frame =
+      s_.pp_spatial_contrast && s_.pp_spatial_contrast_dimensions == 2 && !s_.pp_local_pca;
   preview = measure_preview(preview, single_frame ? 1 : s_.time_window, window_size, discard_first,
                             s_.autofocus_enabled && !s_.autofocus_zernike_orders.empty(),
                             single_frame ? 1 : s_.time_stride);
@@ -1398,18 +1399,18 @@ void GraphBuilder::Impl::build_3d_cuts(const TDesc &FH_z) {
   //
   // Same weights as build_freq_weights: bin k is at k * df, and the mirrored FFT band is shifted
   // down by the sampling frequency.
-  const double fs   = s_.input_sampling_frequency_hz;
-  const auto   cuts = spectral_cuts(
-      FH_z, kCutsNodeName,
-      {.ranges         = {s_.time_x_begin, s_.time_x_end, s_.time_y_begin, s_.time_y_end,
-                          s_.time_z_begin, s_.time_z_end},
-         .mirror_z_band  = s_.time_method == TimeMethod::FFT,
-         .weight_power   = s_.moment_type == MomentType::M0   ? 0
-                           : s_.moment_type == MomentType::M1 ? 1
-                                                                : 2,
-         .fft_shift_xy   = s_.pp_fft_shift,
-         .frequency_step = static_cast<float>(fs / static_cast<double>(s_.time_window)),
-         .mirror_shift   = static_cast<float>(fs)});
+  const double fs = s_.input_sampling_frequency_hz;
+  const auto   cuts =
+      spectral_cuts(FH_z, kCutsNodeName,
+                    {.ranges = {s_.time_x_begin, s_.time_x_end, s_.time_y_begin, s_.time_y_end,
+                                s_.time_z_begin, s_.time_z_end},
+                     .mirror_z_band  = s_.time_method == TimeMethod::FFT,
+                     .weight_power   = s_.moment_type == MomentType::M0   ? 0
+                                       : s_.moment_type == MomentType::M1 ? 1
+                                                                          : 2,
+                     .fft_shift_xy   = s_.pp_fft_shift,
+                     .frequency_step = static_cast<float>(fs / static_cast<double>(s_.time_window)),
+                     .mirror_shift   = static_cast<float>(fs)});
 
   // Depth spans the whole transform output so the views map clicks to Z bins. The few DC rows
   // would saturate a min/max scaling, so the cuts are always clipped to percentiles.

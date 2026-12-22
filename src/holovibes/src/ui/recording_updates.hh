@@ -26,7 +26,7 @@ public:
 
 private:
   std::size_t writers_ = 0;
-  bool pending_ = false;
+  bool        pending_ = false;
 };
 
 } // namespace holovibes::ui

@@ -114,7 +114,7 @@ struct Settings {
   float         spacial_z;
   float         pixel_pitch_x       = 20e-6f; ///< Column spacing in metres.
   float         pixel_pitch_y       = 20e-6f; ///< Row spacing in metres.
-  bool          fresnel_use_numpy   = false; ///< Use the graph-composed CUDA NumPy Fresnel path.
+  bool          fresnel_use_numpy   = false;  ///< Use the graph-composed CUDA NumPy Fresnel path.
   bool          asp_padding_enabled = false;
   int           asp_padded_width    = 1024;
   int           asp_padded_height   = 1024;
@@ -184,12 +184,12 @@ struct Settings {
   RecordingMethod       recording_method;
   std::filesystem::path recording_path;
   int                   recording_count;
-  std::string           recording_format              = "holo";
-  std::string           recording_codec               = "mpeg4";
-  bool                  recording_motion_compensation = false;
+  std::string           recording_format                     = "holo";
+  std::string           recording_codec                      = "mpeg4";
+  bool                  recording_motion_compensation        = false;
   float                 recording_motion_compensation_radius = 0.9f;
-  std::string           recording_resize_algorithm    = "CpuBilinear";
-  int                   recording_queue_count         = 3;
+  std::string           recording_resize_algorithm           = "CpuBilinear";
+  int                   recording_queue_count                = 3;
 
   // Auto-focus
   bool             autofocus_enabled;

@@ -93,8 +93,8 @@ nlohmann::json host_settings() {
       .indexes = {2, 4},
       .ny      = 2,
       .nx      = 3,
-      .dx = 1.f,
-      .dy = 1.f,
+      .dx      = 1.f,
+      .dy      = 1.f,
   };
 }
 
@@ -103,8 +103,8 @@ nlohmann::json device_settings() {
       .indexes = {2, 4},
       .ny      = 2,
       .nx      = 3,
-      .dx = 1.f,
-      .dy = 1.f,
+      .dx      = 1.f,
+      .dy      = 1.f,
       .output  = MemLoc::Device,
   };
 }
@@ -173,7 +173,7 @@ protected:
 
 TEST_F(ZernikePhaseExecuteTest, DefocusUsesPhysicalSensorRadiusOnBothAxes) {
   for (const auto location : {MemLoc::Host, MemLoc::Device}) {
-    const auto d = desc({1}, DType::F32, location);
+    const auto                                  d = desc({1}, DType::F32, location);
     const holotask::syncs::ZernikePhaseSettings settings{
         .indexes = {4}, .ny = 5, .nx = 5, .dx = 8e-6f, .dy = 4e-6f, .output = location};
     const auto run = holonp_test::run_sync_factory(

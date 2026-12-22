@@ -28,7 +28,7 @@ TEST(LatencyMeasurementTest, CorrelatesOffsetAndOverlappingWindowsAcrossBatches)
 
 TEST(LatencyMeasurementTest, AccountsForDroppedWarmupWindowsAtDelivery) {
   // Three-packet averages at the sensor and output suppress two packets each.
-  LatencyMeasurement measurement("preview", 4, 16, 0, 20, 4, 1000);
+  LatencyMeasurement                          measurement("preview", 4, 16, 0, 20, 4, 1000);
   const LatencyMeasurement::Clock::time_point origin{};
   for (int i = 0; i < 16; ++i)
     measurement.input(origin + i * 1ms);

@@ -134,9 +134,9 @@ struct SectionCudaGraphs {
   /// and unprepared combinations of otherwise known addresses, respectively. Reset on compilation.
   std::atomic<uint64_t> launches{0}, ordinary_iterations{0}, pointer_misses{0}, tuple_misses{0};
   std::vector<std::atomic<uint64_t>> mode_launches; ///< Empty for ordinary single-mode sections.
-  std::atomic<size_t>   prequeue_depth{1};
-  std::atomic<size_t>   prequeue_peak{0};
-  std::atomic<uint64_t> prequeue_submissions{0}, prequeue_retirements{0};
+  std::atomic<size_t>                prequeue_depth{1};
+  std::atomic<size_t>                prequeue_peak{0};
+  std::atomic<uint64_t>              prequeue_submissions{0}, prequeue_retirements{0};
   /// Number of refreshes requesting instantiation in the current compilation (even if blocked).
   uint64_t refresh_count = 0;
   /// Compilation generation to which this section cache currently belongs.

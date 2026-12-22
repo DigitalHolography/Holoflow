@@ -305,8 +305,8 @@ public:
   }
 
   holoflow::core::OpResult enqueue(holoflow::core::SyncCtx &ctx) {
-    auto input  = ctx.inputs[0].data();
-    auto output = ctx.outputs[0].data();
+    auto  input        = ctx.inputs[0].data();
+    auto  output       = ctx.outputs[0].data();
     auto  lens         = detail::has_external_lens(ctx.inputs)
                              ? reinterpret_cast<float2 *>(ctx.inputs[1].data())
                              : lens_.get();

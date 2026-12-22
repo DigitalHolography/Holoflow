@@ -181,9 +181,9 @@ Json hermitian_notes(const Graph &g, const Offer &offer, size_t n, const Expansi
                      const SpectrumWork &w, const SpectralCost &cost) {
   const auto unique = e.unique.size(), count = e.lookup.size();
   const bool expand_inverse = w.inverse && !w.preserved;
-  const auto expand         = unique == count
-                                  ? std::format("Reconstruct {} requested planes", count)
-                                  : std::format("Hermitian expansion {} -> {} planes", unique, count);
+  const auto expand = unique == count
+                          ? std::format("Reconstruct {} requested planes", count)
+                          : std::format("Hermitian expansion {} -> {} planes", unique, count);
   Json       notes;
   auto       describe = [&](bool callbacks) {
     std::string summary = "Hermitian symmetry";
@@ -200,7 +200,7 @@ Json hermitian_notes(const Graph &g, const Offer &offer, size_t n, const Expansi
         unit = next;
       }
       summary += std::format("\nEst. logical traffic: {:.2f} -> {:.2f} {} ({:+.1f}%)", full,
-                                   compact, unit, 100 * (compact / full - 1));
+                             compact, unit, 100 * (compact / full - 1));
     }
     std::string projection = "Projection kernel";
     if (callbacks && !w.transpose && (w.inverse || w.product))
@@ -212,7 +212,7 @@ Json hermitian_notes(const Graph &g, const Offer &offer, size_t n, const Expansi
       auto       &note = stages.emplace_back();
       if (spec.kind == "numpy.astype") {
         const auto src = g[v].infer.input_descs.front().dtype == D::U8 ? "U8" : "U16";
-        note           = std::format("{} -> F32 | {}", src,
+        note = std::format("{} -> F32 | {}", src,
                            callbacks ? "Temporal FFT load callback" : "Conversion kernel");
       } else if (spec.kind == "numpy.fft.fft") {
         note = std::format("R2C | {} -> {} planes", n, n / 2 + 1);
@@ -220,7 +220,7 @@ Json hermitian_notes(const Graph &g, const Offer &offer, size_t n, const Expansi
           note += callbacks ? "\nF32 sample load callback" : "\nF32 input kernel";
       } else if (spec.kind == "numpy.fft.fft2") {
         if (spec.settings.value("inverse", false)) {
-          note = std::format("Inverse | {} transforms", expand_inverse ? count : unique);
+          note          = std::format("Inverse | {} transforms", expand_inverse ? count : unique);
           after_inverse = true;
         } else {
           note =
@@ -238,7 +238,7 @@ Json hermitian_notes(const Graph &g, const Offer &offer, size_t n, const Expansi
             note += "\nForward FFT load callback";
           else
             note += w.inverse ? "\nPaired products | Inverse FFT store callback"
-                                    : "\nPaired products | Temporal FFT store callback";
+                              : "\nPaired products | Temporal FFT store callback";
         }
       } else if (spec.kind == "numpy.abs" || spec.kind == "numpy.square" ||
                  spec.kind == "numpy.conj") {
@@ -916,8 +916,8 @@ public:
 
 void regions(const Graph &g, const hc::Registry &registry, std::span<const Vertex> order,
              std::vector<Offer> &offers, bool plan_products) {
-  std::map<Vertex, Law>                   laws;
-  std::map<Vertex, size_t>                rank;
+  std::map<Vertex, Law>                 laws;
+  std::map<Vertex, size_t>              rank;
   std::map<Vertex, std::vector<size_t>> byte_readers;
   for (auto v : order) {
     rank.emplace(v, rank.size());
@@ -1053,13 +1053,13 @@ void regions(const Graph &g, const hc::Registry &registry, std::span<const Verte
       if (product) {
         if (plan.u8_product) {
           recipe["u8_product"] = true;
-          auto [v, p] = offer.inputs.front();
-          bool private_reader = true;
+          auto [v, p]          = offer.inputs.front();
+          bool private_reader  = true;
           // A shared view still identifies its queue. Stopping at that view
           // would incorrectly treat its Gram as a standalone product.
           for (;;) {
             const auto &aliases = g[v].infer.in_place;
-            auto alias = std::ranges::find(aliases, p, &hc::InPlace::out_idx);
+            auto        alias   = std::ranges::find(aliases, p, &hc::InPlace::out_idx);
             if (alias == aliases.end())
               break;
             private_reader &= g[v].spec.kind == "numpy.reshape" && out_degree(v, g) == 1;
@@ -1129,7 +1129,8 @@ void regions(const Graph &g, const hc::Registry &registry, std::span<const Verte
       return matches_boundary(g, offers[i]) &&
              std::ranges::all_of(offers[i].nodes, [&](Vertex v) { return candidates[v] == 1; });
     };
-    if (readers.size() != g[queue].infer.output_descs.size() || !std::ranges::all_of(readers, eligible))
+    if (readers.size() != g[queue].infer.output_descs.size() ||
+        !std::ranges::all_of(readers, eligible))
       for (auto i : readers)
         offers[i].rejection = "Incomplete byte-product coverage of shared packet";
   }

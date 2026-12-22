@@ -94,25 +94,24 @@ bool is_c_contiguous(const holoflow::core::TDesc &desc) {
 // accepted shift so a noisy frame cannot make the display jump or corrupt the reference.
 class Registration : public holoflow::core::ISyncTask {
 public:
-  Registration(RegistrationSettings settings, holoflow::core::TDesc input_desc,
-               cudaStream_t stream)
+  Registration(RegistrationSettings settings, holoflow::core::TDesc input_desc, cudaStream_t stream)
       : settings_(settings), input_desc_(std::move(input_desc)), stream_(stream) {
     const auto pixels = width() * height();
     freq_size_        = height() * (width() / 2 + 1);
 
-    d_moving_         = make_unique_device_ptr<float>(pixels);
-    d_reference_      = make_unique_device_ptr<float>(pixels);
-    d_reference_avg_  = make_unique_device_ptr<float>(pixels);
-    d_xcorr_          = make_unique_device_ptr<float>(pixels);
-    d_freq_moving_    = make_unique_device_ptr<cuFloatComplex>(freq_size_);
-    d_freq_reference_ = make_unique_device_ptr<cuFloatComplex>(freq_size_);
-    d_roi_            = make_unique_device_ptr<uint8_t>(pixels);
-    d_roi_count_      = make_unique_device_ptr<int>(1);
-    d_stats_          = make_unique_device_ptr<float>(kStatCount);
-    d_max_            = make_unique_device_ptr<float>(1);
-    d_max_idx_        = make_unique_device_ptr<int64_t>(1);
+    d_moving_          = make_unique_device_ptr<float>(pixels);
+    d_reference_       = make_unique_device_ptr<float>(pixels);
+    d_reference_avg_   = make_unique_device_ptr<float>(pixels);
+    d_xcorr_           = make_unique_device_ptr<float>(pixels);
+    d_freq_moving_     = make_unique_device_ptr<cuFloatComplex>(freq_size_);
+    d_freq_reference_  = make_unique_device_ptr<cuFloatComplex>(freq_size_);
+    d_roi_             = make_unique_device_ptr<uint8_t>(pixels);
+    d_roi_count_       = make_unique_device_ptr<int>(1);
+    d_stats_           = make_unique_device_ptr<float>(kStatCount);
+    d_max_             = make_unique_device_ptr<float>(1);
+    d_max_idx_         = make_unique_device_ptr<int64_t>(1);
     d_reference_count_ = make_unique_device_ptr<int>(1);
-    d_estimate_       = make_unique_device_ptr<Estimate>(1);
+    d_estimate_        = make_unique_device_ptr<Estimate>(1);
 
     // cuFFT stores the second plan dimension contiguously. Our tensors are row-major [H][W], so
     // H is the slow dimension (nx) and W is the fast dimension (ny).
@@ -244,8 +243,8 @@ private:
 
   bool try_initialize_reference(const float *input_data) {
     float energy = 0.0f;
-    CUDA_CHECK(cudaMemcpyAsync(&energy, moving_energy(), sizeof(float), cudaMemcpyDeviceToHost,
-                               stream_));
+    CUDA_CHECK(
+        cudaMemcpyAsync(&energy, moving_energy(), sizeof(float), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     // Wait for a usable frame rather than locking onto a blank or non-finite one.
     if (!std::isfinite(energy) || energy <= kMinimumEnergy) {
@@ -255,9 +254,8 @@ private:
     const int one = 1;
     CUDA_CHECK(cudaMemcpyAsync(d_reference_avg_.get(), input_data, input_desc_.num_bytes(),
                                cudaMemcpyDeviceToDevice, stream_));
-    CUDA_CHECK(
-        cudaMemcpyAsync(d_reference_count_.get(), &one, sizeof(int), cudaMemcpyHostToDevice,
-                        stream_));
+    CUDA_CHECK(cudaMemcpyAsync(d_reference_count_.get(), &one, sizeof(int), cudaMemcpyHostToDevice,
+                               stream_));
     CUDA_CHECK(cudaMemsetAsync(d_estimate_.get(), 0, sizeof(Estimate), stream_));
     rebuild_reference();
     // The first frame is the start of the average, so it counts as one reference frame.
@@ -300,8 +298,8 @@ private:
         settings_.max_shift_fraction * static_cast<float>(std::min(width(), height()));
     registration_detail::finalize_translation_kernel<<<1, 1, 0, stream_>>>(
         d_estimate_.get(), d_xcorr_.get(), d_max_.get(), d_max_idx_.get(), moving_energy(),
-        reference_energy(), static_cast<int>(width()), static_cast<int>(height()),
-        max_translation, settings_.min_score, true);
+        reference_energy(), static_cast<int>(width()), static_cast<int>(height()), max_translation,
+        settings_.min_score, true);
     CUDA_CHECK(cudaGetLastError());
   }
 

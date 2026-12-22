@@ -389,7 +389,7 @@ public:
       : kind_(kind), stream_(stream), state_(std::move(state)), modes_(modes) {}
   size_t cuda_graph_mode_count() const noexcept override { return modes_ ? 2 : 1; }
   size_t cuda_graph_mode() const noexcept override { return mode_; }
-  bool supports_cuda_graph() const noexcept override { return kind_ == 1; }
+  bool   supports_cuda_graph() const noexcept override { return kind_ == 1; }
   void   prepare_parameters(SyncCtx &ctx) override {
     if (modes_)
       mode_ = *reinterpret_cast<const float *>(ctx.inputs[3].data()) > 4.F;
@@ -462,7 +462,7 @@ private:
   bool                           modes_;
   size_t                         mode_      = 0;
   float                          parameter_ = 0;
-  size_t                         next_ = 0;
+  size_t                         next_      = 0;
 };
 
 class PipelineFactory final : public ISyncTaskFactory {

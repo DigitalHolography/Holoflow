@@ -155,16 +155,16 @@ struct CudaGraphCtx {
 
 /// Runtime execution context for an asynchronous task push operation.
 struct AsyncPushCtx {
-  std::span<TView>   inputs;    ///< Scheduler-provided input views; some may be owned.
-  std::atomic<bool> *cancelled; ///< Non-null cancellation flag.
+  std::span<TView>   inputs;      ///< Scheduler-provided input views; some may be owned.
+  std::atomic<bool> *cancelled;   ///< Non-null cancellation flag.
   ParameterSnapshot  parameter{}; ///< Bound before try_push, after reservation for queued work.
   uint64_t input_revision = 0;    ///< Changes only when a parameter affecting this input changes.
 };
 
 /// Runtime execution context for an asynchronous task pop operation.
 struct AsyncPopCtx {
-  std::span<TView>   outputs;   ///< Output slots; owned outputs are written by the task.
-  std::atomic<bool> *cancelled; ///< Non-null cancellation flag.
+  std::span<TView>   outputs;     ///< Output slots; owned outputs are written by the task.
+  std::atomic<bool> *cancelled;   ///< Non-null cancellation flag.
   ParameterSnapshot  parameter{}; ///< Filled on successful pop or reservation.
 };
 
@@ -516,7 +516,7 @@ struct SyncCreateCtx {
   ExecutionInvalidation *execution_invalidation = nullptr;
   /// Borrowed for this call only. Empty or indexed by graph input port, with nullopt for buffers.
   std::span<const std::optional<float>> constant_scalars{};
-  void                   invalidate_execution() const noexcept {
+  void                                  invalidate_execution() const noexcept {
     if (execution_invalidation)
       execution_invalidation->invalidate();
   }
@@ -545,7 +545,7 @@ public:
 
   /// Factories must opt in before consuming a reversed device view.
   virtual bool supports_negative_strides() const noexcept { return false; }
-  void validate_strides(std::string_view kind, std::span<const TDesc> inputs) const;
+  void         validate_strides(std::string_view kind, std::span<const TDesc> inputs) const;
   [[nodiscard]] InferResult checked_infer(std::string_view kind, std::span<const TDesc> inputs,
                                           const nlohmann::json &settings) const {
     validate_strides(kind, inputs);

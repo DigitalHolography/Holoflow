@@ -172,7 +172,7 @@ inline core::GraphSpec prepare_finite_graph(core::GraphSpec spec, core::Registry
       upstream.at(port) = source(e, spec);
       inputs.at(port)   = metadata.at(source(e, spec)).outputs.at(spec[e].out_idx);
     }
-    auto &m    = metadata[v];
+    auto &m = metadata[v];
     // A parameter has no independent EOF or packet count.
     m.constant = node.kind == "semi_constant" || node.kind == "numpy.arange" ||
                  node.kind == "numpy.array" || node.kind == "numpy.scalar" ||

@@ -121,7 +121,7 @@ template <class Op> struct Factory : hc::ISyncTaskFactory {
 // Keep inference and unfused execution with the NumPy primitive.
 template <class Op> struct Hosted : Factory<Op>, hc::fusion::Host {
   explicit Hosted(HostPtr h) : host(std::move(h)) {}
-  Position    position() const override { return host->position(); }
+  Position position() const override { return host->position(); }
   bool supports_reduction_epilogue() const override { return host->supports_reduction_epilogue(); }
   std::string decline(const hc::fusion::ScalarChain &chain, const hc::TDesc &input,
                       const Json &settings, std::span<const int> exports) const override {
@@ -138,7 +138,7 @@ template <class Op> void bind(hc::Registry &r, const char *n) {
   r.register_sync(n, std::make_unique<Factory<Op>>());
 }
 struct Layout {
-  int               rank = 0;
+  int            rank = 0;
   size_t         shape[12]{};
   std::ptrdiff_t stride[12]{};
   __device__ std::ptrdiff_t offset(size_t i) const {
