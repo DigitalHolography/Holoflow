@@ -61,7 +61,7 @@ protected:
 private slots:
   void on_import_start_clicked();
   void on_import_stop_clicked();
-  void on_metrics_updated(double input_fps);
+  void on_metrics_updated(double input_fps, double output_fps, double oldest_ms, double newest_ms);
   void on_export_record_clicked();
   void on_export_stop_clicked();
   void on_raw_record_started_success();
@@ -151,7 +151,6 @@ private:
   bool               geometry_restored_               = false;
   bool               dump_runtime_failure_graphs_     = false;
   bool               failure_graph_available_         = false;
-  double             last_input_fps_                  = 0.0;
   double             signal_plot_time_window_seconds_ = 8.0;
   QString            session_id_;
   int                next_acquisition_id_ = 1;

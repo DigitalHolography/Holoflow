@@ -65,6 +65,10 @@ protected:
   // Convert a span of TDesc to the core representation.
   [[nodiscard]] static std::vector<holoflow::core::TDesc> to_core_descs(std::span<const TDesc> src);
 
+  TDesc measure_input(const TDesc &frames);
+  TDesc measure_preview(const TDesc &image, size_t frames_per_packet, size_t average_packets,
+                        size_t discard_first, bool sensor_correction);
+
   // Available after a task factory rejects a tensor while the graph is still being built.
   [[nodiscard]] std::string failure_graph_dot(
       const holoflow::core::GraphSpecDumpPreferences &prefs) const;
@@ -113,6 +117,12 @@ protected:
   size_t                    unique_id_counter_ = 0;
 
 private:
+  TDesc probe(const std::string &name, const std::string &kind, const TDesc &input,
+              const nlohmann::json &settings);
+
+  V      ingress_vertex_ = {};
+  size_t input_batch_size_ = 0;
+
   struct InferenceFailure {
     V                                  vertex;
     std::vector<holoflow::core::TDesc> inputs;

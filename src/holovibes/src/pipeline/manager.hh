@@ -17,6 +17,7 @@
 #include <QObject>
 #include <concepts>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -28,6 +29,11 @@
 #include "holoflow/runtime/graph_display.hh"
 #include "holoflow/runtime/graph_exec.hh"
 #include "pipeline/settings.hh"
+
+namespace holoflow::runtime {
+class LatencyMeasurement;
+class ThroughputTask;
+} // namespace holoflow::runtime
 
 namespace holovibes::ui {
 class AutoFocusWidget;
@@ -115,7 +121,8 @@ signals:
   void update_pipeline_failure(const QString &error);
 
   // Metric signals
-  void metrics_updated(double input_fps);
+  // A negative latency indicates there were no matched outputs this interval.
+  void metrics_updated(double input_fps, double output_fps, double oldest_ms, double newest_ms);
 
   // Recording signals
   void raw_record_started_success();
@@ -212,8 +219,10 @@ private:
   // --- Holoflow Core Components ---
   holoflow::core::Registry                           registry_;
   holoflow::core::GraphSpec                          spec_;
-  std::unique_ptr<holoflow::runtime::CompilerOutput> compiler_output_;
-  std::unique_ptr<holoflow::runtime::Scheduler>      scheduler_;
+  std::unique_ptr<holoflow::runtime::CompilerOutput>         compiler_output_;
+  std::map<std::string, holoflow::runtime::ThroughputTask *> probes_;
+  std::shared_ptr<holoflow::runtime::LatencyMeasurement>     latency_;
+  std::unique_ptr<holoflow::runtime::Scheduler>              scheduler_;
 
   // Timers for regular UI updates
   QTimer *metrics_timer_ = nullptr;

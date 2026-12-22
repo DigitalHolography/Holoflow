@@ -59,15 +59,12 @@ add_executable(holoflow_runtime_test
     unit/runtime/diagnostics_file_writer_test.cc
     unit/runtime/graph_display_test.cc
     unit/runtime/compiler_test.cc
+    unit/runtime/latency_measurement_test.cc
     unit/runtime/scheduler_additional_test.cc
     unit/runtime/section_cuda_graph_test.cu
     unit/runtime/tracing_test.cc
     unit/runtime/windows_crash_handler_test.cc
 )
-
-if(ENABLE_PYTHON)
-    target_sources(holoflow_runtime_test PRIVATE unit/runtime/latency_measurement_test.cc)
-endif()
 
 target_include_directories(holoflow_runtime_test
     PRIVATE

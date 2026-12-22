@@ -38,6 +38,7 @@
 #include "graph_builder.hh"
 #include "holofile/holofile.hh"
 #include "holoflow/runtime/diagnostics.hh"
+#include "holoflow/runtime/probes.hh"
 #include "holoflow/runtime/tracing.hh"
 #include "holoflow/runtime/windows_crash_handler.hh"
 #include "holonp/abs.hh"
@@ -251,6 +252,7 @@ Manager::Manager(
 }
 
 void Manager::register_components() {
+  holoflow::runtime::register_probes(registry_);
   reg_sync<syncs::EighFactory>(registry_, "Eigh");
   reg_sync<syncs::FusedMatmulFactory>(registry_, "FusedMatmul");
   reg_sync<syncs::PcaCovarianceFactory>(registry_, "PcaCovariance");
@@ -786,27 +788,28 @@ void Manager::start_metrics_updates() {
 void Manager::stop_metrics_updates() {
   if (metrics_timer_ && metrics_timer_->isActive())
     metrics_timer_->stop();
-  emit metrics_updated(0.0);
+  emit metrics_updated(0.0, 0.0, -1.0, -1.0);
 }
 
 void Manager::poll_metrics() {
   if (!scheduler_ || !scheduler_->is_running()) {
-    emit metrics_updated(0.0);
+    emit metrics_updated(0.0, 0.0, -1.0, -1.0);
     return;
   }
 
-  auto snapshot = scheduler_->metrics();
-  if (snapshot.empty()) {
-    emit metrics_updated(0.0);
-    return;
-  }
-
-  // Calculate FPS based on source execution rate and batch size
-  HOLOVIBES_CHECK(snapshot.contains("source_0"), "Missing 'source' node metrics");
-  double input_fps = snapshot.at("source_0").runs_per_second;
-  input_fps *= s_.load_batch;
-
-  emit metrics_updated(input_fps);
+  const auto  progress = scheduler_->progress();
+  const auto &counts   = progress.at("successful_emissions");
+  const auto  now      = std::chrono::steady_clock::now();
+  const auto  fps      = [&](const std::string &id) {
+    return probes_.at(id)->sample(counts.at(id).get<uint64_t>(), now).at("fps").get<double>();
+  };
+  const auto latency = latency_->sample(now);
+  const auto mean_ms = [&](const char *key) {
+    const auto &stats = latency.at(key);
+    return stats.is_null() ? -1.0 : stats.at("mean").get<double>();
+  };
+  emit metrics_updated(fps("input_fps"), fps("output_fps"), mean_ms("oldest_ms"),
+                       mean_ms("newest_ms"));
 }
 
 void Manager::start_event_polling() {
@@ -953,6 +956,8 @@ void Manager::build_and_run(bool reuse_file_graph) {
 
   // Release the scheduler's references before the compiler migrates tasks and buffers.
   scheduler_.reset();
+  probes_.clear();
+  latency_.reset();
   Compiler compiler(registry_, config);
   {
     ScopedTrace scope("Compile Pipeline");
@@ -1021,8 +1026,18 @@ void Manager::run_compiled_graph() {
     ScopedTrace scope("Create Scheduler");
     if (!scheduler_) {
       raw_recording_active_ = false;
-      scheduler_ = std::make_unique<Scheduler>(graph, sections, resources, metrics_interval,
-                                               failure_callback);
+      auto scheduler     = std::make_unique<Scheduler>(graph, sections, resources, metrics_interval,
+                                                       failure_callback);
+      probes_            = holoflow::runtime::throughput_probes(resources);
+      const auto markers = holoflow::runtime::LatencyMarkers::find(graph);
+      HOLOVIBES_CHECK(markers && probes_.contains("input_fps") && probes_.contains("output_fps"),
+                      "Missing preview probes");
+      // The final BatchQueue publishes completed images. Observe the consumer
+      // before the display task throttles refreshes or copies an image to Qt.
+      latency_   = markers->observe(graph, *scheduler, false);
+      scheduler_ = std::move(scheduler);
+    } else {
+      latency_->resume(std::chrono::steady_clock::now());
     }
   }
 #if defined(_WIN32)
@@ -1035,6 +1050,10 @@ void Manager::run_compiled_graph() {
 
   {
     ScopedTrace scope("Start Scheduler");
+    const auto  started = std::chrono::steady_clock::now();
+    for (const auto &[id, probe] : probes_)
+      probe->start(started);
+    latency_->start(started);
     scheduler_->start();
   }
   if (!log_root_.empty()) {
@@ -1044,10 +1063,6 @@ void Manager::run_compiled_graph() {
   {
     ScopedTrace scope("Start Metrics Updates");
     start_metrics_updates();
-  }
-  {
-    ScopedTrace scope("Poll Initial Metrics");
-    poll_metrics();
   }
   {
     ScopedTrace scope("Start Event Polling");

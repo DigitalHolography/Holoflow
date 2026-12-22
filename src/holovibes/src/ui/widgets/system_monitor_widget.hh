@@ -28,17 +28,15 @@ public:
   explicit SystemMonitorWidget(QWidget *parent = nullptr);
 
   // Update methods
-  void update_metrics(double input_fps);
+  void update_metrics(double input_fps, double output_fps, double oldest_ms, double newest_ms);
   void set_gpu_load(const QString &text);
   void set_cpu_load(const QString &text);
-  void set_input_throughput_fps(const QString &text);
   void set_input_throughput_bytes(const QString &text);
   void set_cpu_throughput(const QString &text);
   void set_gpu_throughput(const QString &text);
   void set_ram_usage(const QString &text);
   void set_vram_usage(const QString &text);
   void set_dropped_frames(const QString &text);
-  void set_pipeline_latency(const QString &text);
 
   void set_input_queue(int value, int max) {
     input_queue_bar_->setMaximum(max);
@@ -61,14 +59,16 @@ private:
   // Metric labels
   QLabel *gpu_load_value_;
   QLabel *cpu_load_value_;
-  QLabel *input_throughput_fps_value_;
+  QLabel *input_fps_value_;
+  QLabel *output_fps_value_;
+  QLabel *oldest_latency_value_;
+  QLabel *newest_latency_value_;
   QLabel *input_throughput_bytes_value_;
   QLabel *cpu_throughput_value_;
   QLabel *gpu_throughput_value_;
   QLabel *ram_usage_value_;
   QLabel *vram_usage_value_;
   QLabel *dropped_frames_value_;
-  QLabel *pipeline_latency_value_;
 
   // Queue progress bars
   QProgressBar *input_queue_bar_;

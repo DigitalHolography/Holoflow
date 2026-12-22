@@ -82,7 +82,7 @@ private:
   bool build_raw_view(const TDesc &H);
   TDesc build_preprocessing(TDesc H);
   bool fused_spatial_mean_ = false;
-  TDesc build_time_frequency_analysis(TDesc H);
+  TDesc build_time_frequency_analysis(TDesc H, int64_t T);
   TDesc build_aberration_correction(const TDesc &FH_current, const TDesc &FH_delayed);
   TDesc build_aberration_correction_pass(const TDesc &FH_current, const TDesc &FH_delayed, bool is_last_pass, AberrationCorrectionState &state);
   ShackHartmannGeometry shack_hartmann_geometry(const TDesc &FH) const;
@@ -95,7 +95,7 @@ private:
   TDesc build_spatial_propagation(const TDesc &FH);
   TDesc fresnel_diffraction_numpy(const TDesc &FH);
   TDesc build_spatial_filter(const TDesc &FH_z);
-  void build_xy_view(const TDesc &FH_z);
+  void build_xy_view(const TDesc &FH_z, size_t frames_per_packet);
   void build_3d_cuts(const TDesc &FH_z);
   TDesc build_freq_weights();
   // clang-format on
@@ -162,7 +162,7 @@ holoflow::core::GraphSpec GraphBuilder::Impl::build() {
     throw std::invalid_argument("derived signal plot sample time must be positive and finite");
   }
 
-  TDesc H = build_acquisition();
+  TDesc H = measure_input(build_acquisition());
 
   if (s_.recording_method == RecordingMethod::RAW) {
     build_raw_record(H);
@@ -178,7 +178,11 @@ holoflow::core::GraphSpec GraphBuilder::Impl::build() {
   if (s_.time_method != TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS)
     H = build_preprocessing(H);
 
-  TDesc FH = build_time_frequency_analysis(H);
+  // Host PCA rebatches on upload. Other paths already carry one temporal window.
+  const size_t frames_per_packet = H.mem_loc == holoflow::core::MemLoc::Host
+                                       ? static_cast<size_t>(s_.time_window)
+                                       : H.shape.at(0);
+  TDesc        FH = build_time_frequency_analysis(H, static_cast<int64_t>(frames_per_packet));
 
   bool filter_2d_standalone = s_.spacial_method != SpacialMethod::ANGULAR_SPECTRUM;
   if (s_.filter_2d && filter_2d_standalone) {
@@ -203,7 +207,7 @@ holoflow::core::GraphSpec GraphBuilder::Impl::build() {
 
   TDesc FH_z = build_spatial_propagation(FH_current);
 
-  build_xy_view(FH_z);
+  build_xy_view(FH_z, frames_per_packet);
 
   if (s_.view_3d_cuts) {
     build_3d_cuts(FH_z);
@@ -279,6 +283,8 @@ bool GraphBuilder::Impl::build_raw_view(const TDesc &H) {
 
   auto H_disp = memcpy(H, {Host});
   auto H_view = batched_queue(H_disp, {s_.cpu_out_size, 1, 1});
+  if (s_.view_type == ViewType::RAW)
+    H_view = measure_preview(H_view, 1, 1, 0, false);
 
   if (s_.raw_view) {
     xy_raw_display(H_view, {});
@@ -303,22 +309,19 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_preprocessing(TDesc H) {
   return convert(H, {Target::F32, Strat::Real});
 }
 
-GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_time_frequency_analysis(TDesc H) {
+GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_time_frequency_analysis(TDesc H, int64_t T) {
   // H enters as [T, Hy, Hx] (F32 or U8 for fused PCA).
   // We first accumulate N_pre such windows into a batch, producing [N_pre, T, Hy, Hx].
   // Time-frequency analysis then operates along axis 1 (the T dimension).
   // The output is [N_pre, Nz, Hy, Hx], which feeds directly into the post-TFA queue.
 
   int     N_pre = 4;
-  int64_t T     = static_cast<int64_t>(H.shape.at(0));
   int64_t Hy    = static_cast<int64_t>(H.shape.at(1));
   int64_t Hx    = static_cast<int64_t>(H.shape.at(2));
 
   if (s_.time_method == TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS) {
     using namespace holoflow::core;
     const bool host_input = H.mem_loc == MemLoc::Host;
-    if (host_input)
-      T = s_.time_window;
     const bool fused = enable_f16_pca && !s_.fresnel_use_numpy &&
                        s_.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION &&
                        s_.moment_type == MomentType::M0 && !s_.view_3d_cuts &&
@@ -852,7 +855,7 @@ GraphBuilder::Impl::TDesc GraphBuilder::Impl::build_freq_weights() {
   HOLOVIBES_UNREACHABLE();
 }
 
-void GraphBuilder::Impl::build_xy_view(const TDesc &FH_z) {
+void GraphBuilder::Impl::build_xy_view(const TDesc &FH_z, size_t frames_per_packet) {
   using Target                 = holotask::syncs::ConversionSettings::Target;
   using Strat                  = holotask::syncs::ConversionSettings::Strategy;
   using SlidingAverageSettings = holotask::asyncs::SlidingAverageSettings;
@@ -958,6 +961,8 @@ void GraphBuilder::Impl::build_xy_view(const TDesc &FH_z) {
 
   result = convert(result, {Target::U8, Strat::Scaled});
   result = batched_queue(result, {s_.gpu_out_size, 1, 1});
+  result = measure_preview(result, frames_per_packet, window_size, discard_first,
+                           s_.autofocus_enabled && !s_.autofocus_zernike_orders.empty());
   xy_processed_display(result, {});
 }
 

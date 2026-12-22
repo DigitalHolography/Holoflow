@@ -2008,7 +2008,7 @@ void MainWindow::on_stop_pipeline_success() {
     import_widget_->set_stop_enabled(true);
     export_widget_->set_record_enabled(false);
     export_widget_->set_stop_enabled(false);
-    on_metrics_updated(0.0);
+    on_metrics_updated(0.0, 0.0, -1.0, -1.0);
     refresh_command_bar();
     return;
   }
@@ -2027,7 +2027,7 @@ void MainWindow::on_stop_pipeline_failure(const QString &error) {
     import_widget_->set_stop_enabled(true);
     export_widget_->set_record_enabled(false);
     export_widget_->set_stop_enabled(false);
-    on_metrics_updated(0.0);
+    on_metrics_updated(0.0, 0.0, -1.0, -1.0);
     refresh_command_bar();
   } else {
     reset_pipeline_ui_after_stop();
@@ -2076,7 +2076,7 @@ void MainWindow::reset_pipeline_ui_after_stop() {
   import_widget_->set_stop_enabled(false);
   export_widget_->set_record_enabled(false);
   export_widget_->set_stop_enabled(false);
-  on_metrics_updated(0.0);
+  on_metrics_updated(0.0, 0.0, -1.0, -1.0);
 
   display_workspace_->set_pipeline_running(false);
   render_widget_->autofocus_widget()->reset_zernike_values();
@@ -2084,30 +2084,13 @@ void MainWindow::reset_pipeline_ui_after_stop() {
   record_widget_->reset(export_widget_->get_queue_count());
 }
 
-void MainWindow::on_metrics_updated(double input_fps) {
-  if (input_fps < 0.0) {
-    input_fps = 0.0;
-  }
-  last_input_fps_ = input_fps;
-
-  int fps = static_cast<int>(input_fps);
-
-  const QString text = QString("%1 fps").arg(fps, 6, 10, QChar('0'));
-
+void MainWindow::on_metrics_updated(double input_fps, double output_fps, double oldest_ms,
+                                    double newest_ms) {
   if (fps_status_label_ != nullptr) {
-    fps_status_label_->setText(text);
+    fps_status_label_->setText(
+        QString("%1 fps").arg(static_cast<int>(input_fps), 6, 10, QChar('0')));
   }
-  monitor_widget_->set_input_throughput_fps(text);
-
-  monitor_widget_->set_gpu_load("N/A");
-  monitor_widget_->set_cpu_load("N/A");
-  monitor_widget_->set_input_throughput_bytes("N/A");
-  monitor_widget_->set_cpu_throughput("N/A");
-  monitor_widget_->set_gpu_throughput("N/A");
-  monitor_widget_->set_ram_usage("N/A");
-  monitor_widget_->set_vram_usage("N/A");
-  monitor_widget_->set_dropped_frames("N/A");
-  monitor_widget_->set_pipeline_latency("N/A");
+  monitor_widget_->update_metrics(input_fps, output_fps, oldest_ms, newest_ms);
   refresh_command_bar();
 }
 

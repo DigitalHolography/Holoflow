@@ -14,11 +14,56 @@
 
 #include "graph_builder_tracer.hh"
 
+#include <algorithm>
 #include <sstream>
 
 namespace holovibes::pipeline {
 
 GraphBuilderTracer::GraphBuilderTracer(holoflow::core::Registry &registry) : reg_(registry) {}
+
+GraphBuilderTracer::TDesc GraphBuilderTracer::probe(const std::string &name,
+                                                    const std::string &kind, const TDesc &input,
+                                                    const nlohmann::json &settings) {
+  auto output = make_unary_sync_node(name, kind, kind, input, settings).at(0);
+  // The manager and the latency pair use stable IDs across graph variants.
+  g_[output.producer->vertex].name = name;
+  return output;
+}
+
+GraphBuilderTracer::TDesc GraphBuilderTracer::measure_input(const TDesc &frames) {
+  const auto ingress = probe("ingress", "LatencyStart", frames, nlohmann::json::object());
+  ingress_vertex_    = ingress.producer->vertex;
+  input_batch_size_  = frames.shape.at(0);
+  return probe("input_fps", "Throughput", ingress, {{"axis", 0}, {"interval_ms", 1000}});
+}
+
+GraphBuilderTracer::TDesc GraphBuilderTracer::measure_preview(const TDesc &image,
+                                                              size_t       frames_per_packet,
+                                                              size_t       average_packets,
+                                                              size_t       discard_first,
+                                                              bool         sensor_correction) {
+  const auto output =
+      probe("output_fps", "Throughput", image, {{"axis", nullptr}, {"interval_ms", 1000}});
+  // Warmup packets contribute to the first causal correction. With no
+  // selected Zernike modes, only the delayed image contributes instead.
+  const size_t first = sensor_correction ? 0 : discard_first - discard_first / 2;
+  const size_t span  = average_packets + (sensor_correction ? discard_first : 0);
+
+  // Keep the entire window (including any delayed-reader lag) plus room for
+  // queued batches. Bound timestamp storage at 64 MiB for extreme settings.
+  HOLOVIBES_CHECK(input_batch_size_ > 0);
+  const size_t history_frames  = (average_packets + discard_first - first) * frames_per_packet;
+  const size_t history_batches = 1 + (history_frames - 1) / input_batch_size_;
+  g_[ingress_vertex_].settings["history_batches"] =
+      std::min<size_t>(history_batches + 8192, 8 * 1024 * 1024);
+
+  return probe("latency", "LatencyEnd", output,
+               {{"source_node_id", "ingress"},
+                {"first_frame", first * frames_per_packet},
+                {"window_frames", span * frames_per_packet},
+                {"stride_frames", frames_per_packet},
+                {"interval_ms", 1000}});
+}
 
 holoflow::core::TDesc GraphBuilderTracer::TDesc::as_core() const {
   holoflow::core::TDesc t{};

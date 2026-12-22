@@ -1,10 +1,11 @@
 // Copyright 2026 Digital Holography Foundation
 // SPDX-License-Identifier: Apache-2.0
 
-#include "../../../../src/python/latency.hh"
+#include "holoflow/runtime/latency.hh"
+#include "holoflow/runtime/throughput.hh"
 #include <gtest/gtest.h>
 
-using holoflow::python::LatencyMeasurement;
+using holoflow::runtime::LatencyMeasurement;
 using namespace std::chrono_literals;
 
 TEST(LatencyMeasurementTest, CorrelatesOffsetAndOverlappingWindowsAcrossBatches) {
@@ -38,4 +39,41 @@ TEST(LatencyMeasurementTest, CountsExpiredAndUnavailableSourceTimestamps) {
   EXPECT_EQ(stats.at("unmatched_outputs"), 2);
   EXPECT_EQ(stats.at("oldest_ms").at("mean"), 2);
   EXPECT_EQ(stats.at("oldest_ms"), stats.at("newest_ms"));
+}
+
+TEST(LatencyMeasurementTest, ResumeSkipsPendingWindowsAndRetainsSequence) {
+  LatencyMeasurement                          measurement("end", 4, 8, 0, 8, 4, 1000);
+  const LatencyMeasurement::Clock::time_point origin{};
+  measurement.start(origin);
+  measurement.input(origin + 1ms);
+  measurement.input(origin + 2ms);
+  measurement.output(origin + 3ms);
+  measurement.input(origin + 4ms);
+  measurement.resume(origin + 1s);
+  measurement.output(origin + 1001ms); // Both packets were queued before the pause.
+  measurement.input(origin + 1002ms);
+  measurement.output(origin + 1003ms); // One packet crosses the pause.
+  const auto pending = measurement.sample(origin + 1004ms);
+  EXPECT_EQ(pending.at("unmatched_outputs"), 2);
+  EXPECT_TRUE(pending.at("oldest_ms").is_null());
+  measurement.input(origin + 1005ms);
+  measurement.output(origin + 1006ms);
+  const auto fresh = measurement.sample(origin + 2s);
+  EXPECT_EQ(fresh.at("matched_outputs"), 1);
+  EXPECT_EQ(fresh.at("oldest_ms").at("mean"), 4);
+  EXPECT_EQ(fresh.at("newest_ms").at("mean"), 1);
+}
+
+TEST(ThroughputTaskTest, RestartsWithSchedulerCountersAfterPause) {
+  holoflow::runtime::ThroughputTask           input(32, 1s);
+  holoflow::runtime::ThroughputTask           output(1, 1s);
+  const LatencyMeasurement::Clock::time_point origin{};
+  input.start(origin);
+  output.start(origin);
+  EXPECT_EQ(input.sample(200, origin + 1s).at("fps"), 6400);
+  EXPECT_EQ(output.sample(138, origin + 1s).at("fps"), 138);
+  input.start(origin + 5s);
+  output.start(origin + 5s);
+  EXPECT_EQ(input.sample(100, origin + 5500ms).at("fps"), 6400);
+  EXPECT_EQ(output.sample(100, origin + 5500ms).at("fps"), 200);
 }

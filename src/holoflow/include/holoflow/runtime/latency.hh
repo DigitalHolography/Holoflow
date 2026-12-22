@@ -10,7 +10,7 @@
 #include <mutex>
 #include <vector>
 
-namespace holoflow::python {
+namespace holoflow::runtime {
 
 class LatencyMarker final : public core::ISyncTask {
 public:
@@ -68,7 +68,8 @@ public:
     if (valid_range) {
       const auto oldest = first / batch_size_;
       const auto newest = (first + (window_ - 1)) / batch_size_;
-      if (newest < batches_ && batches_ - oldest <= history_.size()) {
+      if (oldest >= first_valid_batch_ && newest < batches_ &&
+          batches_ - oldest <= history_.size()) {
         using Milliseconds     = std::chrono::duration<double, std::milli>;
         const double oldest_ms = Milliseconds(now - history_[oldest % history_.size()]).count();
         const double newest_ms = Milliseconds(now - history_[newest % history_.size()]).count();
@@ -86,6 +87,15 @@ public:
   // Deadline state belongs to the reporting worker after start.
   void              start(Clock::time_point now) { previous_ = now; }
   Clock::time_point deadline() const { return previous_ + interval_; }
+
+  // Paused queues retain their cursors. Keep the sequence aligned, but exclude any
+  // window spanning the pause from subsequent latency measurements.
+  void resume(Clock::time_point now) {
+    std::lock_guard lock(mutex_);
+    first_valid_batch_ = batches_;
+    period_            = {};
+    previous_          = now;
+  }
 
   Json sample(Clock::time_point now) {
     std::lock_guard lock(mutex_);
@@ -138,10 +148,11 @@ private:
   uint64_t                       next_frame_, window_, stride_;
   bool                           sequence_overflow_ = false;
   uint64_t                       batches_           = 0;
+  uint64_t                       first_valid_batch_ = 0;
   std::chrono::milliseconds      interval_;
   Clock::time_point              previous_;
   mutable std::mutex             mutex_;
   Summary                        total_, period_;
 };
 
-} // namespace holoflow::python
+} // namespace holoflow::runtime

@@ -17,7 +17,7 @@
 #include "holoflow/core/tasks.hh"
 #include <chrono>
 
-namespace holoflow::python {
+namespace holoflow::runtime {
 
 class ThroughputTask final : public core::ISyncTask {
 public:
@@ -111,4 +111,4 @@ private:
   }
 };
 
-} // namespace holoflow::python
+} // namespace holoflow::runtime

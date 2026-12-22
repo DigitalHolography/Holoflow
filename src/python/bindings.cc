@@ -6,14 +6,13 @@
 #include "fft_fusion.hh"
 #include "finite_graph.hh"
 #include "holoflow/runtime/cooperative_fusion.hh"
+#include "holoflow/runtime/probes.hh"
 #include "holonp/cooperative.hh"
 #include "holonp/fft2.hh"
 #include "holonp/sum.hh"
-#include "latency.hh"
 #include "phase_fusion.hh"
 #include "slope_fusion.hh"
 #include "spatial_flatfield_fusion.hh"
-#include "throughput.hh"
 #include <algorithm>
 #include <condition_variable>
 #include <cstdint>
@@ -255,9 +254,7 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
   r->register_sync("Abs", std::make_unique<holonp::AbsFactory>());
   r->register_sync("FFTShiftNp", std::make_unique<holonp::FFTShiftFactory>());
   r->register_sync("Void", std::make_unique<VoidFactory>());
-  r->register_sync("Throughput", std::make_unique<holoflow::python::ThroughputFactory>());
-  r->register_sync("LatencyStart", std::make_unique<holoflow::python::LatencyMarkerFactory>());
-  r->register_sync("LatencyEnd", std::make_unique<holoflow::python::LatencyMarkerFactory>());
+  hr::register_probes(*r);
   r->register_async("DualReaderBatchQueue",
                     std::make_unique<holotask::asyncs::DualReaderBatchQueueFactory>());
   r->register_sync("ShortTimeFresnelDiffraction",
@@ -378,10 +375,7 @@ public:
       names_.push_back(spec[v].name);
     output_ = compiler_->compile(holoflow::python::prepare_finite_graph(spec, *registry_),
                                  std::move(previous));
-    for (const auto &[id, task] : output_->resources.tasks) {
-      if (auto *probe = dynamic_cast<holoflow::python::ThroughputTask *>(task.get()))
-        probes_.emplace(id, probe);
-    }
+    probes_ = hr::throughput_probes(output_->resources);
     if (cooperative_fusion && fuse_tasks) {
       for (auto v : boost::make_iterator_range(vertices(output_->graph))) {
         const auto &node = output_->graph[v].spec;
@@ -580,46 +574,21 @@ public:
   }
 
 private:
-  using Clock = holoflow::python::ThroughputTask::Clock;
-
-  static uint64_t latency_setting(const Json &settings, const char *key, uint64_t minimum,
-                                  uint64_t maximum = std::numeric_limits<uint64_t>::max()) {
-    const auto &value = settings.at(key);
-    if (!value.is_number_integer() || (!value.is_number_unsigned() && value.get<int64_t>() < 0))
-      throw std::invalid_argument(std::string("Invalid latency setting: ") + key);
-    const auto result = value.get<uint64_t>();
-    if (result < minimum || result > maximum)
-      throw std::invalid_argument(std::string("Invalid latency setting: ") + key);
-    return result;
-  }
+  using Clock = hr::ThroughputTask::Clock;
 
   void configure_latency() {
-    const auto &graph = output_->graph;
-    using Vertex      = hr::GraphPlan::vertex_descriptor;
-    std::optional<Vertex> start, end;
-    for (auto v : boost::make_iterator_range(vertices(graph))) {
-      const auto &kind = graph[v].spec.kind;
-      if (kind != "LatencyStart" && kind != "LatencyEnd")
-        continue;
-      auto &marker = kind == "LatencyStart" ? start : end;
-      if (marker)
-        throw std::invalid_argument("Only one latency probe pair is supported");
-      marker = v;
-    }
-    if (!start && !end)
+    const auto &graph   = output_->graph;
+    const auto  markers = hr::LatencyMarkers::find(graph);
+    if (!markers)
       return;
-    if (!start || !end)
-      throw std::invalid_argument("Latency requires both a start and an end probe");
-    const auto &settings = graph[*end].spec.settings;
-    if (settings.at("source_node_id") != graph[*start].spec.name)
-      throw std::invalid_argument("Latency source_node_id must identify the start probe");
-    if (in_degree(*start, graph) != 1 ||
-        graph[source(*in_edges(*start, graph).first, graph)].spec.kind != "Holofile")
+    const auto [start, end] = *markers;
+    if (in_degree(start, graph) != 1 ||
+        graph[source(*in_edges(start, graph).first, graph)].spec.kind != "Holofile")
       throw std::invalid_argument("Latency start must directly follow Holofile");
-    if (out_degree(*end, graph) != 1)
+    if (out_degree(end, graph) != 1)
       throw std::invalid_argument("Latency end requires one downstream sink");
-    const auto &sink     = graph[target(*out_edges(*end, graph).first, graph)].spec.kind;
-    auto        producer = *end;
+    const auto &sink     = graph[target(*out_edges(end, graph).first, graph)].spec.kind;
+    auto        producer = end;
     do {
       producer = source(*in_edges(producer, graph).first, graph);
     } while (graph[producer].spec.kind == "Throughput");
@@ -635,34 +604,12 @@ private:
       throw std::invalid_argument(
           "Latency end requires Void or a NumPy sink after a synchronized host queue");
     const auto section = std::ranges::find_if(output_->sections, [&](const auto &section) {
-      return std::ranges::find(section.sync_topo, *end) != section.sync_topo.end();
+      return std::ranges::find(section.sync_topo, end) != section.sync_topo.end();
     });
     if (section == output_->sections.end() || section->has_synchronizing_async_producer)
       throw std::invalid_argument(
           "Latency end requires a section with an unconditional CUDA barrier");
-    std::set<Vertex>    upstream;
-    std::vector<Vertex> pending{*end};
-    while (!pending.empty()) {
-      const auto v = pending.back();
-      pending.pop_back();
-      if (upstream.insert(v).second)
-        for (auto e : boost::make_iterator_range(in_edges(v, graph)))
-          pending.push_back(source(e, graph));
-    }
-    if (!upstream.contains(*start))
-      throw std::invalid_argument("Latency end must depend on the start probe");
-    auto *source_settings = &graph[*start].spec.settings;
-    latency_              = std::make_unique<holoflow::python::LatencyMeasurement>(
-        graph[*end].spec.name, graph[*start].infer.input_descs[0].shape.at(0),
-        latency_setting(*source_settings, "history_batches", 1, std::numeric_limits<size_t>::max()),
-        latency_setting(settings, "first_frame", 0), latency_setting(settings, "window_frames", 1),
-        latency_setting(settings, "stride_frames", 1),
-        static_cast<int>(
-            latency_setting(settings, "interval_ms", 1, std::numeric_limits<int>::max())));
-    scheduler_->observe_sync_node(*start, false,
-                                  [probe = latency_.get()](auto now) { probe->input(now); });
-    scheduler_->observe_sync_node(*end, !host_ready,
-                                  [probe = latency_.get()](auto now) { probe->output(now); });
+    latency_ = markers->observe(graph, *scheduler_, !host_ready);
   }
 
   void report_metrics(std::stop_token stop) noexcept {
@@ -703,11 +650,11 @@ private:
   std::unique_ptr<hc::Registry>                             registry_;
   std::unique_ptr<hr::Compiler>                             compiler_;
   std::unique_ptr<hr::CompilerOutput>                       output_;
-  std::unique_ptr<holoflow::python::LatencyMeasurement>     latency_;
+  std::shared_ptr<hr::LatencyMeasurement>                   latency_;
   std::unique_ptr<hr::Scheduler>                            scheduler_;
   std::set<std::string>                                     node_ids_;
   std::vector<std::string>                                  names_;
-  std::map<std::string, holoflow::python::ThroughputTask *> probes_;
+  std::map<std::string, hr::ThroughputTask *>               probes_;
   std::mutex                                                events_mutex_;
   std::map<std::string, Json>                               pending_events_;
   std::string                                               last_reported_;

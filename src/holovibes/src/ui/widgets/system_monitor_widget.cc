@@ -16,7 +16,6 @@
 
 #include <QLabel>
 #include <QVBoxLayout>
-#include <algorithm>
 
 namespace holovibes::ui {
 
@@ -26,9 +25,6 @@ SystemMonitorWidget::SystemMonitorWidget(QWidget *parent) : QGroupBox("SYSTEM MO
 
 void SystemMonitorWidget::set_gpu_load(const QString &text) { gpu_load_value_->setText(text); }
 void SystemMonitorWidget::set_cpu_load(const QString &text) { cpu_load_value_->setText(text); }
-void SystemMonitorWidget::set_input_throughput_fps(const QString &text) {
-  input_throughput_fps_value_->setText(text);
-}
 void SystemMonitorWidget::set_input_throughput_bytes(const QString &text) {
   input_throughput_bytes_value_->setText(text);
 }
@@ -42,9 +38,6 @@ void SystemMonitorWidget::set_ram_usage(const QString &text) { ram_usage_value_-
 void SystemMonitorWidget::set_vram_usage(const QString &text) { vram_usage_value_->setText(text); }
 void SystemMonitorWidget::set_dropped_frames(const QString &text) {
   dropped_frames_value_->setText(text);
-}
-void SystemMonitorWidget::set_pipeline_latency(const QString &text) {
-  pipeline_latency_value_->setText(text);
 }
 
 void SystemMonitorWidget::setup_ui() {
@@ -60,27 +53,37 @@ void SystemMonitorWidget::setup_ui() {
   metrics_layout->setColumnStretch(1, 1);
 
   auto add_metric_row = [&](int row, const QString &label, QLabel **value_label,
-                            const QString &value) {
+                            const QString &tooltip = {}) {
     auto *name_label = new QLabel(label, this);
     name_label->setMinimumWidth(0);
     name_label->setWordWrap(true);
     metrics_layout->addWidget(name_label, row, 0);
-    *value_label = new QLabel(value, this);
+    *value_label = new QLabel("N/A", this);
+    name_label->setToolTip(tooltip);
+    (*value_label)->setToolTip(tooltip);
     (*value_label)->setMinimumWidth(0);
     (*value_label)->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     metrics_layout->addWidget(*value_label, row, 1);
   };
 
-  add_metric_row(0, "GPU Load:", &gpu_load_value_, "N/A");
-  add_metric_row(1, "CPU Load:", &cpu_load_value_, "N/A");
-  add_metric_row(2, "Input Throughput (FPS):", &input_throughput_fps_value_, "N/A");
-  add_metric_row(3, "Input Throughput (Bytes):", &input_throughput_bytes_value_, "N/A");
-  add_metric_row(4, "CPU Throughput:", &cpu_throughput_value_, "N/A");
-  add_metric_row(5, "GPU Throughput:", &gpu_throughput_value_, "N/A");
-  add_metric_row(6, "RAM Usage:", &ram_usage_value_, "N/A");
-  add_metric_row(7, "VRAM Usage:", &vram_usage_value_, "N/A");
-  add_metric_row(8, "Dropped Frames:", &dropped_frames_value_, "N/A");
-  add_metric_row(9, "Pipeline Latency:", &pipeline_latency_value_, "N/A");
+  add_metric_row(0, "Input FPS:", &input_fps_value_, "Frames entering the pipeline per second.");
+  add_metric_row(
+      1, "Output FPS:", &output_fps_value_,
+      "Images received from the main preview queue per second, before display throttling.");
+  add_metric_row(2, "Oldest latency:", &oldest_latency_value_,
+                 "Mean time from the first contributing frame entering the pipeline to receipt "
+                 "at the main preview queue, before display.");
+  add_metric_row(3, "Newest latency:", &newest_latency_value_,
+                 "Mean time from the last contributing frame entering the pipeline to receipt "
+                 "at the main preview queue, before display.");
+  add_metric_row(4, "GPU Load:", &gpu_load_value_);
+  add_metric_row(5, "CPU Load:", &cpu_load_value_);
+  add_metric_row(6, "Input Throughput (Bytes):", &input_throughput_bytes_value_);
+  add_metric_row(7, "CPU Throughput:", &cpu_throughput_value_);
+  add_metric_row(8, "GPU Throughput:", &gpu_throughput_value_);
+  add_metric_row(9, "RAM Usage:", &ram_usage_value_);
+  add_metric_row(10, "VRAM Usage:", &vram_usage_value_);
+  add_metric_row(11, "Dropped Frames:", &dropped_frames_value_);
 
   layout->addLayout(metrics_layout);
 
@@ -155,23 +158,15 @@ void SystemMonitorWidget::reset_pipeline_progress_bar()
   pipeline_start_bar_->setFormat("Click start to start the pipeline");
 }
 
-void SystemMonitorWidget::update_metrics(double input_fps) {
-  if (input_fps < 0.0) {
-    input_fps = 0.0;
-  }
-
-  const QString text = QStringLiteral("%1 fps").arg(QString::number(input_fps, 'f', 1));
-  input_throughput_fps_value_->setText(text);
-
-  gpu_load_value_->setText("N/A");
-  cpu_load_value_->setText("N/A");
-  input_throughput_bytes_value_->setText("N/A");
-  cpu_throughput_value_->setText("N/A");
-  gpu_throughput_value_->setText("N/A");
-  ram_usage_value_->setText("N/A");
-  vram_usage_value_->setText("N/A");
-  dropped_frames_value_->setText("N/A");
-  pipeline_latency_value_->setText("N/A");
+void SystemMonitorWidget::update_metrics(double input_fps, double output_fps, double oldest_ms,
+                                         double newest_ms) {
+  const auto latency = [](double ms) {
+    return ms < 0.0 ? QStringLiteral("N/A") : QStringLiteral("%1 ms").arg(ms, 0, 'f', 2);
+  };
+  input_fps_value_->setText(QString::number(input_fps, 'f', 1));
+  output_fps_value_->setText(QString::number(output_fps, 'f', 1));
+  oldest_latency_value_->setText(latency(oldest_ms));
+  newest_latency_value_->setText(latency(newest_ms));
 }
 
 } // namespace holovibes::ui
