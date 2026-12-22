@@ -1,4 +1,9 @@
 {
+  "numpy-moments-102": ["map", "reduction", "numpy"],
+  "numpy-moments-10": ["map", "reduction", "numpy"],
+  "numpy-moments-12": ["map", "reduction", "numpy"],
+  "numpy-moments-1023": ["map", "reduction", "numpy"],
+  "numpy-hermitian-product": ["fft", "map", "numpy"],
   "numpy-fresnel": ["fft", "map", "cast", "numpy"],
   "numpy-pca-gram": ["matmul", "map", "view", "numpy"],
   "numpy-pca-abs-sum": ["map", "reduction", "numpy"],

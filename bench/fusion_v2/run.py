@@ -20,6 +20,7 @@ import uuid
 from archive import DEFAULT, ROOT, backup_v1, digest, seal
 import mean_abs
 import numpy_pca
+import numpy_spectral
 import numpy_flatfield
 import map_display
 from percentile_clip import PercentileClip
@@ -40,7 +41,8 @@ IMAGING = (Gram(), Projection(), PhaseCorrection(), SpatialFlatfield(), Filter2D
 NUMPY_PCA = (numpy_pca.Fresnel(), numpy_pca.Gram(), numpy_pca.MagnitudeSum(), numpy_pca.Projection(),
              *numpy_pca.MATMUL_CASES, numpy_flatfield)
 EXPERIMENTS = {module.ID: module for module in (mean_abs, square_abs, map_display, *PCTCLIP, *IMAGING,
-                                                *FRESNEL, fresnel_mean_abs, *FRESNEL_F32, *NUMPY_PCA)}
+                                                *FRESNEL, fresnel_mean_abs, *FRESNEL_F32, *NUMPY_PCA,
+                                                *numpy_spectral.CASES)}
 
 
 def utc():
@@ -66,12 +68,17 @@ def identity(binary, experiment):
     sources = [Path(__file__), Path(definition), Path(volume.__file__), volume.HERE / "compiled_region.hh",
                *(volume.V1 / name for name in ("conditions.py",
                                                     "gpu.cc", "cache_study.hh", "study.py"))]
-    if experiment in NUMPY_PCA:
+    if experiment in NUMPY_PCA or experiment in numpy_spectral.CASES:
         sources.extend(ROOT / "src/numpy" / name for name in (
             "detail.cuh", "arrays.cu", "elementwise.cu",
             "algebra.hh", "algebra.cc", "optimizer.cc", "region.hh", "metadata.hh", "map.cc", "range.cuh",
             "linalg.cu", "eigh.hh", "fft.cu", "reduction.cu", "nodes.cc"))
         sources.extend(ROOT / "src/holonp/src" / name for name in ("cooperative.cc", "fft2.cu"))
+    if experiment in numpy_spectral.CASES:
+        sources.extend(ROOT / "src/numpy" / name for name in (
+            "planner.hh", "planner.cc", "spectral.cu", "hermitian.hh", "hermitian.cc", "hermitian_fft.cu"))
+        sources.extend((volume.HERE / "numpy_pca.py",
+                        ROOT / "src/holoflow/include/holoflow/runtime/cooperative_fusion.hh"))
     if isinstance(experiment, numpy_pca.Projection):
         sources.append(volume.HERE / "projection_reference.cu")
     if experiment is numpy_flatfield:

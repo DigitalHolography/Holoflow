@@ -2,7 +2,20 @@
 
 The [HoloDoppler example](../../example/HoloDoppler/README.md#reject-clutter-with-svd) estimates a temporal basis from the complete packet. A selected projection combines the filter with the requested Fourier rows. The large matrix multiplication then produces only the frequencies consumed by Fresnel propagation.
 
-## Results
+## Current comparison
+
+The sensor and automatic variants trace one projection, FFT and frequency selection. The study checks that enabling algebraic simplification introduces `Fourier rows` in the compiled graph. The sensor control disables algebraic simplification and keeps cooperative fusion enabled. [The explicit projection](svd_control.py) reproduces the former Python shortcut as a separate control. The spatial-first variant supplies a fourth comparison. Pass `--validate-only` to check all four schedules without timing.
+
+Validation run `20261217T112940Z` used Release bindings on the working tree based on `f91ef44a`, an RTX 3090 and driver 621.47. All 16 schedule and workload combinations passed the pixel limits below. Each used 72 packets of `260108_test.holo`. The table gives the largest relative L2 error among the automatic plan's outputs for each comparison. The [linear examples](README.md#shared-conversions-and-linear-maps) exercise the same compiler rule without an eigensolver.
+
+| Centered workload | First packet vs double precision | All products vs sensor FFT |
+|---|---:|---:|
+| 32 frames, reject 4 | 7.91e−6 | 4.41e−7 |
+| 32 frames, reject 50% energy | 1.02e−5 | 4.89e−7 |
+| 64 frames, reject 4 | 7.85e−6 | 3.98e−7 |
+| 64 frames, reject 50% energy | 7.89e−6 | 4.62e−7 |
+
+## Historical results
 
 Run `20261215T191602Z` used an RTX 3090, driver 621.47 and the local Release bindings on the working tree based on `e3c3f0f9`. All nine schedule and workload combinations passed the numerical checks. Values are median end-to-end packets/s with the observed minimum and maximum in parentheses.
 

@@ -4,9 +4,71 @@ The first experiment takes a contiguous complex64 volume in `(z, y, x)` order an
 
 The `square-abs` experiment uses the same twelve inputs and returns a float32 volume of the same shape. Its reference runs Holonp Abs followed by Square. The two local kernels compute magnitude followed by multiplication, or evaluate `real² + imag²` directly. The latter can round differently. The automatic candidate compiles the original two-node graph with cooperative lowering enabled. [Experiment definition](square_abs.py)
 
+### Spectral expressions
+
+The [spectral cases](numpy_spectral.py) compare three executions of each expression. The reference runs the individual primitives. The `volume-first` control compiles `volume * coefficient` and the `cooperative` candidate compiles `coefficient * volume`. Both require the expected backend and replay two input seeds against NumPy. The control uses the current compiler, so this measures sensitivity to operand order within one build.
+
+| Experiment | Inputs and expected result |
+|---|---|
+| `numpy-moments-102` | Sum signed, unweighted and squared-frequency power in that output order. |
+| `numpy-moments-10`, `numpy-moments-12` | Share a power read between two sums with or without an unweighted output. |
+| `numpy-moments-1023` | Add a cubic weight to check the four-output limit. |
+| `numpy-hermitian-product` | Pair opposite frequencies of a real temporal FFT before multiplying by the complex spatial lens and running FFT2. |
+
+The moment cases use float32 power samples with integer values from 0 to 15 and signed bin weights for exact comparisons on the declared grid. The FFT case accepts the explicit Hermitian implementation when callbacks are unavailable. The emitted stages identify the selected path.
+
+```powershell
+.venv/Scripts/python bench/fusion_v2/run.py check --experiment numpy-moments-12 --candidate cooperative --shape 14 320 512
+.venv/Scripts/python bench/fusion_v2/run.py check --experiment numpy-hermitian-product --candidate volume-first --shape 32 320 512 --compare --mode rotating
+```
+
+#### Replay measurements
+
+On 2026-12-17 the Release build based on `f91ef44a` ran on an RTX 3090 with driver 621.47 and CUDA 13.5. Inputs were 14 × 320 × 512 for moments and 32 × 320 × 512 for propagation. Times in µs are medians of seven interleaved round means with the observed range in parentheses. The runs rotated resident buffers.
+
+| Expression | Individual primitives | Volume first | Coefficient first |
+|---|---:|---:|---:|
+| Moments 102 | 149.93 (145.00–167.39) | 23.20 (22.83–24.73) | 23.63 (22.92–24.63) |
+| Moments 10 | 79.78 (78.98–91.36) | 20.01 (19.95–20.88) | 20.03 (19.88–20.91) |
+| Moments 12 | 126.93 (124.83–133.03) | 20.24 (19.97–20.40) | 20.25 (20.04–20.34) |
+| Moments 1023 | 204.83 (203.16–209.16) | 27.20 (26.61–27.77) | 26.47 (26.21–27.58) |
+| Hermitian product | 944.38 (904.45–992.43) | 276.79 (276.43–283.24) | 279.88 (274.95–312.40) |
+
+Both orders selected `cuda-weighted-sums` for moments and `cufft-hermitian-load` for propagation. On seeds 17 and 18, moments matched NumPy exactly and the largest absolute propagation error for either compiled order was 1.03e−5. Both orders beat the individual primitives in every round. Neither order had a consistent advantage. These timings cover graph replay only and provide no comparison with earlier builds.
+
+### Shared conversions and linear maps
+
+The [finite examples](linear_examples.py) compile each Python trace twice, changing only one compiler setting. Six changing packets exercise queue wraparound. These checks use the Release bindings and HoloDoppler environment.
+
+```powershell
+example/HoloDoppler/.venv/Scripts/python.exe bench/fusion_v2/linear_examples.py
+```
+
+| Expression | Compiler choice to verify |
+|---|---|
+| Share `frames.astype(float32)` between a Gram product and a 15-mode projection | Keep one conversion with cooperative fusion on or off. |
+| Change only the projection to 16 modes | Fuse both products when enabled. Keep one conversion when disabled. |
+| Select FFT bins after a one-frame circular delay | Compose the Fourier rows with the delay matrix. |
+| Select FFT bins after `X - B @ (A @ X)` | Compose two distinct rectangular maps and the residual. |
+| Select FFT bins after `C @ (B @ (A @ X))` | Compose all three factors in order. |
+| Double the delay matrix | Keep the FFT because the map can amplify its input. |
+| Subtract a single row from the entire matrix by broadcasting | Keep the FFT because the product and packet have different shapes. |
+| Subtract `(1 - 2**-23) * X` using a scaled identity | Keep the FFT to preserve a small residual. |
+| Mix opposite frames with weights `0.5` and `0.5 - 2**-24` | Keep the FFT to preserve the small difference between weights. |
+| Subtract a half-scaled copy with one weight increased by `2**-24` or two decreased by that amount | Keep the FFT even though the residual is large in the time domain. |
+| Subtract a matrix product with just one nonzero entry of `2**-23` | Keep the FFT because the weights have no normalized row or column. |
+
+The queue examples use 32 × 320 × 512 samples with integer values from 0 to 7, so every Gram entry is exact in float32. An identity basis makes the projected values directly observable. The FFT examples use centered 32 × 5 × 7 packets and request bins `[25, 0, 7, 16, 3]`. They compare complex output with a double-precision NumPy FFT, including DC, Nyquist and both signs of bin 7. These examples use no eigensolver. Cooperative fusion stays off during the FFT checks.
+
+On 2026-12-17 the RTX 3090 passed four queue checks and twenty FFT checks. Both matrix outputs matched NumPy exactly. The largest absolute error for a composed FFT was 2.29e−5. The queue checks count standalone conversion tasks in the execution report because graph drawings also show stages absorbed by matrix products.
+
+The cancellation example uses unscaled FFTs and two deviations of opposite sign from a background of 128. With deviations of ±64 at frames 4 and 20, subtracting nearly equal Fourier coefficients in float32 lost 29% of the signal at bin 7. A bound on the time-domain signal alone cannot prevent cancellation at individual frequencies. The [replay tests](../../example/HoloDoppler/tests/test_svd.py) run all ten FFT examples in both modes.
+
+A separate check exposed a limit of the original float32 FFT. In the first `weak_residual` packet, changing the sign of the single perturbation to `-2**-24` gave zero at DC and Nyquist with both planner settings. The double-precision reference gives 3.81e−6 at both bins. This case failed the double-precision tolerance even with all rewrites disabled. It is excluded from the passing counts above. The positive perturbation and paired negative perturbations passed the original tolerance.
+
 ### SVD projection
 
-The [SVD study](svd_projection.md) compares spatial-first filtering, sensor filtering followed by a full temporal FFT, and projection directly onto the selected frequency planes. It checks moment images, sliding means and flat-field correction before timing.
+The [SVD study](svd_projection.md) compares spatial-first filtering, sensor filtering followed by a full temporal FFT, the original explicit projection and automatic algebraic planning. It checks the compiled graph, moment images, sliding means and flat-field correction before timing.
 
 ### OCT angular propagation
 

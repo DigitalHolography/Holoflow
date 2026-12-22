@@ -11,6 +11,7 @@ import numpy as np
 
 import mean_abs
 import numpy_pca
+import numpy_spectral
 import numpy_flatfield
 import map_display
 from percentile_clip import PercentileClip
@@ -21,12 +22,40 @@ import fresnel_recomputed
 import fresnel_const_phase
 import fresnel_recomputed_phase
 import square_abs
-from volume import V1
+from volume import V1, measure
 sys.path.insert(0, str(V1))
 from study import load_gpu
 
 
 class CompilerTest(unittest.TestCase):
+    def test_center_short_sensor_packet(self):
+        x = np.arange(16*5*7, dtype=np.uint8).reshape(16, 5, 7)
+        stages = [
+            numpy_pca.op("samples", "astype", "input", target="F32", strategy="Real"),
+            dict(name="mean", kind="Mean", inputs=["samples"], settings=dict(axis=[0], keepdims=True)),
+            numpy_pca.op("centered", "subtract", "samples", "mean"),
+        ]
+        program = gpu.Program()
+        source = gpu.upload(x.shape, "U8", x.tobytes())
+        out, raw = program.compiled_graph({"input": source}, json.dumps(stages), True, set())
+        self.assertEqual([s.get("backend") for s in json.loads(raw)["stages"]], ["cuda-reduce-broadcast"])
+        program.prepare()
+        for frame in (x, x[::-1]):
+            source.overwrite(frame.tobytes())
+            program.sample(1)
+            actual = np.frombuffer(out.download(), np.float32).reshape(out.shape)
+            np.testing.assert_array_equal(actual, frame - frame.mean(axis=0, keepdims=True))
+
+    def test_spectral_operand_order(self):
+        for case in numpy_spectral.CASES:
+            with self.subTest(experiment=case.ID):
+                rows = measure(case, Path(gpu.__file__).parent, case.FREQUENCIES[0], 5, 7,
+                               "same", validate_only=True)
+                self.assertEqual([row["candidate"] for row in rows],
+                                 ["decomposed", "volume-first", "cooperative"])
+                for row in rows:
+                    self.assertEqual(len(row["evidence"]["max_abs_errors"]), 2)
+
     def test_evaluated_scalar_in_broadcast(self):
         x = np.arange(60, dtype=np.float32).reshape(4, 3, 5)
         op = numpy_pca.op

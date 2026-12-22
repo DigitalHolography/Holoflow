@@ -1,6 +1,10 @@
 # Direct U8 input for temporal-first PCA
 
-## Decision
+## Shared conversion
+
+The Python example places one float32 conversion before the multi-reader queue. The compiler can keep the packet in bytes when every reader absorbs the conversion. The [queue examples](README.md#shared-conversions-and-linear-maps) compare 15 and 16 modes with fusion enabled and disabled. The historical control in this study adds an upload queue to reproduce the original two-queue schedule. That queue owns its output, so the shared cast must remain between the queues.
+
+## Historical decision
 
 The integrated U8 kernels increased median HoloDoppler throughput by **6.20%**
 on an RTX 3090. The comparison uses the fast PCA profile at 32 × 320 × 512
