@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -408,6 +409,158 @@ TEST_F(PcaExecuteTest, ReusesCompiledTaskWhenComponentSelectionChanges) {
   const auto reconfigured = execute_once(*task, input, output, stream.get());
   ASSERT_EQ(reconfigured.size(), 2);
   EXPECT_NEAR(dot(reconfigured.data(), reconfigured.data(), reconfigured.size()), 1.0f, 2e-2f);
+}
+
+TEST(EighUpdate, CompatibleSolverReplaysWithNewEigenvaluesAndEigenvectors) {
+  using namespace holoflow::core;
+  holotask::syncs::EighFactory factory;
+  ASSERT_EQ(factory.execution_update_policy(), ExecutionUpdatePolicy::ExplicitInvalidation);
+  const std::array              descs{device_desc({1, 2, 2})};
+  const nlohmann::json          upper{{"uplo", "U"}};
+  const auto                    inferred = factory.infer(descs, upper);
+  curaii::CudaStream            stream;
+  auto                          task = factory.create(descs, upper, {stream.get()});
+  holonp_test::TensorTestBuffer input(descs[0]);
+  holonp_test::TensorTestBuffer values(inferred.output_descs[0]);
+  holonp_test::TensorTestBuffer vectors(inferred.output_descs[1]);
+  std::array                    inputs{input.view()};
+  std::array                    outputs{values.view(), vectors.view()};
+  CudaGraphCtx                  ctx{inputs, outputs, stream.get(), nullptr};
+  auto                          graph =
+      holotask::detail::capture_cuda_graph(stream.get(), [&] { task->record_cuda_graph(ctx); });
+  cudaGraphExec_t executable{};
+  CUDA_CHECK(cudaGraphInstantiateWithFlags(&executable, graph, 0));
+  CUDA_CHECK(cudaGraphDestroy(graph));
+
+  // Reversing the diagonal swaps the eigenvector columns. Their signs are arbitrary.
+  auto replay = [&](float x, float y, std::array<float, 4> expected_vectors) {
+    input.upload(as_bytes<float>({x, 0, 0, y}));
+    CUDA_CHECK(cudaGraphLaunch(executable, stream.get()));
+    CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+    const auto w = as_floats(values.download());
+    const auto v = as_floats(vectors.download());
+    ASSERT_EQ(w.size(), 2);
+    ASSERT_EQ(v.size(), 4);
+    EXPECT_NEAR(w[0], std::fmin(x, y), 1e-4f);
+    EXPECT_NEAR(w[1], std::fmax(x, y), 1e-4f);
+    for (size_t i = 0; i < v.size(); ++i)
+      EXPECT_NEAR(std::abs(v[i]), expected_vectors[i], 1e-4f);
+  };
+  replay(1, 3, {1, 0, 0, 1});
+  const auto           *original = task.get();
+  ExecutionInvalidation invalidation;
+  task = factory.update(std::move(task), descs, upper, {stream.get(), &invalidation});
+  ASSERT_EQ(task.get(), original);
+  ASSERT_FALSE(invalidation.invalidated);
+  replay(6, 2, {0, 1, 1, 0});
+  CUDA_CHECK(cudaGraphExecDestroy(executable));
+}
+
+TEST(EighUpdate, InvalidatesOnTriangleStreamShapeChangeOrFailure) {
+  using namespace holoflow::core;
+  holotask::syncs::EighFactory factory;
+  curaii::CudaStream           stream, other;
+  const std::array             descs{device_desc({2, 2})};
+  const nlohmann::json         upper{{"uplo", "U"}};
+  auto                         task = factory.create(descs, upper, {stream.get()});
+  ExecutionInvalidation        triangle, binding, shape, failure;
+  const auto                   lower = nlohmann::json::object();
+  task = factory.update(std::move(task), descs, lower, {stream.get(), &triangle});
+  EXPECT_TRUE(triangle.invalidated);
+  task = factory.update(std::move(task), descs, lower, {other.get(), &binding});
+  EXPECT_TRUE(binding.invalidated);
+  task = factory.update(std::move(task), std::array{device_desc({2, 2, 2})}, lower,
+                        {other.get(), &shape});
+  EXPECT_TRUE(shape.invalidated);
+  EXPECT_THROW(factory.update(std::move(task), descs, {{"uplo", "bad"}}, {other.get(), &failure}),
+               std::invalid_argument);
+  EXPECT_TRUE(failure.invalidated);
+}
+
+TEST(FusedMatmulUpdate, ReplaysGramAndProjectionWithChangedInputs) {
+  using namespace holoflow::core;
+  holotask::syncs::FusedMatmulFactory factory;
+  ASSERT_EQ(factory.execution_update_policy(), ExecutionUpdatePolicy::ExplicitInvalidation);
+  constexpr size_t     samples = 320 * 512;
+  const std::array     gram_descs{device_desc({1, 32, samples}, DType::U8)};
+  const std::array     projection_descs{device_desc({1, 1, 32}), gram_descs[0]};
+  const nlohmann::json gram_settings{{"gram", true}}, projection_settings{{"gram", false}};
+  curaii::CudaStream   stream;
+  auto                 gram = factory.create(gram_descs, gram_settings, {stream.get()});
+  auto projection           = factory.create(projection_descs, projection_settings, {stream.get()});
+  holonp_test::TensorTestBuffer x(gram_descs[0]), weights(projection_descs[0]);
+  holonp_test::TensorTestBuffer matrix(device_desc({1, 32, 32}));
+  holonp_test::TensorTestBuffer result(device_desc({1, 1, samples}, DType::F16));
+  std::array                    gram_inputs{x.view()};
+  std::array                    gram_outputs{matrix.view()};
+  std::array                    projection_inputs{weights.view(), x.view()};
+  std::array                    projection_outputs{result.view()};
+  CudaGraphCtx                  gram_ctx{gram_inputs, gram_outputs, stream.get(), nullptr};
+  CudaGraphCtx    projection_ctx{projection_inputs, projection_outputs, stream.get(), nullptr};
+  auto            graph = holotask::detail::capture_cuda_graph(stream.get(), [&] {
+    gram->record_cuda_graph(gram_ctx);
+    projection->record_cuda_graph(projection_ctx);
+  });
+  cudaGraphExec_t executable{};
+  CUDA_CHECK(cudaGraphInstantiateWithFlags(&executable, graph, 0));
+  CUDA_CHECK(cudaGraphDestroy(graph));
+  ExecutionInvalidation invalidation{[&] { CUDA_CHECK_NT(cudaGraphExecDestroy(executable)); }};
+  auto                  replay = [&](uint8_t value, float scale) {
+    x.upload(std::vector<std::byte>(gram_descs[0].num_bytes(), std::byte{value}));
+    std::vector<float> coefficients(32, 0.f);
+    coefficients.back() = scale;
+    weights.upload(as_bytes(coefficients));
+    CUDA_CHECK(cudaGraphLaunch(executable, stream.get()));
+    CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+    // Both products are exactly representable for these small integer operands.
+    const auto dot_product = static_cast<float>(samples * value * value);
+    EXPECT_EQ(as_floats(matrix.download()), std::vector<float>(32 * 32, dot_product));
+    EXPECT_EQ(result.download(),
+              as_bytes(std::vector<__half>(samples, __float2half(scale * value))));
+  };
+  replay(2, 1);
+  const auto *old_gram       = gram.get();
+  const auto *old_projection = projection.get();
+  gram = factory.update(std::move(gram), gram_descs, gram_settings, {stream.get(), &invalidation});
+  projection = factory.update(std::move(projection), projection_descs, projection_settings,
+                              {stream.get(), &invalidation});
+  ASSERT_FALSE(invalidation.invalidated);
+  ASSERT_EQ(gram.get(), old_gram);
+  ASSERT_EQ(projection.get(), old_projection);
+  replay(3, -2);
+  invalidation.invalidate();
+}
+
+TEST(FusedMatmulUpdate, InvalidatesOnBatchModeLayoutStreamAndFailedUpdates) {
+  using namespace holoflow::core;
+  holotask::syncs::FusedMatmulFactory factory;
+  curaii::CudaStream                  stream, other;
+  const nlohmann::json                gram{{"gram", true}}, projection{{"gram", false}};
+  std::array                          x{device_desc({1, 32, 320 * 512}, DType::U8)};
+  auto                                task = factory.create(x, gram, {stream.get()});
+  ExecutionInvalidation               batch, mode, strides, offset, binding, failure;
+  x[0].shape[0] = 2;
+  task          = factory.update(std::move(task), x, gram, {stream.get(), &batch});
+  EXPECT_TRUE(batch.invalidated);
+  std::array inputs{device_desc({2, 2, 32}), x[0]};
+  task = factory.update(std::move(task), inputs, projection, {stream.get(), &mode});
+  EXPECT_TRUE(mode.invalidated);
+  inputs[0].strides = {4096, 4, 128};
+  task              = factory.update(std::move(task), inputs, projection, {stream.get(), &strides});
+  EXPECT_TRUE(strides.invalidated);
+  inputs[0].offset = sizeof(float);
+  task             = factory.update(std::move(task), inputs, projection, {stream.get(), &offset});
+  EXPECT_TRUE(offset.invalidated);
+  task = factory.update(std::move(task), inputs, projection, {other.get(), &binding});
+  EXPECT_TRUE(binding.invalidated);
+  EXPECT_THROW(factory.update(std::move(task), inputs, gram, {other.get(), &failure}),
+               std::invalid_argument);
+  EXPECT_TRUE(failure.invalidated);
+
+  ExecutionInvalidation default_stream;
+  task = factory.create(inputs, projection, {});
+  task = factory.update(std::move(task), inputs, projection, {nullptr, &default_stream});
+  EXPECT_TRUE(default_stream.invalidated);
 }
 
 TEST(PcaF16Production, BatchedU8InputProducesHalfProjections) {

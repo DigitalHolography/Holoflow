@@ -186,6 +186,18 @@ private:
   ScopedTrace                         total_;
 };
 
+// Holovibes rewinds file playback on each graph update. The reference image and smoothed
+// correlation must start with the first frame processed using the new settings.
+class PlaybackRegistrationFactory final : public syncs::RegistrationFactory {
+public:
+  std::unique_ptr<holoflow::core::ISyncTask>
+  update(std::unique_ptr<holoflow::core::ISyncTask>,
+         std::span<const holoflow::core::TDesc> input_descs, const nlohmann::json &settings,
+         const holoflow::core::SyncCreateCtx &ctx) const override {
+    return create(input_descs, settings, ctx);
+  }
+};
+
 template <class F, class... Args>
 void reg_sync(holoflow::core::Registry &r, std::string_view name, Args &&...args) {
   r.register_sync(std::string{name}, std::make_unique<F>(std::forward<Args>(args)...));
@@ -297,7 +309,7 @@ void Manager::register_components() {
   reg_sync<syncs::ConvolutionFactory>(registry_, "Convolution");
   reg_sync<syncs::FlatfieldFactory>(registry_, "Flatfield");
   reg_sync<syncs::Filter2DFactory>(registry_, "Filter2D");
-  reg_sync<syncs::RegistrationFactory>(registry_, "Registration");
+  reg_sync<PlaybackRegistrationFactory>(registry_, "Registration");
   reg_sync<syncs::ResizeFactory>(registry_, "Resize");
   reg_sync<syncs::ShortTimeFresnelDiffractionFactory>(registry_, "ShortTimeFresnelDiffraction");
   reg_sync<syncs::Unfold2DFactory>(registry_, "Unfold2D");
@@ -575,6 +587,9 @@ void Manager::resume_pipeline() {
 }
 
 void Manager::update_recording_path(const std::string &new_path) {
+  if (!scheduler_)
+    return;
+
   logger()->info("[Manager::update_recording_path] updating recording path: {}", new_path);
   auto payload = nlohmann::json{
       {"type", "update_recording_path"},
@@ -597,6 +612,12 @@ void Manager::update_pipeline(const Settings &settings) {
     ScopedTrace scope("Acquire Manager Lock");
     lock.lock();
   }
+  // A writer present in both graphs may still own an active recording or a pending stop.
+  const bool reuse_file_graph = scheduler_ && !settings_dirty_ &&
+                                s_.import_source == ImportSource::HOLOFILE &&
+                                settings.import_source == ImportSource::HOLOFILE &&
+                                (s_.recording_method == RecordingMethod::NONE ||
+                                 settings.recording_method == RecordingMethod::NONE);
   {
     ScopedTrace scope("Copy Pipeline Settings");
     s_              = settings;
@@ -632,7 +653,7 @@ void Manager::update_pipeline(const Settings &settings) {
     raw_recording_active_ = false;
 
     configure_zernike_history(true);
-    build_and_run();
+    build_and_run(reuse_file_graph);
 
     logger()->info("[Manager::update_pipeline] Pipeline updated successfully");
     operation.set_outcome(holoflow::runtime::tracing::Outcome::Success);
@@ -649,6 +670,13 @@ void Manager::update_pipeline(const Settings &settings) {
         logger()->error("[Manager::update_pipeline] Failed to resume previous graph: {}",
                         resume_error.what());
       }
+    } else {
+      // Compilation consumes the previous graph, so a failed compile leaves playback stopped.
+      stop_metrics_updates();
+      stop_event_polling();
+#if defined(_WIN32)
+      uninstall_windows_crash_handler();
+#endif
     }
 
     const QString msg = QString("Failed to update pipeline: %1").arg(e.what());
@@ -857,7 +885,7 @@ void Manager::poll_events() {
 }
 
 // --- Graph Building & Execution ---
-void Manager::build_and_run() {
+void Manager::build_and_run(bool reuse_file_graph) {
   ScopedTrace trace("Build and Run Pipeline");
   using CompilerConfig = holoflow::runtime::Compiler::Config;
   using Compiler       = holoflow::runtime::Compiler;
@@ -923,13 +951,13 @@ void Manager::build_and_run() {
     }
   }
 
-  // The scheduler references the previous compilation; stop it before replacing the graph.
+  // Release the scheduler's references before the compiler migrates tasks and buffers.
   scheduler_.reset();
   Compiler compiler(registry_, config);
   {
     ScopedTrace scope("Compile Pipeline");
-    auto        replacement = compiler.compile(spec_);
-    compiler_output_        = std::move(replacement);
+    auto        previous = reuse_file_graph ? std::move(compiler_output_) : nullptr;
+    compiler_output_     = compiler.compile(spec_, std::move(previous));
   }
   if (compiler_output_ && !log_root_.empty()) {
     ScopedTrace dump("Dump Compiled Graph");

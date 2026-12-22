@@ -149,7 +149,7 @@ private:
   void poll_events();
 
   // --- Graph Management ---
-  void build_and_run();
+  void build_and_run(bool reuse_file_graph = false);
   void run_compiled_graph();
   void build_graph_spec(const std::filesystem::path &log_dir);
   void reset_graph_spec();

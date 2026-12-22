@@ -505,13 +505,31 @@ private:
 
 constexpr size_t fused_samples = 320 * 512;
 
+CUcontext cuda_context_for_stream(cudaStream_t stream);
+
+bool same_input_desc(const holoflow::core::TDesc &a, const holoflow::core::TDesc &b) {
+  return a.shape == b.shape && a.strides == b.strides && a.offset == b.offset &&
+         a.dtype == b.dtype && a.mem_loc == b.mem_loc;
+}
+
 class FusedMatmulTask final : public holoflow::core::ISyncTask {
 public:
-  FusedMatmulTask(bool gram, size_t batches, cudaStream_t stream)
-      : gram_(gram), stream_(stream),
-        scratch_(gram
-                     ? curaii::make_unique_device_ptr<float>(batches * (fused_samples / 512) * 1024)
-                     : curaii::unique_device_ptr<float>{}) {}
+  FusedMatmulTask(bool gram, std::vector<holoflow::core::TDesc> inputs, cudaStream_t stream)
+      : gram_(gram), input_descs_(std::move(inputs)), stream_(stream),
+        context_(stream ? cuda_context_for_stream(stream) : nullptr) {
+    if (gram_)
+      scratch_ = curaii::make_unique_device_ptr<float>(input_descs_[0].shape[0] *
+                                                       (fused_samples / 512) * 1024);
+  }
+
+  bool can_reuse(bool gram, std::span<const holoflow::core::TDesc> inputs,
+                 cudaStream_t stream) const {
+    // A default stream can be supplied before CUDA has a current context.
+    return gram == gram_ && stream && stream == stream_ &&
+           cuda_context_for_stream(stream) == context_ &&
+           std::ranges::equal(inputs, input_descs_, same_input_desc);
+  }
+
   bool supports_cuda_graph() const noexcept override { return true; }
   void record_cuda_graph(holoflow::core::CudaGraphCtx &ctx) override {
     enqueue(ctx.inputs, ctx.outputs[0]);
@@ -536,21 +554,29 @@ private:
                       output.data() + b * output.desc.strides[0], static_cast<int>(v.shape[1]),
                       v.strides[1] / sizeof(float), v.strides[2] / sizeof(float), stream_);
   }
-  bool                             gram_;
-  cudaStream_t                     stream_;
-  curaii::unique_device_ptr<float> scratch_;
+  bool                               gram_;
+  std::vector<holoflow::core::TDesc> input_descs_;
+  cudaStream_t                       stream_;
+  CUcontext                          context_;
+  curaii::unique_device_ptr<float>   scratch_;
 };
 
 class EighTask final : public holoflow::core::ISyncTask {
 public:
   EighTask(const holoflow::core::TDesc &input, bool lower, cudaStream_t stream)
-      : layout_(holoflow::core::TDesc(
-            {input.rank() == 3 ? input.shape[0] : 1, input.shape.back(), 1, 1}, input.dtype,
-            input.mem_loc)),
+      : input_desc_(input), layout_(holoflow::core::TDesc(
+                                {input.rank() == 3 ? input.shape[0] : 1, input.shape.back(), 1, 1},
+                                input.dtype, input.mem_loc)),
         lower_(lower), stream_(stream), workspace_(layout_),
         solver_(make_eigensolver(layout_, workspace_, stream)) {
     CUBLAS_CHECK(cublasSetStream(cublas_.get(), stream));
   }
+
+  bool can_reuse(const holoflow::core::TDesc &input, bool lower, cudaStream_t stream) const {
+    return lower == lower_ && stream == stream_ && same_input_desc(input, input_desc_) &&
+           solver_->is_compatible_stream(stream);
+  }
+
   bool supports_cuda_graph() const noexcept override { return true; }
   void record_cuda_graph(holoflow::core::CudaGraphCtx &ctx) override {
     enqueue(ctx.inputs, ctx.outputs);
@@ -585,6 +611,7 @@ private:
     transpose(matrix, reinterpret_cast<float *>(outputs[1].data()));
   }
 
+  holoflow::core::TDesc        input_desc_;
   PcaLayout                    layout_;
   bool                         lower_;
   cudaStream_t                 stream_;
@@ -1696,9 +1723,25 @@ std::unique_ptr<holoflow::core::ISyncTask>
 FusedMatmulFactory::create(std::span<const holoflow::core::TDesc> inputs,
                            const nlohmann::json                  &settings,
                            const holoflow::core::SyncCreateCtx   &ctx) const {
+  auto       inferred = infer(inputs, settings);
+  const bool gram     = settings.at("gram").get<bool>();
+  return std::make_unique<FusedMatmulTask>(gram, std::move(inferred.input_descs), ctx.stream);
+}
+
+std::unique_ptr<holoflow::core::ISyncTask>
+FusedMatmulFactory::update(std::unique_ptr<holoflow::core::ISyncTask> old_task,
+                           std::span<const holoflow::core::TDesc>     inputs,
+                           const nlohmann::json                      &settings,
+                           const holoflow::core::SyncCreateCtx       &ctx) const {
+  holoflow::core::ExecutionUpdateGuard update_guard(ctx.execution_invalidation);
   (void)infer(inputs, settings);
-  const bool gram = settings.at("gram").get<bool>();
-  return std::make_unique<FusedMatmulTask>(gram, inputs.back().shape[0], ctx.stream);
+  const bool gram   = settings.at("gram").get<bool>();
+  auto      *matmul = dynamic_cast<FusedMatmulTask *>(old_task.get());
+  if (matmul && matmul->can_reuse(gram, inputs, ctx.stream))
+    return old_task;
+
+  ctx.invalidate_execution();
+  return create(inputs, settings, ctx);
 }
 
 holoflow::core::InferResult EighFactory::infer(std::span<const holoflow::core::TDesc> inputs,
@@ -1740,6 +1783,21 @@ EighFactory::create(std::span<const holoflow::core::TDesc> inputs, const nlohman
         inputs[0], settings.value("uplo", std::string("L")) == "L", ctx.stream);
   return std::make_unique<EighTask>(inputs[0], settings.value("uplo", std::string("L")) == "L",
                                     ctx.stream);
+}
+
+std::unique_ptr<holoflow::core::ISyncTask>
+EighFactory::update(std::unique_ptr<holoflow::core::ISyncTask> old_task,
+                    std::span<const holoflow::core::TDesc> inputs, const nlohmann::json &settings,
+                    const holoflow::core::SyncCreateCtx &ctx) const {
+  holoflow::core::ExecutionUpdateGuard update_guard(ctx.execution_invalidation);
+  (void)infer(inputs, settings);
+  const bool lower = settings.value("uplo", std::string("L")) == "L";
+  auto      *eigh  = dynamic_cast<EighTask *>(old_task.get());
+  if (eigh && eigh->can_reuse(inputs[0], lower, ctx.stream))
+    return old_task;
+
+  ctx.invalidate_execution();
+  return create(inputs, settings, ctx);
 }
 
 holoflow::core::InferResult
