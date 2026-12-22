@@ -256,7 +256,7 @@ class FiniteTest(unittest.TestCase):
         rng = np.random.default_rng(814)
         path = "cuda-reduce-broadcast"
         for depth, axis, mode in (
-            (32, 0, "mean"), (64, -3, "reverse"), (32, 0, "sum"), (32, 0, "multiply"),
+            (16, 0, "mean"), (32, 0, "mean"), (64, -3, "reverse"), (32, 0, "sum"), (32, 0, "multiply"),
             (32, 0, "shared-cast"), (32, 0, "shared-mean"), (32, 0, "unfused"),
             (32, 1, "other-axis"), (32, 0, "squeezed"), (15, 0, "short"),
             (32, 0, "strided"), (32, 0, "float32"),
@@ -381,9 +381,11 @@ class FiniteTest(unittest.TestCase):
             ("dynamic", 8, np.uint8, "backward", inverse),
             ("fallback", 7, np.uint8, "backward", "fft-hermitian-separate"),
             ("filter", 8, np.uint8, "backward", compact),
+            ("filter-reversed", 8, np.uint8, "backward", compact),
             ("forward", 7, np.uint8, "ortho", compact),
             ("temporal", 7, np.uint16, "ortho", compact),
             ("selected-product", 8, np.uint16, "forward", load),
+            ("selected-take", 8, np.uint16, "forward", load),
             ("selected-paired", 8, np.uint8, "forward", paired),
             ("selected-explicit", 8, np.uint8, "backward", "fft-hermitian-separate"),
             ("filtered-product", 7, np.uint8, "backward", paired),
@@ -418,11 +420,13 @@ class FiniteTest(unittest.TestCase):
                                                        allow_load_callback=False))
                     else:
                         u = hn.fft.fft(x, axis=0, norm=norm)
-                    if selected:
+                    if mode == "selected-take":
+                        u = hn.take(u, hn.asarray([n-2, n-1, 1, 2], dtype=hn.uint32), axis=0)
+                    elif selected:
                         u = hn.concatenate((u[-2:], u[1:3]))
                     if negative:
                         u = hn.copy(u[-3:-1])
-                    if mode not in ("forward", "temporal", "filter", "shared-factor"):
+                    if mode not in ("forward", "temporal", "filter", "filter-reversed", "shared-factor"):
                         q = x[0] * 0.01 if mode == "dynamic" else hn.asarray(phase)
                         if mode != "real-asymmetric":
                             q = hn.exp(q * 1j)
@@ -430,15 +434,17 @@ class FiniteTest(unittest.TestCase):
                         v = hn.abs(u)
                     elif mode == "forward":
                         v = hn.copy(hn.conj(hn.fft.fft2(u, norm=norm)).transpose(0, 2, 1))
-                    elif mode in ("filter", "filtered-product", "negative-filtered", "shared-factor"):
+                    elif mode in ("filter", "filter-reversed", "filtered-product", "negative-filtered", "shared-factor"):
                         y = hn.fft.fftfreq(h, d=1/h).reshape((h, 1))
                         x = hn.fft.fftfreq(w, d=1/w)
-                        mask = hn.clip(5.0 - (hn.square(y) + hn.square(x)), 0.0, 1.0)
-                        v = hn.fft.ifft2(hn.fft.fft2(u) * mask)
-                        if mode != "filter":
+                        reverse = mode == "filter-reversed"
+                        radius = y*y + x*x if reverse else hn.square(y) + hn.square(x)
+                        mask = hn.clip(5.0 - radius, 0.0, 1.0)
+                        v = hn.fft.ifft2(mask * hn.fft.fft2(u) if reverse else hn.fft.fft2(u) * mask)
+                        if mode not in ("filter", "filter-reversed"):
                             v = hn.fft.fft2(v * (mask if mode == "shared-factor" else q))
-                    elif mode in ("selected-product", "selected-paired", "selected-explicit"):
-                        v = hn.square(hn.abs(hn.fft.fft2(u * q, norm=norm)))
+                    elif mode in ("selected-product", "selected-paired", "selected-explicit", "selected-take"):
+                        v = hn.square(hn.abs(hn.fft.fft2(q * u if mode == "selected-take" else u * q, norm=norm)))
                     else:
                         v = hn.fft.ifft2(hn.fft.fft2(u, norm=norm) * q, norm=norm)
                         if mode == "asymmetric":
@@ -468,10 +474,10 @@ class FiniteTest(unittest.TestCase):
                         self.assertIn("Est. logical traffic: 8.44 -> 6.33 KiB (-25.0%)", labels)
                     elif mode in ("real-asymmetric", "dynamic"):
                         self.assertIn(rf"R2C | {n} -> {n//2+1} planes\nF32 sample load callback", labels)
-                    elif mode == "filter":
+                    elif mode in ("filter", "filter-reversed"):
                         self.assertIn("Exec: Inverse | 5 transforms", labels)
                         self.assertIn("Hermitian expansion 5 -> 8 planes at output", labels)
-                    elif mode == "selected-product":
+                    elif mode in ("selected-product", "selected-take"):
                         self.assertIn("4 selected planes, 2 representatives", labels)
                         self.assertIn("Virtual [2,5,6]", labels)
                         self.assertNotIn("Physical [2,5,6]", labels)
@@ -498,12 +504,12 @@ class FiniteTest(unittest.TestCase):
                     expected = np.abs(u)
                 elif mode == "forward":
                     expected = np.fft.fft2(u, norm=norm).conj().swapaxes(-2, -1)
-                elif mode in ("filter", "filtered-product", "negative-filtered", "shared-factor"):
+                elif mode in ("filter", "filter-reversed", "filtered-product", "negative-filtered", "shared-factor"):
                     r2 = np.fft.fftfreq(h, d=1/h)[:, None]**2 + np.fft.fftfreq(w, d=1/w)**2
                     expected = np.fft.ifft2(np.fft.fft2(u) * (r2 < 5))
-                    if mode != "filter":
+                    if mode not in ("filter", "filter-reversed"):
                         expected = np.fft.fft2(expected * ((r2 < 5) if mode == "shared-factor" else q))
-                elif mode in ("selected-product", "selected-paired", "selected-explicit"):
+                elif mode in ("selected-product", "selected-paired", "selected-explicit", "selected-take"):
                     expected = abs(np.fft.fft2(u * q, norm=norm))**2
                 else:
                     expected = np.fft.ifft2(np.fft.fft2(u, norm=norm) * q, norm=norm)
@@ -626,6 +632,30 @@ class FiniteTest(unittest.TestCase):
         expected = np.fft.fft2(ref[:, [-2, -1, 1, 2]])
         np.testing.assert_allclose(actual.reshape(expected.shape), expected,
                                    rtol=2e-5, atol=2e-6 * abs(expected).max())
+
+    def test_weighted_sum_subsets(self):
+        x = self.expected.reshape(-1, 8, 3, 4).astype(np.float32)
+        w = np.arange(-4, 4, dtype=np.float32).reshape(8, 1, 1)
+        for orders in [(0, 1), (2, 1), (3, 1, 0, 2)]:
+            with self.subTest(orders=orders):
+                def pipeline():
+                    samples = hf.batch_queue(self.source().to("device"), 16, 8, 8).astype(hf.float32)
+                    weights = hf.arange(-4, 4).reshape((8, 1, 1))
+                    values = (lambda: samples, lambda: weights * samples, lambda: samples * hf.square(weights),
+                              lambda: (hf.square(weights) * weights) * samples)
+                    images = [hf.sum(values[i](), axis=0).reshape((1, 3, 4)) for i in orders]
+                    return hf.sinks.numpy(hf.batch_queue(hf.concatenate(images), 2*len(orders),
+                                                         len(orders), len(orders)))
+
+                with hf.trace(pipeline).compile(log_dir=self.directory.name, capture=False,
+                                                cooperative_fusion=True, fuse_specialized_tasks=False,
+                                                algebraic_simplification=False) as execution:
+                    self.assertIn("cuda-weighted-sums", execution.cooperative_paths.values())
+                    execution.start()
+                    actual = execution.result()
+                self.assert_replayed(execution, "cuda-weighted-sums")
+                for i, exponent in enumerate(orders):
+                    np.testing.assert_array_equal(actual[i::len(orders)], (x * w**exponent).sum(1))
 
     def test_weighted_sums_preserve_reduction_order(self):
         samples = np.ones((9, 1, 2), dtype=np.uint16)

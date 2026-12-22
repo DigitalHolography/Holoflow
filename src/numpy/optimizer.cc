@@ -5,6 +5,7 @@
 #include "planner.hh"
 #include "range.cuh"
 #include "region.hh"
+#include <bit>
 #include <format>
 
 namespace numpy::opt {
@@ -129,6 +130,23 @@ std::vector<int> select_planes(const Graph &g, Vertex &cursor, Offer &offer) {
     return bins;
   const auto &whole = g[cursor].infer.output_descs[0];
   auto        slice = target(*out_edges(cursor, g).first, g);
+  if (g[slice].spec.kind == "numpy.take" && out_degree(cursor, g) == 1 &&
+      g[slice].spec.settings.at("axis") == 0) {
+    auto indices = input(g, slice, 1).first;
+    if (g[indices].spec.kind != "numpy.array" || out_degree(indices, g) != 1 ||
+        g[indices].infer.output_descs.front().rank() != 1)
+      return bins;
+    for (auto &value : g[indices].spec.settings.at("values")) {
+      auto k = value.get<uint32_t>();
+      if (k >= whole.shape[0])
+        return {};
+      bins.push_back(int(k));
+    }
+    offer.nodes.push_back(indices);
+    offer.nodes.push_back(slice);
+    cursor = slice;
+    return bins;
+  }
   if (g[slice].spec.kind != "numpy.slice" || out_degree(slice, g) != 1)
     return bins;
   auto  join = target(*out_edges(slice, g).first, g);
@@ -163,9 +181,9 @@ Json hermitian_notes(const Graph &g, const Offer &offer, size_t n, const Expansi
                      const SpectrumWork &w, const SpectralCost &cost) {
   const auto unique = e.unique.size(), count = e.lookup.size();
   const bool expand_inverse = w.inverse && !w.preserved;
-  const auto expand = unique == count
-                          ? std::format("Reconstruct {} requested planes", count)
-                          : std::format("Hermitian expansion {} -> {} planes", unique, count);
+  const auto expand         = unique == count
+                                  ? std::format("Reconstruct {} requested planes", count)
+                                  : std::format("Hermitian expansion {} -> {} planes", unique, count);
   Json       notes;
   auto       describe = [&](bool callbacks) {
     std::string summary = "Hermitian symmetry";
@@ -182,7 +200,7 @@ Json hermitian_notes(const Graph &g, const Offer &offer, size_t n, const Expansi
         unit = next;
       }
       summary += std::format("\nEst. logical traffic: {:.2f} -> {:.2f} {} ({:+.1f}%)", full,
-                             compact, unit, 100 * (compact / full - 1));
+                                   compact, unit, 100 * (compact / full - 1));
     }
     std::string projection = "Projection kernel";
     if (callbacks && !w.transpose && (w.inverse || w.product))
@@ -194,7 +212,7 @@ Json hermitian_notes(const Graph &g, const Offer &offer, size_t n, const Expansi
       auto       &note = stages.emplace_back();
       if (spec.kind == "numpy.astype") {
         const auto src = g[v].infer.input_descs.front().dtype == D::U8 ? "U8" : "U16";
-        note = std::format("{} -> F32 | {}", src,
+        note           = std::format("{} -> F32 | {}", src,
                            callbacks ? "Temporal FFT load callback" : "Conversion kernel");
       } else if (spec.kind == "numpy.fft.fft") {
         note = std::format("R2C | {} -> {} planes", n, n / 2 + 1);
@@ -202,7 +220,7 @@ Json hermitian_notes(const Graph &g, const Offer &offer, size_t n, const Expansi
           note += callbacks ? "\nF32 sample load callback" : "\nF32 input kernel";
       } else if (spec.kind == "numpy.fft.fft2") {
         if (spec.settings.value("inverse", false)) {
-          note          = std::format("Inverse | {} transforms", expand_inverse ? count : unique);
+          note = std::format("Inverse | {} transforms", expand_inverse ? count : unique);
           after_inverse = true;
         } else {
           note =
@@ -220,7 +238,7 @@ Json hermitian_notes(const Graph &g, const Offer &offer, size_t n, const Expansi
             note += "\nForward FFT load callback";
           else
             note += w.inverse ? "\nPaired products | Inverse FFT store callback"
-                              : "\nPaired products | Temporal FFT store callback";
+                                    : "\nPaired products | Temporal FFT store callback";
         }
       } else if (spec.kind == "numpy.abs" || spec.kind == "numpy.square" ||
                  spec.kind == "numpy.conj") {
@@ -239,6 +257,76 @@ Json hermitian_notes(const Graph &g, const Offer &offer, size_t n, const Expansi
   if (w.callbacks)
     describe(true);
   return notes;
+}
+
+// Compose sparse Fourier rows with a chain of short-axis linear maps
+// before applying it to the wide sample matrix. The ordinary offer boundary
+// checks protect other users of any intermediate product.
+void projected_rows(const Graph &g, Vertex fft, const Offer &selection,
+                    const std::vector<int> &bins, const planning::Values &facts,
+                    std::vector<Offer> &offers) {
+  const auto &x = g[fft].infer.input_descs.front();
+  auto        n = x.shape[0];
+  // Within the validated lengths, two real rows per representative must
+  // produce at most half the packet. Wider selections keep the FFT.
+  if (bins.empty() || (n != 32 && n != 64) || expansion(int(n), bins).unique.size() > n / 4)
+    return;
+  auto view = input(g, fft, 0).first;
+  if (g[view].spec.kind != "numpy.reshape")
+    return;
+  auto  result      = input(g, view, 0).first;
+  bool  residual    = g[result].spec.kind == "numpy.subtract";
+  auto  samples     = residual ? input(g, result, 1) : input(g, view, 0);
+  bool  contraction = false;
+  Offer o;
+  o.inputs.resize(1);
+  while (g[samples.first].spec.kind == "numpy.matmul") {
+    auto        v           = samples.first;
+    const auto &product     = g[v];
+    const auto &a           = product.infer.input_descs[0];
+    auto        coefficient = input(g, v, 0);
+    if (product.spec.settings.value("math_mode", "default") != "default" ||
+        facts.at(coefficient).bound == planning::MatrixBound::unknown || a.rank() != 2 ||
+        a.shape[0] > 64 || a.shape[1] > 64 || product.infer.input_descs[1].rank() != 2 ||
+        product.infer.input_descs[1].dtype != D::F32)
+      return;
+    contraction |= facts.at(coefficient).bound == planning::MatrixBound::contraction;
+    o.nodes.push_back(v);
+    o.bindings[{v, 0}] = int(o.inputs.size());
+    o.inputs.push_back(coefficient);
+    samples = input(g, v, 1);
+  }
+  if (o.nodes.empty() || !facts.at(samples).centered ||
+      (residual && input(g, result, 0) != samples))
+    return;
+  const auto &matrix = g[samples.first].infer.output_descs[samples.second];
+  if (matrix.shape[0] != n || matrix.num_elements() != x.num_elements() ||
+      g[o.nodes.front()].infer.output_descs.front().shape != matrix.shape)
+    return;
+  std::reverse(o.nodes.begin(), o.nodes.end());
+  o.inputs[0]                      = samples;
+  o.bindings[{o.nodes.front(), 1}] = 0;
+  if (residual) {
+    // D - D @ A loses precision for near-identity A. Require a strict
+    // contraction, or an orthogonal projector B @ B.T with whole columns.
+    if (!contraction &&
+        (o.inputs.size() != 3 ||
+         facts.at(o.inputs[1]).bound != planning::MatrixBound::orthonormal_or_zero ||
+         facts.at(o.inputs[2]).permutation != std::vector<int>{1, 0} ||
+         input(g, o.inputs[2].first, 0) != o.inputs[1]))
+      return;
+    o.nodes.push_back(result);
+    o.bindings[{result, 0}] = 0;
+  }
+  o.nodes.push_back(view);
+  o.nodes.insert(o.nodes.end(), selection.nodes.begin(), selection.nodes.end());
+  o.outputs[{o.nodes.back(), 0}] = 0;
+  o.replacement                  = g[o.nodes.back()].spec;
+  o.replacement.settings         = {{"host", "projected_rows"},
+                                    {"bins", bins},
+                                    {"residual", residual},
+                                    {"norm", g[fft].spec.settings.value("norm", "backward")}};
+  offers.push_back(std::move(o));
 }
 
 void hermitian(const Graph &g, Vertex fft, const planning::Values &facts,
@@ -262,11 +350,12 @@ void hermitian(const Graph &g, Vertex fft, const planning::Values &facts,
   bind_input(g, offer, offer.nodes.front(), 0);
   Vertex cursor = fft;
   auto   bins   = select_planes(g, cursor, offer);
-  auto   next   = [&](std::string_view kind) -> std::optional<Vertex> {
+  projected_rows(g, fft, offer, bins, facts, offers);
+  auto next = [&](std::string_view kind) -> std::optional<Vertex> {
     if (out_degree(cursor, g) != 1)
       return {};
     auto v = target(*out_edges(cursor, g).first, g);
-    if (g[v].spec.kind != kind || input(g, v, 0).first != cursor)
+    if (g[v].spec.kind != kind)
       return {};
     return v;
   };
@@ -281,15 +370,16 @@ void hermitian(const Graph &g, Vertex fft, const planning::Values &facts,
       return v;
     return {};
   };
-  auto multiply = [&]() -> std::optional<Vertex> {
+  auto multiply = [&]() -> std::optional<std::pair<Vertex, int>> {
     auto v = next("numpy.multiply");
     if (!v)
       return {};
-    const auto &operand = g[*v].infer.input_descs.at(1);
+    int         side    = 1 - g[*out_edges(cursor, g).first].spec.in_idx;
+    const auto &operand = g[*v].infer.input_descs.at(side);
     if (operand.shape != std::vector<size_t>{x.shape[1], x.shape[2]} ||
         (operand.dtype != D::F32 && operand.dtype != D::CF32))
       return {};
-    return v;
+    return std::pair{*v, side};
   };
   auto norm      = [&](Vertex v) { return g[v].spec.settings.value("norm", "backward"); };
   bool callbacks = j.value("allow_load_callback", true);
@@ -309,13 +399,13 @@ void hermitian(const Graph &g, Vertex fft, const planning::Values &facts,
     if (auto m = multiply()) {
       // Only cross the product when the inverse consumes it immediately.
       auto previous = cursor;
-      cursor        = *m;
+      cursor        = m->first;
       auto back     = fft2(true);
       cursor        = previous;
       if (back) {
-        bind_input(g, offer, *m, 1);
-        take(*m);
-        preserved = facts.at(input(g, *m, 1)).even;
+        bind_input(g, offer, m->first, m->second);
+        take(m->first);
+        preserved = facts.at(input(g, m->first, m->second)).even;
         inverse   = true;
         transform(*back, "inverse_norm");
         relation = preserved ? relation.fourier(6) : Symmetry{};
@@ -325,12 +415,12 @@ void hermitian(const Graph &g, Vertex fft, const planning::Values &facts,
   if (relation.axes == 1) {
     if (auto m = multiply()) {
       auto previous = cursor;
-      cursor        = *m;
+      cursor        = m->first;
       auto forward  = fft2(false);
       cursor        = previous;
       if (forward) {
-        bind_input(g, offer, *m, 1);
-        take(*m);
+        bind_input(g, offer, m->first, m->second);
+        take(m->first);
         transform(*forward, "product_norm");
         chirp    = true;
         relation = {};
@@ -417,42 +507,50 @@ bool leading_sum(const Graph &g, Vertex v) {
   return axes.size() == 1 && (axes.front() == 0 || axes.front() == -3);
 }
 
-// Match sum(P), sum(P * A), sum(P * B). Keep each coefficient paired with its
-// own output port regardless of the order in which the user requested images.
+// Share a plane read between sibling reductions. The first input is the stack,
+// followed by coefficients in output order. Only the optional first sum is unweighted.
 void sums(const Graph &g, Vertex power, std::vector<Offer> &offers) {
-  std::optional<Vertex>                  plain;
-  std::vector<std::pair<Vertex, Vertex>> weighted;
+  std::optional<Vertex> plain;
+  struct Branch {
+    Vertex mul, sum;
+    int    data;
+  };
+  std::vector<Branch> weighted;
   for (auto e : boost::make_iterator_range(out_edges(power, g))) {
-    auto v = target(e, g);
-    if (g[e].spec.in_idx != 0)
-      return;
+    auto v    = target(e, g);
+    int  data = g[e].spec.in_idx;
     if (leading_sum(g, v)) {
+      if (plain)
+        return;
       plain = v;
       continue;
     }
     if (g[v].spec.kind != "numpy.multiply" || out_degree(v, g) != 1 ||
-        !constant(g, input(g, v, 1).first))
+        !constant(g, input(g, v, 1 - data).first))
       return;
     auto sum = target(*out_edges(v, g).first, g);
     if (!leading_sum(g, sum))
       return;
-    weighted.emplace_back(v, sum);
+    weighted.push_back({v, sum, data});
   }
-  if (!plain || weighted.size() != 2)
+  if (weighted.empty())
     return;
   Offer offer;
-  offer.nodes.push_back(*plain);
-  offer.outputs[{*plain, 0}] = 0;
-  bind_input(g, offer, *plain, 0);
-  int port = 1;
-  for (auto [mul, sum] : weighted) {
+  offer.inputs.emplace_back(power, 0);
+  int port = 0;
+  if (plain) {
+    offer.nodes.push_back(*plain);
+    offer.outputs[{*plain, 0}]  = port++;
+    offer.bindings[{*plain, 0}] = 0;
+  }
+  for (auto [mul, sum, data] : weighted) {
     offer.nodes.push_back(mul);
     offer.nodes.push_back(sum);
-    offer.bindings[{mul, 0}] = 0;
-    bind_input(g, offer, mul, 1);
+    offer.bindings[{mul, data}] = 0;
+    bind_input(g, offer, mul, 1 - data);
     offer.outputs[{sum, 0}] = port++;
   }
-  submit(g, std::move(offer), offers, "weighted");
+  submit(g, std::move(offer), offers, "weighted", false, {{"plain", plain.has_value()}});
 }
 
 void propose(const Graph &g, std::span<const Vertex> order, std::vector<Offer> &offers) {
@@ -463,7 +561,7 @@ void propose(const Graph &g, std::span<const Vertex> order, std::vector<Offer> &
     try {
       if (g[v].spec.kind == "numpy.fft.fft" || g[v].spec.kind == "numpy._r2c")
         sensor_fft(g, v, offers);
-      if (outputs.front().dtype == hc::DType::F32 && out_degree(v, g) == 3)
+      if (outputs.front().dtype == hc::DType::F32 && out_degree(v, g) >= 2)
         sums(g, v, offers);
     } catch (const std::invalid_argument &) {
       // Unsupported layouts retain the original graph.
@@ -507,8 +605,8 @@ bool compact(const hc::TDesc &x) {
 }
 
 bool byte_stack(const hc::TDesc &x) {
-  return x.dtype == hc::DType::U8 && x.rank() > 1 && (x.shape[0] == 32 || x.shape[0] == 64) &&
-         compact(x);
+  return x.dtype == hc::DType::U8 && x.rank() > 1 && x.shape[0] <= 64 &&
+         std::has_single_bit(x.shape[0]) && compact(x);
 }
 
 bool leading_broadcast(Inputs in) {
@@ -818,8 +916,9 @@ public:
 
 void regions(const Graph &g, const hc::Registry &registry, std::span<const Vertex> order,
              std::vector<Offer> &offers, bool plan_products) {
-  std::map<Vertex, Law>    laws;
-  std::map<Vertex, size_t> rank;
+  std::map<Vertex, Law>                   laws;
+  std::map<Vertex, size_t>                rank;
+  std::map<Vertex, std::vector<size_t>> byte_readers;
   for (auto v : order) {
     rank.emplace(v, rank.size());
     const auto &node = g[v];
@@ -951,6 +1050,29 @@ void regions(const Graph &g, const hc::Registry &registry, std::span<const Verte
     try {
       auto plan = resolve(registry, inputs, recipe);
       if (product) {
+        if (plan.u8_product) {
+          recipe["u8_product"] = true;
+          auto [v, p] = offer.inputs.front();
+          bool private_reader = true;
+          // A shared view still identifies its queue. Stopping at that view
+          // would incorrectly treat its Gram as a standalone product.
+          for (;;) {
+            const auto &aliases = g[v].infer.in_place;
+            auto alias = std::ranges::find(aliases, p, &hc::InPlace::out_idx);
+            if (alias == aliases.end())
+              break;
+            private_reader &= g[v].spec.kind == "numpy.reshape" && out_degree(v, g) == 1;
+            std::tie(v, p) = spectral::input(g, v, alias->in_idx);
+          }
+          if (g[v].spec.kind == "MultiReaderBatchQueue") {
+            int uses = 0;
+            for (auto edge : boost::make_iterator_range(out_edges(v, g)))
+              uses += g[edge].spec.out_idx == p;
+            if (!private_reader || uses != 1)
+              continue;
+            byte_readers[v].push_back(offers.size());
+          }
+        }
         recipe["transforms"]        = plan.placement.transforms;
         recipe["absorbable"]        = plan.absorbable;
         recipe["extra_bytes"]       = plan.placement.cost.bytes;
@@ -991,6 +1113,25 @@ void regions(const Graph &g, const hc::Registry &registry, std::span<const Verte
       // Retain original nodes when layouts, reductions or costs rule out this offer.
     }
   }
+  if (byte_readers.empty())
+    return;
+  // An integer Gram rounds only once. Require an uncontested private product
+  // on every reader. Only the product escapes, so contraction cannot introduce
+  // a cycle. Tile discovery cannot absorb these matrix-only cast consumers.
+  std::vector<size_t> candidates(num_vertices(g));
+  for (const auto &offer : offers)
+    if (offer.rejection.empty())
+      for (auto v : offer.nodes)
+        ++candidates[v];
+  for (const auto &[queue, readers] : byte_readers) {
+    auto eligible = [&](size_t i) {
+      return matches_boundary(g, offers[i]) &&
+             std::ranges::all_of(offers[i].nodes, [&](Vertex v) { return candidates[v] == 1; });
+    };
+    if (readers.size() != g[queue].infer.output_descs.size() || !std::ranges::all_of(readers, eligible))
+      for (auto i : readers)
+        offers[i].rejection = "Incomplete byte-product coverage of shared packet";
+  }
 }
 
 void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
@@ -998,6 +1139,70 @@ void Optimizer::propose_regions(const Graph &g, std::span<const Vertex> order,
   planning::recover(g, offers);
   spectral::propose(g, order, offers);
   regions(g, registry, order, offers, false);
+}
+
+// Try a byte queue instead of a float queue. Keep each cast after a private
+// reshape so ordinary region discovery can prove whether the consumer absorbs
+// it. Only a sole upload producer may hand ownership to the queue.
+bool sink_packet_cast(Graph &g, const hc::Registry &registry, Vertex queue,
+                      std::set<Vertex> &casts) {
+  auto       cast     = spectral::input(g, queue, 0).first;
+  const auto original = g[cast];
+  if (original.spec.kind != "numpy.astype" || out_degree(cast, g) != 1 ||
+      original.infer.input_descs.front().dtype != hc::DType::U8 ||
+      original.infer.output_descs.front().dtype != hc::DType::F32 ||
+      original.spec.settings.value("strategy", "Real") != "Real")
+    return false;
+  auto        upload   = spectral::input(g, cast, 0);
+  const auto &bytes    = original.infer.input_descs.front();
+  const auto &producer = g[upload.first].infer;
+  if (g[upload.first].spec.kind != "Memcpy" || out_degree(upload.first, g) != 1 ||
+      !producer.in_place.empty() || producer.owned_outputs.at(upload.second) ||
+      producer.constness == hc::ConstInferenceState::Constant || !compact(bytes) ||
+      bytes.shape.empty() || !planning::packet_queue(g, queue, bytes.shape.front()))
+    return false;
+  auto                 &q = g[queue];
+  std::map<int, Vertex> readers;
+  for (auto e : boost::make_iterator_range(out_edges(queue, g))) {
+    auto v = target(e, g);
+    if (g[v].spec.kind != "numpy.reshape" || g[v].infer.in_place.empty() ||
+        !readers.emplace(g[e].spec.out_idx, v).second)
+      return false;
+  }
+  if (readers.size() != q.infer.output_descs.size())
+    return false;
+  q.infer =
+      registry.get_async(q.spec.kind).checked_infer(q.spec.kind, {&bytes, 1}, q.spec.settings);
+  clear_vertex(cast, g);
+  add_edge(upload.first, queue, holoflow::runtime::EdgePlan{{upload.second, 0}, bytes}, g);
+  for (auto e : boost::make_iterator_range(out_edges(queue, g)))
+    g[e].desc = bytes;
+  std::set<std::string> names;
+  for (auto v : boost::make_iterator_range(vertices(g)))
+    names.insert(g[v].spec.name);
+  for (auto [port, view] : readers) {
+    auto copy = cast;
+    if (port != 0) {
+      auto node = original;
+      node.spec.name += "_reader_" + std::to_string(port);
+      while (!names.insert(node.spec.name).second)
+        node.spec.name += "_";
+      copy = add_vertex(std::move(node), g);
+    }
+    auto &s       = g[view].spec;
+    g[view].infer = registry.get_sync(s.kind).checked_infer(s.kind, {&bytes, 1}, s.settings);
+    auto &matrix  = g[view].infer.output_descs.front();
+    g[copy].infer = registry.get_sync(original.spec.kind)
+                        .checked_infer(original.spec.kind, {&matrix, 1}, original.spec.settings);
+    for (auto e : boost::make_iterator_range(out_edges(view, g))) {
+      auto edge = g[e];
+      add_edge(copy, target(e, g), edge, g);
+    }
+    clear_out_edges(view, g);
+    add_edge(view, copy, holoflow::runtime::EdgePlan{{0, 0}, matrix}, g);
+    casts.insert(copy);
+  }
+  return true;
 }
 } // namespace
 
@@ -1021,6 +1226,40 @@ void planning::alternatives(const Graph &g, const hc::Registry &registry,
 } // namespace numpy::opt
 
 namespace numpy {
+std::optional<holoflow::core::GraphSpec>
+lower_cooperative(const holoflow::runtime::GraphPlan &g, const holoflow::core::Registry &registry) {
+  using namespace holoflow::runtime::cooperative;
+  std::optional<Graph>                     plan;
+  std::optional<holoflow::core::GraphSpec> result;
+  std::set<Vertex>                         moved;
+  for (auto v : boost::make_iterator_range(vertices(g))) {
+    if (g[v].spec.kind != "MultiReaderBatchQueue" ||
+        g[source(*in_edges(v, g).first, g)].spec.kind != "numpy.astype")
+      continue;
+    Graph trial = plan ? *plan : g;
+    auto  casts = moved;
+    if (!opt::sink_packet_cast(trial, registry, v, casts))
+      continue;
+    auto offers   = discover(trial, registry);
+    auto selected = select(trial, offers);
+    auto pending  = casts;
+    for (auto offer : selected)
+      if (offer->replacement.settings.value("u8_product", false))
+        for (auto node : offer->nodes)
+          pending.erase(node);
+    // Neither a competing region nor an unsupported reader may leave behind
+    // an extra conversion or change the precision of just the Gram product.
+    if (pending.empty()) {
+      result = contract(trial, selected);
+      plan   = std::move(trial);
+      moved  = std::move(casts);
+    }
+  }
+  if (result)
+    return result;
+  return lower(g, registry);
+}
+
 holoflow::core::Registry::SyncPtr optimizer(const holoflow::core::Registry   &registry,
                                             holoflow::core::Registry::SyncPtr fallback) {
   return std::make_unique<opt::Optimizer>(registry, std::move(fallback));

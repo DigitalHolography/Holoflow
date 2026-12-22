@@ -13,30 +13,30 @@ using holoflow::runtime::detail::configure_callback_plan;
 
 // ---- Shared leading-axis sums ------------------------------------------------------------------
 
-struct WeightedSums {
-  const float *input, *weight1, *weight2;
-  float       *sum, *sum1, *sum2;
+template <int N, bool Plain> struct WeightedSums {
+  const float *input, *weights[N];
+  float       *sums[N];
   size_t       count, pixels;
 
   // Match reduce_planes: first add every eighth plane, then combine the eight
   // partial sums in order. Preserve the rounding of the float32 multiplies.
   __device__ void operator()(size_t p) const {
-    float total = 0, first = 0, second = 0;
+    float total[N]{};
     for (size_t warp = 0; warp < 8; ++warp) {
-      float a = 0, b = 0, c = 0;
+      float partial[N]{};
       for (size_t z = warp; z < count; z += 8) {
         float value = input[z * pixels + p];
-        a += value;
-        b += __fmul_rn(value, weight1[z]);
-        c += __fmul_rn(value, weight2[z]);
+#pragma unroll
+        for (int i = 0; i < N; ++i)
+          partial[i] += Plain && i == 0 ? value : __fmul_rn(value, weights[i][z]);
       }
-      total += a;
-      first += b;
-      second += c;
+#pragma unroll
+      for (int i = 0; i < N; ++i)
+        total[i] += partial[i];
     }
-    sum[p]  = total;
-    sum1[p] = first;
-    sum2[p] = second;
+#pragma unroll
+    for (int i = 0; i < N; ++i)
+      sums[i][p] = total[i];
   }
 };
 
@@ -44,6 +44,18 @@ struct Joint final : Task, hc::fusion::ExecutionPath {
   using Task::Task;
   std::string_view execution_path() const override { return "cuda-weighted-sums"; }
 };
+
+template <int N, bool Plain> TaskPtr joint(size_t count, size_t pixels, cudaStream_t stream) {
+  return std::make_unique<Joint>([=](Context &c) {
+    WeightedSums<N, Plain> op{ptr<float>(c.inputs[0]), {}, {}, count, pixels};
+    for (int i = 0; i < N; ++i) {
+      if (!Plain || i)
+        op.weights[i] = ptr<float>(c.inputs[i + 1 - int(Plain)]);
+      op.sums[i] = ptr<float>(c.outputs[i]);
+    }
+    map(pixels, stream, op);
+  });
+}
 
 // ---- Real sensor input to a complex temporal FFT -----------------------------------------------
 
@@ -101,8 +113,8 @@ struct SensorFFT final : hc::ISyncTask, hc::fusion::ExecutionPath {
     auto      make_plan = [&] {
       size_t workspace{};
       CUFFT_CHECK(cufftXtMakePlanMany(plan.get(), 1, &length, &length, pixels, 1, CUDA_C_32F,
-                                      &length, pixels, 1, CUDA_C_32F, pixels, &workspace,
-                                      CUDA_C_32F));
+                                           &length, pixels, 1, CUDA_C_32F, pixels, &workspace,
+                                           CUDA_C_32F));
     };
 
     // cuFFT requires complex alignment even when the loader reads smaller samples.
@@ -170,26 +182,35 @@ hc::InferResult infer(Inputs in, const Json &j) {
   Shape image{x.shape[1], x.shape[2]};
   // Single-pixel reductions have a different summation order (partial_reduce).
   require(image[0] * image[1] > 1, "Expected a multi-pixel reduction");
-  require(j.at("schedule") == "weighted" && in.size() == 3 && x.dtype == D::F32,
-          "Expected a shared float32 input");
-  for (const auto &d : in.last(2))
+  require(j.at("schedule") == "weighted" && x.dtype == D::F32, "Expected a shared float32 input");
+  auto outputs = in.size() - 1 + j.at("plan").at("plain").get<bool>();
+  require(outputs >= 2 && outputs <= 4 && outputs == j.at("exports").size(),
+          "Expected two to four plane sums");
+  for (const auto &d : in.subspan(1))
     require(d.dtype == D::F32 && d.shape == Shape{x.shape[0], 1, 1}, "Expected per-plane weights");
-  return result(in, std::vector<hc::TDesc>(3, dense(image, D::F32)));
+  return result(in, std::vector<hc::TDesc>(outputs, dense(image, D::F32)));
 }
 
 TaskPtr create(Inputs in, const Json &j, const hc::SyncCreateCtx &ctx) {
-  (void)infer(in, j);
+  auto descriptors = infer(in, j);
   if (j.at("schedule") == "hermitian")
     return make_hermitian(in, j.at("plan"), j.value("callbacks", true), ctx.stream);
   if (j.at("schedule") == "sensor")
     return std::make_unique<SensorFFT>(in.front(), j.value("callbacks", true), ctx.stream);
 
   auto count = in.front().shape[0], pixels = in.front().num_elements() / count;
-  return std::make_unique<Joint>([=, stream = ctx.stream](Context &c) {
-    map(pixels, stream,
-        WeightedSums{ptr<float>(c.inputs[0]), ptr<float>(c.inputs[1]), ptr<float>(c.inputs[2]),
-                     ptr<float>(c.outputs[0]), ptr<float>(c.outputs[1]), ptr<float>(c.outputs[2]),
-                     count, pixels});
-  });
+  bool plain  = j.at("plan").at("plain");
+  auto select = [=]<int N>() {
+    return plain ? joint<N, true>(count, pixels, ctx.stream)
+                 : joint<N, false>(count, pixels, ctx.stream);
+  };
+  switch (descriptors.output_descs.size()) {
+  case 2:
+    return select.template operator()<2>();
+  case 3:
+    return select.template operator()<3>();
+  default:
+    return select.template operator()<4>();
+  }
 }
 } // namespace numpy::opt::spectral

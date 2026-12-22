@@ -354,7 +354,7 @@ public:
                                                ? holoflow::python::lower_slope_tasks
                                                : nullptr,
                 .lower_cooperative_tasks = fuse_tasks && cooperative_fusion
-                                               ? holoflow::runtime::cooperative::lower
+                                               ? numpy::lower_cooperative
                                                : nullptr,
                 .simplify_tasks =
                     [enabled = algebraic_simplification.value_or(fuse_tasks && cooperative_fusion),

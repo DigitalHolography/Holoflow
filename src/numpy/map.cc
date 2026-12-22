@@ -207,7 +207,7 @@ struct Map final : hc::ISyncTask, hc::fusion::ExecutionPath {
 
   // A thread owns one column of a compact stack. Keep the original bytes until
   // the reduction is complete, then replay the cast when consuming the result.
-  // Up to 64 bytes sum exactly in float32. Both supported divisors are powers
+  // Up to 64 bytes sum exactly in float32. All supported divisors are powers
   // of two, so serial accumulation gives the same statistic as the tree reduction.
   Map(const Region &r, bool mean, const hc::SyncCreateCtx &ctx)
       : stream(ctx.stream), count(r.stages[1].output.num_elements()),

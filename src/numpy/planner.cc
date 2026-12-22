@@ -3,9 +3,19 @@
 #include "planner.hh"
 #include "metadata.hh"
 #include "numpy/optimizer.hh"
+#include <cmath>
 #include <format>
+#include <numbers>
 
 namespace numpy::opt::planning {
+bool packet_queue(const coop::Graph &g, coop::Vertex v, size_t n) {
+  const auto &node  = g[v];
+  const auto &shape = node.infer.input_descs.front().shape;
+  const auto &j     = node.spec.settings;
+  return !shape.empty() && shape.front() == n && j.contains("output_size") &&
+         j.contains("output_stride") && j.at("output_size") == n && j.at("output_stride") == n;
+}
+
 namespace {
 using namespace holoflow::runtime::cooperative;
 using Json = nlohmann::json;
@@ -21,9 +31,26 @@ Port input(const Graph &g, Vertex v, int port) {
   throw std::invalid_argument("Missing spectral input");
 }
 
-// Prove modular evenness for real transfer expressions. A square of an exact
-// signed unit frequency grid is even, including the unpaired Nyquist sample.
-// Arbitrary arrays (even constant ones) carry no such guarantee.
+// A signed unit frequency grid remains a grid through singleton reshapes.
+bool signed_grid(const Graph &g, Vertex v, const Values &facts) {
+  const auto &node = g[v];
+  const auto &d    = node.infer.output_descs.front();
+  if (d.dtype != D::F32 || std::ranges::count_if(d.shape, [](auto n) { return n > 1; }) != 1)
+    return false;
+  if (node.spec.kind == "numpy.reshape")
+    return facts.at(input(g, v, 0)).signed_grid;
+  if (node.spec.kind != "numpy.concatenate" || in_degree(v, g) != 2)
+    return false;
+  auto range = [&](int p, double start, size_t count) {
+    const auto &r = g[input(g, v, p).first];
+    return r.spec.kind == "numpy.arange" && r.spec.settings.at("start") == start &&
+           r.spec.settings.at("step") == 1 &&
+           r.infer.output_descs[0].shape == std::vector<size_t>{count};
+  };
+  auto n = d.num_elements();
+  return range(0, 0, (n + 1) / 2) && range(1, -double(n / 2), n / 2);
+}
+
 bool even_transfer(const Graph &g, Vertex v, const Values &facts) {
   const auto &node = g[v];
   if (node.infer.output_descs.size() != 1)
@@ -34,23 +61,10 @@ bool even_transfer(const Graph &g, Vertex v, const Values &facts) {
   if (d.num_elements() == 1)
     return true;
   const auto &kind = node.spec.kind;
-  if (kind == "numpy.square") {
-    auto grid = input(g, v, 0).first;
-    while (g[grid].spec.kind == "numpy.reshape")
-      grid = input(g, grid, 0).first;
-    if (g[grid].spec.kind == "numpy.concatenate" && in_degree(grid, g) == 2 &&
-        std::ranges::count_if(d.shape, [](auto n) { return n > 1; }) == 1) {
-      auto range = [&](int p, double start, size_t count) {
-        const auto &r = g[input(g, grid, p).first];
-        return r.spec.kind == "numpy.arange" && r.spec.settings.at("start") == start &&
-               r.spec.settings.at("step") == 1 &&
-               r.infer.output_descs[0].shape == std::vector<size_t>{count};
-      };
-      auto n = d.num_elements();
-      if (range(0, 0, (n + 1) / 2) && range(1, -double(n / 2), n / 2))
-        return true;
-    }
-  }
+  // Squaring a signed frequency is even, including the unpaired Nyquist sample.
+  if ((kind == "numpy.square" || (kind == "numpy.multiply" && input(g, v, 0) == input(g, v, 1))) &&
+      facts.at(input(g, v, 0)).signed_grid)
+    return true;
   if (kind != "numpy.square" && kind != "numpy.clip" && kind != "numpy.multiply" &&
       kind != "numpy.subtract" && kind != "numpy.add")
     return false;
@@ -183,6 +197,109 @@ bool canonicalize(Graph &g, const hc::Registry &registry) {
   return true;
 }
 
+// A matrix with both absolute row and column sums <= 1 has spectral
+// norm <= 1. This sufficient bound is cheap for short-axis coefficients.
+// The bound alone cannot protect a weak signal encoded by slightly
+// unequal coefficients. Restrict literals to signed selections and sums
+// with one common power-of-two scale, exact in binary arithmetic.
+MatrixBound constant_bound(const Json &entries, size_t rows, size_t cols) {
+  if (!rows || !cols || rows > 64 || cols > 64 || entries.size() != rows * cols)
+    return MatrixBound::unknown;
+  std::vector<double> columns(cols);
+  double              max_row = 0;
+  float               scale   = 0;
+  for (size_t r = 0; r < rows; ++r) {
+    double sum = 0;
+    for (size_t c = 0; c < cols; ++c) {
+      auto &entry = entries[r * cols + c];
+      if (!entry.is_number())
+        return MatrixBound::unknown;
+      auto x = std::abs(entry.get<float>());
+      if (!std::isfinite(x) || (sum += x) > 1 || (columns[c] += x) > 1)
+        return MatrixBound::unknown;
+      if (x == 0)
+        continue;
+      if (scale == 0) {
+        int exponent;
+        if (std::frexp(x, &exponent) != 0.5f)
+          return MatrixBound::unknown;
+        scale = x;
+      } else if (x != scale)
+        return MatrixBound::unknown;
+    }
+    max_row = std::max(max_row, sum);
+  }
+  // Require a normalized row or column. Arbitrarily small uniform
+  // weights can underflow when composed with the Fourier rows.
+  const auto max_column = std::ranges::max(columns);
+  if (max_row != 1 && max_column != 1)
+    return MatrixBound::unknown;
+  // ||A||_2^2 <= ||A||_1 ||A||_inf. Reserve a margin for subtraction:
+  // ||(I - A)x|| >= (1 - 1/sqrt(2)) ||x|| for a contraction in this class.
+  return max_row * max_column <= 0.5 ? MatrixBound::contraction : MatrixBound::nonexpansive;
+}
+
+MatrixBound restricted_bound(MatrixBound bound, bool keeps_whole_columns) {
+  if (!keeps_whole_columns && bound == MatrixBound::orthonormal_or_zero)
+    return MatrixBound::nonexpansive;
+  return bound;
+}
+
+// Reassociating a linear map can be inaccurate on a large stationary
+// background or if coefficients amplify errors. Track these facts by value.
+void linear_facts(const Graph &g, Vertex v, int port, const Values &values, Facts &f) {
+  const auto &node = g[v];
+  const auto &kind = node.spec.kind;
+  const auto &d    = node.infer.output_descs[port];
+  if (d.dtype != D::F32)
+    return;
+  auto arg = [&](int p) -> const Facts & { return values.at(input(g, v, p)); };
+  if (kind == "numpy.subtract") {
+    auto m = input(g, v, 1).first;
+    if (g[m].spec.kind == "Mean" && input(g, m, 0) == input(g, v, 0)) {
+      const auto &j = g[m].spec.settings;
+      f.centered =
+          j.contains("axis") && j.value("keepdims", false) &&
+          (j.at("axis") == Json::array({0}) || j.at("axis") == Json::array({-int(d.rank())}));
+    }
+  } else if (kind == "numpy.reshape") {
+    const auto &source = node.infer.input_descs.front();
+    f.centered = arg(0).centered && source.rank() && d.rank() && source.shape[0] == d.shape[0];
+    f.binary   = arg(0).binary;
+  } else if (kind == "BatchQueue" || kind == "MultiReaderBatchQueue") {
+    if (d.rank() && packet_queue(g, v, d.shape[0])) {
+      f.centered = arg(0).centered;
+      f.bound    = arg(0).bound;
+      f.binary   = arg(0).binary;
+    }
+  } else if (kind == "numpy.scalar") {
+    const auto &value = node.spec.settings.at("value");
+    f.binary          = value == 0 || value == 1;
+  } else if (kind == "numpy.where") {
+    f.binary = arg(1).binary && arg(2).binary;
+  } else if (kind == "numpy.transpose" || kind == "numpy.slice") {
+    f.binary = arg(0).binary;
+    if (d.rank() == 2)
+      f.bound = restricted_bound(
+          arg(0).bound, kind == "numpy.slice" && d.shape[0] == node.infer.input_descs[0].shape[0]);
+  } else if (d.rank() == 2) {
+    if (kind == "numpy.array")
+      f.bound = constant_bound(node.spec.settings.at("values"), d.shape[0], d.shape[1]);
+    else if (kind == "numpy.linalg.eigh" && port == 1)
+      f.bound = MatrixBound::orthonormal_or_zero;
+    else if (kind == "numpy.multiply") {
+      // A binary row or column mask is multiplication by a diagonal contraction.
+      for (int p : {0, 1}) {
+        const auto &mask    = node.infer.input_descs[1 - p];
+        bool        columns = mask.rank() < 2 || mask.shape[0] == 1;
+        if (arg(p).bound != MatrixBound::unknown && node.infer.input_descs[p].shape == d.shape &&
+            arg(1 - p).binary && (columns || mask.shape[1] == 1))
+          f.bound = restricted_bound(arg(p).bound, columns);
+      }
+    }
+  }
+}
+
 Values analyze(const Graph &g, std::span<const Vertex> order) {
   Values values;
   for (auto v : order) {
@@ -192,11 +309,13 @@ Values analyze(const Graph &g, std::span<const Vertex> order) {
     for (int p = 0; p < int(n.infer.output_descs.size()); ++p) {
       const auto &d = n.infer.output_descs[p];
       auto       &f = values[{v, p}];
+      linear_facts(g, v, p, values, f);
       f.real        = d.dtype != D::CF32;
       f.nonnegative = (kind == "numpy.abs" || (kind == "numpy.square" && f.real));
       if (n.infer.output_descs.size() != 1 || !kind.starts_with("numpy."))
         continue;
-      f.even = even_transfer(g, v, values);
+      f.signed_grid = signed_grid(g, v, values);
+      f.even        = even_transfer(g, v, values);
       if (!in_degree(v, g))
         continue;
       const auto &in = values.at(input(g, v, 0));
@@ -207,6 +326,11 @@ Values analyze(const Graph &g, std::span<const Vertex> order) {
       if (kind == "numpy.fft.fft" && !j.value("inverse", false) &&
           (j.at("axis") == 0 || j.at("axis") == -3) && n.infer.input_descs[0].dtype == D::F32) {
         f.reflection = Symmetry{1, true};
+      } else if (kind == "numpy.multiply") {
+        for (int i = 0; i < 2; ++i)
+          if (n.infer.input_descs[i].shape == d.shape && n.infer.input_descs[1 - i].rank() <= 2 &&
+              values.at(input(g, v, 1 - i)).even)
+            f.reflection = values.at(input(g, v, i)).reflection;
       } else if (in.reflection) {
         if (kind == "numpy.fft.fft2" && in.reflection->conjugate)
           f.reflection = in.reflection->fourier(6);
@@ -218,9 +342,7 @@ Values analyze(const Graph &g, std::span<const Vertex> order) {
             if (in.reflection->axes & (1u << f.permutation[i]))
               mask |= 1u << i;
           f.reflection = Symmetry{mask, in.reflection->conjugate};
-        } else if (kind == "numpy.conj" || kind == "numpy.copy" || kind == "numpy.square" ||
-                   (kind == "numpy.multiply" && values.at(input(g, v, 1)).even &&
-                    n.infer.input_descs[1].rank() <= 2 && n.infer.input_descs[0].shape == d.shape))
+        } else if (kind == "numpy.conj" || kind == "numpy.copy" || kind == "numpy.square")
           f.reflection = in.reflection;
       }
     }
@@ -337,6 +459,56 @@ struct Builder {
     out[anchor].settings["_alternative"] = std::move(a);
   }
 
+  void projected_rows(const Offer &o, const std::vector<Port> &ins) {
+    const auto &j     = o.replacement.settings;
+    auto        n     = int(g[o.nodes.front()].infer.input_descs[1].shape.front());
+    auto        e     = expansion(n, j.at("bins").get<std::vector<int>>());
+    auto        rows  = e.unique.size();
+    auto        norm  = j.at("norm").get<std::string>();
+    double      scale = norm == "ortho" ? 1.0 / std::sqrt(n) : norm == "forward" ? 1.0 / n : 1.0;
+    // Stack real and imaginary rows so the only product touching X is real.
+    // Reduce phases before evaluating the trigonometry, keeping DC and
+    // Nyquist exactly real.
+    std::vector<float> dft(2 * rows * n);
+    for (size_t r = 0; r < rows; ++r)
+      for (int t = 0; t < n; ++t) {
+        int    k                = (e.unique[r].bin * t) % n;
+        double phase            = -2 * std::numbers::pi * k / n;
+        dft[r * n + t]          = float(scale * std::cos(phase));
+        dft[(r + rows) * n + t] = k == n / 2 ? 0.f : float(scale * std::sin(phase));
+      }
+    auto d       = emit({name(),
+                         "numpy.array",
+                         {{"dtype", "F32"},
+                          {"shape", {2 * rows, n}},
+                          {"values", std::move(dft)},
+                          {"_display", {{"Fourier rows", rows}, {"length", n}, {"norm", norm}}}}},
+                        {});
+    auto product = [&](Port a, Port b) {
+      return emit({name(), "numpy.matmul", {{"math_mode", "default"}}}, {a, b});
+    };
+    auto map = d;
+    for (size_t i = 1; i < ins.size(); ++i)
+      map = product(map, ins[i]);
+    if (j.at("residual").get<bool>())
+      map = emit({name(), "numpy.subtract", Json::object()}, {d, map});
+    auto packed = product(map, ins[0]);
+    auto part   = [&](size_t start) {
+      Json interval{{"start", start}, {"stop", start + rows}};
+      return emit({name(), "numpy.slice", {{"slices", Json::array({interval})}}}, {packed});
+    };
+    auto real = part(0), imag = part(rows);
+    auto unit = emit({name(), "numpy.scalar", {{"dtype", "CF32"}, {"value", 0}, {"imag", 1}}}, {});
+    auto imaginary    = emit({name(), "numpy.multiply", Json::object()}, {imag, unit});
+    auto spectrum     = emit({name(), "numpy.add", Json::object()}, {real, imaginary});
+    auto last         = o.nodes.back();
+    auto shape        = g[last].infer.output_descs.front().shape;
+    shape.front()     = rows;
+    auto planes       = emit({name(), "numpy.reshape", {{"shape", shape}}}, {spectrum});
+    auto output       = emit(reindex(g[last].spec.name, std::move(e.lookup), false), {planes});
+    values[{last, 0}] = {output};
+  }
+
   void spectrum(const Offer &o, const std::vector<Port> &ins) {
     const auto &recipe = o.replacement.settings;
     const auto &j      = recipe.at("plan");
@@ -370,9 +542,10 @@ struct Builder {
       auto        s    = g[v].spec;
       const auto &d    = g[v].infer.output_descs.front();
       const auto &kind = s.kind;
-      if (kind == "numpy.astype" || v == fft || kind == "numpy.slice")
+      if (kind == "numpy.astype" || v == fft || kind == "numpy.slice" || kind == "numpy.array")
         continue;
-      if (!bins.empty() && !gathered && (kind == "numpy.copy" || kind == "numpy.concatenate")) {
+      if (!bins.empty() && !gathered &&
+          (kind == "numpy.copy" || kind == "numpy.concatenate" || kind == "numpy.take")) {
         std::vector<int> table;
         for (auto rep : e.unique)
           table.push_back(rep.bin + 1);
@@ -387,6 +560,8 @@ struct Builder {
         if (inverse || !j.contains("inverse_norm") || !j.at("preserved").get<bool>())
           expand(name());
         args = {x, ins.at(side++)};
+        if (o.bindings.contains({v, 0}))
+          std::swap(args[0], args[1]);
       } else {
         if (kind == "numpy.fft.fft2") {
           inverse = s.settings.value("inverse", false);
@@ -458,7 +633,7 @@ struct Builder {
     std::vector<Port> args;
     for (int i = 0; i < int(in_degree(v, g)); i++) {
       auto port = input(g, v, i);
-      if (compact && i == 0 && s.kind != "numpy.fft.fft")
+      if (compact && s.kind != "numpy.fft.fft" && values.at(port).reflection)
         args.push_back(values.at(port).physical);
       else
         args.push_back(dense(port));
@@ -518,8 +693,7 @@ std::set<Vertex> shared_chain(const Graph &g, const Values &facts, Vertex root) 
       auto        u   = target(edge, g);
       const auto &s   = g[u].spec;
       const auto &out = g[u].infer.output_descs;
-      if (g[edge].spec.in_idx == 0 && out.size() == 1 && out.front().shape == x.shape &&
-          facts.at({u, 0}).reflection &&
+      if (out.size() == 1 && out.front().shape == x.shape && facts.at({u, 0}).reflection &&
           ((s.kind == "numpy.fft.fft2" && !s.settings.value("prefer_fp16", false)) ||
            s.kind == "numpy.abs" || s.kind == "numpy.square" || s.kind == "numpy.conj" ||
            s.kind == "numpy.multiply")) {
@@ -573,7 +747,9 @@ std::optional<hc::GraphSpec> lower(const Graph &input_graph, const hc::Registry 
     std::vector<Port> inputs;
     for (auto port : o.inputs)
       inputs.push_back(b.dense(port));
-    if (o.replacement.settings.at("host") == "spectral")
+    if (o.replacement.settings.at("host") == "projected_rows")
+      b.projected_rows(o, inputs);
+    else if (o.replacement.settings.at("host") == "spectral")
       b.spectrum(o, inputs);
     else
       b.product(o, inputs);
