@@ -211,9 +211,10 @@ QWidget *ImportWidget::create_file_page() {
     ++row;
   };
 
-  add_spin_row("Input FPS Limit", fps_spin_, 0, 999999, 0);
-  fps_spin_->setSpecialValueText("Unlimited");
-  fps_spin_->setToolTip("Set to Unlimited to read the holofile as fast as possible.");
+  add_spin_row("Input FPS Limit (0 = unlimited)", fps_spin_, 0, 999999, 0);
+  // Apply a complete rate once instead of restarting playback for each digit.
+  fps_spin_->setKeyboardTracking(false);
+  fps_spin_->setToolTip("Press Enter or leave the field to apply the playback limit.");
   add_spin_row("Start Index", start_index_spin_, 0, 999999, 1);
   add_spin_row("End Index", end_index_spin_, 1, 999999, 60);
 

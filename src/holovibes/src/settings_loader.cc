@@ -201,7 +201,7 @@ void read_advanced(Settings &s, const json &advanced) {
 
   s.recording_count = val(advanced, "nb_frames_to_record", s.recording_count);
 
-  const int input_fps_limit = val(advanced, "input_fps_limit", 0);
+  const int input_fps_limit = val(advanced, "input_fps_limit", s.load_fps_limit.value_or(0));
   s.load_fps_limit = input_fps_limit > 0 ? std::optional<int>{input_fps_limit} : std::nullopt;
   s.input_sampling_frequency_hz =
       val(advanced, "input_sampling_frequency_hz", s.input_sampling_frequency_hz);

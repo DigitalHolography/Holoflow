@@ -1971,6 +1971,7 @@ void MainWindow::on_start_pipeline_success() {
   refresh_command_bar();
 
   monitor_widget_->pipeline_progress_bar_finished();
+  apply_pending_fps_limit();
 }
 
 void MainWindow::on_start_pipeline_failure(const QString &error) {
@@ -1981,6 +1982,7 @@ void MainWindow::on_start_pipeline_failure(const QString &error) {
   resume_in_progress_    = false;
   paused_settings_dirty_ = false;
   export_in_progress_    = false;
+  import_widget_->fps_spin()->setEnabled(true);
   import_widget_->set_start_enabled(true);
   import_widget_->set_stop_enabled(false);
   export_widget_->set_record_enabled(false);
@@ -2023,6 +2025,7 @@ void MainWindow::on_stop_pipeline_failure(const QString &error) {
     pipeline_paused_    = true;
     pause_requested_    = false;
     export_in_progress_ = false;
+    import_widget_->fps_spin()->setEnabled(true);
     import_widget_->set_start_enabled(true);
     import_widget_->set_stop_enabled(true);
     export_widget_->set_record_enabled(false);
@@ -2048,6 +2051,7 @@ void MainWindow::on_resume_pipeline_success() {
   refresh_visualization_availability();
   display_workspace_->set_pipeline_running(true);
   refresh_command_bar();
+  apply_pending_fps_limit();
 }
 
 void MainWindow::on_resume_pipeline_failure(const QString &error) {
@@ -2056,6 +2060,7 @@ void MainWindow::on_resume_pipeline_failure(const QString &error) {
   pipeline_paused_    = true;
   resume_in_progress_ = false;
   export_in_progress_ = false;
+  import_widget_->fps_spin()->setEnabled(true);
   import_widget_->set_start_enabled(true);
   import_widget_->set_stop_enabled(true);
   export_widget_->set_record_enabled(false);
@@ -2072,6 +2077,7 @@ void MainWindow::reset_pipeline_ui_after_stop() {
   resume_in_progress_    = false;
   paused_settings_dirty_ = false;
   export_in_progress_    = false;
+  import_widget_->fps_spin()->setEnabled(true);
   import_widget_->set_start_enabled(true);
   import_widget_->set_stop_enabled(false);
   export_widget_->set_record_enabled(false);
@@ -2128,6 +2134,7 @@ void MainWindow::on_update_pipeline_success() {
   refresh_visualization_availability();
   display_workspace_->set_pipeline_running(true);
   refresh_command_bar();
+  apply_pending_fps_limit();
 }
 
 void MainWindow::on_update_pipeline_failure(const QString &error) {
@@ -2141,6 +2148,7 @@ void MainWindow::on_update_pipeline_failure(const QString &error) {
   import_widget_->set_start_enabled(true);
   import_widget_->set_stop_enabled(false);
   export_in_progress_ = false;
+  import_widget_->fps_spin()->setEnabled(true);
   export_widget_->set_record_enabled(false);
   export_widget_->set_stop_enabled(false);
   display_workspace_->set_pipeline_running(false);
@@ -2219,10 +2227,7 @@ void MainWindow::on_import_start_clicked() {
   import_widget_->set_stop_enabled(false);
   display_workspace_->reset_visualization_content();
   refresh_command_bar();
-  pipeline::Settings settings = get_pipeline_settings();
-  auto               update   = [=]() { pipeline_manager_->update_pipeline(settings); };
-
-  HOLOVIBES_CHECK(QMetaObject::invokeMethod(pipeline_manager_, update, Qt::QueuedConnection));
+  submit_pipeline_settings();
 
   auto start_estimation = estimate_pipeline_start_duration();
   monitor_widget_->start_pipeline_progress_bar(start_estimation);
@@ -2257,6 +2262,10 @@ void MainWindow::on_import_stop_clicked() {
 }
 
 void MainWindow::on_export_record_clicked() {
+  if (update_in_progress_) {
+    logger()->warn("[MainWindow::on_export_record_clicked] Pipeline update in progress");
+    return;
+  }
   if (export_in_progress_) {
     logger()->warn("[MainWindow::on_export_record_clicked] Recording already in progress");
     return;
@@ -2272,6 +2281,8 @@ void MainWindow::on_export_record_clicked() {
     return;
   }
 
+  // A rate change would rebuild the writer, including while its start request is queued.
+  import_widget_->fps_spin()->setEnabled(false);
   export_widget_->set_record_enabled(false);
   export_widget_->set_stop_enabled(false);
   refresh_command_bar();
@@ -2314,6 +2325,7 @@ void MainWindow::on_raw_record_started_success() {
 void MainWindow::on_raw_record_started_failure(const QString &error) {
   logger()->error("[MainWindow::on_raw_record_started_failure]");
   export_in_progress_ = false;
+  import_widget_->fps_spin()->setEnabled(true);
   pending_recording_acquisition_id_.reset();
   export_widget_->set_record_enabled(pipeline_running_ && export_widget_->isChecked());
   export_widget_->set_stop_enabled(false);
@@ -2325,6 +2337,7 @@ void MainWindow::on_raw_record_started_failure(const QString &error) {
 void MainWindow::on_raw_record_stopped_success() {
   logger()->info("[MainWindow::on_raw_record_stopped_success]");
   export_in_progress_ = false;
+  import_widget_->fps_spin()->setEnabled(true);
   if (pending_recording_acquisition_id_.has_value()) {
     next_acquisition_id_ = std::max(next_acquisition_id_, *pending_recording_acquisition_id_ + 1);
     pending_recording_acquisition_id_.reset();
@@ -2339,6 +2352,7 @@ void MainWindow::on_raw_record_stopped_success() {
 void MainWindow::on_raw_record_stopped_failure(const QString &error) {
   logger()->error("[MainWindow::on_raw_record_stopped_failure]");
   export_in_progress_ = false;
+  import_widget_->fps_spin()->setEnabled(true);
   export_widget_->set_stop_enabled(pipeline_running_);
   export_widget_->set_record_enabled(pipeline_running_ && export_widget_->isChecked());
   refresh_command_bar();
@@ -2640,10 +2654,25 @@ void MainWindow::update_if_running() {
   display_workspace_->reset_visualization_content();
   update_in_progress_ = true;
   import_widget_->set_start_enabled(false);
+  export_widget_->set_record_enabled(false);
   refresh_command_bar();
-  pipeline::Settings settings = get_pipeline_settings();
-  auto               update   = [=]() { pipeline_manager_->update_pipeline(settings); };
+  submit_pipeline_settings();
+}
+
+void MainWindow::submit_pipeline_settings() {
+  const auto settings  = get_pipeline_settings();
+  submitted_fps_limit_ = settings.load_fps_limit;
+  auto update = [manager = pipeline_manager_, settings]() { manager->update_pipeline(settings); };
   HOLOVIBES_CHECK(QMetaObject::invokeMethod(pipeline_manager_, update, Qt::QueuedConnection));
+}
+
+void MainWindow::apply_pending_fps_limit() {
+  // A second edit can arrive while a start, resume or live update is still running.
+  if (pipeline_running_ && import_widget_->is_stop_enabled() && !import_widget_->is_camera_mode() &&
+      import_widget_->fps_spin()->isEnabled() &&
+      import_widget_->get_fps_limit() != submitted_fps_limit_) {
+    update_if_running();
+  }
 }
 
 QSize MainWindow::guess_source_dims() {

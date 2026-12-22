@@ -100,6 +100,8 @@ private:
   void                        setup_validation_connections();
   void                        setup_update_connections();
   void                        update_if_running();
+  void                        submit_pipeline_settings();
+  void                        apply_pending_fps_limit();
   void                        recording_file_path_changed();
   int                         estimate_pipeline_start_duration();
 
@@ -155,6 +157,7 @@ private:
   QString            session_id_;
   int                next_acquisition_id_ = 1;
   std::optional<int> pending_recording_acquisition_id_;
+  std::optional<int> submitted_fps_limit_;
 
   // Workers
   pipeline::Manager *pipeline_manager_        = nullptr;

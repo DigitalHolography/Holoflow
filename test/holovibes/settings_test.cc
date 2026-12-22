@@ -32,6 +32,21 @@ bool has_issue(const ValidationResult &result, std::string_view code) {
 
 } // namespace
 
+TEST(HolofileSettingsTest, OnlyExplicitFooterLimitsOverridePlaybackRate) {
+  Settings defaults{};
+  defaults.load_fps_limit = 3200;
+  auto footer             = settings_to_old_json(Settings{});
+
+  EXPECT_EQ(old_json_to_settings(footer, defaults).load_fps_limit, 3200);
+
+  auto &limit = footer["compute_settings"]["advanced"]["input_fps_limit"];
+  limit       = 6400;
+  EXPECT_EQ(old_json_to_settings(footer, defaults).load_fps_limit, 6400);
+
+  limit = 0;
+  EXPECT_FALSE(old_json_to_settings(footer, defaults).load_fps_limit.has_value());
+}
+
 TEST(SignalPlotSettingsTest, DefaultsArePositive) {
   const Settings settings{};
   EXPECT_DOUBLE_EQ(settings.signal_plot_time_window_seconds, 8.0);
