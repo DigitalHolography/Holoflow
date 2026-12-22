@@ -81,7 +81,8 @@ def test_symbolic_moment_weights(tmp_path, hf, orders):
 
     traced = hf.trace(graph)
     kinds = [node["type"] for node in traced.to_json()["nodes"].values()]
-    assert "numpy.array" not in kinds
+    arrays = [node["params"] for node in traced.to_json()["nodes"].values() if node["type"] == "numpy.array"]
+    assert arrays == [dict(shape=[len(bins)], dtype="U32", values=bins)] * (1 + any(orders))
     assert ("numpy.arange" in kinds) == any(orders)
     assert kinds.count("numpy.square") == 1 + (2 in orders)
     with traced.compile(capture=False, cooperative_fusion=True, fuse_specialized_tasks=False) as execution:
@@ -124,25 +125,26 @@ def test_u8_projection_replay(tmp_path, hf):
 
     def graph():
         frames = hf.sources.holofile(source, batch_size=32, loop=False).to("device")
-        y = project_frames(frames, (7, 23), queue_packets=4, direct_u8=True)
+        y = project_frames(frames, (7, 23), queue_packets=4)
         return hf.sinks.numpy(hf.batch_queue(y, 64, 16, 16))
 
     trace = hf.trace(graph)
     casts = {k for k, node in trace.to_json()["nodes"].items() if node["type"] == "numpy.astype"}
-    assert len(casts) == 2
+    cast, = casts
     with trace.compile(log_dir=tmp_path, capture=False, cooperative_fusion=True,
-                       fuse_specialized_tasks=False) as execution:
+                       algebraic_simplification=False, fuse_specialized_tasks=False) as execution:
         products = {path: set(execution.cooperative_stages[name])
                     for name, path in execution.cooperative_paths.items()}
         matrices = {name for name, path in execution.cooperative_paths.items() if path.startswith("cuda-u8-")}
-        assert len(products["cuda-u8-gram"] & casts) == 1
-        assert len(products["cuda-u8-projection"] & casts) == 1
-        assert casts <= products["cuda-u8-gram"] | products["cuda-u8-projection"]
+        assert cast in products["cuda-u8-gram"]
+        assert cast + "_reader_1" in products["cuda-u8-projection"]
         execution.start()
         actual = execution.result()
     hf._native.flush_diagnostics()
     report, = tmp_path.glob("run-*/section_cuda_graphs.json")
-    sections = [section for section in json.loads(report.read_text())
+    all_sections = json.loads(report.read_text())
+    assert {cast, cast + "_reader_1"}.isdisjoint(task["name"] for s in all_sections for task in s["tasks"])
+    sections = [section for section in all_sections
                 if any(task["name"] in matrices for task in section["tasks"])]
     assert len(sections) == 2
     for section in sections:
@@ -179,6 +181,68 @@ def test_u8_gram_saturated_and_exported(tmp_path, hf, export):
         np.testing.assert_array_equal(result, expected)
 
 
+@pytest.mark.parametrize("modes", [15, 16])
+def test_shared_u8_reader_keeps_float_products(tmp_path, hf, modes):
+    raw = np.full((32, 320, 512), 255, np.uint8)
+    source = write_packets(tmp_path, raw)
+
+    def graph():
+        frames = hf.sources.holofile(source, batch_size=32, loop=False).to("device")
+        left, right = hf.multi_reader_batch_queue(frames, 128, 32, 32, 2)
+        view = left.reshape((32, -1), copy=False)
+        x = view.astype(hf.numpy.float32)
+        samples = right.reshape((32, -1), copy=False).astype(hf.numpy.float32)
+        basis = hf.numpy.asarray(np.eye(32, dtype=np.float32))
+        projected = basis[:, :modes].T @ samples
+        # Isolate each synchronous collector from the multi-reader reservations.
+        def collect(value):
+            n = value.shape[0]
+            return hf.sinks.numpy(hf.batch_queue(value, 2*n, n, n))
+
+        return collect(hf.numpy.copy(view)), collect(x @ x.T), collect(projected)
+
+    with hf.trace(graph).compile(capture=False, cooperative_fusion=True,
+                                 fuse_specialized_tasks=False) as execution:
+        assert not any(path.startswith("cuda-u8-") for path in execution.cooperative_paths.values())
+        execution.start()
+        observed, gram, projected = execution.result()
+    np.testing.assert_array_equal(observed, raw.reshape(32, -1))
+    np.testing.assert_allclose(gram, np.full((32, 32), 320 * 512 * 255**2, np.float32), rtol=2e-4)
+    np.testing.assert_array_equal(projected, raw[:modes].reshape(modes, -1))
+
+
+@pytest.mark.parametrize("boundary", ["owned", "exported"])
+def test_shared_cast_preserves_upload_ownership(tmp_path, hf, boundary):
+    from holodoppler.computations.temporal_analysis.pca import project_frames
+
+    raw = np.zeros((32, 320, 512), np.uint8)
+    for i, frame in enumerate(raw):
+        frame[i, :] = i + 1
+    source = write_packets(tmp_path, raw)
+
+    def graph():
+        frames = hf.sources.holofile(source, batch_size=32, loop=False).to("device")
+        if boundary == "owned":
+            frames = hf.batch_queue(frames, 64, 32, 32)
+        projected = project_frames(frames, (0, 16))
+        result = hf.sinks.numpy(hf.batch_queue(projected, 32, 16, 16))
+        if boundary == "exported":
+            return result, hf.sinks.numpy(hf.batch_queue(hf.numpy.copy(frames), 64, 32, 32))
+        return result
+
+    with hf.trace(graph).compile(tmp_path, capture=False, cooperative_fusion=True,
+                                 fuse_specialized_tasks=False) as execution:
+        assert not any(path.startswith("cuda-u8-") for path in execution.cooperative_paths.values())
+        hf._native.flush_diagnostics()
+        assert execution.artifacts.compiled_dot.read_text(encoding="utf-8").count("(numpy.astype)") == 1
+        execution.start()
+        actual = execution.result()
+    if boundary == "exported":
+        actual, frames = actual
+        np.testing.assert_array_equal(frames, raw)
+    np.testing.assert_array_equal(np.abs(actual), raw[:16])
+
+
 @pytest.mark.parametrize("dtype,width,order,fusion,modes,direct", [
     (np.uint8, 512, "temporal_first", True, 16, True),
     (np.uint8, 512, "temporal_first", False, 16, False),
@@ -197,13 +261,31 @@ def test_fast_pca_upload(tmp_path, hf, dtype, width, order, fusion, modes, direc
     cfg.pipeline.temporal_analysis.transform_order = order
     cfg.pipeline.temporal_analysis.components = (0, modes)
     cfg.cooperative_fusion = fusion
-    graph = hf.trace(recording_graph, cfg, 32).to_json()
+    trace = hf.trace(recording_graph, cfg, 32)
+    graph = trace.to_json()
+    for cooperative in (False, True):
+        for algebra in (False, True):
+            cfg.cooperative_fusion = cooperative
+            cfg.algebraic_simplification = algebra
+            assert hf.trace(recording_graph, cfg, 32).to_json() == graph
     successor, = (e["to"] for e in graph["edges"] if e["from"] == "upload_frames")
-    assert successor == ("pca_input" if direct else "device_frames")
     assert graph["nodes"]["pca_input"]["params"]["target_capacity"] == 128
     if order == "temporal_first":
-        casts = [node for node in graph["nodes"].values() if node["type"] == "numpy.astype"]
-        assert len(casts) == (2 if direct else 1)
+        cast, = (name for name, node in graph["nodes"].items() if node["type"] == "numpy.astype")
+        assert successor == cast
+        assert [e["to"] for e in graph["edges"] if e["from"] == cast] == ["pca_input"]
+    else:
+        assert successor == "device_frames"
+    with trace.compile(tmp_path, capture=False, fuse_tasks=fusion, cooperative_fusion=fusion,
+                       algebraic_simplification=False, fuse_specialized_tasks=False) as execution:
+        paths = execution.cooperative_paths.values()
+        assert ("cuda-u8-gram" in paths) == direct
+        assert ("cuda-u8-projection" in paths) == direct
+        if order == "temporal_first" and not direct:
+            hf._native.flush_diagnostics()
+            dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
+            assert dot.count("(numpy.astype)") == 1
+            assert cast + "_reader_" not in dot
 
 
 @pytest.mark.parametrize("mode,step", [("fast_f16", 1), (1, 1), ("default", 2)])

@@ -3,9 +3,8 @@
 """Correctness-gated SVD projection comparison on the HoloDoppler recording."""
 
 import argparse
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from datetime import datetime, timezone
-from functools import partial
 from io import StringIO
 import json
 import os
@@ -13,7 +12,6 @@ from pathlib import Path
 import re
 from statistics import median
 import struct
-from unittest.mock import patch
 
 import numpy as np
 
@@ -69,11 +67,28 @@ def compare(expected, actual):
     return errors
 
 
+def check_lowering(cfg, folder):
+    """Verify the same sensor expression with and without algebra before collecting results."""
+    from holodoppler.pipeline import build_pipeline, hf
+
+    graph = hf.trace(build_pipeline, cfg, cfg.input.end_frame)
+    if not any(node["type"] == "numpy.take" for node in graph.to_json()["nodes"].values()):
+        raise RuntimeError("Expected a sensor FFT with an explicit frequency selection")
+    for simplify in (False, True):
+        with graph.compile(folder / ("automatic" if simplify else "sensor"), capture=False,
+                           cooperative_fusion=True, fuse_specialized_tasks=False,
+                           algebraic_simplification=simplify) as execution:
+            hf._native.flush_diagnostics()
+            dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
+            if ("Fourier rows" in dot) != simplify:
+                raise RuntimeError(f"Unexpected Fourier projection for algebraic_simplification={simplify}")
+
+
 def study(folder, recording, n, settings, validate_only):
     from nsys_pca_compare import measure, validate
     from holodoppler.config.models import RunConfig
     from holodoppler.config.profiles import profiles
-    from holodoppler.computations.temporal_analysis import svd
+    from svd_control import explicit_projection
 
     prefix = f"{n}-{settings['mode']}"
     data = profiles()["fast_fft"].model_dump(mode="json")
@@ -85,15 +100,18 @@ def study(folder, recording, n, settings, validate_only):
     data["steady_state"] = True
     cfg = RunConfig.model_validate(data)
     seal(folder / f"{prefix}-profile.json", cfg.model_dump_json(indent=2))
+    check_lowering(cfg, folder / prefix)
     oracle, info = reference(cfg)
 
     def invoke(action, schedule):
         if ci_active():
             raise RuntimeError("CI is using the GPU")
         cfg.pipeline.temporal_analysis.transform_order = ("spatial_first" if schedule == "spatial" else "temporal_first")
-        fn = partial(svd.spectrum, selected=schedule == "selected")
+        # Sensor and automatic trace the same full FFT. Only the former disables algebra.
+        cfg.algebraic_simplification = schedule != "sensor"
+        control = explicit_projection() if schedule == "selected" else nullcontext()
         log = StringIO()
-        with patch.object(svd, "spectrum", fn), redirect_stdout(log):
+        with control, redirect_stdout(log):
             result = action(cfg, schedule)
         with (folder / f"{prefix}.log").open("a") as stream:
             print(schedule, action.__name__, log.getvalue(), file=stream)
@@ -104,7 +122,7 @@ def study(folder, recording, n, settings, validate_only):
     checks = {}
     baseline = None
     valid = []
-    for name in ("sensor", "selected", "spatial"):
+    for name in ("sensor", "selected", "automatic", "spatial"):
         actual = invoke(validate, name)
         expected = {f"moment{i}": 72 for i in range(3)}
         expected.update({f"moment{i}_avg": 9 for i in range(3)}, moment0_ff=9)
@@ -119,8 +137,10 @@ def study(folder, recording, n, settings, validate_only):
             valid.append(name)
     seal(folder / f"{prefix}-validation.json", json.dumps(dict(reference=info, checks=checks), indent=2))
     if validate_only:
+        if len(valid) != len(checks):
+            raise RuntimeError(f"{prefix} projection exceeded the numerical tolerance")
         return
-    if "sensor" not in valid or len(valid) < 2:
+    if "sensor" not in valid or "automatic" not in valid:
         print(prefix, "no validated pair", flush=True)
         return
     rates = {name: [] for name in valid}
@@ -132,14 +152,14 @@ def study(folder, recording, n, settings, validate_only):
                     raise RuntimeError("Invalid sample or CI overlap")
                 print(json.dumps(dict(round=i, **row)), file=stream, flush=True)
                 rates[name].append(row["packets_s"])
-    baseline = max((name for name in valid if name != "selected"), key=lambda name: median(rates[name]))
+    baseline = max((name for name in valid if name != "automatic"), key=lambda name: median(rates[name]))
     summary = {}
     for name, samples in rates.items():
         wins = sum(a > b for a, b in zip(samples, rates[baseline]))
         ratio = median(samples) / median(rates[baseline])
         summary[name] = dict(packets_s=median(samples), minimum=min(samples), maximum=max(samples),
                              baseline=baseline, relative_to_baseline=ratio, wins=wins,
-                             recommend=name == "selected" and wins >= 6 and ratio >= 1.05)
+                             recommend=name == "automatic" and wins >= 6 and ratio >= 1.05)
     seal(folder / f"{prefix}-summary.json", json.dumps(summary, indent=2))
     print(prefix, summary, flush=True)
 
@@ -158,6 +178,8 @@ def main():
     import holoflow as hf
 
     sources = [Path(__file__), Path(__file__).with_name("nsys_pca_compare.py"),
+               Path(__file__).with_name("svd_control.py"), ROOT / "src/numpy/planner.cc",
+               ROOT / "src/numpy/optimizer.cc",
                *(EXAMPLE / "holodoppler").rglob("*.py")]
     manifest = dict(gpu=command("nvidia-smi", "--query-gpu=name,driver_version", "--format=csv"),
                     git=command("git", "rev-parse", "HEAD"), dirty=command("git", "status", "--short"),
@@ -167,8 +189,9 @@ def main():
     fixed = dict(mode="number_of_values", threshold=4)
     adaptive = dict(mode="energy_fraction", energy_fraction=0.5)
     with bench_lock(args.archive / "v2/benchmark.lock"):
-        for n, settings in [(32, fixed), (32, adaptive), (64, fixed)]:
-            study(folder, args.recording.resolve(), n, settings, args.validate_only)
+        for n in (32, 64):
+            for settings in (fixed, adaptive):
+                study(folder, args.recording.resolve(), n, settings, args.validate_only)
 
 
 if __name__ == "__main__":

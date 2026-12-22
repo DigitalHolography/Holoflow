@@ -53,7 +53,7 @@ def build_pipeline(config, end):
     )
     # Resolve output names to source images. For example, moment0_ff needs moment0.
     products = ProductStreams(config, end=end)
-    frames, direct_u8 = recording.upload_frames(frames, config, products)
+    frames = recording.upload_frames(frames, config, products)
     settings = config.pipeline.filter2d
     mask = filter2d.mask(frames.shape[-2:], settings) if settings is not None else None
 
@@ -81,16 +81,14 @@ def build_pipeline(config, end):
     filtering = analysis.method == "fft" and analysis.svd is not None and analysis.svd.enabled
     # Temporal centering commutes with Fresnel for both transform orders.
     planes = svd.center_frames(frames, analysis.svd) if filtering else frames
-    if temporal_first and filtering:
-        if mask is not None:
+    if temporal_first:
+        if filtering and mask is not None:
             # Filtering changes the covariance and must precede spatial DC removal.
             # The symmetric mask maps real frames to real frames up to roundoff.
             planes = filter2d.apply(planes, mask).astype(hnp.float32)
             mask = None
-        planes = svd.spectrum(planes, config, bins, queue_packets=recording.queue_capacity(config))
-    elif temporal_first:
         # Propagate only the selected complex frequencies or real PCA modes.
-        planes = temporal_transform(frames, config, bins, direct_u8=direct_u8)
+        planes = temporal_transform(planes, config, bins)
     elif bins and 0 not in bins and not filtering:
         # Subtract the same frame throughout the packet to reduce cancellation.
         # This changes only the excluded DC bin.
@@ -113,9 +111,7 @@ def build_pipeline(config, end):
     field = propagate(planes, config, mask)
 
     # ---- Temporal analysis after propagation ----------------------------------------------------
-    if not temporal_first and filtering:
-        field = svd.spectrum(field, config, bins, queue_packets=recording.queue_capacity(config))
-    elif not temporal_first:
+    if not temporal_first:
         # Each pixel now has a complex time series for Fourier analysis or PCA.
         field = temporal_transform(field, config, bins)
 
@@ -255,10 +251,12 @@ def propagate(planes, config, mask):
     )
 
 
-def temporal_transform(field, config, bins, *, direct_u8=False):
+def temporal_transform(field, config, bins):
     analysis = config.pipeline.temporal_analysis
     temporal_first = analysis.transform_order == "temporal_first"
     if analysis.method == "fft":
+        if analysis.svd is not None and analysis.svd.enabled:
+            field = svd.filter_frames(field, config, queue_packets=recording.queue_capacity(config))
         spectrum = temporal_fft(field, norm=analysis.normalization)
         return select_bins(spectrum, bins) if temporal_first else spectrum
     if temporal_first:
@@ -266,7 +264,6 @@ def temporal_transform(field, config, bins, *, direct_u8=False):
             field,
             analysis.components,
             queue_packets=recording.queue_capacity(config),
-            direct_u8=direct_u8,
         )
     return pca.project_field(field, analysis.components)
 

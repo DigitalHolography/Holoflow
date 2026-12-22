@@ -26,10 +26,9 @@ hnp = load_holoflow().numpy
 # -------------------------------------------------------------------------------------------------
 
 
-def project_frames(frames, components, *, queue_packets=2, direct_u8=False):
+def project_frames(frames, components, *, queue_packets=2):
     """Project real sensor frames onto the selected modes, producing (mode, y, x)."""
-    field = frames if direct_u8 else frames.astype(hnp.float32)
-    samples, vectors = projection_inputs(field, queue_packets=queue_packets)
+    samples, vectors = projection_inputs(frames, queue_packets=queue_packets)
     start, end = components
     projected = vectors[:, start:end].T @ samples
     return projected.reshape((end - start, *frames.shape[-2:]), copy=False)

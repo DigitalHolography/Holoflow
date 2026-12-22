@@ -17,7 +17,6 @@ from ..computations.postprocessing import output_planes
 from .bindings import load_holoflow
 
 hf = load_holoflow()
-hnp = hf.numpy
 
 
 def queue_capacity(config, *, sliding_average=False):
@@ -68,18 +67,8 @@ def output_branches(group, products, config, ranges):
     return original, source
 
 
-def use_u8_pca(frames, config):
-    """Keep the original shared cast unless both products can fuse their input conversion."""
-    analysis = config.pipeline.temporal_analysis
-    return (config.cooperative_fusion and analysis.method == "pca"
-            and analysis.transform_order == "temporal_first"
-            and analysis.components[1] - analysis.components[0] == 16
-            and frames.dtype == hnp.uint8 and frames.shape == (32, 320, 512)
-            and frames.strides == (320 * 512, 512, 1) and frames.offset % 16 == 0)
-
-
 def upload_frames(frames, config, products):
-    """Upload each packet and signal when PCA can consume the sensor bytes directly."""
+    """Upload packets to the first device queue."""
     size = config.pipeline.partitioning.window_size
     if products.original or products.averaged:
         frames = hf.latency_start(frames, node_id="ingress")
@@ -87,11 +76,11 @@ def upload_frames(frames, config, products):
     if config.input.load_kind == "live":
         frames = hf.batch_queue(frames, 2 * size, size, size, node_id="host_frames")
     frames = frames.to("device", node_id="upload_frames")
-    direct_u8 = use_u8_pca(frames, config)
-    if not direct_u8:
-        # With direct U8 products, the four-packet PCA input queue owns the upload buffer.
-        frames = hf.batch_queue(frames, 4 * size, size, size, node_id="device_frames")
-    return frames, direct_u8
+    analysis = config.pipeline.temporal_analysis
+    if analysis.method == "pca" and analysis.transform_order == "temporal_first":
+        # Both PCA readers share the same packet queue.
+        return frames
+    return hf.batch_queue(frames, 4 * size, size, size, node_id="device_frames")
 
 
 def recording_graph(config, end):

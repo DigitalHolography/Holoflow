@@ -159,13 +159,18 @@ def test_recording(tmp_path, profile, subset, fusion, order, output_phase, load_
     assert spatial_fft["params"]["norm"] == ("backward" if profile == "fast_pca" else "ortho")
     assert "allow_atomic_sum" not in spatial_fft["params"]
     assert ("Qout" in nodes) == output_phase
-    path = ["recording", "ingress", "input_fps", "upload_frames", "device_frames"]
+    first_queue = "pca_input" if order == "temporal_first" else "device_frames"
+    path = ["recording", "ingress", "input_fps", "upload_frames", first_queue]
+    if order == "temporal_first":
+        cast, = (edge["from"] for edge in descriptor["edges"] if edge["to"] == first_queue)
+        assert nodes[cast]["type"] == "numpy.astype"
+        path.insert(-1, cast)
     if load_kind == "live":
         path.insert(3, "host_frames")
     edges = {(edge["from"], edge["to"]) for edge in descriptor["edges"]}
     assert set(zip(path, path[1:])) <= edges
     assert ("host_frames" in nodes) == (load_kind == "live")
-    assert nodes["device_frames"]["type"] == "BatchQueue"
+    assert nodes[first_queue]["type"] == ("MultiReaderBatchQueue" if order == "temporal_first" else "BatchQueue")
     assert nodes["upload_frames"]["type"] == "Memcpy"
     output_path = ["device_products", "download_products", "host_products", "output_fps", "latency", "products"]
     assert set(zip(output_path, output_path[1:])) <= edges

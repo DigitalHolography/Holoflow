@@ -24,11 +24,8 @@ def projection_inputs(field, *, queue_packets=2, name="pca", select=None):
     """Find a temporal basis shared by all pixels in the packet."""
     n, height, width = field.shape
 
-    def matrix(packet):
-        # Each row holds one frame, each column the time series of one pixel.
-        samples = packet.reshape((n, height * width), copy=False)
-        # Keep each cast next to its product so the compiler can convert on load.
-        return samples.astype(hnp.float32) if samples.dtype == hnp.uint8 else samples
+    if field.dtype not in (hnp.float32, hnp.complex64):
+        field = field.astype(hnp.float32)
 
     # Keep a second view of the same packet for projection once the basis is known.
     gram_field, projection_field = hf.multi_reader_batch_queue(
@@ -37,7 +34,7 @@ def projection_inputs(field, *, queue_packets=2, name="pca", select=None):
 
     # ---- Temporal Gram matrix -------------------------------------------------------------------
     # Each entry is the inner product of two frames over all pixels.
-    samples = matrix(gram_field)
+    samples = gram_field.reshape((n, height * width), copy=False)
     left = hnp.conj(samples) if field.dtype == hnp.complex64 else samples
     gram = left @ samples.T
 
@@ -49,4 +46,4 @@ def projection_inputs(field, *, queue_packets=2, name="pca", select=None):
         vectors = select(values, vectors)
     vectors = hf.batch_queue(vectors, queue_packets * n, n, n, node_id=f"{name}_vectors_queue")
 
-    return matrix(projection_field), vectors
+    return projection_field.reshape((n, height * width), copy=False), vectors

@@ -17,7 +17,7 @@ from nsys_pca import load
 from holodoppler import pipeline
 from holodoppler.runtime import recording, runner
 
-hnp = recording.hnp
+hnp = recording.hf.numpy
 
 
 @contextmanager

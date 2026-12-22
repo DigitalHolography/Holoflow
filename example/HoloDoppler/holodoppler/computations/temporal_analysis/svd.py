@@ -8,7 +8,7 @@ import numpy as np
 from holodoppler.runtime.bindings import load_holoflow
 from ..spatial_propagation import fresnel
 from .basis import projection_inputs
-from .fft import select_bins, temporal_fft
+from .fft import temporal_fft
 
 hf = load_holoflow()
 hnp = hf.numpy
@@ -80,48 +80,9 @@ def _masked_basis(values, vectors, settings, scale):
 def _project(x, basis, retain):
     modes = hnp.conj(basis) if basis.dtype == hnp.complex64 else basis
     projected = modes @ (basis.T @ x)
-    return projected if retain else x + projected * -1.0
-
-
-def _fourier_rows(n, rows, norm, real):
-    """Build the selected DFT matrix once from graph constants."""
-    time = hnp.arange(0, n)
-    frequency = select_bins(time, rows).reshape((len(rows), 1))
-    phase = frequency * time
-    # Reduce integer products before converting to radians to keep angles near zero.
-    phase = phase - hnp.floor(phase / n + 0.5) * n
-    dft = hnp.exp(phase * (-2j * np.pi / n), node_id="svd_dft" if not real and norm == "backward" else None)
-    if norm == "ortho":
-        dft = hnp.multiply(dft, hnp.asarray(n**-0.5), node_id=None if real else "svd_dft")
-    if real:
-        # Re(-i z) = Im(z). Pack both components into one real matrix product.
-        dft = hnp.concatenate((dft, dft * -1j)).astype(hnp.float32, node_id="svd_dft")
-    return dft
-
-
-def _selected_projection(x, basis, retain, bins, norm):
-    """Compose the requested Fourier rows with the projector before touching pixels."""
-    n = x.shape[0]
-    real = x.dtype == hnp.float32
-    # Real packets only need one row per conjugate pair. Restore both signs
-    # before spatial propagation, where the chirp destroys conjugate symmetry.
-    rows = sorted({min(k, (-k) % n) for k in bins}) if real else list(bins)
-    d = _fourier_rows(n, rows, norm, real)
-    modes = basis if real else hnp.conj(basis)
-    component = (d @ modes) @ basis.T
-    result = (component if retain else d + component * -1.0) @ x
-    if not real:
-        return result
-    spectrum = result[:len(rows)] + result[len(rows):] * 1j
-    if list(bins) == rows:
-        return spectrum
-    if list(bins) == rows + [n - k for k in reversed(rows)]:
-        return hnp.concatenate((spectrum, hnp.conj(spectrum[::-1])))
-    indices = {k: i for i, k in enumerate(rows)}
-    direct = [indices[k] for k in bins if k in indices]
-    mirrored = [indices[n - k] for k in bins if k not in indices]
-    negative = hnp.conj(select_bins(spectrum, mirrored))
-    return hnp.concatenate([select_bins(spectrum, direct), negative]) if direct else negative
+    if retain:
+        return projected
+    return x - projected if x.dtype == hnp.float32 else x + projected * -1.0
 
 
 def center_frames(field, settings):
@@ -132,15 +93,8 @@ def center_frames(field, settings):
     return samples - hnp.mean(samples, axis=0, keepdims=True)
 
 
-def _use_selected(n, bins, centered, real, cooperative):
-    # Restrict the measured shortcut to packets where the stacked real/imaginary
-    # projection produces at most half as many rows as the original time series.
-    return (cooperative and centered and real and n in (32, 64)
-            and len({min(k, (-k) % n) for k in bins}) <= n // 4)
-
-
-def spectrum(field, config, bins, *, queue_packets, selected=None):
-    """Filter before the temporal FFT. The sensor path returns only requested bins."""
+def _filter_inputs(field, config, *, queue_packets):
+    """Prepare samples and the temporal basis to retain or reject."""
     analysis = config.pipeline.temporal_analysis
     settings = analysis.svd
     sensor = analysis.transform_order == "temporal_first"
@@ -161,26 +115,24 @@ def spectrum(field, config, bins, *, queue_packets, selected=None):
             count = min(n, int(settings.threshold))
 
     if count == n:
-        field = field * 0.0
-    elif count != 0:
-        def select(values, vectors):
-            return _masked_basis(values, vectors, settings, scale)
+        return field * 0.0, None, False
+    if count == 0:
+        return field, None, False
 
-        x, basis = projection_inputs(field, queue_packets=queue_packets, name="svd",
-                                     select=select if count is None else None)
-        retain = count is None
-        if count is not None:
-            # Slicing a fixed basis avoids projecting any unneeded modes.
-            retain = abs(count) > n // 2
-            split = n - count if count > 0 else -count
-            basis = basis[:, :split] if (count < 0) != retain else basis[:, split:]
-        if sensor and selected is None:
-            centered = settings.mode != "signed_count" and settings.remove_dc
-            selected = _use_selected(n, bins, centered, x.dtype == hnp.float32, config.cooperative_fusion)
-        if sensor and selected:
-            planes = _selected_projection(x, basis, retain, bins, analysis.normalization)
-            return planes.reshape((len(bins), h, w))
-        field = _project(x, basis, retain).reshape((n, h, w))
+    def select(values, vectors):
+        return _masked_basis(values, vectors, settings, scale)
 
-    full = temporal_fft(field, norm=analysis.normalization)
-    return select_bins(full, bins) if sensor else full
+    x, basis = projection_inputs(field, queue_packets=queue_packets, name="svd",
+                                 select=select if count is None else None)
+    if count is None:
+        return x, basis, True
+    rejected = basis[:, -count:] if count > 0 else basis[:, :-count]
+    return x, rejected, False
+
+
+def filter_frames(field, config, *, queue_packets):
+    """Remove clutter while keeping the original packet shape."""
+    x, basis, retain = _filter_inputs(field, config, queue_packets=queue_packets)
+    if basis is None:
+        return x
+    return _project(x, basis, retain).reshape(field.shape)

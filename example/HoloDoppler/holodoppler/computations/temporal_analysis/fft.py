@@ -14,8 +14,6 @@
 
 """Signed spectral moments over selected native FFT bins."""
 
-import numpy as np
-
 from holodoppler.runtime.bindings import load_holoflow
 
 hnp = load_holoflow().numpy
@@ -27,11 +25,8 @@ def temporal_fft(field, *, norm="ortho"):
 
 
 def select_bins(planes, bins):
-    """Gather contiguous runs of planes or their frequencies in native FFT order."""
-    indices = list(bins)
-    runs = np.split(indices, np.flatnonzero(np.diff(indices) != 1) + 1)
-    parts = [planes[int(run[0]):int(run[-1]) + 1] for run in runs]
-    return hnp.concatenate(parts) if len(parts) > 1 else hnp.copy(parts[0])
+    """Gather planes or frequencies in the requested bin order."""
+    return hnp.take(planes, hnp.asarray(list(bins), dtype=hnp.uint32), axis=0)
 
 
 def spectral_moments(spectrum, *, fft_length, sampling_frequency_hz, bins, orders, bins_selected=False):

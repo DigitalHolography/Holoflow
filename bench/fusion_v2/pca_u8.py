@@ -34,7 +34,14 @@ BACKENDS = {"cuda-u8-gram", "cuda-u8-projection"}
 def variant(name):
     if name == "baseline":
         # Reproduce the original pre-queue cast without disabling other fusion.
-        with patch.object(recording, "use_u8_pca", return_value=False) as call:
+        upload = recording.upload_frames
+
+        def shared_cast(frames, cfg, products):
+            raw = upload(frames, cfg, products)
+            queued = hf.batch_queue(raw, 4*T, T, T, node_id="device_frames")
+            return queued.astype(hf.numpy.float32)
+
+        with patch.object(recording, "upload_frames", side_effect=shared_cast) as call:
             yield
             call.assert_called_once()
     else:
@@ -147,7 +154,8 @@ def compare(cfg, folder, recorded):
                ROOT / "bench/fusion/conditions.py", ROOT / "bench/fusion_v2/compiled_region.hh",
                ROOT / "bench/fusion_v2/nsys_pca_compare.py", ROOT / "bench/fusion_v2/pca_pcie.py",
                Path(pipeline.__file__), Path(recording.__file__),
-               EXAMPLE / "holodoppler/computations/temporal_analysis/pca.py"]
+               EXAMPLE / "holodoppler/computations/temporal_analysis/pca.py",
+               EXAMPLE / "holodoppler/computations/temporal_analysis/basis.py"]
     manifest = dict(commit=command("git", "rev-parse", "HEAD"), worktree=command("git", "status", "--short"),
                     target=gpu.target(), driver=command("nvidia-smi", "--query-gpu=name,driver_version", "--format=csv"),
                     bindings=digest(Path(hf._native.__file__)), gpu_module=digest(Path(gpu.__file__)),
