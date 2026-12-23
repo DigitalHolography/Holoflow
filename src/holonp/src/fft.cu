@@ -24,7 +24,7 @@
 #include <cuComplex.h>
 #include <limits>
 #include <numeric>
-#include <spdlog/spdlog.h>
+#include "../../logging/console_sink.hh"
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -494,10 +494,10 @@ create_fft(std::span<const holoflow::core::TDesc> input_descs, const FFTSettings
       configure(true);
     } catch (const std::exception &error) {
       if (chain)
-        spdlog::warn("[FFT] Cooperative store callback unavailable, using separate map: {}",
+        holoflow::logging::sink_diagnostics()->warn("[FFT] Cooperative store callback unavailable, using separate map: {}",
                      error.what());
       else
-        spdlog::warn("[FFT] Power store callback unavailable, using power kernel: {}",
+        holoflow::logging::sink_diagnostics()->warn("[FFT] Power store callback unavailable, using power kernel: {}",
                      error.what());
       power_callback = false;
       store_lto      = CachedLto{};

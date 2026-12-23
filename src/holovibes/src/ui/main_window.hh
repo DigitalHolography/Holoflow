@@ -36,6 +36,7 @@
 #include "pipeline/settings.hh"
 #include "pipeline/validation.hh"
 #include "ui/recording_updates.hh"
+#include "ui/settings_file_service.hh"
 #include "ui/source_info_reader.hh"
 #include "ui/widgets/export_widget.hh"
 #include "ui/widgets/image_rendering_widget.hh"
@@ -142,6 +143,7 @@ private:
   QString recording_file_name(int acquisition_id) const;
   void    update_recording_path_preview();
   void    update_processed_recording_frame_count();
+  bool    can_pause() const;
   void    refresh_command_bar();
   void    set_status_label(QLabel *label, const QString &text, const char *tone);
 
@@ -185,7 +187,8 @@ private:
   bool                  dump_runtime_failure_graphs_     = false;
   bool                  failure_graph_available_         = false;
   double                last_input_fps_                  = 0.0;
-  double                signal_plot_time_window_seconds_ = 8.0;
+  ArrayProcessingOptions array_options_{pipeline::Settings{}};
+  double                 signal_plot_time_window_seconds_ = 8.0;
   QString               session_date_;
   int                   next_acquisition_id_ = 1;
   std::optional<int>    pending_recording_acquisition_id_;

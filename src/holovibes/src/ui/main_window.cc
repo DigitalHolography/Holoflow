@@ -162,9 +162,9 @@ QSpinBox *create_spin_box(QWidget *parent, int minimum, int maximum, int value) 
 QDoubleSpinBox *create_double_spin_box(QWidget *parent, double minimum, double maximum, double step,
                                        double value, int decimals = 2) {
   auto *spin_box = new QDoubleSpinBox(parent);
+  spin_box->setDecimals(decimals);
   spin_box->setRange(minimum, maximum);
   spin_box->setSingleStep(step);
-  spin_box->setDecimals(decimals);
   spin_box->setValue(value);
   return spin_box;
 }
@@ -191,8 +191,6 @@ QString format_decimal(double value, int decimals = 6) {
   }
   return text;
 }
-
-QString format_frequency(double value) { return QString("%1 Hz").arg(format_decimal(value, 3)); }
 
 void restore_combo_text(QSettings &settings, const char *key, QComboBox *combo_box) {
   const QString text = settings.value(key).toString();
@@ -241,12 +239,17 @@ public:
            "time window."));
     window_size_spin_->setEnabled(false);
 
+    // Keep at least one decimal place finer than a bin so reopening the
+    // tool and applying unchanged endpoints preserves the selected band.
+    const double spacing = sampling_frequency_spin_->value() / window_size_spin_->value();
+    const int decimals = std::max(2, 1 - static_cast<int>(std::floor(std::log10(spacing))));
     start_frequency_spin_ =
-        create_double_spin_box(this, -1.0e12, 1.0e12, 1.0, start_frequency_hz, 2);
+        create_double_spin_box(this, -1.0e12, 1.0e12, 1.0, start_frequency_hz, decimals);
     start_frequency_spin_->setSuffix(" Hz");
     input_form->addRow(tr("F0"), start_frequency_spin_);
 
-    end_frequency_spin_ = create_double_spin_box(this, -1.0e12, 1.0e12, 1.0, end_frequency_hz, 2);
+    end_frequency_spin_ =
+        create_double_spin_box(this, -1.0e12, 1.0e12, 1.0, end_frequency_hz, decimals);
     end_frequency_spin_->setSuffix(" Hz");
     input_form->addRow(tr("F1"), end_frequency_spin_);
 
@@ -254,6 +257,8 @@ public:
     if (time_transform == "FFT") {
       transform_combo_->setCurrentText("FFT");
     }
+    // Applying a bin range never changes the active transform.
+    transform_combo_->setEnabled(time_transform != "FFT" && time_transform != "RFFT");
     input_form->addRow(tr("Transform"), transform_combo_);
 
     dialog_layout->addLayout(input_form);
@@ -334,12 +339,26 @@ private:
     const double range_start_hz =
         std::min(std::abs(start_frequency_hz), std::abs(end_frequency_hz));
     const double range_end_hz = std::max(std::abs(start_frequency_hz), std::abs(end_frequency_hz));
-    const int    max_positive_bin = window_size / 2;
-    const int    max_pipeline_end = max_positive_bin + 1;
+    const bool fft_transform = is_fft_transform();
+    using holovibes::pipeline::TimeMethod;
+    const int max_pipeline_end = holovibes::pipeline::time_band_end(
+        fft_transform ? TimeMethod::FFT : TimeMethod::RFFT, window_size);
 
-    const bool endpoints_in_range = range_end_hz <= nyquist_hz;
-    const auto rounded_start      = std::llround(range_start_hz / bin_spacing_hz);
-    const auto rounded_end        = std::llround(range_end_hz / bin_spacing_hz);
+    // RFFT's last coefficient is selectable, so its exclusive upper
+    // endpoint can be one bin above the Nyquist frequency.
+    const double upper_hz = fft_transform ? nyquist_hz : max_pipeline_end * bin_spacing_hz;
+    const int decimals = end_frequency_spin_->decimals();
+    const auto format_frequency = [decimals](double value) {
+      return QString("%1 Hz").arg(format_decimal(value, std::max(3, decimals)));
+    };
+    // Allow half a displayed unit plus one rounding step in binary.
+    const auto rounded_limit = [half_unit = 0.5 * std::pow(10., -decimals)](double limit) {
+      return std::nextafter(limit + half_unit, std::numeric_limits<double>::infinity());
+    };
+    const bool endpoints_in_range = range_start_hz <= rounded_limit(nyquist_hz) &&
+                                    range_end_hz <= rounded_limit(upper_hz);
+    const auto rounded_start = std::llround(std::min(range_start_hz, upper_hz) / bin_spacing_hz);
+    const auto rounded_end = std::llround(std::min(range_end_hz, upper_hz) / bin_spacing_hz);
 
     pipeline_bin_start_ =
         static_cast<int>(std::clamp(rounded_start, 0LL, static_cast<long long>(max_pipeline_end)));
@@ -353,7 +372,6 @@ private:
     result_valid_ = endpoints_in_range && pipeline_bin_width_ > 0;
     apply_button_->setEnabled(result_valid_);
 
-    const bool    fft_transform      = is_fft_transform();
     const double  selected_start_hz  = pipeline_bin_start_ * bin_spacing_hz;
     const double  selected_end_hz    = pipeline_bin_end_ * bin_spacing_hz;
     const double  start_endpoint_err = selected_start_hz - range_start_hz;
@@ -384,8 +402,11 @@ private:
                       : "-");
 
     if (!endpoints_in_range) {
-      message_label_->setText(tr("Frequency range is outside the Nyquist range of +/- %1.")
-                                  .arg(format_frequency(nyquist_hz)));
+      message_label_->setText(tr("Start at or below %1 and end at or below %2.")
+                                  .arg(format_frequency(nyquist_hz), format_frequency(upper_hz)));
+    } else if (!result_valid_) {
+      message_label_->setText(tr("Choose a start below the exclusive upper bin %1.")
+                                  .arg(max_pipeline_end));
     } else if (!fft_transform && (start_frequency_hz < 0.0 || end_frequency_hz < 0.0)) {
       message_label_->setText(tr(
           "RFFT exposes non-negative frequencies; negative inputs are converted to magnitudes."));
@@ -649,7 +670,7 @@ void MainWindow::refresh_visualization_availability() {
 void MainWindow::refresh_cut_geometry(const pipeline::Settings &settings, QSize processed_dims) {
   if (settings.view_3d_cuts) {
     cut_geometry_.emplace(pipeline::time_transform_depth(settings), processed_dims.height(),
-                          processed_dims.width());
+                          processed_dims.width(), settings.time_method == pipeline::TimeMethod::FFT);
   } else {
     cut_geometry_.reset();
   }
@@ -679,9 +700,8 @@ void MainWindow::move_cut_slices(std::optional<double> x, std::optional<double> 
       view_widget_->set_y_origin(band.begin);
     }
     if (z) {
-      const auto band = geometry.centred(*z, view_widget_->get_z_width(), geometry.depth());
-      view_widget_->set_z_width(band.count());
-      view_widget_->set_z_origin(band.begin);
+      const auto band = geometry.centred_z(*z, view_widget_->get_z_width());
+      view_widget_->set_z_band(band.begin, band.count());
     }
   }
   // The running pipeline takes the new cut ranges live, without a rebuild.
@@ -708,8 +728,10 @@ void MainWindow::resize_cut_slices(bool xy, int steps) {
       resize(view_widget_->get_y_origin(), view_widget_->get_y_width(), geometry.height(),
              &ViewWidget::set_y_width, &ViewWidget::set_y_origin);
     } else {
-      resize(view_widget_->get_z_origin(), view_widget_->get_z_width(), geometry.depth(),
-             &ViewWidget::set_z_width, &ViewWidget::set_z_origin);
+      const int origin = view_widget_->get_z_origin();
+      const auto band = geometry.resized({origin, origin + view_widget_->get_z_width()}, steps,
+                                         geometry.selectable_depth());
+      view_widget_->set_z_band(band.begin, band.count());
     }
   }
   // The running pipeline takes the new cut ranges live, without a rebuild.
@@ -749,8 +771,13 @@ void MainWindow::refresh_cut_guides() {
   const auto rows    = [](double start, double size) { return QRectF(0.0, start, 1.0, size); };
   xy_processed_widget_->set_slice_guides({columns(x, x_size), rows(y, y_size)});
   // XZ and YZ only show the depth band, the only one their mouse moves.
-  xz_processed_widget_->set_slice_guides({rows(z, z_size)});
-  yz_processed_widget_->set_slice_guides({columns(z, z_size)});
+  std::vector<QRectF> xz{rows(z, z_size)}, yz{columns(z, z_size)};
+  if (geometry.mirror_z()) {
+    xz.push_back(rows(1 - z - z_size, z_size));
+    yz.push_back(columns(1 - z - z_size, z_size));
+  }
+  xz_processed_widget_->set_slice_guides(xz);
+  yz_processed_widget_->set_slice_guides(yz);
 }
 
 void MainWindow::select_configurable_widget(ZernikeHistoryWidget *widget) {
@@ -833,6 +860,12 @@ void MainWindow::configure_unsupported_features() {
   refresh_visualization_availability();
 }
 
+bool MainWindow::can_pause() const {
+  return pipeline_running_ && !pause_requested_ && !update_in_progress_ &&
+         import_widget_->is_stop_enabled() &&
+         !recording_updates_.busy(export_in_progress_ || pending_recording_acquisition_id_);
+}
+
 void MainWindow::refresh_command_bar() {
   if (start_command_button_ == nullptr || import_widget_ == nullptr || render_widget_ == nullptr ||
       view_widget_ == nullptr || export_widget_ == nullptr) {
@@ -843,10 +876,12 @@ void MainWindow::refresh_command_bar() {
                                  : pipeline_paused_ ? QStringLiteral("Resume")
                                                     : QStringLiteral("Start");
   import_widget_->start_button()->setText(primary_action);
+  if (pipeline_running_)
+    import_widget_->set_start_enabled(can_pause());
   start_command_button_->setText(primary_action);
   start_command_button_->setEnabled(import_widget_->start_button()->isEnabled());
   stop_command_button_->setEnabled(import_widget_->stop_button()->isEnabled());
-  if (recording_updates_.pending())
+  if (recording_updates_.pending() || pause_requested_)
     export_widget_->set_record_enabled(false);
   record_command_button_->setEnabled(export_widget_->record_button()->isEnabled());
   stop_record_command_button_->setEnabled(export_widget_->stop_button()->isEnabled());
@@ -897,6 +932,7 @@ void MainWindow::save_persistent_state(bool controls_only, const QString &group)
 
   if (!controls_only) {
     settings.beginGroup("preferences");
+    array_options_.save(settings);
     settings.setValue("dump_runtime_failure_graphs",
                       pipeline_manager_ ? pipeline_manager_->dump_runtime_failure_graphs()
                                         : dump_runtime_failure_graphs_);
@@ -905,6 +941,14 @@ void MainWindow::save_persistent_state(bool controls_only, const QString &group)
     const bool save_controls_layout = settings.value(kSaveControlsLayoutKey, false).toBool();
     settings.beginGroup("main_window");
     settings.setValue("geometry", saveGeometry());
+    // Presets carry these cuts in processing settings. Keep the session
+    // copy separate so loading a preset cannot override its own cuts.
+    settings.setValue("cuts/x_origin", view_widget_->get_x_origin());
+    settings.setValue("cuts/x_width", view_widget_->get_x_width());
+    settings.setValue("cuts/y_origin", view_widget_->get_y_origin());
+    settings.setValue("cuts/y_width", view_widget_->get_y_width());
+    if (export_widget_->supports_multiple_queues())
+      settings.setValue("recording_queue_count", export_widget_->get_queue_count());
     if (save_controls_layout) {
       settings.beginGroup("controls_layout");
       settings.setValue("splitter_state", controls_splitter_->saveState());
@@ -918,6 +962,8 @@ void MainWindow::save_persistent_state(bool controls_only, const QString &group)
   settings.beginGroup("import");
   settings.setValue("camera_mode", import_widget_->is_camera_mode());
   settings.setValue("file_path", import_widget_->get_file_path());
+  settings.setValue("start_index", import_widget_->get_start_index());
+  settings.setValue("end_index", import_widget_->get_end_index());
   settings.setValue("fps_limit", import_widget_->get_fps_limit().value_or(0));
   settings.setValue("pixel_pitch_x_um", import_widget_->pixel_pitch_x_um());
   settings.setValue("pixel_pitch_y_um", import_widget_->pixel_pitch_y_um());
@@ -1059,6 +1105,7 @@ void MainWindow::restore_persistent_state(bool controls_only) {
 
   if (!controls_only) {
     settings.beginGroup("preferences");
+    array_options_.restore(settings);
     dump_runtime_failure_graphs_ = settings.value("dump_runtime_failure_graphs", false).toBool();
     settings.endGroup();
 
@@ -1067,6 +1114,10 @@ void MainWindow::restore_persistent_state(bool controls_only) {
     if (settings.contains("geometry")) {
       geometry_restored_ = restoreGeometry(settings.value("geometry").toByteArray());
     }
+    view_widget_->set_x_origin(settings.value("cuts/x_origin", view_widget_->get_x_origin()).toInt());
+    view_widget_->set_x_width(settings.value("cuts/x_width", view_widget_->get_x_width()).toInt());
+    view_widget_->set_y_origin(settings.value("cuts/y_origin", view_widget_->get_y_origin()).toInt());
+    view_widget_->set_y_width(settings.value("cuts/y_width", view_widget_->get_y_width()).toInt());
     if (save_controls_layout) {
       settings.beginGroup("controls_layout");
       const QByteArray splitter_state = settings.value("splitter_state").toByteArray();
@@ -1087,6 +1138,23 @@ void MainWindow::restore_persistent_state(bool controls_only) {
       settings.value("camera_mode", import_widget_->is_camera_mode()).toBool());
   import_widget_->set_file_path(
       settings.value("file_path", import_widget_->get_file_path()).toString());
+  if (!controls_only) {
+    const int end = settings.value("end_index", import_widget_->get_end_index()).toInt();
+    const auto path = import_widget_->get_file_path();
+    if (!path.isEmpty()) {
+      try {
+        const auto info = source_info_cache_.holofile(path.toStdString());
+        import_widget_->set_end_index_range(0, info.frame_count);
+      } catch (const std::exception &) {
+        // Keep the saved selection for an unavailable file. Source validation reports it.
+        auto *spin = import_widget_->end_index_spin();
+        spin->setRange(0, std::max(end, spin->maximum()));
+      }
+    }
+    import_widget_->set_start_index(
+        settings.value("start_index", import_widget_->get_start_index()).toInt());
+    import_widget_->set_end_index(end);
+  }
   import_widget_->set_fps_limit(settings.value("fps_limit", 0).toInt());
   restore_combo_text(settings, "load_method", import_widget_->load_method_combo());
   restore_combo_text(settings, "camera_type", import_widget_->camera_combo());
@@ -1155,8 +1223,8 @@ void MainWindow::restore_persistent_state(bool controls_only) {
   if (settings.contains("processed_spectrum")) {
     legacy_processed_spectrum = settings.value("processed_spectrum").toBool();
   }
-  view_widget_->set_z_origin(settings.value("z_origin", view_widget_->get_z_origin()).toInt());
-  view_widget_->set_z_width(settings.value("z_width", view_widget_->get_z_width()).toInt());
+  view_widget_->set_z_band(settings.value("z_origin", view_widget_->get_z_origin()).toInt(),
+                           settings.value("z_width", view_widget_->get_z_width()).toInt());
   view_widget_->set_accumulation(
       settings.value("accumulation", view_widget_->get_accumulation()).toInt());
   view_widget_->set_flatfield_enabled(
@@ -1241,6 +1309,10 @@ void MainWindow::restore_persistent_state(bool controls_only) {
 
   export_widget_->set_camera_recording_enabled(import_widget_->is_camera_mode());
   settings.endGroup();
+  if (!controls_only && export_widget_->supports_multiple_queues()) {
+    export_widget_->queues_spin()->setValue(
+        QSettings().value("main_window/recording_queue_count", export_widget_->get_queue_count()).toInt());
+  }
   record_widget_->reset(export_widget_->get_queue_count());
 
   auto *autofocus = render_widget_->autofocus_widget();
@@ -1391,8 +1463,6 @@ void MainWindow::initialize_display_widgets() {
             // restarting the processing pipeline for display changes.
             signal_plot_time_window_seconds_ = settings.time_window_seconds;
           });
-  connect(graph_visualizer_widget_, &GraphVisualizerWidget::reload_requested, this,
-          &MainWindow::show_pipeline_graph);
   connect(graph_visualizer_widget_, &GraphVisualizerWidget::open_file_requested, this,
           &MainWindow::open_dot_file);
   connect(display_workspace_, &VisualizationWorkspace::visualization_preferences_changed, this,
@@ -1562,6 +1632,8 @@ void MainWindow::connect_manager_signals() {
   connect(pipeline_manager_, &pipeline::Manager::raw_record_stopped_failure, this,
           &MainWindow::on_raw_record_stopped_failure, Qt::QueuedConnection);
 
+  connect(graph_visualizer_widget_, &GraphVisualizerWidget::reload_requested, pipeline_manager_,
+          &pipeline::Manager::request_compiled_graph_visualization, Qt::QueuedConnection);
   connect(pipeline_manager_, &pipeline::Manager::graph_visualization_ready, this,
           [this](const QString &dot) {
             if (graph_visualizer_widget_ != nullptr) {
@@ -1820,8 +1892,7 @@ void MainWindow::show_fft_frequency_tool() {
       render_widget_->get_time_transform(),
       [this](int z_start, int z_width) {
         if (view_widget_ != nullptr) {
-          view_widget_->set_z_origin(z_start);
-          view_widget_->set_z_width(z_width);
+          view_widget_->set_z_band(z_start, z_width);
         }
       },
       this);
@@ -1935,9 +2006,11 @@ void MainWindow::reload_settings_file() {
 
 void MainWindow::show_preferences() {
   show_preferences_dialog(
-      this, *pipeline_manager_,
-      [this]() {
-        update_processed_recording_frame_count();
+      this, *pipeline_manager_, array_options_,
+      [this](bool auto_count_changed) {
+        if (auto_count_changed)
+          update_processed_recording_frame_count();
+        update_queue_memory_estimate();
         update_if_running();
       },
       [this](int minimum, int maximum) {
@@ -2330,6 +2403,7 @@ void MainWindow::on_raw_record_flushing_finished(size_t id) {
                  id);
   record_widget_->free(id, true);
   recording_updates_.camera_finished();
+  refresh_command_bar();
   apply_pending_updates();
 }
 
@@ -2351,6 +2425,8 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 
 void MainWindow::on_import_start_clicked() {
   if (pipeline_running_) {
+    if (!can_pause())
+      return;
     pause_requested_ = true;
     import_widget_->set_start_enabled(false);
     import_widget_->set_stop_enabled(false);
@@ -2360,7 +2436,17 @@ void MainWindow::on_import_start_clicked() {
     return;
   }
 
-  if (pipeline_paused_ && !paused_settings_dirty_) {
+  const bool arrays_changed = applied_settings_ && array_options_ != ArrayProcessingOptions(*applied_settings_);
+  const auto action = pipeline_paused_
+                          ? recording_updates_.request_resume(paused_settings_dirty_ || arrays_changed,
+                                                              export_in_progress_ || pending_recording_acquisition_id_)
+                          : RecordingUpdates::Resume::rebuild;
+  if (action == RecordingUpdates::Resume::wait) {
+    import_widget_->set_start_enabled(false);
+    refresh_command_bar();
+    return;
+  }
+  if (action == RecordingUpdates::Resume::reuse) {
     resume_in_progress_ = true;
     import_widget_->set_start_enabled(false);
     import_widget_->set_stop_enabled(false);
@@ -2376,6 +2462,8 @@ void MainWindow::on_import_start_clicked() {
   }
 
   if (!validate_inputs(true)) {
+    import_widget_->set_start_enabled(true);
+    refresh_command_bar();
     return;
   }
 
@@ -2406,6 +2494,7 @@ void MainWindow::on_import_start_clicked() {
 
 void MainWindow::on_import_stop_clicked() {
   HOLOVIBES_CHECK(pipeline_running_ || pipeline_paused_);
+  recording_updates_.cancel_resume();
   pause_requested_ = false;
   import_widget_->set_start_enabled(false);
   import_widget_->set_stop_enabled(false);
@@ -2415,6 +2504,9 @@ void MainWindow::on_import_stop_clicked() {
 }
 
 void MainWindow::on_export_record_clicked() {
+  // An already queued click must not send a new start behind a pause or stop.
+  if (pause_requested_ || !import_widget_->is_stop_enabled() || pending_recording_acquisition_id_)
+    return;
   if (update_in_progress_ || recording_updates_.pending()) {
     logger()->warn("[MainWindow::on_export_record_clicked] Pipeline update in progress");
     return;
@@ -2562,7 +2654,8 @@ bool MainWindow::validate_inputs(bool show_source_error) {
       queues_valid = false;
     }
   }
-  if (!import_widget_->is_source_valid()) {
+  const bool source_valid = import_widget_->is_source_valid();
+  if (!source_valid) {
     auto fp = import_widget_->get_file_path();
     import_widget_->mark_file_invalid();
     if (show_source_error) {
@@ -2570,11 +2663,12 @@ bool MainWindow::validate_inputs(bool show_source_error) {
                       fp.toStdString());
       show_pipeline_error_popup(tr("Invalid source file path:\n%1").arg(fp));
     }
-    return false;
   }
   export_widget_->set_frame_batch_size(
       settings.recording_method == pipeline::RecordingMethod::RAW ? settings.load_batch : 1);
-  const auto context = build_validation_context(settings);
+  // Band limits depend only on the transform, even before selecting a recording.
+  const auto context = source_valid ? build_validation_context(settings)
+                                    : pipeline::ValidationContext{};
   if (settings.import_source == pipeline::ImportSource::HOLOFILE &&
       context.source_width.has_value() && context.source_height.has_value())
     log_input_frame_size_once(settings.load_path, *context.source_width, *context.source_height);
@@ -2593,14 +2687,15 @@ bool MainWindow::validate_inputs(bool show_source_error) {
       settings.asp_padding_enabled) {
     display_dims = QSize(settings.asp_padded_width, settings.asp_padded_height);
   }
-  if (context.source_width.has_value() && context.source_height.has_value())
+  if (context.source_width.has_value() && context.source_height.has_value()) {
     settings.pp_spatial_contrast_window_size = render_widget_->get_spatial_contrast_window_size();
-  view_widget_->set_xy_extent(display_dims.width(), display_dims.height());
+    view_widget_->set_xy_extent(display_dims.width(), display_dims.height());
+  }
   const auto result = pipeline::validate_settings(settings, context);
   present_validation(result, {import_widget_, pipeline_queues_widget_, render_widget_, view_widget_,
                               export_widget_});
   configure_unsupported_features();
-  return result.ok() && queues_valid;
+  return source_valid && result.ok() && queues_valid;
 }
 
 pipeline::ValidationContext
@@ -2654,8 +2749,7 @@ void MainWindow::setup_validation_connections() {
   connect(render_widget_->time_transform_combo(), qOverload<int>(&QComboBox::activated), this,
           [this](int) {
             if (render_widget_->is_local_pca_enabled()) {
-              view_widget_->set_z_origin(0);
-              view_widget_->set_z_width((std::max)(1, render_widget_->get_time_window()));
+              view_widget_->set_z_band(0, (std::max)(1, render_widget_->get_time_window()));
             }
           });
   // Connect to widget signals
@@ -2748,16 +2842,17 @@ void MainWindow::update_if_running() {
   if (loading_holofile_) {
     return;
   }
-  // Replacing a paused graph would also cancel camera writes still running in the background.
+  // A settings change can arrive while a pause acknowledgement is in flight.
+  const bool paused = pipeline_paused_ || pause_requested_;
+  if (paused)
+    paused_settings_dirty_ = true;
   const bool deferred = recording_updates_.pending();
   if (recording_updates_.defer_if_busy(export_in_progress_ || pending_recording_acquisition_id_)) {
     refresh_command_bar();
     return;
   }
-  if (pipeline_paused_) {
-    paused_settings_dirty_ = true;
+  if (paused)
     return;
-  }
 
   if (!pipeline_manager_ || !pipeline_running_) {
     return;
@@ -2849,13 +2944,18 @@ bool MainWindow::optical_settings_pending() const {
 }
 
 void MainWindow::apply_pending_updates() {
+  if (pipeline_paused_ && recording_updates_.resume_pending()) {
+    on_import_start_clicked();
+    return;
+  }
   // A second edit can arrive while a start, resume or live update is still running.
   if (!pipeline_running_ || !import_widget_->is_stop_enabled() || update_in_progress_)
     return;
   const bool fps_changed = !import_widget_->is_camera_mode() &&
                            import_widget_->fps_spin()->isEnabled() &&
                            import_widget_->get_fps_limit() != submitted_fps_limit_;
-  if (fps_changed || recording_updates_.pending() || optical_settings_pending()) {
+  const bool arrays_changed = applied_settings_ && array_options_ != ArrayProcessingOptions(*applied_settings_);
+  if (fps_changed || recording_updates_.pending() || optical_settings_pending() || arrays_changed) {
     update_if_running();
   } else {
     apply_focus();
@@ -2890,6 +2990,7 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
   using namespace holovibes::pipeline;
 
   Settings s{};
+  array_options_.apply(s);
 
   // Pipeline queues
   {
@@ -3131,6 +3232,7 @@ pipeline::Settings MainWindow::get_pipeline_settings() {
 void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
   using namespace holovibes::pipeline;
 
+  array_options_                   = ArrayProcessingOptions(s);
   signal_plot_time_window_seconds_ = s.signal_plot_time_window_seconds;
 
   // --- Pipeline queues ---
@@ -3245,8 +3347,7 @@ void MainWindow::set_pipeline_settings(const pipeline::Settings &s) {
     view_widget_->set_x_width(s.time_x_end - s.time_x_begin);
     view_widget_->set_y_origin(s.time_y_begin);
     view_widget_->set_y_width(s.time_y_end - s.time_y_begin);
-    view_widget_->set_z_origin(static_cast<int>(s.time_z_begin));
-    view_widget_->set_z_width(static_cast<int>(s.time_z_end - s.time_z_begin));
+    view_widget_->set_z_band(s.time_z_begin, s.time_z_end - s.time_z_begin);
   }
 
   // --- View Settings ---

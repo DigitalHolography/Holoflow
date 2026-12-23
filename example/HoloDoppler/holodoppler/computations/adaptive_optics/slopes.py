@@ -7,7 +7,7 @@ import json
 
 import numpy as np
 
-from ...runtime.bindings import load_holoflow
+from ...runtime.bindings import load_holoflow, stage
 from .transync import residuals, synchronize
 
 hf = load_holoflow()
@@ -143,7 +143,8 @@ def fit_coefficients(images, config, *, pupil=None, diagnostics=None):
         retained = hnp.asarray(np.ones(count))
     else:
         shifts, peaks = _pairwise(spectra, tables, pairs)
-        raw, selected, retained = synchronize(shifts, pairs, count, cao.transync)
+        with stage("TranSync" if cao.transync.enabled else "Pair synchronization"):
+            raw, selected, retained = synchronize(shifts, pairs, count, cao.transync)
 
     # Inverse propagation of a pupil tile reverses the sign of a phase ramp.
     scale = hnp.asarray(calibration["scale"]) * (-1 if pupil else 1)

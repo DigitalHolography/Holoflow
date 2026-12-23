@@ -86,6 +86,44 @@ TEST(PrequeueOwnership, BatchReservationsArePrivateAndRetireInOrder) {
   EXPECT_EQ(task->reserve_push(push, third), OpResult::Cancelled);
 }
 
+TEST(PrequeueOwnership, ExactSplitsCarryTheInputRevisionThroughWraparound) {
+  using namespace holotask::asyncs;
+  BatchQueueFactory factory;
+  const std::array inputs{TDesc({4}, DType::F32, MemLoc::Host)};
+  const BatchQueueSettings settings{8, 1, 1};
+  const auto infer = factory.infer(inputs, settings);
+  ASSERT_TRUE(infer.carries_parameter);
+  EXPECT_FALSE(factory.infer(inputs, BatchQueueSettings{8, 3, 3}).carries_parameter);
+  EXPECT_FALSE(factory.infer(inputs, BatchQueueSettings{8, 1, 2}).carries_parameter);
+  auto task = factory.create(inputs, settings, {});
+  StorageAccess access(infer);
+  task->bind_storage_access(&access);
+  std::array in{TView{inputs[0], &access.inputs[0]}};
+  std::array out{TView{infer.output_descs[0], &access.outputs[0]}};
+  std::atomic<bool> cancelled{false};
+  AsyncPushCtx push{in, &cancelled};
+  AsyncPopCtx pop{out, &cancelled};
+  for (uint64_t revision = 1; revision <= 5; revision += 2) {
+    std::array<ParameterSnapshot, 2> snapshots;
+    for (size_t i = 0; i < snapshots.size(); ++i) {
+      snapshots[i] = {revision + i, std::make_shared<ParameterValues>()};
+      AsyncTicket write;
+      ASSERT_EQ(task->reserve_push(push, write), OpResult::Ok);
+      task->bind_parameter(write, snapshots[i]);
+      task->enqueue_push(write);
+      task->commit_push(write);
+    }
+    for (const auto &expected : snapshots)
+      for (int j = 0; j < 4; ++j) {
+        AsyncTicket read;
+        ASSERT_EQ(task->reserve_pop(pop, read), OpResult::Ok);
+        EXPECT_EQ(pop.parameter.revision, expected.revision);
+        EXPECT_EQ(pop.parameter.values, expected.values);
+        task->release_pop(read);
+      }
+  }
+}
+
 TEST(PrequeueOwnership, SlidingAveragePreservesDiscardsAndWraparound) {
   for (size_t window : {size_t{1}, size_t{3}}) {
     holotask::asyncs::SlidingAverageFactory factory;

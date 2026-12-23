@@ -18,10 +18,40 @@
 #include "ui/settings_file_ui_state.hh"
 
 #include <QByteArray>
+#include <QSettings>
 #include <QString>
 #include <optional>
 
 namespace holovibes::ui {
+
+// Retain options outside the main controls when rebuilding the pipeline settings.
+struct ArrayProcessingOptions {
+  explicit ArrayProcessingOptions(const pipeline::Settings &settings)
+      : f16(settings.enable_f16), algebra(settings.algebraic_simplification),
+        fusion(settings.cooperative_fusion) {}
+
+  void apply(pipeline::Settings &settings) const {
+    settings.enable_f16               = f16;
+    settings.algebraic_simplification = algebra;
+    settings.cooperative_fusion       = fusion;
+  }
+
+  void save(QSettings &settings) const {
+    settings.setValue("enable_f16", f16);
+    settings.setValue("algebraic_simplification", algebra);
+    settings.setValue("cooperative_fusion", fusion);
+  }
+
+  void restore(const QSettings &settings) {
+    f16     = settings.value("enable_f16", f16).toBool();
+    algebra = settings.value("algebraic_simplification", algebra).toBool();
+    fusion  = settings.value("cooperative_fusion", fusion).toBool();
+  }
+
+  bool f16, algebra, fusion;
+
+  bool operator==(const ArrayProcessingOptions &) const = default;
+};
 
 struct SettingsFileData {
   pipeline::Settings                 processing;

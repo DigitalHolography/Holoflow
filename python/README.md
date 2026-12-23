@@ -50,8 +50,9 @@ recompilation for that switch. A one-dimensional filter remains spatial and
 rejects edits beyond its reserved kernel capacity.
 
 Fusion can combine frame operations that consume a prepared tensor. The
-compiler preserves on-change expressions and native parameter ports. Algebraic
-simplification remains disabled for live graphs. Unsupported histories,
+compiler preserves on-change expressions and native parameter ports.
+On live graphs it accepts algebraic changes only when they preserve
+parameter preparation and revision dependencies. Unsupported histories,
 ambiguous joins and rebatching of parameter-dependent packets fail compilation.
 Finite graphs also reject parameter-only transforms that cannot run on change. Fixed graphs keep
 their existing optimizations.
@@ -91,11 +92,18 @@ device tensor and returns complex64. It supports `backward`, `forward`, and
 `axes=(-2, -1)` to shift only the spatial axes of a batch. The top-level
 `hf.fft2` and `hf.fftshift` retain their original calling conventions.
 
-When you compile with `cooperative_fusion=True`, the compiler can sum
-FFT magnitudes across a batch directly as cuFFT writes its output.
-For example, `hf.numpy.sum(hf.numpy.abs(field), axis=0)` can fuse with
-the spatial FFT above. Atomic additions can change the last few bits.
-Pass `allow_atomic_sum=False` to `hf.numpy.fft.fft2` to keep the sum separate.
+Ordinary `Graph.compile()` and `hf.benchmark()` calls request algebraic
+simplification and cooperative fusion by default. To run individual
+operations set `cooperative_fusion=False`. To keep just the algebra pass,
+also pass `algebraic_simplification=True`. The two options accept
+independent booleans. When omitted, the algebra option follows the
+effective fusion setting. A live parameter can make a rewrite ineligible.
+
+An ordered batch sum after a spatial FFT remains separate by default.
+Set `allow_atomic_sum=True` on `hf.numpy.fft.fft2` to let a supported
+cuFFT implementation sum magnitudes as it writes the output. Unordered
+atomic addition can change rounding or overflow near the float32 limit.
+See the [compiler controls and diagnostics](../src/numpy/README.md).
 
 ## Zernike phase
 

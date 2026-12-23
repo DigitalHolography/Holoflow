@@ -34,6 +34,24 @@ TEST(CutGeometryTest, ClampsBandsAtVolumeEdges) {
   EXPECT_EQ(geometry.centred(0.5, 1, kDepth), (Band{.begin = 4, .end = 5}));
 }
 
+TEST(CutGeometryTest, MirroredDepthMapsBothHalvesToTheSameSelectableBand) {
+  for (int depth : {31, 32}) {
+    const CutGeometry geometry(depth, kHeight, kWidth, true);
+    EXPECT_EQ(geometry.depth(), depth);
+    EXPECT_EQ(geometry.selectable_depth(), depth / 2);
+    for (int i = 0; i < depth / 2; ++i) {
+      const double centre = (i + 0.5) / depth;
+      EXPECT_EQ(geometry.centred_z(centre, 1), (Band{i, i + 1}));
+      EXPECT_EQ(geometry.centred_z(1.0 - centre, 1), (Band{i, i + 1}));
+    }
+    EXPECT_EQ(geometry.centred_z(1.0, 4), (Band{0, 4}));
+    EXPECT_EQ(geometry.centred_z(.5, 4), (Band{depth / 2 - 4, depth / 2}));
+    EXPECT_EQ(geometry.resized({1, 3}, depth, geometry.selectable_depth()), (Band{0, depth / 2}));
+  }
+  const CutGeometry one_sided(17, kHeight, kWidth);
+  EXPECT_EQ(one_sided.centred_z(1., 1), (Band{16, 17}));
+}
+
 TEST(CutGeometryTest, ResizesBandsAroundTheirCentre) {
   const CutGeometry geometry(kDepth, kHeight, kWidth);
   EXPECT_EQ(geometry.resized({.begin = 3, .end = 4}, 2, kDepth), (Band{.begin = 2, .end = 5}));

@@ -30,6 +30,7 @@ struct Product {
   unsigned                     conjugations;
   unsigned                     absorbable;
   Cost                         baseline;
+  bool                         preserve_imaginary_sign{};
 };
 struct Placement {
   unsigned transforms;

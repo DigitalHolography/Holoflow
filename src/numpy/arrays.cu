@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "detail.cuh"
+#include "holoflow/core/tensor_transport.hh"
 #include "metadata.hh"
 #include <cmath>
 #include <limits>
@@ -27,6 +28,7 @@ struct RangeKernel {
 };
 
 struct Arange {
+  static constexpr auto primitive = opt::Primitive::range;
   static Result infer(Inputs inputs, const Json &settings) {
     require(inputs.empty() && settings.at("dtype") == "F32" && settings.at("device") == "Device",
             "numpy.arange requires float32 device output");
@@ -48,6 +50,7 @@ struct Arange {
 };
 
 template <bool scalar> struct Constant {
+  static constexpr auto primitive = scalar ? opt::Primitive::scalar : opt::Primitive::literal;
   static Result infer(Inputs in, const Json &j) {
     require(in.empty(), "constant accepts no inputs");
     auto t = j.at("dtype").get<D>();
@@ -161,6 +164,17 @@ std::optional<hc::TDesc::Strides> reshape_strides(const hc::TDesc &a, const Shap
 }
 enum class ArrayOp { reshape, transpose, slice, copy, concatenate };
 template <ArrayOp op> struct Array {
+  static constexpr auto primitive = [] {
+    using P = opt::Primitive;
+    switch (op) {
+    case ArrayOp::reshape:     return P::reshape;
+    case ArrayOp::transpose:   return P::permute;
+    case ArrayOp::slice:       return P::slice;
+    case ArrayOp::copy:        return P::copy;
+    case ArrayOp::concatenate: return P::concatenate;
+    }
+    return P::opaque;
+  }();
   static constexpr bool signed_strides = true;
   static Result         infer(Inputs in, const Json &j) {
     require(!in.empty() && (op == ArrayOp::concatenate || in.size() == 1), "array operand count");
@@ -467,6 +481,7 @@ template <class T, bool along> struct GatherKernel {
 };
 
 template <bool along> struct Gather {
+  static constexpr auto primitive = along ? opt::Primitive::opaque : opt::Primitive::gather;
   static Result infer(Inputs in, const Json &j) {
     require(in.size() == 2 && in[1].dtype == D::U32 && in[0].rank() > 0 &&
                 (in[0].dtype == D::F32 || in[0].dtype == D::CF32 || in[0].dtype == D::U32),
@@ -516,7 +531,7 @@ void register_arrays(hc::Registry &r) {
       "numpy.transpose",
       std::make_unique<opt::Declared<Factory<Array<ArrayOp::transpose>>, opt::Law::permutation>>());
   bind<Array<ArrayOp::slice>>(r, "numpy.slice");
-  bind<Array<ArrayOp::copy>>(r, "numpy.copy");
+  r.register_sync("numpy.copy", hc::detail::transport_factory<Factory<Array<ArrayOp::copy>>>());
   bind<Array<ArrayOp::concatenate>>(r, "numpy.concatenate");
   bind<Pad>(r, "numpy.pad");
 }

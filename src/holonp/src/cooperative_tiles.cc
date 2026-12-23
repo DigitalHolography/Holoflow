@@ -4,7 +4,7 @@
 #include "holoflow/runtime/detail/ptx_kernel.hh"
 #include <bit>
 #include <set>
-#include <spdlog/spdlog.h>
+#include "../../logging/console_sink.hh"
 
 namespace holonp::fusion {
 namespace {
@@ -282,7 +282,7 @@ extern "C" __global__ void map_kernel()";
       if (s.phase == Phase::Load)
         code += std::format("auto v{}={};\n", i, expression(t, i, "sample"));
       if (s.phase == Phase::Temporal)
-        code += std::format("v{}+={};\n", i, arg(t, s.args[0], "sample"));
+        code += std::format("v{0}=j?v{0}+{1}:{1};\n", i, arg(t, s.args[0], "sample"));
     }
     code += "}\n";
     for (int i = 0; i < t.stages.size(); ++i) {
@@ -459,7 +459,7 @@ std::unique_ptr<core::ISyncTask> build_tile(const core::Registry      &registry,
   try {
     return std::make_unique<TileTask>(tile, ctx.stream);
   } catch (const std::runtime_error &error) {
-    spdlog::warn("Cooperative tile setup failed, using primitive tasks: {}", error.what());
+    holoflow::logging::sink_diagnostics()->warn("Cooperative tile setup failed, using primitive tasks: {}", error.what());
     return std::make_unique<MaterializedTile>(tile, registry, recipe, ctx);
   }
 }

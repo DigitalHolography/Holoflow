@@ -95,7 +95,7 @@ private:
   std::optional<float> pending_;
 };
 
-class DisplayFactory final : public holoflow::core::ISyncTaskFactory {
+class DisplayFactory : public holoflow::core::ISyncTaskFactory {
 public:
   // When given, receives the shape of the tensor the view would display.
   explicit DisplayFactory(std::vector<size_t> *received_shape = nullptr,

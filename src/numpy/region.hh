@@ -24,6 +24,7 @@ struct Region {
   std::vector<hc::TDesc> inputs;
   std::vector<Stage>     stages;
   int                    reduction = -1; // First of the compatible global extrema.
+  int                    plane_sum = -1; // Compact plane reduction with optional scalar stages.
   const hc::TDesc       &desc(int ref) const {
     return ref < 0 ? inputs.at(-1 - ref) : stages.at(ref).output;
   }
@@ -32,9 +33,9 @@ struct Region {
 inline bool is_extremum(Law law) { return law == Law::minimum || law == Law::maximum; }
 
 TaskPtr make_map(const Region &, const hc::SyncCreateCtx &);
-TaskPtr make_broadcast(const Region &, bool mean, const hc::SyncCreateCtx &);
-Cost    u8_product_cost(Inputs);
-TaskPtr make_u8_product(Inputs, const hc::SyncCreateCtx &);
+TaskPtr make_broadcast(const Region &, int reduction, bool mean, const hc::SyncCreateCtx &);
+Cost    u8_product_cost(const hc::TDesc &samples, const hc::TDesc *basis);
+TaskPtr make_u8_product(Inputs, std::array<int, 2> ports, const hc::SyncCreateCtx &);
 
 namespace spectral {
 hc::InferResult infer_hermitian(Inputs, const Json &);

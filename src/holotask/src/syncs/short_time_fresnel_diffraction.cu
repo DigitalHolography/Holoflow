@@ -14,6 +14,7 @@
 
 #include "distance_input.hh"
 #include "holotask/syncs/short_time_fresnel_diffraction.hh"
+#include "holoflow/runtime/detail/runtime_assets.hh"
 
 #include <algorithm>
 #include <cstdlib>
@@ -186,12 +187,8 @@ using holoflow::runtime::detail::CachedLto;
 using holoflow::runtime::detail::configure_callback_plan;
 
 CachedLto compile_lto(const std::string &src, const std::string &name) {
-  auto CUDA_PATH = std::getenv("CUDA_PATH");
-  if (CUDA_PATH == nullptr)
-    throw std::runtime_error("CUDA_PATH environment variable not set");
-
   std::vector<std::string> args_str = {
-      "-I" + std::string{CUDA_PATH} + "/include",
+      "-I" + holoflow::runtime::detail::cuda_include_directory().string(),
       "-arch=" + get_compute_arch(),
       "--std=c++20",
       "--relocatable-device-code=true",

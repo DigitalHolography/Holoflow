@@ -1,10 +1,13 @@
 // Copyright 2026 Digital Holography Foundation
 // SPDX-License-Identifier: Apache-2.0
+#include "../logging/console_sink.hh"
+#include "complex_product.cuh"
 #include "detail.cuh"
 #include "hermitian.hh"
 #include "holoflow/runtime/detail/cached_lto.hh"
 #include "region.hh"
 #include <cmath>
+#include <set>
 
 namespace numpy::opt::spectral {
 namespace {
@@ -49,6 +52,7 @@ CachedLto callbacks(int n, int h, int w, D sensor, bool selected, bool product, 
             ",product=" + std::to_string(product) + ",real=" + std::to_string(real) +
             ",magnitude=" + std::to_string(magnitude) + ",squared=" + std::to_string(squared) +
             ",conjugate=" + std::to_string(conjugate) + ",scatter=" + std::to_string(scatter) + ";";
+  source += complex_product_source();
   source += R"(
 struct Representative { int bin, positive, negative; };
 struct Slots {
@@ -79,11 +83,12 @@ __device__ void products(void *, unsigned long long i, float2 v, void *info, voi
   v.y *= b.input_scale;
   auto q = real ? make_float2(static_cast<float *>(b.factor)[p],0.f)
                 : static_cast<float2 *>(b.factor)[p];
-  float ac = v.x*q.x, bc = v.y*q.x, ad = v.x*q.y, bd = v.y*q.y;
   if (pair.positive >= 0)
-    b.products[pair.positive*P+p] = real ? make_float2(ac,bc) : make_float2(ac-bd,ad+bc);
+    b.products[pair.positive*P+p] =
+        real ? make_float2(v.x*q.x, v.y*q.x) : complex_product(v, q);
   if (pair.negative >= 0)
-    b.products[pair.negative*P+p] = real ? make_float2(ac,-bc) : make_float2(ac+bd,ad-bc);
+    b.products[pair.negative*P+p] =
+        real ? make_float2(v.x*q.x, -v.y*q.x) : complex_product(make_float2(v.x,-v.y), q);
 }
 __device__ float2 expand(void *input, unsigned long long i, void *info, void *) {
   auto &b = *static_cast<Slots *>(info);
@@ -103,7 +108,7 @@ __device__ float2 expand(void *input, unsigned long long i, void *info, void *) 
     return make_float2(v.x*t,v.y*t);
   }
   auto t = static_cast<float2 *>(side)[p];
-  return make_float2(v.x*t.x-v.y*t.y, v.x*t.y+v.y*t.x);
+  return complex_product(v, t);
 }
 __device__ void save(Slots &b, int i, float2 v) {
   if (magnitude) {
@@ -179,15 +184,16 @@ struct Weight {
   void           *transfer;
   bool            real, compact;
   float           factor;
+  bool            spatial = true;
   __device__ void operator()(size_t i) const {
-    Complex v = compact ? input[i] : plane.get(input, i, true);
+    Complex v = compact ? input[i] : plane.get(input, i, spatial);
     v         = {v.x * factor, v.y * factor};
     auto p    = i % plane.pixels;
     if (real) {
       auto a    = static_cast<float *>(transfer)[p];
       output[i] = {v.x * a, v.y * a};
     } else {
-      output[i] = cuCmulf(v, static_cast<Complex *>(transfer)[p]);
+      output[i] = complex_product(v, static_cast<Complex *>(transfer)[p]);
     }
   }
 };
@@ -206,13 +212,12 @@ struct PairProducts {
     v          = {v.x * normalization, v.y * normalization};
     auto  q    = real ? make_cuFloatComplex(static_cast<float *>(factor)[p], 0.f)
                       : static_cast<Complex *>(factor)[p];
-    float ac = v.x * q.x, bc = v.y * q.x, ad = v.x * q.y, bd = v.y * q.y;
     if (entry.positive >= 0)
       output[entry.positive * pixels + p] =
-          real ? make_cuFloatComplex(ac, bc) : make_cuFloatComplex(ac - bd, ad + bc);
+          real ? make_float2(v.x * q.x, v.y * q.x) : complex_product(v, q);
     if (entry.negative >= 0)
       output[entry.negative * pixels + p] =
-          real ? make_cuFloatComplex(ac, -bc) : make_cuFloatComplex(ac + bd, ad - bc);
+          real ? make_float2(v.x * q.x, -v.y * q.x) : complex_product(cuConjf(v), q);
   }
 };
 struct Project {
@@ -239,18 +244,26 @@ struct Project {
 
 // ---- Independently executable representation changes --------------------------------------------
 
+// A singleton leading packet has exactly the same physical layout as [T,H,W].
+bool temporal_stack(const hc::TDesc &x) {
+  return x.rank() == 3 || (x.rank() == 4 && x.shape.front() == 1);
+}
+
 struct TemporalR2C {
-  static Result infer(Inputs in, const Json &) {
-    require(in.size() == 1 && in[0].rank() == 3 && in[0].dtype == D::F32 && compact(in[0]) &&
+  static constexpr auto primitive = Primitive::real_fourier;
+  static Result infer(Inputs in, const Json &j) {
+    require(in.size() == 1 && temporal_stack(in[0]) && in[0].dtype == D::F32 && compact(in[0]) &&
+                axis(j.value("axis", -3), in[0].rank()) == int(in[0].rank()) - 3 &&
                 in[0].offset % sizeof(float) == 0 && in[0].num_elements() <= INT_MAX,
             "Expected contiguous float32 temporal stack");
     auto shape = in[0].shape;
-    shape[0]   = shape[0] / 2 + 1;
+    auto &length = shape[shape.size() - 3];
+    length = length / 2 + 1;
     return result(in, {dense(shape, D::CF32)});
   }
   static Launch prepare(const Result &r, const Json &j, cudaStream_t stream) {
     auto   handle = std::make_shared<curaii::CufftHandle>();
-    int    n      = narrow(r.input_descs.front().shape[0]),
+    int    n      = narrow(r.input_descs.front().shape[r.input_descs.front().rank() - 3]),
            p      = narrow(r.input_descs.front().num_elements() / n);
     int    k      = n / 2 + 1;
     size_t workspace{};
@@ -298,30 +311,64 @@ struct Reindex {
   }
 };
 
+// Check the common packet once. Inference must not allocate a table per
+// batch or per input plane merely to validate a sparse selection.
+size_t check_lookup(const hc::TDesc &x, const Json &j, bool paired = false) {
+  require(x.num_elements() > 0 && x.num_elements() <= INT_MAX, "Invalid spectral stack size");
+  const auto &indices = j.at("lookup");
+  int depth = narrow(x.shape[x.rank() - 3]);
+  require(depth > 0 && indices.is_array() && !indices.empty() &&
+              indices.size() <= INT_MAX / (x.num_elements() / depth),
+          "Invalid plane count");
+  std::set<int> destinations;
+  for (const auto &k : indices) {
+    require(k.is_number_integer() &&
+                (!k.is_number_unsigned() || k.get<uint64_t>() <= uint64_t(depth)),
+            "Invalid spectral index");
+    auto index = k.get<int64_t>();
+    require(index && index >= -depth && index <= depth, "Invalid spectral index");
+    if (paired)
+      require(destinations.insert(int(index)).second, "Repeated paired destination");
+  }
+  return indices.size();
+}
+
+// Resolve signed, one-based indices within each packet. A negative index
+// requests conjugation, and optionally reflected spatial coordinates.
+std::vector<int> packet_lookup(const hc::TDesc &x, const Json &j) {
+  auto indices = j.at("lookup").get<std::vector<int>>();
+  auto depth = narrow(x.shape[x.rank() - 3]);
+  auto batches = x.rank() == 4 ? x.shape.front() : 1;
+  auto count = indices.size();
+  indices.reserve(count * batches);
+  for (size_t batch = 1; batch < batches; ++batch) {
+    auto offset = int(batch) * depth;
+    for (size_t i = 0; i < count; ++i)
+      indices.push_back(indices[i] + (indices[i] < 0 ? -offset : offset));
+  }
+  return indices;
+}
+
 struct PlaneMap {
+  static constexpr auto primitive = Primitive::signed_planes;
   static Result infer(Inputs in, const Json &j) {
-    require(in.size() == 1 && in[0].rank() == 3 && compact(in[0]) &&
+    require(in.size() == 1 && (in[0].rank() == 3 || in[0].rank() == 4) && compact(in[0]) &&
                 (in[0].dtype == D::F32 || in[0].dtype == D::CF32) &&
-                in[0].num_elements() <= INT_MAX,
+                in[0].num_elements() > 0 && in[0].num_elements() <= INT_MAX,
             "Expected compact spectral planes");
     auto shape   = in[0].shape;
-    auto indices = j.at("lookup").get<std::vector<int>>();
-    for (auto k : indices)
-      require(k != 0 && k >= -narrow(shape[0]) && k <= narrow(shape[0]), "Invalid spectral index");
-    require(!indices.empty() && indices.size() <= INT_MAX / (shape[1] * shape[2]),
-            "Invalid plane count");
-    shape[0] = indices.size();
+    shape[shape.size() - 3] = check_lookup(in[0], j);
     return result(in, {dense(shape, in[0].dtype)});
   }
   static Launch prepare(const Result &r, const Json &j, cudaStream_t stream) {
-    auto indices = j.at("lookup").get<std::vector<int>>();
+    auto indices = packet_lookup(r.input_descs.front(), j);
     auto table   = std::make_shared<curaii::unique_device_ptr<int>>(
         curaii::make_unique_device_ptr<int>(indices.size(), stream));
     CUDA_CHECK(cudaMemcpyAsync(table->get(), indices.data(), indices.size() * sizeof(int),
                                cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     auto  &out = r.output_descs.front();
-    int    h = narrow(out.shape[1]), w = narrow(out.shape[2]);
+    int    h = narrow(out.shape[out.rank() - 2]), w = narrow(out.shape.back());
     size_t count   = out.num_elements();
     bool   spatial = j.at("spatial"), real = out.dtype == D::F32;
     return [=](Context &c) {
@@ -335,11 +382,29 @@ struct PlaneMap {
   }
 };
 
+// An explicit signed expansion can arrive from compact storage across a
+// scheduling boundary. A paired writer needs at most one destination per sign.
+Expansion stored_expansion(const hc::TDesc &x, const Json &j) {
+  Expansion e;
+  e.lookup = packet_lookup(x, j);
+  if (!j.at("paired").get<bool>())
+    return e;
+  e.unique.resize(x.num_elements() / x.shape.back() / x.shape[x.rank() - 2]);
+  for (int i = 0; i < int(e.lookup.size()); ++i) {
+    int index = e.lookup[i];
+    auto &entry = e.unique[std::abs(index) - 1];
+    int &dst = index > 0 ? entry.positive : entry.negative;
+    dst = i;
+  }
+  return e;
+}
+
 // ---- Planning and replay -----------------------------------------------------------------------
 
 struct Hermitian final : hc::ISyncTask, hc::fusion::ExecutionPath {
   cudaStream_t stream;
   D            sensor;
+  bool         stored;
   int          n, h, w, p, k, count, unique;
   bool  spatial, inverse, compact_inverse, product, paired, selected, transfer_real, factor_real;
   bool  magnitude, square, conjugate, transpose, compact_output, use_callbacks = false;
@@ -351,28 +416,30 @@ struct Hermitian final : hc::ISyncTask, hc::fusion::ExecutionPath {
   curaii::CufftHandle                       time_plan, space_plan, inverse_plan, product_plan;
 
   Hermitian(Inputs in, const Json &j, bool allow_callbacks, cudaStream_t s)
-      : stream(s), sensor(in[0].dtype), n(narrow(in[0].shape[0])), h(narrow(in[0].shape[1])),
-        w(narrow(in[0].shape[2])), p(h * w), k(n / 2 + 1), spatial(j.contains("forward_norm")),
+      : stream(s), sensor(in[0].dtype), stored(j.contains("lookup")),
+        n(narrow(in[0].shape[in[0].rank() - 3])), h(narrow(in[0].shape[in[0].rank() - 2])),
+        w(narrow(in[0].shape.back())), p(h * w), k(n / 2 + 1), spatial(j.contains("forward_norm")),
         inverse(j.contains("inverse_norm")),
         compact_inverse(inverse && j.at("preserved").get<bool>()),
         product(j.contains("product_norm")), paired(j.at("paired").get<bool>()),
-        selected(!j.at("bins").empty()), transfer_real(inverse && in[1].dtype == D::F32),
+        selected(stored || !j.at("bins").empty()), transfer_real(inverse && in[1].dtype == D::F32),
         factor_real(product && in.back().dtype == D::F32), magnitude(j.value("abs", false)),
         square(j.value("square", false)), conjugate(j.value("conj", false)),
         transpose(j.value("transpose", false)), compact_output(j.value("compact_output", false)),
         temporal_scale(scale(j, "temporal_norm", n)), forward_scale(scale(j, "forward_norm", p)),
         inverse_scale(scale(j, "inverse_norm", p, true)),
         product_scale(scale(j, "product_norm", p)) {
-    auto e = expansion(n, j.at("bins").get<std::vector<int>>());
+    auto e = stored ? stored_expansion(in[0], j)
+                    : expansion(n, j.at("bins").get<std::vector<int>>());
     count  = narrow(e.lookup.size());
     unique = narrow(e.unique.size());
     // Gather compacts the plane numbers before a spatial FFT. Without it
     // the table indexes the original R2C result, even for sparse selections.
-    if (!spatial) {
+    if (!stored && !spatial) {
       for (int &index : e.lookup)
         index = index > 0 ? e.unique[index - 1].bin + 1 : -e.unique[-index - 1].bin - 1;
     }
-    if (paired && !spatial) {
+    if (!stored && paired && !spatial) {
       // Unlike the compact inverse, the temporal transform emits every bin.
       std::vector<Representative> all(k);
       for (auto entry : e.unique)
@@ -380,15 +447,17 @@ struct Hermitian final : hc::ISyncTask, hc::fusion::ExecutionPath {
       e.unique = std::move(all);
     }
     lookup  = curaii::make_unique_device_ptr<int>(count, s);
-    entries = curaii::make_unique_device_ptr<Representative>(e.unique.size(), s);
     CUDA_CHECK(cudaMemcpyAsync(lookup.get(), e.lookup.data(), count * sizeof(int),
                                cudaMemcpyHostToDevice, s));
-    CUDA_CHECK(cudaMemcpyAsync(entries.get(), e.unique.data(),
-                               e.unique.size() * sizeof(Representative), cudaMemcpyHostToDevice,
-                               s));
+    if (!e.unique.empty()) {
+      entries = curaii::make_unique_device_ptr<Representative>(e.unique.size(), s);
+      CUDA_CHECK(cudaMemcpyAsync(entries.get(), e.unique.data(),
+                                 e.unique.size() * sizeof(Representative), cudaMemcpyHostToDevice,
+                                 s));
+    }
     CUDA_CHECK(cudaStreamSynchronize(s));
     slots = curaii::make_unique_device_ptr<Slots>(1, s);
-    if (!compact_output)
+    if (!compact_output && !stored)
       temporal = curaii::make_unique_device_ptr<Complex>(k * p, s);
     // Keep the entire nominal cuFFT input/output range valid even for callbacks
     // that only read representatives or redirect stores to a real output.
@@ -404,7 +473,7 @@ struct Hermitian final : hc::ISyncTask, hc::fusion::ExecutionPath {
         use_callbacks = true;
         return;
       } catch (const std::exception &error) {
-        spdlog::warn("Hermitian FFT callbacks unavailable: {}", error.what());
+        holoflow::logging::sink_diagnostics()->warn("Hermitian FFT callbacks unavailable: {}", error.what());
         time_plan    = curaii::CufftHandle{};
         space_plan   = curaii::CufftHandle{};
         inverse_plan = curaii::CufftHandle{};
@@ -442,7 +511,8 @@ struct Hermitian final : hc::ISyncTask, hc::fusion::ExecutionPath {
         setup();
       }
     };
-    make(time_plan, 0, "sample", paired && !spatial ? "products" : nullptr);
+    if (!stored)
+      make(time_plan, 0, "sample", paired && !spatial ? "products" : nullptr);
     if (spatial)
       make(space_plan, unique, nullptr, nullptr);
     if (inverse)
@@ -462,6 +532,8 @@ struct Hermitian final : hc::ISyncTask, hc::fusion::ExecutionPath {
     auto *a = compact_output ? static_cast<Complex *>(output) : temporal.get(), *b = fields.get(),
          *tmp = scratch.get();
     Plane plane{h, w, p, lookup.get()};
+    if (stored)
+      a = static_cast<Complex *>(raw);
     if (use_callbacks) {
       Slots addresses{raw,
                       transfer,
@@ -476,10 +548,11 @@ struct Hermitian final : hc::ISyncTask, hc::fusion::ExecutionPath {
                       forward_scale};
       bind_slots<<<1, 1, 0, stream>>>(slots.get(), addresses);
       CUDA_CHECK(cudaGetLastError());
-    } else {
+    } else if (!stored) {
       map(n * p, stream, Samples{raw, sensor, reinterpret_cast<float *>(tmp)});
     }
-    CUFFT_CHECK(cufftXtExec(time_plan.get(), tmp, a, CUFFT_FORWARD));
+    if (!stored)
+      CUFFT_CHECK(cufftXtExec(time_plan.get(), tmp, a, CUFFT_FORWARD));
     if (compact_output)
       return;
     const Complex *result        = a;
@@ -509,13 +582,18 @@ struct Hermitian final : hc::ISyncTask, hc::fusion::ExecutionPath {
       expand        = compact_inverse;
     }
     if (product) {
-      if (!use_callbacks)
+      if (stored && paired)
+        map(unique * p, stream,
+            PairProducts{result, tmp, entries.get(), factor, p, factor_real, true, 1.f});
+      else if (stored && !use_callbacks)
+        map(count * p, stream, Weight{a, tmp, plane, factor, factor_real, false, 1.f, false});
+      else if (!use_callbacks)
         map((paired && !spatial ? k : unique) * p, stream,
             PairProducts{result, tmp, entries.get(), factor, p, factor_real, spatial,
                          normalization});
       // The upstream store callback must never scatter into either of its
       // nominal cuFFT buffers. Temporal uses tmp -> a, inverse uses b -> a.
-      bool swapped = use_callbacks && paired && !spatial;
+      bool swapped = use_callbacks && paired && !spatial && !stored;
       CUFFT_CHECK(
           cufftXtExec(product_plan.get(), swapped ? b : tmp, swapped ? tmp : b, CUFFT_FORWARD));
       if (use_callbacks)
@@ -536,6 +614,8 @@ struct Hermitian final : hc::ISyncTask, hc::fusion::ExecutionPath {
   bool             supports_cuda_graph() const noexcept override { return true; }
   void             record_cuda_graph(hc::CudaGraphCtx &c) override { enqueue(c); }
   std::string_view execution_path() const override {
+    if (stored && paired)
+      return use_callbacks ? "cufft-hermitian-paired-store" : "fft-hermitian-separate";
     if (compact_output)
       return use_callbacks ? "cufft-r2c-load" : "fft-r2c-separate";
     return hermitian_path(use_callbacks, product, paired, inverse && !compact_inverse);
@@ -552,8 +632,20 @@ void register_compact(hc::Registry &r) {
 hc::InferResult infer_hermitian(Inputs in, const Json &j) {
   const auto &x     = in.front();
   auto        shape = x.shape;
-  require((x.dtype == D::U8 || x.dtype == D::U16 || x.dtype == D::F32) && shape[0] >= 3 &&
-              shape[0] <= 65536,
+  if (j.contains("lookup")) {
+    require(in.size() == 2 && x.dtype == D::CF32 && j.contains("product_norm") &&
+                !j.contains("forward_norm") && !j.contains("inverse_norm") &&
+                !j.value("compact_output", false) && !j.value("transpose", false) &&
+                (in[1].dtype == D::F32 || in[1].dtype == D::CF32) &&
+                in[1].shape == Shape{shape[x.rank() - 2], shape.back()},
+            "Expected signed spectral planes and a shared spatial operand");
+    shape[x.rank() - 3] = check_lookup(x, j, j.at("paired").get<bool>());
+    return result(in, {dense(shape, j.value("abs", false) ? D::F32 : D::CF32)});
+  }
+  require(temporal_stack(x), "Expected a temporal stack");
+  auto &length = shape[x.rank() - 3];
+  require((x.dtype == D::U8 || x.dtype == D::U16 || x.dtype == D::F32) && length >= 3 &&
+              length <= 65536,
           "Expected real input");
   bool spatial = j.contains("forward_norm"), inverse = j.contains("inverse_norm"),
        product = j.contains("product_norm");
@@ -563,21 +655,21 @@ hc::InferResult infer_hermitian(Inputs in, const Json &j) {
           "Invalid Hermitian transforms");
   for (auto &side : in.subspan(1))
     require((side.dtype == D::F32 || side.dtype == D::CF32) &&
-                side.shape == Shape{shape[1], shape[2]},
+                side.shape == Shape{shape[x.rank() - 2], shape.back()},
             "Expected a shared spatial operand");
   if (inverse && j.at("preserved").get<bool>())
     require(in[1].dtype == D::F32, "Compact inverse requires a real even transfer");
-  auto e = expansion(narrow(shape[0]), j.at("bins").get<std::vector<int>>());
+  auto e = expansion(narrow(length), j.at("bins").get<std::vector<int>>());
   if (j.value("compact_output", false)) {
     require(!spatial && !product && j.at("temporal_norm") == "backward" && j.at("bins").empty() &&
                 !j.value("abs", false) && !j.value("transpose", false),
             "Invalid compact sensor plan");
-    shape[0] = e.unique.size();
+    length = e.unique.size();
   } else
-    shape[0] = e.lookup.size();
+    length = e.lookup.size();
   if (j.value("transpose", false)) {
     require(!product && (!inverse || j.at("preserved").get<bool>()), "Unsupported transpose");
-    std::swap(shape[1], shape[2]);
+    std::swap(shape[x.rank() - 2], shape.back());
   }
   return result(in, {dense(shape, j.value("abs", false) ? D::F32 : D::CF32)});
 }

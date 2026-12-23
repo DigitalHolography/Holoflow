@@ -244,28 +244,92 @@ inline core::GraphSpec contract(const Graph &graph, const std::vector<const Offe
   return result;
 }
 
-inline std::vector<const Offer *> select(const Graph &graph, const std::vector<Offer> &offers) {
-  std::set<Vertex>           used;
-  std::vector<const Offer *> selected;
-  for (const auto &offer : offers) {
-    if (!offer.rejection.empty() || !matches_boundary(graph, offer) ||
-        std::ranges::any_of(offer.nodes, [&](auto v) {
-          return used.contains(v) || graph[v].on_change ||
-                 !graph[v].infer.requires_semi_constant_inputs.empty();
-        }))
-      continue;
-    selected.push_back(&offer);
-    auto                candidate = contract(graph, selected);
-    std::vector<Vertex> order;
-    try {
-      boost::topological_sort(candidate, std::back_inserter(order));
-    } catch (const boost::not_a_dag &) {
-      selected.pop_back();
-      continue;
-    }
-    used.insert(offer.nodes.begin(), offer.nodes.end());
+// Check the quotient directly, without copying recipes or tensor descriptors.
+// GraphPlan has dense vertex indices. Use each group's first vertex as the
+// representative, then link its members for Kahn's outgoing-edge walk.
+inline bool acyclic_quotient(const Graph &graph, std::span<const Offer *const> selected) {
+  if (selected.empty())
+    return true;
+  const auto          size = num_vertices(graph);
+  std::vector<Vertex> owner(size), first(size, size), next(size);
+  for (auto v : boost::make_iterator_range(vertices(graph)))
+    owner[v] = v;
+  for (auto *offer : selected)
+    for (auto v : offer->nodes)
+      owner[v] = offer->nodes.front();
+
+  std::vector<Vertex> ready;
+  std::vector<size_t> incoming(size, 0);
+  // Parallel edges are counted on both passes. Deduplicating input bindings
+  // changes their multiplicity but never the existence of a dependency.
+  for (auto e : boost::make_iterator_range(edges(graph))) {
+    auto from = owner[source(e, graph)], to = owner[target(e, graph)];
+    if (from != to)
+      ++incoming[to];
   }
+  size_t remaining = 0;
+  for (auto v : boost::make_iterator_range(vertices(graph))) {
+    next[v]         = first[owner[v]];
+    first[owner[v]] = v;
+    if (v == owner[v]) {
+      ++remaining;
+      if (!incoming[v])
+        ready.push_back(v);
+    }
+  }
+  while (!ready.empty()) {
+    auto group = ready.back();
+    ready.pop_back();
+    --remaining;
+    for (auto v = first[group]; v != size; v = next[v])
+      for (auto e : boost::make_iterator_range(out_edges(v, graph))) {
+        auto to = owner[target(e, graph)];
+        if (group != to && --incoming[to] == 0)
+          ready.push_back(to);
+      }
+  }
+  return remaining == 0;
+}
+
+// A provider may compare several priorities over the same immutable offers.
+// Every order must pass the same boundary, conflict and quotient-DAG checks.
+inline std::vector<const Offer *> select_ordered(const Graph &graph,
+                                                 std::span<const Offer *const> priority) {
+  auto greedy = [&](bool incremental) {
+    std::vector<bool>          used(num_vertices(graph));
+    std::vector<const Offer *> selected;
+    for (auto *offer : priority) {
+      if (!offer->rejection.empty() ||
+          std::ranges::any_of(offer->nodes, [&](auto v) {
+            return v >= used.size() || used[v] || graph[v].on_change ||
+                   !graph[v].infer.requires_semi_constant_inputs.empty();
+          }) || !matches_boundary(graph, *offer))
+        continue;
+      selected.push_back(offer);
+      if (incremental && !acyclic_quotient(graph, selected)) {
+        selected.pop_back();
+        continue;
+      }
+      for (auto v : offer->nodes)
+        used[v] = true;
+    }
+    return selected;
+  };
+  // In a source DAG every prefix cycle contains a contracted group. Later,
+  // disjoint contractions cannot absorb that group, so the cycle survives.
+  // Only a cyclic final cover needs replay with per-offer rejection.
+  auto selected = greedy(false);
+  if (!acyclic_quotient(graph, selected))
+    return greedy(true);
   return selected;
+}
+
+inline std::vector<const Offer *> select(const Graph &graph, const std::vector<Offer> &offers) {
+  std::vector<const Offer *> priority;
+  priority.reserve(offers.size());
+  for (const auto &offer : offers)
+    priority.push_back(&offer);
+  return select_ordered(graph, priority);
 }
 
 inline std::optional<core::GraphSpec> lower(const Graph &graph, const core::Registry &registry) {

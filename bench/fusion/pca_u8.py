@@ -77,8 +77,12 @@ def resident(gpu, recorded):
                 info["stages"][-1].get("backend") != expected or
                 (expected and any(s["kind"] == "numpy.astype" for s in info["stages"]))):
             raise RuntimeError(f"Unexpected {name} path: {info}, {program.fallback}")
+        algorithm = info["stages"][-1].get("algorithm", "source SGEMM")
+        if expected and algorithm != ("wide integer" if expected == "cuda-u8-gram" else "FP32 FMA"):
+            raise RuntimeError(f"Unexpected standalone implementation: {info}")
         programs[name], outputs[name] = program, out
-        results[name] = dict(samples_us=[], checks={}, evidence=info)
+        results[name] = dict(samples_us=[], checks={}, evidence=info,
+                             scope="standalone product", algorithm=algorithm)
 
     # Charge the shared conversion only to the baseline Gram.
     cast = op("real", "astype", "raw", target="F32", strategy="Real")
@@ -150,7 +154,14 @@ def idle():
 def compare(cfg, folder, recorded):
     gpu = load_gpu(ROOT / "build/msvc-multi/bench/fusion/Release")
     sources = [Path(__file__), ROOT / "src/numpy/u8_product.cu", ROOT / "src/numpy/optimizer.cc",
-               ROOT / "src/numpy/linalg.cu", ROOT / "src/python/bindings.cc",
+               ROOT / "src/numpy/linalg.cu", ROOT / "src/numpy/elementwise.cu",
+               ROOT / "src/numpy/arrays.cu",
+               ROOT / "src/holoflow/include/holoflow/core/tensor_transport.hh",
+               ROOT / "src/holoflow/include/holoflow/runtime/throughput.hh",
+               ROOT / "src/holoflow/include/holoflow/runtime/latency.hh",
+               ROOT / "src/holotask/include/holotask/asyncs/batch_queue.hh",
+               ROOT / "src/holotask/include/holotask/syncs/memcpy.hh",
+               ROOT / "src/python/array_collector.hh", ROOT / "src/python/bindings.cc",
                ROOT / "bench/fusion/conditions.py", ROOT / "bench/fusion/compiled_region.hh",
                ROOT / "bench/fusion/nsys_pca_compare.py", ROOT / "bench/fusion/pca_pcie.py",
                Path(pipeline.__file__), Path(recording.__file__),
@@ -191,13 +202,27 @@ def compare(cfg, folder, recorded):
         for i in range(4):
             for name in (names if i % 2 == 0 else reversed(names)):
                 idle()
+                algorithms = {}
+
+                def observe(execution):
+                    observed = execution._get()._cooperative_algorithms
+                    for node, path in execution.cooperative_paths.items():
+                        if path in BACKENDS:
+                            algorithms[path] = observed[node]
+
                 with variant(name), redirect_stdout(StringIO()) as output:
-                    row = measure(cfg, name)
+                    row = measure(cfg, name, observe=observe)
+                row.update(scope="streaming PCA", byte_product_algorithms=algorithms,
+                           spatial_reduction="FFT store magnitude + ordered sum")
                 idle()
                 print(output.getvalue(), file=log, flush=True)
                 selected = {path for path in BACKENDS if f"({path})" in output.getvalue()}
                 if (selected != (BACKENDS if name == "direct" else set()) or
-                        "(cufft2-atomic-sum)" not in output.getvalue() or
+                        set(algorithms) != selected or
+                        (name == "direct" and any(a != "source SGEMM" for a in algorithms.values())) or
+                        "(cufft2-load-store-callbacks)" not in output.getvalue() or
+                        "(cufft2-atomic-sum)" in output.getvalue() or
+                        "(fft2-separate-sum)" in output.getvalue() or
                         ("device_frames" in row["counts"]) != (name == "baseline") or
                         before != worker_log(runner) or
                         not np.isfinite(row["packets_s"]) or row["packets_s"] <= 0 or

@@ -523,7 +523,7 @@ For a performance run, set `prepare_cuda` at the top level and select the export
 
 ```yaml
 prepare_cuda: true
-cooperative_fusion: false
+cooperative_fusion: true
 algebraic_simplification: null
 outputs:
   products: [pca_sum]
@@ -533,7 +533,7 @@ outputs:
   export_perfetto: false
 ```
 
-Set `cooperative_fusion: true` to let the compiler combine compatible operations. The default `false` disables fusion. HoloDoppler disables specialized fusion passes in both modes. The runner reports graph compilation time and lists the backend and original nodes for each cooperative region when enabled. A fallback backend can still execute separate kernels. Use `export_graphs` to inspect the corresponding operations.
+Both passes run by default. Set `cooperative_fusion: false` to disable fusion. An explicit `algebraic_simplification` value still applies independently. The runner reports graph compilation time and lists the backend and original nodes for each cooperative region. A fallback backend can still execute separate kernels. Use `export_graphs` to inspect the corresponding operations.
 
 In the default compiled DOT view, each amber cluster represents one cooperative fusion task. Each operation shows its name, settings, kind, inputs and outputs. Values crossing the cluster boundary keep their tensor and storage IDs. Internal results use the producing operation's name. A `Virtual` shape inside a region describes the planned representation. For example, a callback can index selected bins directly in the temporal FFT buffer. `Physical` shapes on edges between tasks describe the tensors actually passed to their consumers. The DOT source retains the full fusion recipe in a comment.
 
@@ -551,12 +551,12 @@ pipeline:
     components: [0, 16]
 ```
 
-- `temporal_first` forms the real Gram matrix and projects onto the selected eigenvectors. Only those component planes go through Fresnel propagation. With cooperative fusion enabled, the compiler recognizes the spatial FFT followed by a sum of magnitudes over modes. Multiplication by the optional output phase `Qout` interrupts this sequence. Without `Qout`, look for `cufft2-atomic-sum`. It applies the lens on load and sums magnitudes into a cleared output plane on store. Atomic accumulation can change the last bits. The `fft2-separate-sum` fallback runs when callbacks are unavailable.
+- `temporal_first` forms the real Gram matrix and projects onto the selected eigenvectors. Only those component planes go through Fresnel propagation. With cooperative fusion enabled, the spatial FFT can apply the lens on load and store magnitudes on output. The ordered sum over components stays separate. Multiplication by the optional output phase `Qout` adds a second input after the transform, so the FFT must preserve its complex output.
 - `spatial_first` propagates every frame. Look for `cufft2-load-callback`, `cublas-conjugate-output` and `cuda-matmul-transform-reduce` on the 32-frame profile. This path computes the complex Gram matrix and fuses projection through magnitude sum where supported.
 
-Temporal-first PCA converts integer frames to float32 once before the shared `pca_input` queue. Both readers use the same converted packet. For aligned, contiguous 32 × 320 × 512 uint8 packets with 16 selected components, cooperative fusion can instead upload the bytes directly into that queue and let both matrix products read them. Look for `cuda-u8-gram` and `cuda-u8-projection` in the runner output. If either product is ineligible or fusion is off, the single shared conversion remains.
+Temporal-first PCA declares a float32 conversion before the shared `pca_input` queue. The compiler can keep the packet in bytes when every reader supports the conversion. If either product is ineligible or fusion is off, the single shared conversion remains. Inspect the compiled DOT for the actual algorithm on each branch.
 
-The direct path computes exact integer dot products and rounds once to float32 before `eigh`. The projection uses float32 coefficients and accumulation. Rounding can rotate weak eigenvectors. On one [RTX 3090 recording](../../bench/fusion/pca_u8.md), relative L2 differences from the shared conversion were 2.65% for raw images and 0.47% for both averaged and corrected images. Set `cooperative_fusion: false` to use the original Gram computation. This also disables other cooperative optimizations.
+The `cuda-u8-gram` and `cuda-u8-projection` labels identify the input format. The compiler preserves float32 SGEMM rounding before downstream computations such as `eigh`. Rounding a wide integer dot product just once can improve the standalone Gram matrix and still rotate weak eigenvectors. That [earlier implementation](../../bench/fusion/pca_u8.md) changed raw PCA images by 2.65% in relative L2 on one recording. Standalone products and products feeding another computation therefore have different precision requirements.
 
 Both orders use the same ascending eigenvalue indices. The current unpadded Fresnel operator preserves the Gram matrix up to a common scale in exact arithmetic. The earlier [FP32 study](../../bench/fusion/pca_order.md) measured 44.85% higher throughput with temporal-first, with relative L2 differences of 3.42% on the raw sum and 0.61% after flat-field correction.
 
@@ -669,7 +669,7 @@ Set `uint8_ranges: {}` or omit it to download float32. Finite recording and HDF5
 
 ### Export the processing graphs
 
-Set `export_graphs: true` in the YAML's existing `outputs` mapping to save both the traced descriptor graph and the compiled execution graph. For example, a PCA run can use:
+Set `export_graphs: true` in the YAML's existing `outputs` mapping to save a stage overview and the full execution graph. A PCA profile can include the following settings.
 
 ```yaml
 outputs:
@@ -677,7 +677,9 @@ outputs:
   export_graphs: true
 ```
 
-The runner writes the latest graph files directly into `outputs.directory` beside the HDF5 output. Runs sharing an output directory refresh the same four graph files. Per-run diagnostics are also available under `<recording>_graphs/run-*/`. Open `descriptor.svg` for the declared nodes and connections or `compilation_success.svg` for the compiled graph. Each SVG has a matching DOT file. SVG export uses the Graphviz `dot` executable on PATH. Graph export defaults to false.
+Open `stages.svg` first to see the logical computations, including where stages share a kernel. Use `compilation_success.svg` to inspect the execution details. The original `descriptor.svg` still shows the declared nodes and connections before optimization. Each SVG has a matching DOT file. Older compilers export only the two detailed graphs.
+
+The runner refreshes the generated files in `outputs.directory` beside the HDF5 output. Per-run diagnostics are available under `<recording>_graphs/run-*/`. Choose a separate output directory if a graph filename conflicts with an existing file. SVG export uses the Graphviz `dot` executable on PATH. Graph export defaults to false.
 
 Set `outputs.export_perfetto: true` to capture Holoflow compilation and host-side execution during a run. Open `trace_events.perfetto-trace` in the output directory with Perfetto UI. Each successful capture refreshes that file. This option works independently of graph export and requires a Holoflow build with `ENABLE_PERFETTO=ON`.
 `run` shows live input frames/s, output packets/s, and mean latency in interactive terminals. Its final table reports average throughput and packet latency from file-source emission through host readiness, before HDF5 writing. Each complete window counts as one output packet across all selected products.

@@ -14,6 +14,7 @@
 
 #include "ui/pipeline_queue_estimator.hh"
 #include "pipeline/precision_options.hh"
+#include "pipeline/processing/temporal.hh"
 
 #include <algorithm>
 #include <cstddef>
@@ -67,6 +68,7 @@ PipelineQueueEstimate PipelineQueueEstimator::estimate(const pipeline::Settings 
         input_frame);
   if (!raw_early_return && !s.pp_local_pca && !s.pp_spatial_contrast) {
     U64 packets = 1;
+    const bool bytes = bytes_per_pixel == 1 && pipeline::use_byte_products(s, height, width);
     if (pipeline::use_batched_pca(s)) {
       // Editing can temporarily exceed the graph's queue capacity. Clear the
       // estimate until the settings are valid again.
@@ -75,7 +77,7 @@ PipelineQueueEstimate PipelineQueueEstimator::estimate(const pipeline::Settings 
       const auto q = pipeline::batched_pca_queues(s, bytes_per_pixel == 1, height, width);
       packets = q.packets;
       set(ManualQueueIndex::GpuInput, batch_slots(batch, q.stride, q.input_capacity),
-          q.fused ? input_frame : f32_frame);
+          (q.fused || bytes) ? input_frame : f32_frame);
       // The covariance and eigenvector queues both contain square float32 matrices.
       const U64 t = static_cast<U64>(s.time_window);
       set(ManualQueueIndex::TimeFrequencyInput, batch_slots(packets, packets, q.matrix_capacity),
@@ -84,24 +86,31 @@ PipelineQueueEstimate PipelineQueueEstimator::estimate(const pipeline::Settings 
       set(ManualQueueIndex::GpuInput,
           batch_slots(batch, stride, queue_target(s, ManualQueueIndex::GpuInput, U64{16})),
           input_frame);
-      set(ManualQueueIndex::TimeFrequencyInput,
-          batch_slots(U64{1}, U64{1}, queue_target(s, ManualQueueIndex::TimeFrequencyInput, U64{2})),
-          f32_frame * static_cast<U64>((std::max)(1, s.time_window)));
+      if (s.time_method == TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS) {
+        const auto capacity = queue_target(s, ManualQueueIndex::TimeFrequencyInput, U64{2});
+        set(ManualQueueIndex::TimeFrequencyInput, batch_slots(U64{1}, U64{1}, capacity),
+            (bytes ? input_frame : f32_frame) * static_cast<U64>((std::max)(1, s.time_window)));
+      }
     }
     // ---- Time-frequency output shape ----
     const U64 selected_bins = static_cast<U64>((std::max)(1, s.time_z_end - s.time_z_begin));
-    const U64 timing_bins =
-        s.view_3d_cuts
-            ? (s.time_method == TimeMethod::RFFT
-                   ? static_cast<U64>((std::max)(1, s.time_window)) / U64{2} + U64{1}
-                   : window)
-            : selected_bins *
-                  (s.time_method == TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS ? U64{1} : U64{2});
-    const U64 delay      = (window - U64{1}) / U64{2};
-    const U64 dual_cap   = queue_target(s, ManualQueueIndex::TimingDualReader, 2 * packets);
-    const U64 dual_slots = lcm_above(packets, U64{1}, dual_cap + packets + delay + U64{1});
-    // DualReaderBatchQueue allocates one scratch element in addition to its ring buffer.
-    set(ManualQueueIndex::TimingDualReader, dual_slots + U64{1}, f32_frame * timing_bins);
+    const auto band = pipeline::processing::compact_band(s, pixels);
+    const U64 length = static_cast<U64>((std::max)(1, s.time_window));
+    const U64 timing_bins = !band.lookup.empty() ? band.representatives.size()
+        : s.view_3d_cuts ? (s.time_method == TimeMethod::RFFT ? length / 2 + 1 : length)
+                         : selected_bins * (s.time_method == TimeMethod::FFT ? 2 : 1);
+    const U64 timing_frame = s.time_method == TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS
+                                 ? f32_frame : 2 * f32_frame;
+    const auto timing = ManualQueueIndex::TimingDualReader;
+    const U64 capacity = queue_target(s, timing, 2 * packets);
+    if (pipeline::propagate_before_split(s, bytes_per_pixel == 1, height, width)) {
+      set(timing, batch_slots(packets, U64{1}, capacity), timing_frame * timing_bins);
+    } else {
+      const U64 delay = (window - U64{1}) / U64{2};
+      const U64 slots = lcm_above(packets, U64{1}, capacity + packets + delay + U64{1});
+      // DualReaderBatchQueue allocates one scratch element in addition to its ring buffer.
+      set(timing, slots + U64{1}, timing_frame * timing_bins);
+    }
     if (s.autofocus_enabled) {
       set(ManualQueueIndex::AberrationCorrection,
           batch_slots(U64{1}, U64{1},

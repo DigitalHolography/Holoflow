@@ -81,10 +81,11 @@ public:
       throw std::invalid_argument("Throughput interval_ms must be a positive 32-bit integer");
     return {.input_descs   = {inputs[0]},
             .output_descs  = {inputs[0]},
-            .in_place      = {{0, 0}},
+            .in_place      = {{0, 0, true}},
             .owned_inputs  = {false},
             .owned_outputs = {false},
-            .kind          = core::TaskKind::Sync};
+            .kind          = core::TaskKind::Sync,
+            .constness     = core::ConstInferenceState::Mutable};
   }
 
   std::unique_ptr<core::ISyncTask> create(std::span<const core::TDesc> inputs,

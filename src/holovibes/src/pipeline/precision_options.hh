@@ -3,6 +3,7 @@
 #pragma once
 
 #include "settings.hh"
+#include "numpy/detail/u8_product.hh"
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -29,6 +30,23 @@ inline bool use_batched_pca(const Settings &s) {
          s.time_stride == s.time_window && !s.view_3d_cuts;
 }
 
+inline bool use_byte_products(const Settings &s, size_t height, size_t width) {
+  return !s.enable_f16 && s.cooperative_fusion &&
+         s.time_method == TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS &&
+         numpy::detail::prefer_byte_products(s.time_window, height * width);
+}
+
+inline bool propagate_before_split(const Settings &s, bool u8, size_t height, size_t width) {
+  if (!u8 || !use_byte_products(s, height, width) || s.filter_2d || s.autofocus_enabled ||
+      s.view_3d_cuts || s.spacial_method != SpacialMethod::FRESNEL_DIFFRACTION ||
+      s.pp_spatial_contrast || s.pp_registration || s.recording_method == RecordingMethod::PROCESSED ||
+      s.time_z_begin < 0 || s.time_z_begin >= s.time_z_end || s.time_z_end > s.time_window)
+    return false;
+  const auto packets = use_batched_pca(s) ? BatchedPcaQueues::packets : 1;
+  return numpy::detail::supports_weighted_fft2_product(
+      packets, s.time_window, s.time_z_end - s.time_z_begin, height, width);
+}
+
 inline BatchedPcaQueues batched_pca_queues(const Settings &s, bool u8, size_t height,
                                            size_t width) {
   constexpr int packets = BatchedPcaQueues::packets;
@@ -39,7 +57,7 @@ inline BatchedPcaQueues batched_pca_queues(const Settings &s, bool u8, size_t he
   };
   // Retain input for the projection reader while the Gram and eigenvector queues fill.
   const int stride = packets * s.time_window;
-  const bool fused = enable_f16_pca && !s.fresnel_use_numpy &&
+  const bool fused = s.enable_f16 && enable_f16_pca &&
                      s.spacial_method == SpacialMethod::FRESNEL_DIFFRACTION &&
                      s.moment_type == MomentType::M0 && (!s.filter_2d || enable_f16_filter2d) &&
                      u8 && s.time_window == 32 && height == 320 && width == 512 &&

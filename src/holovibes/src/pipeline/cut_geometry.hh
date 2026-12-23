@@ -29,17 +29,20 @@ struct Band {
 /// time transform output. Maps clicks in the XY, XZ and YZ views to View bands.
 class CutGeometry {
 public:
-  CutGeometry(int depth, int height, int width);
+  CutGeometry(int depth, int height, int width, bool mirror_z = false);
 
   /// Restrict `band` to [0, extent), keeping at least one plane.
   [[nodiscard]] Band clamp(Band band, int extent) const;
   /// Band of `width_cells` planes centred on the normalized position in [0, 1].
   [[nodiscard]] Band centred(double normalized, int width_cells, int extent) const;
+  [[nodiscard]] Band centred_z(double normalized, int width_cells) const;
   /// `band` grown (positive `delta`) or shrunk by `delta` planes around its centre, kept inside
   /// [0, extent) and at least one plane wide.
   [[nodiscard]] Band resized(Band band, int delta, int extent) const;
 
   [[nodiscard]] int depth() const { return depth_; }
+  [[nodiscard]] int selectable_depth() const { return mirror_z_ ? depth_ / 2 : depth_; }
+  [[nodiscard]] bool mirror_z() const { return mirror_z_; }
   [[nodiscard]] int height() const { return height_; }
   [[nodiscard]] int width() const { return width_; }
 
@@ -49,6 +52,7 @@ private:
   int depth_;
   int height_;
   int width_;
+  bool mirror_z_;
 };
 
 } // namespace holovibes::pipeline

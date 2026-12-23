@@ -59,16 +59,16 @@ GraphVisualizerWidget::GraphVisualizerWidget(QWidget *parent) : QWidget(parent) 
   fit_button->setToolTip(tr("Fit the complete graph in the panel."));
   toolbar->addWidget(fit_button);
   reload_button_ = new QToolButton(this);
+  reload_button_->setObjectName(QStringLiteral("reloadPipelineGraph"));
   reload_button_->setText(tr("Reload"));
   reload_button_->setToolTip(tr("Regenerate the pipeline graph with the current preferences."));
-  reload_button_->setEnabled(false);
   toolbar->addWidget(reload_button_);
   auto *open_button = new QToolButton(this);
   open_button->setText(tr("Open…"));
   open_button->setToolTip(tr("Open a Graphviz DOT file."));
   toolbar->addWidget(open_button);
   toolbar->addStretch();
-  status_ = new QLabel(tr("Select a pipeline graph or open a DOT file."), this);
+  status_ = new QLabel(tr("Reload the current pipeline graph or open a DOT file."), this);
   toolbar->addWidget(status_);
   layout->addLayout(toolbar);
 

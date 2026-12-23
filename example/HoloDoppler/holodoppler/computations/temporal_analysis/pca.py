@@ -18,7 +18,8 @@ from holodoppler.runtime.bindings import load_holoflow
 
 from .basis import projection_inputs
 
-hnp = load_holoflow().numpy
+hf = load_holoflow()
+hnp = hf.numpy
 
 
 # -------------------------------------------------------------------------------------------------
@@ -30,7 +31,9 @@ def project_frames(frames, components, *, queue_packets=2):
     """Project real sensor frames onto the selected modes, producing (mode, y, x)."""
     samples, vectors = projection_inputs(frames, queue_packets=queue_packets)
     start, end = components
-    projected = vectors[:, start:end].T @ samples
+    # Keep ordinary SGEMM rounding unless this product joins a weighted FFT.
+    projected = hf._graph.operation("Matmul", (vectors[:, start:end].T, samples),
+                                    {"math_mode": "default", "_allow_product_fft_rounding": True})
     return projected.reshape((end - start, *frames.shape[-2:]), copy=False)
 
 

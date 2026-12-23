@@ -68,7 +68,7 @@ def validate(cfg, name):
             return {key: f[key][:] for key in f}
 
 
-def measure(cfg, name):
+def measure(cfg, name, *, observe=None):
     # Keep the runner's timing thread, warm-up, downloads and stop behavior.
     # Take snapshots in place of profiler calls so collection adds no overhead.
     snapshots = []
@@ -76,6 +76,9 @@ def measure(cfg, name):
 
     @contextmanager
     def window(native, execution, config):
+        if observe is not None:
+            observe(execution)
+
         def mark():
             snapshots.append(execution.progress())
         with patch.object(native, "_profiler_start", mark), patch.object(native, "_profiler_stop", mark):

@@ -90,6 +90,10 @@ private:
   AtomicSum atomic_sum_ = AtomicSum::OptIn;
 };
 
+namespace fusion {
+std::unique_ptr<Host> make_array_fft2_host();
+}
+
 class IFFT2Factory : public holoflow::core::ISyncTaskFactory {
 public:
   holoflow::core::InferResult infer(std::span<const holoflow::core::TDesc> input_descs,

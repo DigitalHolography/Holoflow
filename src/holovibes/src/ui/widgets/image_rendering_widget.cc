@@ -258,7 +258,7 @@ void ImageRenderingWidget::update_time_window_limits() {
   const bool           temporal_lscsi = time_transform_combo_->currentText() == kLscsi3D;
   const QSignalBlocker blocker(time_window_spin_);
   time_window_spin_->setRange(temporal_lscsi           ? 3
-                              : is_local_pca_enabled() ? 2
+                              : is_local_pca_enabled() || get_time_transform() == kFft ? 2
                                                        : 1,
                               temporal_lscsi ? max_temporal_lscsi_frames_ : kLargeSpinMax);
 }
@@ -561,6 +561,8 @@ void ImageRenderingWidget::setup_ui() {
   ++row;
 
   add_spin_row("Time Window:", time_window_spin_, 1, kLargeSpinMax, 32);
+  // A partial window value would prematurely shrink the selected frequency band.
+  time_window_spin_->setKeyboardTracking(false);
   time_window_spin_->setToolTip(
       tr("Number of consecutive frames in each temporal-transform window. LSCI (3D) uses this "
          "as its temporal window; LSCI (2D) ignores it."));

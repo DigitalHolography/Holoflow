@@ -86,10 +86,14 @@ def _fft(a, n, axis, norm, inverse, node_id):
 
 
 def fft2(a, *, axes=(-2, -1), norm=None, prefer_fp16=False, allow_atomic_sum=None, node_id=None):
-    """Transform the last two axes, with optional FP16 compute.
+    """Transform the last two axes.
 
-    NumPy cooperative fusion can combine a leading sum with the FFT store.
-    Pass allow_atomic_sum=False to disable unordered atomic accumulation.
+    The ordinary transform uses single precision. The prefer_fp16 hint
+    applies only to the legacy specialized FFT path.
+
+    By default a leading sum retains its normal reduction order. Set
+    allow_atomic_sum=True to permit an unordered FFT store reduction where
+    supported. This may change rounding or overflow near the float32 limit.
     """
     return _complex_fft(a, axes, norm, False, prefer_fp16, node_id, allow_atomic_sum)
 
@@ -100,6 +104,8 @@ def ifft2(a, *, axes=(-2, -1), norm=None, node_id=None):
 
 
 def _complex_fft(a, axes, norm, inverse, prefer_fp16, node_id, allow_atomic_sum=None):
+    if allow_atomic_sum is not None and type(allow_atomic_sum) is not bool:
+        raise TypeError("allow_atomic_sum must be a bool or None")
     a._require_forward_strides("numpy.fft.ifft2" if inverse else "numpy.fft.fft2")
     rank = len(a.shape)
     axes = range(rank) if axes is None else axes
@@ -114,7 +120,7 @@ def _complex_fft(a, axes, norm, inverse, prefer_fp16, node_id, allow_atomic_sum=
         a = a.astype(_native.DType.complex64)
     return operation(
         "FFT2", (a,), {"axes": [-2, -1], "inverse": inverse, "norm": norm,
-                        **({"allow_atomic_sum": bool(allow_atomic_sum)} if allow_atomic_sum is not None else {}),
+                        **({"allow_atomic_sum": allow_atomic_sum} if allow_atomic_sum is not None else {}),
                         **({"prefer_fp16": True} if prefer_fp16 else {})}, node_id
     )
 

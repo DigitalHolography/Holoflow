@@ -11,8 +11,9 @@ import holoflow as hf
 
 MODES = {
     "decomposed": {"fuse_tasks": False},
-    "cooperative": {"cooperative_fusion": True, "fuse_specialized_fft": False},
-    "compiled": {"cooperative_fusion": True},
+    "cooperative": {"cooperative_fusion": True, "algebraic_simplification": False,
+                    "fuse_specialized_fft": False},
+    "compiled": {"cooperative_fusion": True, "algebraic_simplification": True},
     "manual": {"fuse_tasks": False},
 }
 OPTICS = {"lambda": 852e-9, "z": 0.492, "dx": 20e-6, "dy": 20e-6}

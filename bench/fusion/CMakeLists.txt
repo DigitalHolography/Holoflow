@@ -11,7 +11,7 @@ target_include_directories(fusion_study_common PRIVATE ${PROJECT_SOURCE_DIR}/src
 target_compile_definitions(fusion_study_common PRIVATE FUSION_CUFFTDX_VERSION="${cufftdx_VERSION}")
 set_target_properties(fusion_study_common PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)
 
-add_library(fusion_study_dx OBJECT fresnel_dx.cu bidirectional.cu)
+add_library(fusion_study_dx OBJECT fresnel_dx.cu bidirectional.cu pca_chirp_dx.cu)
 target_link_libraries(fusion_study_dx PRIVATE curaii cufftdx::cufftdx)
 math(EXPR fusion_dx_sm "${FRESNEL_BENCH_CUDA_ARCH} * 10")
 target_compile_definitions(fusion_study_dx PRIVATE FUSION_DX_SM=${fusion_dx_sm})
@@ -42,6 +42,8 @@ endif()
 if(ENABLE_TESTING)
     add_test(NAME FusionCorpus COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_corpus.py")
     set_tests_properties(FusionCorpus PROPERTIES LABELS fast)
+    add_test(NAME FusionPlayground COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_playground.py")
+    set_tests_properties(FusionPlayground PROPERTIES LABELS fast)
     add_test(NAME FusionCooperativeHosts COMMAND Python3::Interpreter
         "${CMAKE_CURRENT_SOURCE_DIR}/test_hosts.py" "$<TARGET_FILE_DIR:_fusion_gpu>")
     set_tests_properties(FusionCooperativeHosts PROPERTIES LABELS gpu TIMEOUT 180

@@ -104,7 +104,7 @@ class RunConfig(Config):
     acquisition: Acquisition
     pipeline: FastPipeline | OCTPipeline
     prepare_cuda: StrictBool = Field(False, description="Run CUDA benchmark preparation after compilation and before processing the recording.")
-    cooperative_fusion: StrictBool = Field(False, description="Enable cooperative compiler fusion. Specialized fusion passes are always disabled in HoloDoppler.")
+    cooperative_fusion: StrictBool = Field(True, description="Enable cooperative compiler fusion. Specialized fusion passes are always disabled in HoloDoppler.")
     algebraic_simplification: StrictBool | None = Field(None, description="Simplify tensor algebra before fusion. Null follows cooperative_fusion.")
     steady_state: StrictBool = Field(False, description="Loop complete packets until Ctrl+C or the end of Nsight capture. Automatically disables HDF5 output.")
     nsight: Nsight = Field(default_factory=Nsight)

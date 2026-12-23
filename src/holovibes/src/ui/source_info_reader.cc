@@ -15,6 +15,7 @@
 #include "ui/source_info_reader.hh"
 
 #include "holofile/holofile.hh"
+#include "pipeline/camera_frame.hh"
 
 #include <cstdint>
 #include <format>
@@ -60,7 +61,7 @@ SourceInfo read_camera_source_info(const std::filesystem::path &path, const QStr
 
   const auto  config = nlohmann::json::parse(file);
   const auto &camera = config.at(camera_config_key(camera_type));
-  SourceInfo  info{camera.at("Width").get<int>(), camera.at("Height").get<int>()};
+  SourceInfo  info{camera.at("Width").get<int>(), pipeline::camera_frame_height(camera)};
   info.camera_batch_size = camera.value("BufferPartCount", 1);
   info.bits_per_pixel    = camera.value("PixelFormat", std::string("Mono8")) == "Mono8"
                                ? kMono8BitsPerPixel

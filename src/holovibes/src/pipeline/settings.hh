@@ -96,6 +96,7 @@ struct Settings {
   // Advanced
   std::array<int, kManualQueueDepthCount> manual_queue_depths{};
   int                                     time_accumulation;
+  bool                                    enable_f16 = true;
 
   // Import
   ImportSource          import_source;
@@ -114,7 +115,8 @@ struct Settings {
   float         spacial_z;
   float         pixel_pitch_x       = 20e-6f; ///< Column spacing in metres.
   float         pixel_pitch_y       = 20e-6f; ///< Row spacing in metres.
-  bool          fresnel_use_numpy   = false;  ///< Use the graph-composed CUDA NumPy Fresnel path.
+  bool          algebraic_simplification = true;
+  bool          cooperative_fusion       = true;
   bool          asp_padding_enabled = false;
   int           asp_padded_width    = 1024;
   int           asp_padded_height   = 1024;
@@ -252,5 +254,13 @@ bool only_cut_ranges_changed(const Settings &before, const Settings &after);
 /// Number of planes along the time transform output axis, which is the depth axis of the 3D cuts:
 /// the frequency bins of an FFT or RFFT, or the components of a Global PCA.
 int time_transform_depth(const Settings &settings);
+
+/// Exclusive end of a user-selected band. FFT adds its mirrored interval
+/// separately, while RFFT includes the last one-sided coefficient.
+inline int time_band_end(TimeMethod method, int window) {
+  if (method == TimeMethod::FFT)
+    return window / 2;
+  return method == TimeMethod::RFFT ? window / 2 + 1 : window;
+}
 
 } // namespace holovibes::pipeline

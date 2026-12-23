@@ -4,12 +4,88 @@
 #include "holoflow/runtime/diagnostics.hh"
 #include "../logger.hh"
 #include "diagnostics_file_writer.hh"
+#include "holoflow/core/cooperative_fusion.hh"
+#include "holoflow/runtime/compiler.hh"
 #include "holoflow/runtime/tracing.hh"
 #include <memory>
 
 namespace holoflow::runtime {
 
 void flush_diagnostics() { section_diagnostics_file_writer().flush(); }
+
+void detail::precompile_failure(const std::filesystem::path &log_dir, bool source_available) noexcept {
+  if (log_dir.empty())
+    return;
+  try {
+    auto phase = source_available ? "Compiler configuration" : "Graph construction";
+    section_diagnostics_file_writer().submit(
+        log_dir / "plan_selection.json", {{"status", "failed"}, {"failure_pass", phase},
+                                          {"forms", nlohmann::json::array()}, {"fusion_trials", 0}});
+    if (!source_available)
+      section_diagnostics_file_writer().submit_text(log_dir / "stages.dot", [] {
+        return "digraph holoflow_graph { label=\"Graph construction failed\"; }\n";
+      });
+  } catch (...) {
+    // Keep the original application error.
+  }
+}
+
+detail::StageRegions detail::stage_regions(const GraphPlan &graph) {
+  StageRegions regions;
+  for (auto v : boost::make_iterator_range(vertices(graph))) {
+    const auto &node = graph[v].spec;
+    if (node.kind != "CooperativeFusion")
+      continue;
+    auto &sources = regions[node.name];
+    auto  notes = node.settings.find("annotations");
+    for (const auto &entry : node.settings.at("absorbed")) {
+      const auto &member = entry.get_ref<const std::string &>();
+      if (notes != node.settings.end() && notes->contains("origins") &&
+          notes->at("origins").contains(member)) {
+        for (const auto &source : notes->at("origins").at(member))
+          sources.push_back(source.get<std::string>());
+      } else {
+        sources.push_back(member);
+      }
+    }
+  }
+  return regions;
+}
+
+void detail::dump_stages_async(const std::filesystem::path &log_dir, const core::GraphSpec &source,
+                               const StageLabels &labels,
+                               const core::GraphSpecDumpPreferences &preferences,
+                               const CompilerOutput *compiled) {
+  if (log_dir.empty())
+    return;
+  // The writer only needs source names and edges. Omit settings, which can
+  // contain entire constant arrays, and never capture live tasks.
+  auto graph = std::make_shared<core::GraphSpec>();
+  for (auto v : boost::make_iterator_range(vertices(source)))
+    add_vertex(core::NodeSpec{source[v].name, source[v].kind, {}}, *graph);
+  for (auto edge : boost::make_iterator_range(edges(source)))
+    add_edge(boost::source(edge, source), target(edge, source), source[edge], *graph);
+  StageRegions regions;
+  StagePaths paths;
+  if (compiled) {
+    regions = stage_regions(compiled->graph);
+    for (auto v : boost::make_iterator_range(vertices(compiled->graph))) {
+      const auto &node = compiled->graph[v].spec;
+      if (node.kind != "CooperativeFusion")
+        continue;
+      auto task = compiled->resources.tasks.find(node.name);
+      if (task != compiled->resources.tasks.end())
+        if (auto *path = dynamic_cast<const core::fusion::ExecutionPath *>(task->second.get()))
+          paths.emplace(node.name, path->execution_path());
+    }
+  }
+  section_diagnostics_file_writer().submit_text(
+      log_dir / "stages.dot", [graph, labels, preferences, regions = std::move(regions),
+                                paths = std::move(paths)] {
+        return stages_dot(*graph, labels, regions, paths, preferences);
+      });
+}
+
 namespace {
 void submit_json(const std::filesystem::path           &path,
                  std::shared_ptr<const core::GraphSpec> snapshot) {

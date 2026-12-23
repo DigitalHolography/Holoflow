@@ -4,6 +4,7 @@
 """Independent spatial-first SVD oracle and packet replay checks."""
 
 from contextlib import nullcontext
+import json
 from pathlib import Path
 import struct
 
@@ -115,15 +116,17 @@ def test_linear_spectra_replay(tmp_path, hf, monkeypatch):
     assert {(case, algebra) for case in cases for algebra in (False, True)} <= observed
 
 
-@pytest.mark.parametrize("n,mode,centered,extra,selected", [
-    (32, "number_of_values", True, False, True),
-    (64, "energy_fraction", True, False, True),
-    (32, "number_of_values", True, True, False),
-    (64, "number_of_values", True, True, False),
-    (32, "number_of_values", False, False, False),
-    (16, "number_of_values", True, False, False),
+@pytest.mark.parametrize("n,mode,centered,extra,continuous,selected", [
+    (32, "number_of_values", True, False, True, True),
+    (64, "energy_fraction", True, False, True, True),
+    (32, "number_of_values", True, False, False, False),
+    (64, "energy_fraction", True, False, False, False),
+    (32, "number_of_values", True, True, True, False),
+    (64, "number_of_values", True, True, True, False),
+    (32, "number_of_values", False, False, True, False),
+    (16, "number_of_values", True, False, True, False),
 ])
-def test_svd_pipeline_dispatch(tmp_path, hf, n, mode, centered, extra, selected):
+def test_svd_pipeline_dispatch(tmp_path, hf, n, mode, centered, extra, continuous, selected):
     from holodoppler.pipeline import build_pipeline
 
     raw = np.zeros((n, 5, 7), np.uint8)
@@ -133,6 +136,8 @@ def test_svd_pipeline_dispatch(tmp_path, hf, n, mode, centered, extra, selected)
     data = profiles()["fast_fft"].model_dump(mode="json")
     data["input"]["path"] = str(source)
     data["pipeline"]["postprocessing"] = {}
+    if continuous:
+        data["outputs"] = dict(products=["moment0", "moment1", "moment2"])
     data["pipeline"]["partitioning"]["window_size"] = n
     data["pipeline"]["temporal_analysis"].update(
         svd=dict(mode=mode, threshold=4, remove_dc=centered),
@@ -146,6 +151,7 @@ def test_svd_pipeline_dispatch(tmp_path, hf, n, mode, centered, extra, selected)
     transform, = (node for node in nodes.values() if node["type"] == "numpy.fft.fft")
     assert transform["params"]["axis"] == 0
     assert any(node["type"] == "numpy.take" for node in nodes.values())
+    assert ("flatfield_divide" in nodes) == (not continuous)
     for fusion, algebra in [(False, False), (False, True), (True, False), (True, True)]:
         cfg.cooperative_fusion = fusion
         cfg.algebraic_simplification = algebra
@@ -156,14 +162,36 @@ def test_svd_pipeline_dispatch(tmp_path, hf, n, mode, centered, extra, selected)
             assert ("cuda-reduce-broadcast" in paths) == (fusion and centered)
             hf._native.flush_diagnostics()
             dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
-            assert ("Fourier rows" in dot) == (algebra and selected)
+            if not continuous:
+                # The zero-denominator decision sees the source spectrum
+                # even if a small floating-point difference could flip it.
+                assert "cufft-f32-load" not in paths
+                if algebra:
+                    assert "Source FFT order | downstream decision" in dot
             if algebra and selected:
-                coefficient, = (line for line in dot.splitlines() if "Fourier rows" in line)
-                assert "Constant (runs once per scheduler)" in coefficient
+                # The optical transfer and frequency weights can amplify
+                # cancellation in the projected temporal spectrum.
+                assert "DFT rows blocked | unbounded projection consumer" in dot
+            if algebra and selected and fusion:
+                report = json.loads((execution.artifacts.directory / "plan_selection.json").read_text())
+                prices = {f["label"]: (f["launches"], f["bytes"]) for f in report["forms"]}
+                # Blocking the DFT rows leaves just the unchanged temporal
+                # transform. Its independent F32 load can still be hosted.
+                assert report["selected"] == "heuristic"
+                assert report["pruned"]["original"] == "unchanged"
+                assert report["fusion_trials"] == 1
+                assert prices == {"heuristic": (17, 101972) if n == 32 else (25, 297580)}
+                assert report["forms"][0]["regions"] == (4 if n == 32 else 7)
+                assert report["launch_bytes"] == 1 << 20
+                for form in report["forms"]:
+                    assert form["score"] == form["bytes"] + (form["launches"] << 20)
+                assert "cufft-f32-load" in paths
+            assert "Fourier rows" not in dot
 
 
 @pytest.mark.parametrize("export", [False, True])
-def test_shared_projection_replay(tmp_path, hf, export):
+@pytest.mark.parametrize("fusion", [False, True])
+def test_shared_projection_replay(tmp_path, hf, export, fusion):
     from holodoppler.computations.temporal_analysis.fft import select_bins, temporal_fft
 
     hnp = hf.numpy
@@ -189,11 +217,19 @@ def test_shared_projection_replay(tmp_path, hf, export):
             return result, hf.sinks.numpy(hf.batch_queue(hnp.copy(projected), 64, 32, 32))
         return result
 
-    with hf.trace(graph).compile(tmp_path, capture=False, cooperative_fusion=True,
-                                 fuse_specialized_tasks=False) as execution:
+    with hf.trace(graph).compile(tmp_path, capture=False, cooperative_fusion=fusion,
+                                 algebraic_simplification=True, fuse_specialized_tasks=False) as execution:
         hf._native.flush_diagnostics()
         dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
-        assert ("Fourier rows" in dot) == (not export)
+        assert ("Fourier rows" in dot) == (not fusion)
+        if not fusion:
+            coefficient, = (line for line in dot.splitlines() if "Fourier rows" in line)
+            assert "Constant (runs once per scheduler)" in coefficient
+        else:
+            report = json.loads((execution.artifacts.directory / "plan_selection.json").read_text())
+            prices = {f["label"]: f["score"] for f in report["forms"]}
+            assert report["selected"] == "original"
+            assert prices["original"] < prices["heuristic"]
         execution.start()
         actual = execution.result()
     centered = raw.astype(np.float64) - raw.mean(axis=1, keepdims=True)

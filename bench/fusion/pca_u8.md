@@ -4,6 +4,25 @@
 
 The Python example places one float32 conversion before the multi-reader queue. The compiler can keep the packet in bytes when every reader absorbs the conversion. The [queue examples](README.md#shared-conversions-and-linear-maps) compare 15 and 16 modes with fusion enabled and disabled. The historical control in this study adds an upload queue to reproduce the original two-queue schedule. That queue owns its output, so the shared cast must remain between the queues.
 
+## Gram precision
+
+The backend label `cuda-u8-gram` identifies the input format. The current
+standalone Gram product uses a wide integer accumulator. The standalone
+projection uses float32 fused multiply-adds. Downstream operations that
+require source rounding normally retain float32 SGEMM with a private
+conversion buffer. The Holovibes F32 PCA graph opts into direct rounding
+on its two matrix products using `allow_u8_rounding`. This allows the
+Gram result to feed the eigensolver without allocating a float32 sample
+matrix. Check both the algorithm and the absence of `source_rounding`
+and `scratch_bytes` before claiming the conversion was eliminated. The
+study records the standalone algorithm in `resident.json` and the algorithms
+of each streaming run in `measurements.jsonl`. Check the compiled DOT
+annotation for the implementation on each branch.
+
+The timings and image differences below describe the historical streaming
+implementation with integer accumulation on the Gram path. A current PCA run
+needs a fresh throughput comparison with its own rounding behavior.
+
 ## Historical decision
 
 The integrated U8 kernels increased median HoloDoppler throughput by **6.20%**

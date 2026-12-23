@@ -128,16 +128,17 @@ Device queues hand off CAO diagnostics before copying them to host, so those
 transfers run in separate sections from the correction CUDA graph.
 
 The demo's `holography_demo/slope_ops.py` composes Shack-Hartmann slope recovery
-and Zernike fitting from NumPy-like array operations. The compiler fuses the
-complete regions into the CUDA implementations by default, including bounded FFT batches for
-full-pairwise recovery. Use `fuse_tasks=False` on graph compilation or
-`hf.benchmark` to run the array operations directly. Consuming an intermediate
-from either region prevents that region from fusing as a whole.
+and Zernike fitting from NumPy-like array operations. Ordinary traces use
+the shared compiler's algebraic simplification and cooperative fusion.
+Use `fuse_tasks=False` on graph compilation or `hf.benchmark` to run
+the array operations directly. Check the execution graph for the kernels
+selected with the requested exports and layouts.
 
 The demo also expresses the radial spatial filter as FFT, spectral multiply,
 and inverse FFT. Use `hf.filter2d_decomposed` for the same composition with
-real or complex device tensors. With fusion enabled, eligible graphs use
-the native filter, including its normalized FP16 path.
+real or complex device tensors. The ordinary compiler plans these individual
+operations. Only legacy traces can select the specialized native filter and
+its normalized FP16 path.
 
 Set `graph.enabled: true` to save the declarative and compiled DOT files and
 a local HTML report for each graph with a **Copy DOT** button. The demo prints
@@ -267,13 +268,13 @@ Native diagnostic background write failures retain the existing warning behavior
 
 ## FFT task fusion
 
-Python compilation automatically lowers eligible Multiply, FFT2, and Abs
-chains using a constant complex device lens. FP32 uses cuFFT callbacks.
-With `fft2(..., prefer_fp16=True)`, SM120 can also absorb a following
-component mean for 320-by-512 inputs. The traced graph shows the primitive
-operations and the compiled graph reports the fused task. Use
-`fuse_tasks=False` on `Graph.compile()` or `benchmark()` to run the original
-graph. The precision preference uses FP32 when fusion is unavailable.
+The spatial FFT can consume a complex device lens on load and store
+magnitudes on output through cuFFT callbacks. An ordered batch sum
+stays separate unless the trace explicitly allows atomic accumulation.
+The traced graph shows the primitive operations and the compiled graph
+reports the actual backend. Use `fuse_tasks=False` on `Graph.compile()`
+or `benchmark()` to run the original graph. Check the selected precision
+in the execution graph when comparing measurements across devices.
 
 ## CUDA runtime compilation cache
 

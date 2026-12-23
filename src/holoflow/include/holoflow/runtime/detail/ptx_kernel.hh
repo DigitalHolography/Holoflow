@@ -5,6 +5,7 @@
 #include "curaii/cuda.hh"
 #include "curaii/nvrtc.hh"
 #include "holoflow/runtime/detail/nvrtc_cache.hh"
+#include "holoflow/runtime/detail/runtime_assets.hh"
 #include <cuda.h>
 #include <map>
 #include <mutex>
@@ -45,11 +46,8 @@ inline std::shared_ptr<PtxKernel> compile_map(const std::string &source,
   cudaDeviceProp prop{};
   CUDA_CHECK(cudaGetDevice(&device));
   CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
-  const char *root = std::getenv("CUDA_PATH");
-  if (!root)
-    throw std::runtime_error("Set CUDA_PATH to the CUDA toolkit directory");
   const std::vector<std::string> options = {
-      std::string("-I") + root + "/include",
+      "-I" + cuda_include_directory().string(),
       "-arch=compute_" + std::to_string(prop.major) + std::to_string(prop.minor), "--fmad=false"};
   NvrtcCache disk("fusion-ptx", source, options, entry);
   auto       code     = disk.read();

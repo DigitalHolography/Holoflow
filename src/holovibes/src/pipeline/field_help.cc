@@ -91,11 +91,12 @@ constexpr auto kLocalPcaRankConstraints                = std::to_array<const cha
 });
 constexpr auto kTimeZBeginConstraints                  = std::to_array<const char *>({
     "Defines the start of the selected temporal-frequency range.",
-    "Must stay within the current time transform output.",
+    "FFT mirrors this band automatically. Choose the starting bin in the first half.",
 });
 constexpr auto kTimeZEndConstraints                    = std::to_array<const char *>({
     "Defines the end of the selected temporal-frequency range.",
-    "Must be strictly greater than Z start and within the current time transform output.",
+    "Width must be positive. Z + Width cannot exceed half the time window for FFT, or half "
+    "the window plus one for RFFT.",
 });
 constexpr auto kView3DCutsConstraints                  = std::to_array<const char *>({
     "Enabled by opening the XZ or YZ Processed view.",

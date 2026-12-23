@@ -141,9 +141,10 @@ def test_reject_invalid_absolute_hz(bands):
 def test_cooperative_fusion():
     cfg=data()
     del cfg['cooperative_fusion']
-    assert RunConfig.model_validate(cfg).cooperative_fusion is False
-    cfg['cooperative_fusion']=True
     assert RunConfig.model_validate(cfg).cooperative_fusion is True
+    for value in (False, True):
+        cfg['cooperative_fusion']=value
+        assert RunConfig.model_validate(cfg).cooperative_fusion is value
 
 def test_independent_algebra():
     cfg = data()

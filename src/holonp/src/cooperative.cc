@@ -137,9 +137,15 @@ Recipe resolve(const core::Registry &registry, std::span<const core::TDesc> inpu
       r.exports.back() != static_cast<int>(stages.size()) - 1)
     throw std::invalid_argument("Incomplete cooperative port mapping");
   if (r.host) {
-    auto reason = r.host->decline(r.chain, r.anchor_input, r.settings, r.exports);
-    if (!reason.empty())
-      throw std::invalid_argument(reason);
+    try {
+      auto reason = r.host->decline(r.chain, r.anchor_input, r.settings, r.exports);
+      if (!reason.empty())
+        throw std::invalid_argument(reason);
+    } catch (const nlohmann::json::exception &error) {
+      // Primitive inference already succeeded. An optional host may require
+      // stricter representations of its own execution hints.
+      throw std::invalid_argument(error.what());
+    }
   }
   return r;
 }
@@ -195,6 +201,21 @@ std::string scalar_expression(const ScalarChain &chain, std::string value) {
 // ---- Matrix product with a generated row reduction ----------------------------------------------
 
 namespace {
+// Match reduce/task.hh for one compact F32 axis. Non-packed short planes
+// use adjacent outputs. Packed rows use CUB's increasing shuffle offsets,
+// including the first warp of a block reduction.
+enum class AddOrder { adjacent, warp, block, split };
+AddOrder additive_order(size_t rows, size_t extent, size_t stride) {
+  if (stride == 1 && rows >= 256 && extent > 8 && extent <= 32)
+    return AddOrder::warp;
+  if (rows > 1 && (extent <= 8 ||
+                   ((rows >= 256 || extent <= 32) && stride > 1 && extent <= 1024)))
+    return AddOrder::adjacent;
+  if (extent > 4096 && rows < 4096)
+    return AddOrder::split;
+  return AddOrder::block;
+}
+
 class MatmulReductionHost final : public Host {
 public:
   Position position() const override { return Position::Last; }
@@ -211,7 +232,8 @@ public:
     if (axes.size() != 1 || (axes.front() != 1 && axes.front() != -1) || sample != DType::F32)
       return "Expected a float32 row reduction";
     const auto &b = *chain.side;
-    if (settings.value("math_mode", "default") != "default" || a.rank() != 2 || b.rank() != 2 ||
+    if (!settings.is_object() || (settings.contains("math_mode") && settings.at("math_mode") != "default") ||
+        a.rank() != 2 || b.rank() != 2 ||
         (a.dtype != DType::CF32 && a.dtype != DType::F32) || b.dtype != a.dtype)
       return "Expected default precision real or complex matrices";
     const size_t size = core::size_of(a.dtype);
@@ -233,19 +255,160 @@ public:
     const auto &a = *chain.field, &b = *chain.side;
     const auto  size = core::size_of(a.dtype);
     // Keep explicit FMAs even though the scalar program disables implicit contraction.
-    const char *product = a.dtype == core::DType::CF32 ? R"(
+    const bool complex = a.dtype == core::DType::CF32;
+    const char *product = complex ? R"(
       acc[j].x = fmaf(x.x, v.x, acc[j].x);
       acc[j].y = fmaf(x.y, v.x, acc[j].y);
+      bound[j] = __fadd_ru(bound[j], __fadd_ru(fabsf(acc[j].x), fabsf(acc[j].y)));
       acc[j].x = fmaf(-x.y, v.y, acc[j].x);
-      acc[j].y = fmaf(x.x, v.y, acc[j].y);)"
-                                                       : "acc[j] = fmaf(x, v, acc[j]);";
+      acc[j].y = fmaf(x.x, v.y, acc[j].y);
+      bound[j] = __fadd_ru(bound[j], __fadd_ru(fabsf(acc[j].x), fabsf(acc[j].y)));)"
+                                  : R"(
+      acc[j] = fmaf(x, v, acc[j]);
+      bound[j] = __fmaf_ru(fabsf(x), fabsf(v), bound[j]);)";
+    // The BLAS implementation may split the inner dimension. Its addition
+    // order is opaque. Re-evaluate only ill-conditioned or overflowing
+    // projections in double, keeping ordinary values on the fast path.
+    // Float products fit in double. For a signed sum accumulate across
+    // columns without rounding the intervening dot products. Otherwise
+    // invoke the same scalar program on its double-precision overloads.
+    const bool linear = chain.stages.empty();
+    const auto wide = linear ? "total.add(double(x)*y);" : complex ? R"(
+      re.add(double(x.x)*y.x);
+      re.add(-double(x.y)*y.y);
+      im.add(double(x.x)*y.y);
+      im.add(double(x.y)*y.x);)" : "re.add(double(x)*y);";
+    const auto dot = complex ? "make_double2(re.value(), im.value())" : "re.value()";
+    const auto transform = linear ? "" : "total.add(" + scalar_expression(chain, dot) + ");";
+    // Product epilogues are restricted to magnitude, conjugation and square.
+    // A complex row needs at least one magnitude to produce F32. Bound the
+    // error of the exported norm, so a single nearly-zero column cannot
+    // force a whole warp through a high-precision replay of the row.
+    std::string guard;
+    if (complex) {
+      guard = R"(
+    // Each rounded FMA contributes at most u/(1-u) times its result plus
+    // half a subnormal. Sum the actual partial magnitudes, not 2*K copies
+    // of the largest possible partial. This bounds the L1 perturbation of
+    // the row norm. Reserve 3e-6 for the epilogue and up to 32 additions.
+    constexpr float target = 1.7e-5f;
+    constexpr float u = 0x1p-24f;
+    constexpr float gamma = u / (1.f - u);
+    float total_bound = 0.f;
+    #pragma unroll
+    for (int j = 0; j < N; ++j) total_bound = __fadd_ru(total_bound, bound[j]);
+    bool unstable = !isfinite(sum) || !isfinite(total_bound);)";
+      if (chain.stages.size() == 1) {
+        guard += R"(
+    unstable |= total_bound && gamma * total_bound >= target * sum;)";
+      } else {
+        guard += R"(
+    // A second operation may square the magnitude. If ||error|| <= r ||z||
+    // the squared norm changes by at most (2r + r*r) ||z||^2. Check both
+    // norms, using max(|real|,|imag|) as a cheap lower bound on |z|.
+    float energy = 0.f, bound_energy = 0.f, strength = 0.f;
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {
+      auto x = acc[j];
+      strength += fmaxf(fabsf(x.x), fabsf(x.y));
+      energy = fmaf(x.x, x.x, fmaf(x.y, x.y, energy));
+      bound_energy = fmaf(bound[j], bound[j], bound_energy);
+    }
+    constexpr float limit = target / (2.f + target);
+    unstable |= !isfinite(bound_energy) || !isfinite(energy)
+                || (total_bound && (gamma * total_bound >= target * strength
+                    || gamma * gamma * bound_energy >= limit * limit * energy));)";
+      }
+    } else {
+      // Signed real columns can cancel during the final sum. Longer
+      // epilogues keep the conservative per-column test as well.
+      guard = std::format(R"(
+    // Include the row reduction in the signed error budget. The scalar
+    // epilogue may square a dot, so reserve half its budget for that step.
+    constexpr bool linear = {};
+    constexpr float target = linear ? 2e-5f : 1e-5f;
+    constexpr float u = (K + N) * 0x1p-24f;
+    constexpr float tolerance = u / ((1.f - u) * target);
+    float total_bound = 0.f;
+    bool unstable = !isfinite(sum);
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {{
+      float strength = fabsf(acc[j]);
+      total_bound += bound[j];
+      unstable |= bound[j] && strength <= tolerance * bound[j];
+    }}
+    unstable |= !isfinite(total_bound) || (linear && total_bound && fabsf(sum) <= tolerance * total_bound);)",
+                          linear);
+    }
+    const auto order = additive_order(a.shape[0], b.shape[1], 1);
     auto        source =
         scalar_definitions(chain) +
         std::format(R"(
 using Element = {};
+constexpr int rows = {}, K = {}, N = {}, lda = {}, ldb = {};
+__device__ __forceinline__ float reduce_row(const Element *acc) {{
+  // The host accepts at most one warp of columns. Keep the primitive
+  // addition order for a sum without materializing the entire product.
+  constexpr bool mean = {}, serial = mean && {}, warp = mean && {};
+  constexpr int width = {};
+  float terms[width] = {{}};
+  float sum = 0;
+  #pragma unroll
+  for (int j = 0; j < N; ++j) {{
+    float value = {};
+    if (serial) sum = j ? sum + value : value;
+    else terms[j] = warp ? value : __fadd_rn(0.f, value);
+  }}
+  if (mean && !serial) {{
+    #pragma unroll
+    for (int d = 1; d < width; d *= 2) {{
+      #pragma unroll
+      for (int j = 0; j < width; j += 2*d)
+        terms[j] += terms[j + d];
+    }}
+    sum = warp && N < 32 ? __fadd_rn(0.f, terms[0]) : terms[0];
+  }} else if (!mean) {{
+    #pragma unroll
+    for (int stride = width / 2; stride; stride /= 2) {{
+      #pragma unroll
+      for (int j = 0; j < stride; ++j)
+        terms[j] += terms[j + stride];
+    }}
+    sum = terms[0];
+  }}
+  return sum;
+}}
+// Retain the low part of each addition, including the residuals of the
+// correction stream. Avoid inf-inf in the error term for nonfinite input.
+struct Accurate {{
+  double sum=0., correction=0., tail=0.;
+  __device__ static double accumulate(double &s, double term) {{
+    double next = __dadd_rn(s, term);
+    double low = fabs(s) >= fabs(term) ? (s-next)+term : (term-next)+s;
+    s = next;
+    return isfinite(next) ? low : 0.;
+  }}
+  __device__ void add(double term) {{
+    tail += accumulate(correction, accumulate(sum, term));
+  }}
+  __device__ double value() const {{ return sum + (correction + tail); }}
+}};
+__device__ __noinline__ float precise_row(const Element *a, const Element *b) {{
+  Accurate total;
+  #pragma unroll 1
+  for (int j = 0; j < N; ++j) {{
+    Accurate re, im;
+    #pragma unroll 1
+    for (int k = 0; k < K; ++k) {{
+      auto x = a[k*lda], y = b[k*ldb+j];
+      {}
+    }}
+    {}
+  }}
+  return float(total.value() / double({}));
+}}
 extern "C" __global__ void matmul_transform_reduce(const Element *__restrict__ a,
                                                    const Element *__restrict__ b, float *out) {{
-  constexpr int rows = {}, K = {}, N = {}, lda = {}, ldb = {};
   __shared__ Element basis[K][N];
   int t = threadIdx.x, row = blockIdx.x * blockDim.x + t;
   for (int i = t; i < K * N; i += 256)
@@ -253,6 +416,7 @@ extern "C" __global__ void matmul_transform_reduce(const Element *__restrict__ a
   __syncthreads();
   if (row >= rows) return;
   Element acc[N] = {{}};
+  float bound[N] = {{}};
   #pragma unroll 4
   for (int k = 0; k < K; ++k) {{
     Element x = a[k * lda + row];
@@ -262,15 +426,30 @@ extern "C" __global__ void matmul_transform_reduce(const Element *__restrict__ a
       {}
     }}
   }}
-  float sum = 0;
-  #pragma unroll
-  for (int j = 0; j < N; ++j)
-    sum += {};
+  float sum = reduce_row(acc);
+  if ({}) {{
+    {}
+    // A small relative error can still cross a representable endpoint.
+    // Check before mean division. A complex FMA can round a tiny product
+    // all the way to zero before its contribution to the bound is observed.
+    constexpr float overflow_margin = 0x1.ffp127f;
+    constexpr float underflow_margin = 0x1p-104f;
+    unstable |= fabsf(sum) >= overflow_margin ||
+                (({} || total_bound) && fabsf(sum) < underflow_margin);
+    if (unstable) {{
+      float corrected = precise_row(a+row, b);
+      out[row] = corrected == 0.f && sum == 0.f ? sum : corrected;
+      return;
+    }}
+  }}
   out[row] = {};
 }})",
                     cuda_type(a.dtype), a.shape[0], a.shape[1], b.shape[1], a.strides[1] / size,
-                    b.strides[0] / size, product, scalar_expression(chain, "acc[j]"),
-                    chain.reduction->mean ? "sum / float(N)" : "sum");
+                    b.strides[0] / size, chain.reduction->mean, order == AddOrder::adjacent,
+                    order == AddOrder::warp, std::bit_ceil(b.shape[1]),
+                    scalar_expression(chain, "acc[j]"), wide, transform, chain.reduction->mean ? b.shape[1] : 1,
+                    product, !linear || a.shape[1] > 1,
+                    guard, complex, chain.reduction->mean ? "sum / float(N)" : "sum");
     return std::make_unique<KernelTask>(source, a.shape[0], ctx.stream,
                                         "cuda-matmul-transform-reduce", "matmul_transform_reduce");
   }
@@ -312,9 +491,14 @@ std::string fft_load_function(const ScalarChain &chain) {
       std::format("static_cast<const {}*>(field)[i]", cuda_type(chain.field->dtype));
   for (size_t i = 0; i < chain.load.size(); ++i) {
     auto &stage = chain.load[i];
-    if (stage.side_operand)
-      value += std::format(", static_cast<const {}*>(side)[i % {}ULL]",
-                           cuda_type(chain.side->dtype), chain.side->num_elements());
+    if (stage.side_operand) {
+      auto elements = chain.side->num_elements();
+      auto index = elements == chain.field->num_elements() ? "i" :
+                   chain.field->num_elements() <= UINT_MAX
+                       ? std::format("static_cast<unsigned>(i) % {}u", elements)
+                       : std::format("i % {}ULL", elements);
+      value += std::format(", static_cast<const {}*>(side)[{}]", cuda_type(chain.side->dtype), index);
+    }
     value = std::format("pre{}::{}({})", i, stage.scalar.entry, value);
   }
   return source + "return " + value + ";}\n";
@@ -372,14 +556,16 @@ float* out) {{
                                       "fft-separate-map");
 }
 
-static std::unique_ptr<core::ISyncTask> make_reduction(const ScalarChain &chain, int axis,
-                                                       bool mean, const core::SyncCreateCtx &ctx) {
+enum class SumOrder { legacy, planes_and_warps };
+static std::unique_ptr<core::ISyncTask>
+make_reduction(const ScalarChain &chain, int axis, bool mean, const core::SyncCreateCtx &ctx,
+               SumOrder order = SumOrder::legacy) {
   // Direct callers can still supply the original prologue-only ScalarChain.
   if (!chain.field) {
     ScalarChain two_sided{.input = chain.input, .field = chain.input};
     for (auto op : chain.stages)
       two_sided.load.push_back({op, false});
-    return make_reduction(two_sided, axis, mean, ctx);
+    return make_reduction(two_sided, axis, mean, ctx, order);
   }
   const auto &field = *chain.field;
   const auto &shape = field.shape;
@@ -396,25 +582,96 @@ static std::unique_ptr<core::ISyncTask> make_reduction(const ScalarChain &chain,
     prologue += std::format("namespace pre{} {{ {} }}\n", i, op.device_source);
     sample = std::format("pre{}::{}({})", i, op.entry, sample);
   }
-  // The v2 NumPy row study favors eight contiguous loads per group. Keep
-  // inactive tail groups in the shuffle so every lane in the mask participates.
-  if (!mean && field.dtype == core::DType::CF32 && stride == 1 && extent >= 8 && extent <= 32) {
+  // Match the source compact partial sum. A leading reduction combines
+  // eight plane accumulators in order, even when the last plane is partial.
+  const bool array_sum = order == SumOrder::planes_and_warps;
+  if (array_sum && stride == count) {
     auto source =
         prologue +
         std::format(R"(
-extern "C" __global__ void map_kernel(const cuFloatComplex* input, {}* output) {{
-  constexpr size_t stride=1, extent={}ULL, rows={}ULL;
+extern "C" __global__ void map_kernel(const {}* input, {}* output) {{
+  constexpr size_t stride={}ULL, extent={}ULL;
+  size_t base=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+  if(base>=stride) return;
+  float sum=0;
+  for(int w=0;w<8;++w) {{
+    float partial=0;
+    for(size_t j=w;j<extent;j+=8) partial += {};
+    sum += partial;
+  }}
+  output[base]={};
+}})",
+                    cuda_type(field.dtype),
+                    cuda_type(chain.stages.empty() ? core::DType::F32 : chain.stages.back().output),
+                    stride, extent, sample, scalar_expression(chain, "sum"));
+    return std::make_unique<KernelTask>(source, count, ctx.stream, "cuda-transform-sum");
+  }
+  const bool row8 = array_sum && field.dtype == core::DType::CF32 && stride == 1 &&
+                    extent >= 8 && extent <= 16;
+  if (array_sum) {
+    // At most sixteen columns need only the last three warp exchanges
+    // after combining columns j and j+8. A seventeenth changes that tree.
+    auto width = row8 ? 8 : 32;
+    auto source =
+        prologue +
+        std::format(R"(
+extern "C" __global__ void map_kernel(const {}* input, {}* output) {{
+  constexpr size_t stride={}ULL, extent={}ULL, rows={}ULL;
+  constexpr int width={};
   size_t thread=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
-  size_t row=thread/8, lane=thread%8, base=row*extent;
+  size_t row=thread/width, lane=thread%width;
+  size_t base=(row/stride)*extent*stride+row%stride;
   float sum=0;
   if(row<rows)
-    for(size_t j=lane;j<extent;j+=8) sum += {};
-  for(int d=4;d;d/=2) sum += __shfl_down_sync(0xffffffff, sum, d, 8);
+    for(size_t j=lane;j<extent;j+=width) sum += {};
+  for(int d=width/2;d;d/=2) sum += __shfl_down_sync(0xffffffff, sum, d, width);
   if(row<rows && !lane) output[row]={};
 }})",
+                    cuda_type(field.dtype),
                     cuda_type(chain.stages.empty() ? core::DType::F32 : chain.stages.back().output),
-                    extent, count, sample, scalar_expression(chain, "sum"));
-    return std::make_unique<KernelTask>(source, count * 8, ctx.stream, "cuda-transform-sum-row8");
+                    stride, extent, count, width, sample, scalar_expression(chain, "sum"));
+    return std::make_unique<KernelTask>(source, count * width, ctx.stream,
+                                        row8 ? "cuda-transform-sum-row8" : "cuda-transform-sum");
+  }
+  auto schedule = additive_order(count, extent, stride);
+  if (schedule == AddOrder::warp || schedule == AddOrder::block) {
+    // The primitive's block reduction accumulates each thread's strided
+    // samples, reduces each warp, and adds the eight warp results in order.
+    bool warp = schedule == AddOrder::warp;
+    auto source =
+        prologue +
+        std::format(R"(
+extern "C" __global__ void map_kernel(const {}* input, {}* output) {{
+  constexpr size_t stride={}ULL, extent={}ULL, rows={}ULL;
+  constexpr bool warp = {};
+  constexpr int width = warp ? 32 : 256;
+  size_t row=(size_t(blockIdx.x)*blockDim.x+threadIdx.x)/width;
+  if(row>=rows) return;
+  int lane=threadIdx.x%32;
+  size_t base=(row/stride)*extent*stride+row%stride;
+  float sum=0;
+  for(size_t j=threadIdx.x%width;j<extent;j+=width) {{
+    float value={};
+    sum=warp ? value : sum+value;
+  }}
+  #pragma unroll
+  for(int d=1;d<32;d*=2) sum+=__shfl_down_sync(0xffffffff, sum, d);
+  if (!warp) {{
+    __shared__ float partial[8];
+    if (!lane) partial[threadIdx.x/32]=sum;
+    __syncthreads();
+    if (threadIdx.x) return;
+    #pragma unroll
+    for(int w=1;w<8;w++) sum+=partial[w];
+  }}
+  if(!lane) output[row]={};
+}})",
+                    cuda_type(field.dtype),
+                    cuda_type(chain.stages.empty() ? core::DType::F32 : chain.stages.back().output),
+                    stride, extent, count, warp, sample,
+                    scalar_expression(chain, mean ? "(sum / float(extent))" : "sum"));
+    return std::make_unique<KernelTask>(source, count * (warp ? 32 : 256), ctx.stream,
+                                        mean ? "cuda-transform-mean" : "cuda-transform-sum");
   }
   auto source =
       prologue +
@@ -425,7 +682,10 @@ extern "C" __global__ void map_kernel(const {}* input, {}* output) {{
   const size_t stride={}ULL, extent={}ULL;
   size_t base=(i/stride)*extent*stride+i%stride;
   float sum=0;
-  for(size_t j=0;j<extent;++j) sum += {};
+  for(size_t j=0;j<extent;++j) {{
+    float value={};
+    sum=j ? sum+value : value;
+  }}
   output[i]={};
 }})",
                   cuda_type(field.dtype),
@@ -439,6 +699,45 @@ extern "C" __global__ void map_kernel(const {}* input, {}* output) {{
 std::unique_ptr<core::ISyncTask> make_sum(const ScalarChain &chain, int axis,
                                           const core::SyncCreateCtx &ctx) {
   return make_reduction(chain, axis, false, ctx);
+}
+
+static std::string check_reduction(const ScalarChain &chain, const core::TDesc &input,
+                                   const std::vector<int> &axes, std::span<const int> exports,
+                                   SumOrder order = SumOrder::legacy) {
+  if (axes.size() != 1 || input.dtype != core::DType::F32 || chain.side)
+    return "Expected one reduction axis and unary F32 contributions";
+  if (exports.size() != 1)
+    return "Reduction cannot export a traversed intermediate";
+  auto axis = axes.front();
+  if (axis < 0)
+    axis += static_cast<int>(input.rank());
+  auto extent = input.shape.at(axis);
+  if (!extent)
+    return "An empty axis requires the primitive's identity policy";
+  auto rows = input.num_elements() / extent;
+  if (order == SumOrder::planes_and_warps && rows == 1)
+    return "A single result requires the source global sum tree";
+  if (order == SumOrder::legacy && additive_order(rows, extent, 1) == AddOrder::split)
+    return "Long rows require the source split reduction";
+  return {};
+}
+
+std::unique_ptr<Host> make_array_sum_host() {
+  struct ArraySum final : SumFactory {
+    std::string decline(const ScalarChain &chain, const core::TDesc &input,
+                        const nlohmann::json &json, std::span<const int> exports) const override {
+      return check_reduction(chain, input, json.get<SumSettings>().axis, exports,
+                             SumOrder::planes_and_warps);
+    }
+
+    std::unique_ptr<core::ISyncTask>
+    build(const ScalarChain &chain, const nlohmann::json &json, std::span<const int>,
+          const core::SyncCreateCtx &ctx) const override {
+      return make_reduction(chain, json.get<SumSettings>().axis.front(), false, ctx,
+                            SumOrder::planes_and_warps);
+    }
+  };
+  return std::make_unique<ArraySum>();
 }
 
 core::InferResult Factory::infer(std::span<const core::TDesc> inputs,
@@ -468,12 +767,7 @@ std::unique_ptr<core::ISyncTask> Factory::create(std::span<const core::TDesc> in
 namespace holonp {
 std::string SumFactory::decline(const fusion::ScalarChain &chain, const fusion::core::TDesc &input,
                                 const nlohmann::json &json, std::span<const int> exports) const {
-  auto settings = json.get<SumSettings>();
-  if (settings.axis.size() != 1 || input.dtype != fusion::core::DType::F32 || chain.side)
-    return "Sum requires one reduction axis and unary F32 contributions";
-  if (exports.size() != 1)
-    return "Sum cannot export a traversed intermediate";
-  return {};
+  return fusion::check_reduction(chain, input, json.get<SumSettings>().axis, exports);
 }
 std::unique_ptr<fusion::core::ISyncTask>
 SumFactory::build(const fusion::ScalarChain &chain, const nlohmann::json  &json,
@@ -483,12 +777,7 @@ SumFactory::build(const fusion::ScalarChain &chain, const nlohmann::json  &json,
 
 std::string MeanFactory::decline(const fusion::ScalarChain &chain, const fusion::core::TDesc &input,
                                  const nlohmann::json &json, std::span<const int> exports) const {
-  if (json.get<MeanSettings>().axis.size() != 1 || input.dtype != fusion::core::DType::F32 ||
-      chain.side)
-    return "Mean requires one reduction axis and F32 transformed samples";
-  if (exports.size() != 1)
-    return "Mean cannot export a traversed intermediate";
-  return {};
+  return fusion::check_reduction(chain, input, json.get<MeanSettings>().axis, exports);
 }
 
 std::unique_ptr<fusion::core::ISyncTask>

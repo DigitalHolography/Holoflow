@@ -55,7 +55,7 @@ PipelineQueuesWidget::PipelineQueuesWidget(QWidget *parent)
   const std::array<QString, pipeline::kManualQueueDepthCount> queue_names{
       tr("Raw display queue (frames):"),
       tr("GPU input queue (frames):"),
-      tr("Time-frequency input queue (frames):"),
+      tr("PCA processing queues (frames):"),
       tr("Timing dual-reader queue (frames):"),
       tr("Aberration correction queue (frames):"),
       tr("Shack-Hartmann display queue (frames):"),

@@ -36,9 +36,8 @@ from holography_demo.execution import _run_host, read_recording, run_profile
 from holography_demo.scientific import scientific_pipeline
 
 
-class ScientificProfiles(unittest.TestCase):
+class PublicScientificProfiles(unittest.TestCase):
     def setUp(self):
-        self.enterContext(_legacy_operations())
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
@@ -70,6 +69,31 @@ class ScientificProfiles(unittest.TestCase):
                 np.testing.assert_allclose(actual[name], expected[name], rtol=tolerance,
                                            atol=tolerance * np.max(np.abs(expected[name])))
                 self.assertEqual(actual[name].dtype, np.dtype("float32"))
+
+    def test_fast_registration_reuses_first_completed_group(self):
+        config = self.config("fast", input={"end_frame": 16}, registration={"enabled": True})
+        nodes = hf.trace(scientific_pipeline, config).to_json()["nodes"]
+        self.assertTrue({"ArrayLiteral", "numpy.array"}.isdisjoint(node["type"] for node in nodes.values()))
+        for name in ("registration_moving_fft", "registration_correlation", "registration_shifted_maps"):
+            self.assertEqual(nodes[name]["type"], "FFT2")
+        if not self.legacy:
+            self.assertIn("numpy.fft.fft2", {node["type"] for node in nodes.values()})
+        expected, _ = _run_host(config)
+        actual, _ = self.trace(config, fuse_tasks=True)
+        self.assert_products_close(actual, expected, tolerance=0.001)
+        unfused = replace(config, graph=replace(config.graph, fuse_tasks=False))
+        separate, _ = self.trace(unfused, fuse_tasks=False)
+        self.assert_products_close(actual, separate, tolerance=0.001)
+
+    legacy = False
+
+
+class ScientificProfiles(PublicScientificProfiles):
+    legacy = True
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(_legacy_operations())
 
     def test_fast_band_union_accumulation_and_fusion(self):
         config = self.config("fast", time={"accumulation": 2, "frequency_ranges": [[1, 4], [3, 5]]})
@@ -142,17 +166,6 @@ class ScientificProfiles(unittest.TestCase):
                 device, latency = self.trace(config)
                 self.assert_products_close(device, expected)
                 self.assertEqual(latency["matched_outputs"], config.output_count)
-
-    def test_fast_registration_reuses_first_completed_group(self):
-        config = self.config("fast", input={"end_frame": 16}, registration={"enabled": True})
-        nodes = hf.trace(scientific_pipeline, config).to_json()["nodes"].values()
-        self.assertTrue({"ArrayLiteral", "numpy.array"}.isdisjoint(node["type"] for node in nodes))
-        expected, _ = _run_host(config)
-        actual, _ = self.trace(config, fuse_tasks=True)
-        self.assert_products_close(actual, expected, tolerance=0.001)
-        unfused = replace(config, graph=replace(config.graph, fuse_tasks=False))
-        separate, _ = self.trace(unfused, fuse_tasks=False)
-        self.assert_products_close(actual, separate, tolerance=0.001)
 
     def test_host_reader_accepts_recording_version_used_by_native_source(self):
         expected = read_recording(self.source)[:2].copy()

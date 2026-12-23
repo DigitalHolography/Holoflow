@@ -14,6 +14,7 @@
 
 #include "holoflow/runtime/compiler.hh"
 #include "../core/parameter.hh"
+#include "compatibility_passes.hh"
 #include "diagnostics_file_writer.hh"
 #include "holoflow/runtime/diagnostics.hh"
 #include "holoflow/runtime/tracing.hh"
@@ -24,8 +25,10 @@
 #include <boost/graph/adjacency_list.hpp>
 #include <boost/graph/breadth_first_search.hpp>
 #include <boost/graph/topological_sort.hpp>
+#include <chrono>
 #include <format>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -49,8 +52,8 @@
 #include "holoflow/runtime/graph_display.hh"
 #include "holoflow/runtime/graph_exec.hh"
 #include "native_logging.hh"
+#include "console_sink.hh"
 #include "spdlog/sinks/base_sink.h"
-#include "spdlog/sinks/stdout_color_sinks.h"
 #include "spdlog/spdlog.h"
 
 namespace holoflow::runtime {
@@ -67,35 +70,168 @@ public:
 using tracing::ScopedTrace;
 
 namespace {
-// A replacement may consume prepared tensors as external inputs. It must leave the
-// preparation subgraph intact, including native tasks that refresh private buffers.
-bool preserves_parameters(const GraphPlan &plan, const core::GraphSpec &replacement) {
-  std::map<std::string_view, core::GraphSpec::vertex_descriptor> nodes;
-  for (auto v : boost::make_iterator_range(vertices(replacement)))
-    nodes.emplace(replacement[v].name, v);
-  for (auto v : boost::make_iterator_range(vertices(plan))) {
-    const auto &node  = plan[v];
-    const auto &ports = node.infer.requires_semi_constant_inputs;
-    if (!node.on_change && ports.empty())
-      continue;
-    const auto found = nodes.find(node.spec.name);
-    if (found == nodes.end())
-      return false;
-    const auto w = found->second;
-    if (replacement[w].kind != node.spec.kind || replacement[w].settings != node.spec.settings)
-      return false;
-    for (auto e : boost::make_iterator_range(in_edges(v, plan))) {
-      const auto &port = plan[e].spec;
-      if (!node.on_change && std::ranges::find(ports, port.in_idx) == ports.end())
-        continue;
-      if (!std::ranges::any_of(boost::make_iterator_range(in_edges(w, replacement)), [&](auto f) {
-            return replacement[f].in_idx == port.in_idx && replacement[f].out_idx == port.out_idx &&
-                   replacement[source(f, replacement)].name == plan[source(e, plan)].spec.name;
-          }))
-        return false;
+// A pass may annotate newly emitted nodes, but an existing factory owns its
+// entire input JSON. Even a string called "_value" can be an actual argument.
+class SourceSettings {
+  std::map<std::string_view, const nlohmann::json *> annotated_;
+
+public:
+  explicit SourceSettings(const core::GraphSpec &graph) {
+    for (auto v : boost::make_iterator_range(vertices(graph))) {
+      const auto &s = graph[v].settings;
+      if (s.contains("_display") || s.contains("_value") || s.contains("_origins") ||
+          s.contains("_alternative"))
+        annotated_.emplace(graph[v].name, &s);
     }
   }
+  bool owns(std::string_view name, const char *key) const {
+    auto it = annotated_.find(name);
+    return it != annotated_.end() && it->second->contains(key);
+  }
+  static bool origins(const nlohmann::json &value) {
+    return value.is_array() &&
+           std::all_of(value.begin(), value.end(), [](const auto &v) { return v.is_string(); });
+  }
+  void strip(std::string_view name, nlohmann::json &s) const {
+    if (auto it = s.find("_value"); it != s.end() && it->is_string() && !owns(name, "_value"))
+      s.erase(it);
+    if (auto it = s.find("_display"); it != s.end() && it->is_object() && !owns(name, "_display"))
+      s.erase(it);
+    if (auto it = s.find("_origins"); it != s.end() && origins(*it) && !owns(name, "_origins"))
+      s.erase(it);
+  }
+};
+
+// Diagnostic identity only. Walk back from ordered exports, numbering shared
+// producers on first use. Internal vertex IDs, generated names and display
+// notes are irrelevant. Ports, operand order, settings and layouts are not.
+std::string form_id(const GraphPlan &graph, const SourceSettings &source_settings) {
+  using Vertex = GraphPlan::vertex_descriptor;
+  std::vector<Vertex> order;
+  std::vector<size_t> index(num_vertices(graph), num_vertices(graph));
+  auto visit = [&](Vertex v) {
+    if (index[v] == num_vertices(graph)) {
+      index[v] = order.size();
+      order.push_back(v);
+    }
+    return index[v];
+  };
+  for (auto v : boost::make_iterator_range(vertices(graph)))
+    if (!out_degree(v, graph))
+      visit(v);
+  // FNV-1a is a compact display key. It is never used to prove equivalence
+  // or discard a form. CBOR retains exact scalar bits and descriptor types.
+  constexpr std::uint64_t basis = 14695981039346656037ull, prime = 1099511628211ull;
+  auto hash = basis;
+  using Json = nlohmann::json;
+  auto strip_recipe = [&](Json &recipe) {
+    if (recipe.contains("stages") && recipe.contains("absorbed")) {
+      const auto &names = recipe.at("absorbed");
+      size_t i = 0;
+      for (auto &stage : recipe.at("stages")) {
+        if (names.is_array() && i < names.size() && names[i].is_string() &&
+            stage.contains("settings"))
+          source_settings.strip(names[i].get_ref<const std::string &>(), stage["settings"]);
+        ++i;
+      }
+    }
+    for (auto key : {"absorbed", "annotations", "estimated_bytes", "estimated_launches",
+                     "original_bytes", "original_launches"})
+      recipe.erase(key);
+  };
+  for (size_t i = 0; i < order.size(); ++i) {
+    auto v = order[i];
+    const auto &node = graph[v];
+    auto params = node.spec.settings;
+    if (params.is_object()) {
+      source_settings.strip(node.spec.name, params);
+      if (node.spec.kind == "CooperativeFusion")
+        strip_recipe(params);
+      if (params.contains("_alternative") && params["_alternative"].is_object() &&
+          !source_settings.owns(node.spec.name, "_alternative")) {
+        auto &alt = params["_alternative"];
+        alt.erase("members");
+        if (alt.contains("recipe") && alt["recipe"].is_object())
+          strip_recipe(alt["recipe"]);
+      }
+    }
+    std::vector<std::tuple<int, Vertex, int>> inputs;
+    for (auto edge : boost::make_iterator_range(in_edges(v, graph)))
+      inputs.emplace_back(graph[edge].spec.in_idx, source(edge, graph), graph[edge].spec.out_idx);
+    std::ranges::sort(inputs);
+    auto bindings = Json::array();
+    for (auto [input, from, output] : inputs)
+      bindings.push_back({input, visit(from), output});
+    auto row = Json::array({node.spec.kind, params, node.infer.output_descs, bindings});
+    for (auto byte : Json::to_cbor(row)) {
+      hash ^= byte;
+      hash *= prime;
+    }
+  }
+  return std::format("v1-{:016x}", hash);
+}
+
+// Compare executable nodes and ordered bindings. DOT labels and value notes
+// must never turn two copies of the same form into distinct trials.
+bool same_form(const core::GraphSpec &a, const core::GraphSpec &b,
+               const SourceSettings &source_settings) {
+  if (num_vertices(a) != num_vertices(b) || num_edges(a) != num_edges(b))
+    return false;
+  auto settings = [&](const core::NodeSpec &node) {
+    auto params = node.settings;
+    source_settings.strip(node.name, params);
+    return params;
+  };
+  std::map<std::string_view, core::GraphSpec::vertex_descriptor> nodes;
+  for (auto v : boost::make_iterator_range(vertices(b)))
+    nodes.emplace(b[v].name, v);
+  for (auto v : boost::make_iterator_range(vertices(a))) {
+    auto entry = nodes.find(a[v].name);
+    if (entry == nodes.end())
+      return false;
+    auto u = entry->second;
+    if (a[v].kind != b[u].kind || settings(a[v]) != settings(b[u]) ||
+        in_degree(v, a) != in_degree(u, b))
+      return false;
+    for (auto e : boost::make_iterator_range(in_edges(v, a)))
+      if (!std::ranges::any_of(boost::make_iterator_range(in_edges(u, b)), [&](auto f) {
+            return a[e].in_idx == b[f].in_idx && a[e].out_idx == b[f].out_idx &&
+                   a[source(e, a)].name == b[source(f, b)].name;
+          }))
+        return false;
+  }
   return true;
+}
+
+// Packet operations may use prepared values as external operands. Freeze the
+// entire preparation ancestry (including constants), declared parameter ports,
+// validators and the inferred revision dependencies of queues and histories.
+using Preparation = std::map<std::string, nlohmann::json>;
+Preparation preparation(const GraphPlan &plan) {
+  std::vector<GraphPlan::vertex_descriptor> order;
+  boost::topological_sort(plan, std::back_inserter(order));
+  std::vector<bool> ancestor(num_vertices(plan));
+  Preparation       result;
+  for (auto v : order) {
+    const auto &node     = plan[v];
+    const auto &ports    = node.infer.requires_semi_constant_inputs;
+    const bool  prepared = node.on_change || ancestor[v];
+    if (!prepared && ports.empty() && node.parameter_keys.empty())
+      continue;
+    auto &entry = result[node.spec.name];
+    entry = {{"kind", node.spec.kind}, {"settings", node.spec.settings},
+             {"on_change", node.on_change}, {"keys", node.parameter_keys},
+             {"validator", node.validation_key}};
+    for (auto edge : boost::make_iterator_range(in_edges(v, plan))) {
+      const auto &port = plan[edge].spec;
+      if (!prepared && std::ranges::find(ports, port.in_idx) == ports.end())
+        continue;
+      auto u = source(edge, plan);
+      ancestor[u] = true;
+      entry["inputs"][std::to_string(port.in_idx)] = {plan[u].spec.name, port.out_idx};
+    }
+  }
+  return result;
 }
 
 class CompilerLogBufferSink final : public spdlog::sinks::base_sink<std::mutex> {
@@ -280,48 +416,220 @@ std::unique_ptr<CompilerOutput> Compiler::Impl::run(const core::GraphSpec       
     run_pass("Type Inference", [&] { run_type_inference(); });
     run_pass("Const Deduction", [&] { deduce_const_tasks(); });
 
-    // Algebraic simplification can remove a dependency. Fusion can still combine packet
-    // operations as long as on-change work and explicit parameter ports remain intact.
+    // Validate parameter dependencies after every rewrite, before creating tasks.
     const bool live = std::ranges::any_of(boost::make_iterator_range(vertices(out_->graph)),
                                           [&](auto v) { return out_->graph[v].on_change; });
-    std::optional<core::GraphSpec>     lowered;
-    std::map<std::string, std::string> value_notes;
+    struct Notes {
+      std::map<std::string, std::string>              values;
+      std::map<std::string, std::vector<std::string>> origins;
+    };
+    std::optional<core::GraphSpec> lowered;
+    const SourceSettings           source_settings(gspec);
+    Notes                          notes;
+    const auto &policy = config_.selection;
+    const auto compatibility = detail::compatibility_passes(config_);
+    const auto prepared = live ? preparation(out_->graph) : Preparation{};
+    const bool joint = policy.cost && config_.simplify_tasks &&
+                       config_.lower_cooperative_tasks &&
+                       std::ranges::none_of(compatibility, [](const auto &pass) {
+                         return bool(pass.apply);
+                       });
+    auto install = [&](core::GraphSpec replacement, bool algebra) {
+      lowered = std::move(replacement);
+      // Algebraic diagnostics must not affect primitive eligibility or kernel keys.
+      if (algebra) {
+        for (auto v : boost::make_iterator_range(vertices(*lowered))) {
+          auto &node = (*lowered)[v];
+          if (auto it = node.settings.find("_value");
+              it != node.settings.end() && it->is_string() &&
+              !source_settings.owns(node.name, "_value")) {
+            notes.values.emplace(node.name, it->get<std::string>());
+            node.settings.erase(it);
+          }
+          if (auto it = node.settings.find("_origins");
+              it != node.settings.end() && SourceSettings::origins(*it) &&
+              !source_settings.owns(node.name, "_origins")) {
+            notes.origins.emplace(node.name, it->get<std::vector<std::string>>());
+            node.settings.erase(it);
+          }
+        }
+      }
+      gspec_      = &*lowered;
+      out_->graph = {};
+      validate_spec();
+      build_graph_structure();
+      run_type_inference();
+      deduce_const_tasks();
+      if (live && preparation(out_->graph) != prepared)
+        throw std::invalid_argument("Rewrite changed parameter preparation or revision dependencies");
+    };
     const auto lower = [&](const auto &pass, const char *name, bool algebra = false) {
-      if (!pass || (live && algebra))
+      if (!pass)
         return;
       run_pass(name, [&] {
         if (auto replacement = pass(out_->graph, registry_)) {
-          if (live && !preserves_parameters(out_->graph, *replacement))
+          if (!live || joint) {
+            install(std::move(*replacement), algebra);
             return;
-          lowered = std::move(replacement);
-          // Algebraic diagnostics must not affect primitive eligibility or kernel keys.
-          if (algebra) {
-            for (auto v : boost::make_iterator_range(vertices(*lowered))) {
-              auto &node = (*lowered)[v];
-              if (auto it = node.settings.find("_value");
-                  it != node.settings.end() && it->is_string()) {
-                value_notes.emplace(node.name, it->template get<std::string>());
-                node.settings.erase(it);
-              }
-            }
           }
-          gspec_      = &*lowered;
-          out_->graph = {};
-          validate_spec();
-          build_graph_structure();
-          run_type_inference();
-          deduce_const_tasks();
+          // A single optional pass has no joint candidate to fall back to.
+          auto previous = std::move(out_->graph);
+          auto previous_notes = notes;
+          auto restore  = [&] {
+            gspec_      = &gspec;
+            out_->graph = std::move(previous);
+            notes       = std::move(previous_notes);
+          };
+          try {
+            install(std::move(*replacement), algebra);
+          } catch (const std::invalid_argument &) {
+            restore();
+          } catch (const CompilerException &) {
+            restore();
+          }
         }
       });
     };
-    lower(config_.simplify_tasks, "Algebraic Simplification", true);
-    lower(config_.lower_slope_tasks, "Fuse Slope Tasks");
-    lower(config_.lower_tasks, "Fuse FFT Tasks");
-    lower(config_.lower_matmul_tasks, "Specialize Matrix Multiplication");
-    lower(config_.lower_phase_tasks, "Fuse Phase Correction");
-    lower(config_.lower_spatial_flatfield_tasks, "Fuse Spatial Flatfield");
-
-    lower(config_.lower_cooperative_tasks, "Cooperative Task Fusion");
+    auto fuse = [&] { lower(config_.lower_cooperative_tasks, "Cooperative Task Fusion"); };
+    if (!joint) {
+      // Reusing a log directory must supersede a previous joint selection.
+      // The writer serializes replacements by path, including pending reports.
+      if (!config_.log_dir.empty())
+        section_diagnostics_file_writer().submit(
+            config_.log_dir / "plan_selection.json",
+            {{"status", "not_applicable"}, {"compilation_generation", compilation_generation_},
+             {"forms", nlohmann::json::array()}, {"fusion_trials", 0}});
+      lower(config_.simplify_tasks, "Algebraic Simplification", true);
+      for (const auto &pass : compatibility)
+        lower(pass.apply, pass.name);
+      fuse();
+    } else {
+      // All forms go through exactly the same inference and fusion hooks. No
+      // allocation, task creation, or kernel compilation occurs until selection.
+      using Clock = std::chrono::steady_clock;
+      nlohmann::json report;
+      const bool record = policy.observe || !config_.log_dir.empty();
+      if (record)
+        report["forms"] = nlohmann::json::array();
+      // Initial validation and type inference have already succeeded. Limit
+      // recovery to unsupported optional rewrites. Resource and logic errors
+      // must propagate even when another candidate would be available.
+      auto attempt = [&](const char *label, auto trial) {
+        try {
+          trial();
+          return true;
+        } catch (const std::invalid_argument &error) {
+          if (record)
+            report["pruned"][label] = error.what();
+        } catch (const CompilerException &error) {
+          if (record)
+            report["pruned"][label] = error.what();
+        }
+        return false;
+      };
+      std::optional<core::GraphSpec> heuristic, canonical;
+      bool proposed = attempt("heuristic", [&] {
+        run_pass("Algebraic Simplification", [&] {
+          heuristic = config_.simplify_tasks(out_->graph, registry_);
+        });
+      });
+      const bool changed = heuristic && !same_form(gspec, *heuristic, source_settings);
+      if (changed && policy.alternative) {
+        attempt("canonical", [&] {
+          auto other = policy.alternative(out_->graph, registry_);
+          if (other && !same_form(*other, *heuristic, source_settings) &&
+              !same_form(*other, gspec, source_settings))
+            canonical = std::move(other);
+          else if (record)
+            report["pruned"]["canonical"] = "unchanged or duplicate";
+        });
+      } else if (record) {
+        report["pruned"]["canonical"] = "not applicable";
+      }
+      struct Result {
+        const char         *label;
+        std::uint64_t       score;
+        PlanSelection::Cost cost;
+        GraphPlan           graph;
+        Notes               notes;
+      };
+      std::optional<Result> best;
+      unsigned trials = 0;
+      auto evaluate = [&](const char *label) {
+        auto id = record ? form_id(out_->graph, source_settings) : std::string{};
+        auto start = record ? Clock::now() : Clock::time_point{};
+        ++trials;
+        fuse();
+        auto cost = policy.cost(out_->graph);
+        constexpr auto ceiling = std::numeric_limits<std::uint64_t>::max();
+        const auto score = policy.launch_bytes &&
+                                   cost.second > (ceiling - cost.first) / policy.launch_bytes
+                               ? ceiling
+                               : cost.first + policy.launch_bytes * cost.second;
+        if (record) {
+          auto count = std::ranges::count_if(boost::make_iterator_range(vertices(out_->graph)),
+                                             [&](auto v) {
+            return out_->graph[v].spec.kind == "CooperativeFusion";
+          });
+          auto elapsed = std::chrono::duration<double, std::micro>(Clock::now() - start);
+          report["forms"].push_back({{"label", label}, {"id", id},
+                                      {"fused_id", form_id(out_->graph, source_settings)},
+                                      {"bytes", cost.first},
+                                      {"launches", cost.second}, {"score", score}, {"regions", count},
+                                      {"fusion_us", elapsed.count()}});
+        }
+        // The heuristic is first and stays selected on ties.
+        if (!best || std::tie(score, cost) < std::tie(best->score, best->cost))
+          best = Result{label, score, cost, std::move(out_->graph), std::move(notes)};
+      };
+      std::optional<GraphPlan> original;
+      if (changed)
+        original = std::move(out_->graph);
+      if (proposed)
+        attempt("heuristic", [&] {
+          if (heuristic)
+            install(std::move(*heuristic), true);
+          evaluate("heuristic");
+        });
+      if (original || !trials) {
+        notes = {};
+        if (original)
+          out_->graph = std::move(*original);
+        else
+          install(gspec, false);
+        attempt("original", [&] { evaluate("original"); });
+      } else if (record) {
+        report["pruned"]["original"] = "unchanged";
+      }
+      if (canonical)
+        attempt("canonical", [&] {
+          notes = {};
+          install(std::move(*canonical), true);
+          evaluate("canonical");
+        });
+      if (best) {
+        gspec_      = &gspec;
+        out_->graph = std::move(best->graph);
+        notes       = std::move(best->notes);
+      } else {
+        notes = {};
+        install(gspec, false);
+      }
+      if (record) {
+        report["status"]        = "completed";
+        report["schema"]        = 2;
+        report["launch_bytes"]  = policy.launch_bytes;
+        report["live"]          = live;
+        report["selected"]      = best ? best->label : "unfused";
+        report["fusion_trials"] = trials;
+        report["compilation_generation"] = compilation_generation_;
+        if (policy.observe)
+          policy.observe(report);
+        if (!config_.log_dir.empty())
+          section_diagnostics_file_writer().submit(config_.log_dir / "plan_selection.json",
+                                                   std::move(report));
+      }
+    }
 
     if (live)
       run_pass("Localize Parameter Inputs", [&] { localize_parameters(); });
@@ -347,15 +655,20 @@ std::unique_ptr<CompilerOutput> Compiler::Impl::run(const core::GraphSpec       
 
     // Resolve exported ports by their logical producer even when a fusion
     // selected a different stage as the name of the replacement task.
-    if (!value_notes.empty()) {
+    const auto &value_notes = notes.values;
+    if (!value_notes.empty() || !notes.origins.empty()) {
       for (auto v : boost::make_iterator_range(vertices(out_->graph))) {
         auto &node = out_->graph[v].spec;
         auto &s    = node.settings;
         if (node.kind == "CooperativeFusion" && s.contains("absorbed") && s.contains("exports")) {
           auto &names = s.at("absorbed");
-          for (size_t i = 0; i < names.size(); ++i)
-            if (auto it = value_notes.find(names[i].get<std::string>()); it != value_notes.end())
+          for (size_t i = 0; i < names.size(); ++i) {
+            const auto &name = names[i].get_ref<const std::string &>();
+            if (auto it = value_notes.find(name); it != value_notes.end())
               s["stages"][i]["value"] = it->second;
+            if (auto origin = notes.origins.find(name); origin != notes.origins.end())
+              s["annotations"]["origins"][name] = origin->second;
+          }
           size_t p = 0;
           for (auto &id : s.at("exports")) {
             auto name = names.at(id.get<size_t>()).get<std::string>();
@@ -374,6 +687,11 @@ std::unique_ptr<CompilerOutput> Compiler::Impl::run(const core::GraphSpec       
     }
   } catch (const std::exception &e) {
     logger_->error("Compilation Failed: {}", e.what());
+    if (!config_.log_dir.empty())
+      section_diagnostics_file_writer().submit(
+          config_.log_dir / "plan_selection.json",
+          {{"status", "failed"}, {"compilation_generation", compilation_generation_},
+           {"forms", nlohmann::json::array()}, {"failure_pass", failure_pass_name_}});
     if (config_.dump_dot_on_failure) {
       const auto context = std::format(
           "Compilation failed during {}{}: {}", failure_pass_name_,
@@ -429,7 +747,8 @@ void Compiler::Impl::setup_logging() {
     logger_ = std::make_shared<spdlog::logger>("compiler");
     spdlog::initialize_logger(logger_);
   } else {
-    logger_ = spdlog::stdout_color_mt("compiler");
+    logger_ = std::make_shared<spdlog::logger>("compiler", logging::console_sink());
+    spdlog::initialize_logger(logger_);
   }
   if (auto sink = logging::file_sink())
     logger_->sinks().push_back(std::move(sink));
@@ -448,7 +767,7 @@ void Compiler::Impl::publish_log() noexcept {
   } catch (...) {
     // Diagnostic failures must not mask a successful compilation or its original exception.
     try {
-      logging::diagnostics()->warn("Could not submit compiler log for background writing");
+      logging::sink_diagnostics()->warn("Could not submit compiler log for background writing");
     } catch (...) {
     }
   }

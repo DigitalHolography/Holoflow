@@ -18,6 +18,7 @@ import unittest
 from argparse import Namespace
 from contextlib import redirect_stdout
 from io import StringIO
+from itertools import permutations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -25,6 +26,190 @@ from corpus import HERE, canonical, generate
 from conditions import MODES, TIERS, ring_count, sized_cases, time_programs
 from types import SimpleNamespace
 from study import ranking, read_lines, run, write_lines
+
+
+def partitions(names):
+    if not names:
+        yield []
+        return
+    head, *rest = names
+    for groups in partitions(rest):
+        yield [[head], *groups]
+        for i, g in enumerate(groups):
+            yield [*groups[:i], [head, *g], *groups[i + 1 :]]
+
+
+# This oracle partitions the entire node set, then tries every unit order.
+# It never grows a candidate or calls the planner's connectivity/export checks.
+def reference_schedules(x, *, horizontal=False):
+    edges = [(e["from"], e["to"]) for e in x["graph"]["edges"]]
+    adjacent = edges.copy()
+    if horizontal:
+        adjacent.extend(
+            (a["to"], b["to"])
+            for a in x["graph"]["edges"]
+            for b in x["graph"]["edges"]
+            if a["to"] != b["to"] and (a["from"], a["out"]) == (b["from"], b["out"])
+        )
+    wanted = set()
+    for groups in partitions(list(x["graph"]["nodes"])):
+        key = []
+        for group in groups:
+            members = set(group)
+            reachable = {group[0]}
+            for _ in group:
+                reachable |= {
+                    n
+                    for a, b in adjacent
+                    for n in (a, b)
+                    if n in members and (a in reachable or b in reachable)
+                }
+            if reachable != members:
+                break
+            outputs = {a for a, b in edges if a in members and b not in members}
+            outputs |= members.intersection(x["outputs"])
+            key.append((tuple(sorted(group)), tuple(sorted(outputs))))
+        else:
+            for order in permutations(groups):
+                ready = set(x["inputs"])
+                for g in order:
+                    if any(
+                        a not in ready and a not in g
+                        for a, b in edges
+                        if b in g
+                    ):
+                        break
+                    ready.update(g)
+                else:
+                    wanted.add(tuple(sorted(key)))
+                    break
+    return wanted
+
+
+class GraphInventoryTest(unittest.TestCase):
+    def test_mixed_families(self):
+        from itertools import chain
+        from families import FAMILIES, mixed_cases
+        from generated_graphs import GENERATORS, generated_cases
+        from inventory import manifest, small_cases, stages
+
+        mixed = list(chain(mixed_cases(), generated_cases()))
+        catalog = manifest(chain(small_cases(), mixed))
+        for name, (split, *_) in (FAMILIES | GENERATORS).items():
+            self.assertEqual(catalog["families"][name],
+                             dict(split=split, count=64, structures=32))
+        for case in mixed:
+            ops = stages(case)
+            self.assertTrue(all(o["kind"].startswith("numpy.") for o in ops))
+            seen = set(case["x"]["inputs"])
+            for operation in ops:
+                self.assertTrue(seen.issuperset(operation["inputs"]))
+                seen.add(operation["name"])
+            self.assertTrue(seen.issuperset(case["x"]["outputs"]))
+            if case["lineage"] in GENERATORS:
+                used = {e["from"] for e in case["x"]["graph"]["edges"]}
+                terminals = set(case["x"]["graph"]["nodes"]) - used
+                self.assertEqual(len(terminals), GENERATORS[case["lineage"]][1])
+                self.assertEqual(terminals, set(case["x"]["outputs"]))
+                self.assertTrue(10 <= len(ops) <= 18)
+        self.assertEqual(manifest(mixed), manifest(chain(mixed_cases(), generated_cases())))
+        with self.assertRaisesRegex(ValueError, "Duplicate scenario"):
+            manifest((mixed[0], mixed[0]))
+        with self.assertRaisesRegex(ValueError, "Split overlap"):
+            manifest((mixed[0], dict(mixed[1], lineage="renamed", split="held-out")))
+
+    def test_public_numpy_pair_matrix(self):
+        from inventory import map_case
+        from operation_pairs import pair_matrix
+
+        repeated = map_case(((("Square", 0), ("Add", 1, 1)), (2,)))
+        matrix = pair_matrix([repeated])
+        self.assertEqual(len(matrix["operations"]), 36)
+        self.assertEqual(sum(matrix["counts"].values()), 36**2)
+        self.assertEqual(matrix["counts"]["consumer takes no inputs"], 36 * 3)
+        self.assertEqual(matrix["counts"]["observed"], 1)
+        row, = [r for r in matrix["pairs"] if r["edges"]]
+        self.assertEqual((row["producer"], row["consumer"]), ("numpy.square", "numpy.add"))
+        self.assertEqual(row["input_ports"], {0: 1, 1: 1})
+        self.assertEqual(row["scenarios"], {"development": 1})
+
+    def test_input_roles_are_independent_of_names(self):
+        from corpus import Graph
+        from inventory import make_case
+
+        def case(names, constant=True, axis=0):
+            g = Graph()
+            x = g.input(names[0], (7, 9), "F32", "finite_signed")
+            y = g.input(names[1], (9,), "F32", "zero")
+            z = g.op("z", "Add", x, y)
+            result = g.op("out", "Sum", z, axis=[axis], keepdims=True)
+            return make_case(g, [result], family="reduction", lineage="example",
+                             split="development", seed=1, tolerance=0, constants=[y] if constant else [])
+
+        original = case(("x", "y"))
+        self.assertEqual(original["structure"], case(("y", "x"))["structure"])
+        for changed in (case(("x", "y"), constant=False), case(("x", "y"), axis=1)):
+            self.assertEqual(original["topology"], changed["topology"])
+            self.assertNotEqual(original["structure"], changed["structure"])
+
+    def test_graph_identity(self):
+        from inventory import _canonical_graph, map_case, stages
+
+        products = (("Abs", 0), ("Square", 0))
+        joined = _canonical_graph((*products, ("Add", 1, 2)), (3, 1))
+        renamed = _canonical_graph((*reversed(products), ("Add", 2, 1)), (3, 2))
+        self.assertEqual(joined, renamed)
+        self.assertNotEqual(joined, _canonical_graph((*products, ("Add", 2, 1)), (3, 1)))
+        self.assertNotEqual(joined, _canonical_graph((*products, ("Add", 1, 2)), (1, 3)))
+        case = map_case(joined)
+        for variant in (map_case(joined, length=17), map_case(joined, seed=18)):
+            self.assertEqual(variant["structure"], case["structure"])
+            self.assertNotEqual(variant["id"], case["id"])
+        repeated = map_case(((("Abs", 0), ("Add", 1, 1)), (2, 1)))
+        self.assertEqual(stages(repeated)[1], dict(
+            name="v2", kind="numpy.add", inputs=["v1", "v1"], settings={}))
+        self.assertEqual(repeated["x"]["outputs"], ["v2", "v1"])
+
+    def test_pointwise_partitions(self):
+        from cooperative import boundary, discover, schedule_key
+        from inventory import MAX_OPERATIONS, complete_graphs, map_case
+
+        # All scalar contributions have identical shapes. Eligibility depends
+        # only on connectivity and exports, so check each such combination once.
+        counts = (3, 54, 735, 11229)
+        self.assertEqual(MAX_OPERATIONS, len(counts))
+        topologies = set()
+        for size, count in enumerate(counts, 1):
+            graphs = complete_graphs(size)
+            self.assertEqual(len(graphs), count)
+            for steps, outputs in graphs:
+                topology = tuple(s[1:] for s in steps), outputs
+                if topology in topologies:
+                    continue
+                topologies.add(topology)
+                x = map_case((steps, outputs))["x"]
+                nodes = x["graph"]["nodes"]
+                facts = {n: dict(shape=x["inputs"]["x"]["shape"]) for n in nodes}
+                for horizontal in (False, True):
+                    observed = set()
+                    for groups in discover(x, facts, horizontal=horizontal):
+                        regions = [dict(nodes=g, outputs=boundary(x, g)) for g in groups]
+                        key = schedule_key(nodes, regions)
+                        self.assertNotIn(key, observed)
+                        observed.add(key)
+                    self.assertEqual(observed, reference_schedules(x, horizontal=horizontal),
+                                     (steps, outputs, horizontal))
+        self.assertEqual(len(topologies), 4730)
+
+    def test_siblings_are_not_a_chain(self):
+        from cooperative import discover, POLICIES
+        from inventory import map_case
+
+        x = map_case(((("Abs", 0), ("Square", 0)), (1, 2)))["x"]
+        facts = {n: dict(shape=[16]) for n in x["graph"]["nodes"]}
+        self.assertEqual(len(list(discover(x, facts))), 1)
+        self.assertEqual(len(list(discover(x, facts, horizontal=True))), 2)
+        self.assertEqual(len(list(discover(x, facts, horizontal=True, policy=POLICIES[2]))), 1)
 
 
 class FusionCorpusTest(unittest.TestCase):
@@ -173,56 +358,7 @@ class FusionCorpusTest(unittest.TestCase):
             compile(stencil_decomposition(workload), workload, "exec")
 
     def test_discovery_against_independent_partitions(self):
-        from itertools import permutations
         from cooperative import enrich, POLICIES
-
-        def partitions(names):
-            if not names:
-                yield []
-                return
-            head, *rest = names
-            for groups in partitions(rest):
-                yield [[head], *groups]
-                for i, g in enumerate(groups):
-                    yield [*groups[:i], [head, *g], *groups[i + 1 :]]
-
-        # This oracle partitions the entire node set, then tries every unit order.
-        # It never grows a candidate or calls the planner's connectivity/export checks.
-        def reference_schedules(x):
-            edges = [(e["from"], e["to"]) for e in x["graph"]["edges"]]
-            wanted = set()
-            for groups in partitions(list(x["graph"]["nodes"])):
-                key = []
-                for group in groups:
-                    members = set(group)
-                    reachable = {group[0]}
-                    for _ in group:
-                        reachable |= {
-                            n
-                            for a, b in edges
-                            for n in (a, b)
-                            if n in members and (a in reachable or b in reachable)
-                        }
-                    if reachable != members:
-                        break
-                    outputs = {a for a, b in edges if a in members and b not in members}
-                    outputs |= members.intersection(x["outputs"])
-                    key.append((tuple(sorted(group)), tuple(sorted(outputs))))
-                else:
-                    for order in permutations(groups):
-                        ready = set(x["inputs"])
-                        for g in order:
-                            if any(
-                                a not in ready and a not in g
-                                for a, b in edges
-                                if b in g
-                            ):
-                                break
-                            ready.update(g)
-                        else:
-                            wanted.add(tuple(sorted(key)))
-                            break
-            return wanted
 
         def query(kind, args, settings):
             return dict(

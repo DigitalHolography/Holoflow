@@ -14,6 +14,7 @@
 
 #include "filter2d/fused_f16.hh"
 #include "holotask/syncs/filter2d.hh"
+#include "holoflow/runtime/detail/runtime_assets.hh"
 
 #include <cstdlib>
 #include <cuda_fp16.h>
@@ -101,11 +102,8 @@ std::string get_compute_arch() {
 }
 
 std::vector<std::string> get_nvrtc_args() {
-  auto CUDA_PATH = std::getenv("CUDA_PATH");
-  HOLOVIBES_CHECK(CUDA_PATH != nullptr, "CUDA_PATH environment variable not set");
-
   return {
-      "-I" + std::string{CUDA_PATH} + "/include",
+      "-I" + holoflow::runtime::detail::cuda_include_directory().string(),
       "-arch=" + get_compute_arch(),
       "--std=c++20",
       "--relocatable-device-code=true",

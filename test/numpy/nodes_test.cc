@@ -14,6 +14,7 @@
 
 #include "curaii/cuda.hh"
 #include "numpy/nodes.hh"
+#include "numpy/optimizer.hh"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -179,9 +180,59 @@ void check_sum(hc::Registry &registry, std::vector<size_t> shape, int axis, bool
   if (!std::ranges::all_of(sums, [&](float v) { return v == static_cast<float>(shape[axis]); }))
     throw std::runtime_error("incorrect standalone sum");
 }
+void check_unsunk_outputs(const hc::Registry &registry) {
+  namespace hr = holoflow::runtime;
+  for (size_t n : {15, 16}) {
+    hc::TDesc input({n, 3, 5}, hc::DType::F32, hc::MemLoc::Device);
+    hr::GraphPlan graph;
+    auto source = add_vertex(graph);
+    graph[source].spec = {"input", "Frame", {}};
+    graph[source].infer.output_descs = {input};
+    auto emit = [&](auto from, hc::NodeSpec spec) {
+      auto v = add_vertex(graph);
+      auto &d = graph[from].infer.output_descs.front();
+      graph[v].spec = spec;
+      graph[v].infer = registry.get_sync(spec.kind).infer({&d, 1}, spec.settings);
+      add_edge(from, v, hr::EdgePlan{{0, 0}, d}, graph);
+      return v;
+    };
+    auto f = emit(source, {"fft", "numpy.fft.fft", {{"axis", 0}, {"norm", "ortho"}}});
+    emit(f, {"amplitude", "numpy.abs", nlohmann::json::object()});
+    emit(f, {"reflected", "numpy.conj", nlohmann::json::object()});
+    for (bool fusion : {false, true}) {
+      auto rewritten = numpy::simplify(graph, registry, fusion);
+      if (!rewritten)
+        continue;
+      const auto &plan = *rewritten;
+      std::vector<hc::TDesc> descriptors;
+      size_t leaves = 0;
+      for (auto v : boost::make_iterator_range(vertices(plan))) {
+        const auto &spec = plan[v];
+        if (spec.name == "input") {
+          descriptors.push_back(input);
+          continue;
+        }
+        auto u = boost::source(*in_edges(v, plan).first, plan);
+        auto infer = registry.get_sync(spec.kind).infer({&descriptors.at(u), 1}, spec.settings);
+        descriptors.push_back(infer.output_descs.at(0));
+        if (out_degree(v, plan))
+          continue;
+        auto dtype = spec.name == "amplitude" ? hc::DType::F32 : hc::DType::CF32;
+        if (descriptors.back().shape != input.shape || descriptors.back().dtype != dtype ||
+            (spec.name != "amplitude" && spec.name != "reflected"))
+          throw std::runtime_error("Terminal FFT export changed during simplification");
+        ++leaves;
+      }
+      if (leaves != 2)
+        throw std::runtime_error("Terminal FFT exports disappeared");
+    }
+  }
+}
+
 int main(int argc, char **) {
   hc::Registry registry;
   numpy::register_nodes(registry);
+  check_unsunk_outputs(registry);
   check_transfers(registry);
   check_sum(registry, {17, 63, 65}, 0, false);
   check_sum(registry, {65, 127}, 1, false);

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "complex_product.cuh"
 #include "detail.cuh"
 #include "metadata.hh"
 #include <math_constants.h>
@@ -30,6 +31,7 @@ enum class Element {
   floor,
   cast
 };
+
 __device__ cuFloatComplex load(const void *p, D t, std::ptrdiff_t i) {
   switch (t) {
   case D::CF32:
@@ -44,13 +46,18 @@ __device__ cuFloatComplex load(const void *p, D t, std::ptrdiff_t i) {
     return {float(static_cast<const uint32_t *>(p)[i]), 0};
   }
 }
-template <Element op, bool linear> struct ElementKernel {
+struct Contiguous {
+  bool scalar;
+  __device__ std::ptrdiff_t offset(size_t i) const { return scalar ? 0 : std::ptrdiff_t(i); }
+};
+
+template <Element op, class Index> struct ElementKernel {
   const void     *a, *b;
   void           *out;
   D               at, bt, ot;
-  Layout          left, right;
+  Index           left, right;
   __device__ void operator()(size_t i) const {
-    auto x = load(a, at, linear ? std::ptrdiff_t(i) : left.offset(i));
+    auto x = load(a, at, left.offset(i));
     auto v = x;
     if constexpr (op == Element::abs)
       v = {at == D::CF32 ? hypotf(x.x, x.y) : fabsf(x.x), 0};
@@ -65,17 +72,17 @@ template <Element op, bool linear> struct ElementKernel {
       }
     }
     if constexpr (op == Element::square)
-      v = at == D::CF32 ? cuCmulf(x, x) : make_cuFloatComplex(x.x * x.x, 0);
+      v = at == D::CF32 ? complex_square(x) : make_cuFloatComplex(x.x * x.x, 0);
     if constexpr (op == Element::conj)
       v = cuConjf(x);
     if constexpr (op == Element::divide) {
-      float denominator = load(b, bt, linear ? std::ptrdiff_t(i) : right.offset(i)).x;
+      float denominator = load(b, bt, right.offset(i)).x;
       v                 = {x.x / denominator, x.y / denominator};
     }
     if constexpr (op == Element::subtract)
-      v = {x.x - load(b, bt, linear ? std::ptrdiff_t(i) : right.offset(i)).x, 0};
+      v = {x.x - load(b, bt, right.offset(i)).x, 0};
     if constexpr (op == Element::greater) {
-      auto y                         = load(b, bt, linear ? std::ptrdiff_t(i) : right.offset(i));
+      auto y                         = load(b, bt, right.offset(i));
       static_cast<uint8_t *>(out)[i] = x.x > y.x;
       return;
     }
@@ -86,11 +93,11 @@ template <Element op, bool linear> struct ElementKernel {
     if constexpr (op == Element::floor)
       v = {floorf(x.x), 0};
     if constexpr (op == Element::multiply || op == Element::add) {
-      auto y = load(b, bt, linear ? std::ptrdiff_t(i) : right.offset(i));
+      auto y = load(b, bt, right.offset(i));
       if constexpr (op == Element::add)
         v = cuCaddf(x, y);
       else if (at == D::CF32 && bt == D::CF32)
-        v = cuCmulf(x, y);
+        v = complex_product(x, y);
       else if (at == D::CF32)
         v = {x.x * y.x, x.y * y.x};
       else if (bt == D::CF32)
@@ -112,6 +119,24 @@ template <Element op, bool linear> struct ElementKernel {
   }
 };
 template <Element op> struct Elementwise {
+  static constexpr auto primitive = [] {
+    using P = opt::Primitive;
+    switch (op) {
+    case Element::abs:      return P::magnitude;
+    case Element::square:   return P::square;
+    case Element::exp:      return P::exponential;
+    case Element::conj:     return P::conjugate;
+    case Element::add:      return P::add;
+    case Element::multiply: return P::multiply;
+    case Element::divide:   return P::divide;
+    case Element::subtract: return P::subtract;
+    case Element::cast:     return P::convert;
+    case Element::floor:
+    case Element::greater:
+    case Element::finite:   return P::decision;
+    default:                return P::opaque;
+    }
+  }();
   static constexpr bool signed_strides = true;
   static constexpr bool binary         = op == Element::add || op == Element::multiply ||
                                          op == Element::divide || op == Element::subtract ||
@@ -136,7 +161,11 @@ template <Element op> struct Elementwise {
     }
     if constexpr (op == Element::add || op == Element::multiply || op == Element::divide ||
                   op == Element::subtract) {
-      if (in.size() == 2 && j.empty() && in[0].dtype == D::F32 && in[1].dtype == D::F32) {
+      const bool guard_hint = op == Element::divide && j.size() == 1 &&
+                              j.contains("_allow_product_fft_rounding") &&
+                              j.at("_allow_product_fft_rounding") == true;
+      if (in.size() == 2 && (j.empty() || guard_hint) &&
+          in[0].dtype == D::F32 && in[1].dtype == D::F32) {
         if constexpr (op == Element::subtract)
           return Scalar{D::F32, "eval", "__device__ float eval(float x,float y){return x-y;}"};
         if constexpr (op == Element::add)
@@ -148,9 +177,7 @@ template <Element op> struct Elementwise {
     }
     if constexpr (op == Element::multiply) {
       if (in.size() == 2 && j.empty() && in[0].dtype == D::CF32 && in[1].dtype == D::CF32)
-        return Scalar{D::CF32, "eval",
-                      "__device__ cuFloatComplex eval(cuFloatComplex x,cuFloatComplex y){return "
-                      "cuCmulf(x,y);}"};
+        return Scalar{D::CF32, "complex_product", complex_product_source()};
       if (in.size() == 2 && j.empty() && in[0].dtype == D::F32 && in[1].dtype == D::CF32)
         return Scalar{D::CF32, "eval",
                       "__device__ cuFloatComplex eval(float x, cuFloatComplex y) { return "
@@ -187,22 +214,25 @@ template <Element op> struct Elementwise {
       if (in[0].dtype == D::CF32)
         return Scalar{
             D::CF32, "numpy_conj",
-            "__device__ cuFloatComplex numpy_conj(cuFloatComplex x) { return cuConjf(x); }"};
+            "__device__ cuFloatComplex numpy_conj(cuFloatComplex x) { return cuConjf(x); }"
+            "__device__ double2 numpy_conj(double2 x) { return make_double2(x.x, -x.y); }"};
     }
     if constexpr (op == Element::abs) {
       // Match ElementKernel's scaled magnitude for large and subnormal complex inputs.
       if (in[0].dtype == D::CF32)
         return Scalar{D::F32, "numpy_abs",
-                      "__device__ float numpy_abs(cuFloatComplex x) { return hypotf(x.x, x.y); }"};
+                      "__device__ float numpy_abs(cuFloatComplex x) { return hypotf(x.x, x.y); }"
+                      "__device__ double numpy_abs(double2 x) { return hypot(x.x, x.y); }"};
       if (in[0].dtype == D::F32)
-        return Scalar{D::F32, "eval", "__device__ float eval(float x) { return fabsf(x); }"};
+        return Scalar{D::F32, "eval", "__device__ float eval(float x) { return fabsf(x); }"
+                                     "__device__ double eval(double x) { return fabs(x); }"};
     }
     if constexpr (op == Element::square) {
       if (in[0].dtype == D::CF32)
-        return Scalar{D::CF32, "eval",
-                      "__device__ cuFloatComplex eval(cuFloatComplex x){return cuCmulf(x,x);}"};
+        return Scalar{D::CF32, "complex_square", complex_square_source()};
       if (in[0].dtype == D::F32)
-        return Scalar{D::F32, "eval", "__device__ float eval(float x) { return x * x; }"};
+        return Scalar{D::F32, "eval", "__device__ float eval(float x) { return x * x; }"
+                                     "__device__ double eval(double x) { return x * x; }"};
     }
     return std::nullopt;
   }
@@ -248,15 +278,18 @@ template <Element op> struct Elementwise {
   static Launch prepare(const Result &r, const Json &, cudaStream_t s) {
     auto a = r.input_descs[0], b = binary ? r.input_descs[1] : a, o = r.output_descs[0];
     auto l = layout(a, o.shape), k = layout(b, o.shape);
-    bool linear = compact(a) && compact(b) && a.shape == o.shape && b.shape == o.shape;
+    Contiguous left{a.num_elements() == 1}, right{b.num_elements() == 1};
+    bool linear = (left.scalar || (compact(a) && a.shape == o.shape)) &&
+                  (right.scalar || (compact(b) && b.shape == o.shape));
     return [=](Context &c) {
       auto x = c.inputs[0].data(), y = binary ? c.inputs[1].data() : x;
       auto z = c.outputs[0].data();
       if (linear)
-        map(o.num_elements(), s, ElementKernel<op, true>{x, y, z, a.dtype, b.dtype, o.dtype, l, k});
+        map(o.num_elements(), s,
+            ElementKernel<op, Contiguous>{x, y, z, a.dtype, b.dtype, o.dtype, left, right});
       else
         map(o.num_elements(), s,
-            ElementKernel<op, false>{x, y, z, a.dtype, b.dtype, o.dtype, l, k});
+            ElementKernel<op, Layout>{x, y, z, a.dtype, b.dtype, o.dtype, l, k});
     };
   }
 };
@@ -281,6 +314,7 @@ template <bool select> struct TernaryKernel {
   }
 };
 template <bool select> struct Ternary {
+  static constexpr auto primitive = select ? opt::Primitive::select : opt::Primitive::clip;
   static constexpr bool              signed_strides = true;
   static hc::ITaskFactory::Pointwise pointwise(Inputs in, const Json &) {
     using Scalar = hc::ITaskFactory::ScalarFunction;

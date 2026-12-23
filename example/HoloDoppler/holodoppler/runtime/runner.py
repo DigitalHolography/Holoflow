@@ -34,7 +34,14 @@ class _DiscardPartialRecording(Exception):
 
 
 @contextmanager
-def perfetto_trace(hf, directory):
+def perfetto_trace(hf, directory, recording):
+    destination = directory / "trace_events.perfetto-trace"
+
+    def preflight():
+        if destination.exists() and destination.samefile(recording):
+            raise ValueError(f"Perfetto output refers to the input recording: {destination}")
+
+    preflight()
     if not hf._native.perfetto_available():
         raise ValueError("outputs.export_perfetto requires a Holoflow build with ENABLE_PERFETTO=ON")
     with TemporaryDirectory(dir=directory) as staging:
@@ -43,9 +50,8 @@ def perfetto_trace(hf, directory):
             yield
         finally:
             capture.close()
-        trace = Path(staging) / "trace_events.perfetto-trace"
-        destination = directory / trace.name
-        trace.replace(destination)
+        preflight()
+        (Path(staging) / destination.name).replace(destination)
         print(f"Perfetto trace written to {destination}")
 
 
@@ -193,7 +199,7 @@ def run(config, *, overwrite=False):
             writer.write_oct_cao_metadata(config.pipeline.depth_scan or config.pipeline.cuts.z.interval("z", size), pairs)
         if destination is not None and view_shapes is None and not writer.count and not writer.average_count:
             writer.create_datasets(hf._native.file_frame_shape(str(source)))
-        with (perfetto_trace(hf, directory) if config.outputs.export_perfetto else nullcontext()):
+        with (perfetto_trace(hf, directory, source) if config.outputs.export_perfetto else nullcontext()):
             graph = hf.trace(build_pipeline, config, config.input.first_frame + count * size)
             preparation = hf._native._BenchmarkPreparation() if config.prepare_cuda else None
             started = perf_counter()
@@ -221,8 +227,8 @@ def run(config, *, overwrite=False):
                 metrics.receive(execution)
         if dot:
             hf._native.flush_diagnostics()
-            render_graphs(execution.artifacts, dot, directory,
-                          large_graph=oct_cao and config.pipeline.cao.transync.enabled)
+            render_graphs(execution.artifacts, dot, directory, recording=source,
+                          large_graph=bool(config.pipeline.cao and config.pipeline.cao.transync.enabled))
         if truncated:
             if destination is not None:
                 print("Nsight capture ended before EOF. Discarding partial HDF5 output.")

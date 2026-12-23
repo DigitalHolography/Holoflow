@@ -13,6 +13,7 @@
 # limitations under the License.
 
 """Locate installed Holoflow bindings or the repository's Release build."""
+from contextlib import contextmanager
 from importlib import import_module
 from pathlib import Path
 import sys
@@ -37,3 +38,14 @@ def load_holoflow():
         return import_module("holoflow")
     finally:
         sys.path.remove(str(package_dir))
+
+
+@contextmanager
+def stage(name):
+    """Keep the same trace on bindings predating stage overview support."""
+    factory = getattr(load_holoflow()._graph, "_stage", None)
+    if factory is None:
+        yield
+    else:
+        with factory(name):
+            yield

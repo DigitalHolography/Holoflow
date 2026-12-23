@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -59,14 +60,15 @@ nlohmann::json settings(float sigma_y = 1.0f, float sigma_x = 1.0f) {
   return holotask::syncs::FlatfieldSettings{.sigma_y = sigma_y, .sigma_x = sigma_x};
 }
 
-std::vector<float> make_kernel(float sigma) {
-  const int          radius = static_cast<int>(std::ceil(3.0f * sigma));
-  std::vector<float> kernel(static_cast<size_t>(2 * radius + 1));
-  const float        inv_two_sigma2 = 1.0f / (2.0f * sigma * sigma);
-  float              sum            = 0.0f;
+std::vector<double> make_kernel(float sigma) {
+  // Match the FP32 choice of discrete support before computing the weights in FP64.
+  const int           radius = static_cast<int>(std::ceil(3.0f * sigma));
+  std::vector<double> kernel(static_cast<size_t>(2 * radius + 1));
+  const double        inv_two_sigma2 = 1.0 / (2.0 * sigma * sigma);
+  double              sum            = 0.0;
 
   for (int i = -radius; i <= radius; ++i) {
-    const float value                       = std::exp(-static_cast<float>(i * i) * inv_two_sigma2);
+    const double value = std::exp(-static_cast<double>(i * i) * inv_two_sigma2);
     kernel[static_cast<size_t>(i + radius)] = value;
     sum += value;
   }
@@ -84,12 +86,12 @@ std::vector<float> flatfield_reference(const std::vector<float> &input, int heig
   const int  radius_y = static_cast<int>(kernel_y.size() / 2);
   const int  radius_x = static_cast<int>(kernel_x.size() / 2);
 
-  std::vector<float> temp(input.size());
-  std::vector<float> output(input.size());
+  std::vector<double> temp(input.size());
+  std::vector<float>  output(input.size());
 
   for (int y = 0; y < height; ++y) {
     for (int x = 0; x < width; ++x) {
-      float sum = 0.0f;
+      double sum = 0.0;
       for (int k = -radius_x; k <= radius_x; ++k) {
         const int xk = x + k;
         const int xx = xk < 0 ? 0 : (xk >= width ? width - 1 : xk);
@@ -102,7 +104,7 @@ std::vector<float> flatfield_reference(const std::vector<float> &input, int heig
 
   for (int y = 0; y < height; ++y) {
     for (int x = 0; x < width; ++x) {
-      float background = 0.0f;
+      double background = 0.0;
       for (int k = -radius_y; k <= radius_y; ++k) {
         const int yk = y + k;
         const int yy = yk < 0 ? 0 : (yk >= height ? height - 1 : yk);
@@ -110,7 +112,7 @@ std::vector<float> flatfield_reference(const std::vector<float> &input, int heig
             temp[static_cast<size_t>(yy * width + x)] * kernel_y[static_cast<size_t>(k + radius_y)];
       }
       output[static_cast<size_t>(y * width + x)] =
-          input[static_cast<size_t>(y * width + x)] - background;
+          static_cast<float>(input[static_cast<size_t>(y * width + x)] - background);
     }
   }
 
@@ -201,6 +203,42 @@ TEST_F(FlatfieldExecuteTest, AnisotropicSigmaMatchesReference) {
   expect_f32_near(run.output_bytes[0], flatfield_reference(input, 3, 4, sigma_y, sigma_x));
 }
 
+TEST_F(FlatfieldExecuteTest, PartialTilesAndLongOneDimensionalFiltersMatchFp64) {
+  for (auto [height, width] : {std::pair{11, 259}, std::pair{1, 259}, std::pair{11, 1}}) {
+    SCOPED_TRACE(::testing::Message() << height << "x" << width);
+    const auto desc = device_desc({2, size_t(height), size_t(width)}, DType::F32);
+    // At 31 the halo nearly fills the spatial workspace. A degenerate axis keeps the
+    // spatial algorithm even when a radius exceeds the usual FFT crossover.
+    const float        sigma_y = width == 1 ? 18.f : 10.25f;
+    const float        sigma_x = height == 1 ? 17.f : 4.f / 3.f;
+    const size_t       plane   = size_t(height) * width;
+    std::vector<float> input(desc.num_elements());
+    for (size_t i = 0; i < input.size(); ++i)
+      input[i] = float((i * 13 + 5) % 29) - 8.f;
+
+    std::vector<float> expected;
+    for (size_t offset = 0; offset < input.size(); offset += plane) {
+      const std::vector<float> slice(input.begin() + offset, input.begin() + offset + plane);
+      auto reference = flatfield_reference(slice, height, width, sigma_y, sigma_x);
+      expected.insert(expected.end(), reference.begin(), reference.end());
+    }
+    expect_f32_near(execute_default_stream(factory, desc, settings(sigma_y, sigma_x), input),
+                    expected);
+  }
+}
+
+TEST_F(FlatfieldExecuteTest, SymmetricSamplePairsDoNotOverflow) {
+  const auto      desc  = device_desc({8, 32}, DType::F32);
+  constexpr float limit = (std::numeric_limits<float>::max)();
+  // At sigma 0.168, restoring the paired sum can overflow even with half-scaled samples.
+  for (auto [value, sigma] :
+       {std::pair{0.75f * limit, 1.f}, std::pair{limit, 0.168f}, std::pair{-limit, 0.168f}}) {
+    const std::vector<float> input(desc.num_elements(), value);
+    const auto output = execute_default_stream(factory, desc, settings(sigma, sigma), input);
+    expect_f32_near(output, std::vector<float>(input.size(), 0.f), std::abs(value) * 1e-5f);
+  }
+}
+
 TEST_F(FlatfieldExecuteTest, LargeSigmaConstantInputSubtractsToZero) {
   const TDesc              d = device_desc({8, 8}, DType::F32);
   const std::vector<float> input(64, 7.0f);
@@ -214,8 +252,8 @@ TEST_F(FlatfieldExecuteTest, LargeSigmaConstantInputSubtractsToZero) {
 }
 
 TEST_F(FlatfieldExecuteTest, SpatialCudaGraphReplaysRotatingBuffersAndUpdatedStream) {
-  constexpr int      height = 8;
-  constexpr int      width  = 9;
+  constexpr int      height = 11;
+  constexpr int      width  = 259;
   const TDesc        d      = device_desc({height, width}, DType::F32);
   std::vector<float> first(static_cast<size_t>(height * width));
   std::vector<float> second(first.size());

@@ -46,6 +46,18 @@ _NUMPY_OPERATIONS = MappingProxyType({
 })
 _operation_names = ContextVar("holoflow_operation_names", default=_NUMPY_OPERATIONS)
 _active: ContextVar[_native.Builder | None] = ContextVar("holoflow_builder", default=None)
+_labels: ContextVar[dict[int, str] | None] = ContextVar("holoflow_stage_labels", default=None)
+_scope: ContextVar[str | None] = ContextVar("holoflow_stage", default=None)
+
+
+@contextmanager
+def _stage(name):
+    """Name an application stage for diagnostics without changing the trace."""
+    token = _scope.set(name)
+    try:
+        yield
+    finally:
+        _scope.reset(token)
 
 
 @contextmanager
@@ -254,13 +266,29 @@ def _factory_name(kind, inputs, settings):
             return kind
         if target not in ("F32", "CF32") and not (target == "U8" and inputs[0].dtype == dtype.float32):
             return kind
-    if kind == "FFT2" and settings.get("prefer_fp16"):
+    # Explicit native load/projection signatures accept several operands or
+    # a real projection. The public NumPy transform has one tensor input.
+    if kind == "FFT2" and (len(inputs) != 1 or settings.get("prefer_fp16")
+                           or "load" in settings or "projection" in settings):
         return kind
     if kind == "Matmul" and settings.get("math_mode") == "fast_f16":
+        return kind
+    if kind == "Divide" and "positive_only" in settings:
         return kind
     if kind in ("Matmul", "Eigh") and any(len(x.shape) > 2 for x in inputs):
         return kind
     return name
+
+
+def _add(builder, kind, inputs, settings, node_id):
+    if not _operation_names.get():
+        result = builder.add(kind, inputs, settings, node_id, True)
+    else:
+        result = builder.add(kind, inputs, settings, node_id)
+    labels = _labels.get()
+    if labels is not None and (name := _scope.get()):
+        labels[result[0]] = name
+    return result
 
 
 def operation(kind: str, inputs: tuple[Tensor, ...], settings: dict,
@@ -273,8 +301,8 @@ def operation(kind: str, inputs: tuple[Tensor, ...], settings: dict,
     for tensor in inputs:
         if not isinstance(tensor, Tensor) or tensor._builder is not builder:
             raise ValueError("Inputs must be symbolic tensors from the active trace")
-    vertex, outputs = builder.add(
-        _factory_name(kind, inputs, settings), [(t._vertex, t._port) for t in inputs],
+    vertex, outputs = _add(
+        builder, _factory_name(kind, inputs, settings), [(t._vertex, t._port) for t in inputs],
         json.dumps(settings, allow_nan=False), node_id,
     )
     tensors = tuple(Tensor(builder, vertex, i, desc) for i, desc in enumerate(outputs))
@@ -480,8 +508,13 @@ class Executable:
 
 class Graph:
     def __init__(self, native, outputs=None):
+        # Deserialized regression fixtures have no trace provenance. Only an
+        # explicit legacy context can opt those imports into the old passes.
+        if not _operation_names.get():
+            native = native._legacy_import() or native
         self._native = native
         self._outputs = outputs
+        self._stages = {}
 
     def to_json(self) -> dict:
         return json.loads(self._native.to_json())
@@ -490,16 +523,17 @@ class Graph:
         return self._native.to_dot()
 
     def compile(self, log_dir=None, *, capture=True, fuse_tasks=True,
-                cooperative_fusion=False, fuse_specialized_fft=True, fuse_specialized_tasks=True, algebraic_simplification=None) -> Executable:
-        """Compile the graph. Enable cooperative_fusion for compatible scalar, reduction, and stencil regions.
+                cooperative_fusion=None, fuse_specialized_fft=True, fuse_specialized_tasks=True,
+                algebraic_simplification=None) -> Executable:
+        """Compile with algebraic simplification and cooperative fusion enabled by default.
 
+        cooperative_fusion=None enables fusion except on explicit legacy traces.
         algebraic_simplification defaults to fuse_tasks and cooperative_fusion.
         Explicit True enables value simplification even when fusion is disabled.
-        fuse_tasks=False disables every fusion pass. Set fuse_specialized_tasks=False
-        to exclude all specialized passes, including FFT, independently of cooperative fusion.
+        fuse_tasks=False disables every fusion pass. The fuse_specialized_tasks and
+        fuse_specialized_fft controls apply only to explicit legacy regression traces.
         cooperative_paths records the implementation built for each cooperative replacement.
-        cooperative_stages lists its original graph nodes in evaluation order. Disable
-        fuse_specialized_fft to compare host offers on the same FFT graph.
+        cooperative_stages lists its original graph nodes in evaluation order.
         """
         if algebraic_simplification is not None and type(algebraic_simplification) is not bool:
             raise TypeError("algebraic_simplification must be a bool or None")
@@ -509,10 +543,13 @@ class Graph:
                              fuse_specialized_tasks=fuse_specialized_tasks, algebraic_simplification=algebraic_simplification)
 
     def _compile(self, artifacts=None, *, capture=True, previous=None, fuse_tasks=True,
-                 cooperative_fusion=False, fuse_specialized_fft=True, fuse_specialized_tasks=True, algebraic_simplification=None):
+                 cooperative_fusion=None, fuse_specialized_fft=True, fuse_specialized_tasks=True,
+                 algebraic_simplification=None):
         if artifacts is not None:
             artifacts.descriptor_json.write_text(json.dumps(self.to_json(), indent=2), encoding="utf-8")
             artifacts.descriptor_dot.write_text(self.to_dot(), encoding="utf-8")
+            if self._stages:
+                artifacts.stages_dot.write_text(self._native._stages_dot(self._stages), encoding="utf-8")
         try:
             log_dir = "" if artifacts is None else str(artifacts.directory)
             if previous is None:
@@ -532,7 +569,12 @@ class Graph:
                         previous._native = None
                 finally:
                     previous._lifecycle.release()
-            return Executable(native, self._outputs, artifacts)
+            run = Executable(native, self._outputs, artifacts)
+            if artifacts is not None and self._stages and run.cooperative_stages:
+                summary = self._native._stages_dot(self._stages, native._stage_regions,
+                                                   run.cooperative_paths)
+                artifacts.stages_dot.write_text(summary, encoding="utf-8")
+            return run
         except BaseException as error:
             if artifacts is not None:
                 error.add_note(f"Holoflow diagnostics: {artifacts.directory}")
@@ -549,6 +591,8 @@ def trace(fn: Callable, *args, **kwargs) -> Graph:
         raise RuntimeError("Nested hf.trace() calls are not supported")
     builder = _native.Builder()
     token = _active.set(builder)
+    labels = {}
+    stage_token = _labels.set(labels)
     try:
         outputs = fn(*args, **kwargs)
         def validate(handle):
@@ -556,6 +600,9 @@ def trace(fn: Callable, *args, **kwargs) -> Graph:
                 raise ValueError("Returned collector must belong to the active trace")
             return handle
         _map_results(outputs, validate)
-        return Graph(builder.finalize(), outputs)
+        graph = Graph(builder.finalize(), outputs)
+        graph._stages = labels
+        return graph
     finally:
+        _labels.reset(stage_token)
         _active.reset(token)

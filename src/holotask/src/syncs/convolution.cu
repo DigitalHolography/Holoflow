@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "holotask/syncs/convolution.hh"
+#include "holoflow/runtime/detail/runtime_assets.hh"
 
 #include <filesystem>
 #include <fstream>
@@ -142,11 +143,8 @@ std::string get_compute_arch() {
 }
 
 std::vector<std::string> get_nvrtc_args() {
-  auto CUDA_PATH = std::getenv("CUDA_PATH");
-  HOLOVIBES_CHECK(CUDA_PATH != nullptr, "CUDA_PATH environment variable not set");
-  std::string              cuda_path{CUDA_PATH};
   std::vector<std::string> args{
-      "-I" + cuda_path + "/include",
+      "-I" + holoflow::runtime::detail::cuda_include_directory().string(),
       "-arch=" + get_compute_arch(),
       "--std=c++20",
       "--relocatable-device-code=true",

@@ -125,8 +125,10 @@ def pipeline(hf, cfg, names, folder):
                 raise RuntimeError("Expected exactly one PCA solver")
         with (folder / "pipeline.log").open("a") as f:
             print(name, action.__name__, log.getvalue(), file=f)
-        if "(cufft2-atomic-sum)" not in log.getvalue():
-            raise RuntimeError("Missing cooperative Fresnel atomic sum")
+        if ("(cufft2-load-store-callbacks)" not in log.getvalue()
+                or "(cufft2-atomic-sum)" in log.getvalue()
+                or "(fft2-separate-sum)" in log.getvalue()):
+            raise RuntimeError("Expected Fresnel FFT magnitude callbacks and ordered sum")
         if name == "dx":
             with native.open("rb") as f:
                 f.seek(offset)

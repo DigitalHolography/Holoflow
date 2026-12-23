@@ -27,7 +27,7 @@ from .computations.temporal_analysis.fft import select_bins, spectral_moments, t
 from .config.oct import OCTPipeline
 from .outputs.products import ProductStreams
 from .runtime import recording
-from .runtime.bindings import load_holoflow
+from .runtime.bindings import load_holoflow, stage
 
 hf = load_holoflow()
 hnp = hf.numpy
@@ -38,6 +38,7 @@ hnp = hf.numpy
 # -------------------------------------------------------------------------------------------------
 
 
+@stage("Acquisition")
 def build_pipeline(config, end):
     """Trace complete (time, y, x) packets up to the exclusive end frame."""
     # ---- Hologram input -------------------------------------------------------------------------
@@ -55,53 +56,63 @@ def build_pipeline(config, end):
     products = ProductStreams(config, end=end)
     frames = recording.upload_frames(frames, config, products)
     settings = config.pipeline.filter2d
-    mask = filter2d.mask(frames.shape[-2:], settings) if settings is not None else None
+    with stage("Spatial filter"):
+        mask = filter2d.mask(frames.shape[-2:], settings) if settings is not None else None
 
     # ---- Temporal analysis at the sensor --------------------------------------------------------
     analysis = config.pipeline.temporal_analysis
     if isinstance(config.pipeline, OCTPipeline):
         # Depth is the complete, unshifted temporal FFT. Extract cuts only after propagation.
-        spectrum = temporal_fft(frames, norm=analysis.normalization)
+        with stage("Temporal FFT"):
+            spectrum = temporal_fft(frames, norm=analysis.normalization)
         if config.pipeline.depth_scan:
-            output(scan_depths(spectrum, config, mask, products.original), None, config)
+            with stage("Depth scan"):
+                output(scan_depths(spectrum, config, mask, products.original), None, config)
             return
         diagnostics = None
         if config.pipeline.cao:
-            field, diagnostics = correct_depths(spectrum, config, mask, measure_only=not products.sources)
+            with stage("Adaptive optics"):
+                field, diagnostics = correct_depths(spectrum, config, mask, measure_only=not products.sources)
         else:
             field = propagate(spectrum, config, mask)
-        if config.pipeline.propagation.method == "fresnel":
-            field = hnp.fft.fftshift(field, axes=(-2, -1))
-        views = pack_views(field, config.pipeline.cuts, products.original, config.outputs.uint8_ranges, diagnostics)
-        output(recording.queue_products(views), None, config)
+        with stage("OCT cuts"):
+            if config.pipeline.propagation.method == "fresnel":
+                field = hnp.fft.fftshift(field, axes=(-2, -1))
+            views = pack_views(field, config.pipeline.cuts, products.original, config.outputs.uint8_ranges, diagnostics)
+            output(recording.queue_products(views), None, config)
         return
 
     bins = config.fft_bins()
     temporal_first = analysis.transform_order == "temporal_first"
     filtering = analysis.method == "fft" and analysis.svd is not None and analysis.svd.enabled
     # Temporal centering commutes with Fresnel for both transform orders.
-    planes = svd.center_frames(frames, analysis.svd) if filtering else frames
+    with stage("Temporal centering"):
+        planes = svd.center_frames(frames, analysis.svd) if filtering else frames
     if temporal_first:
         if filtering and mask is not None:
             # Filtering changes the covariance and must precede spatial DC removal.
             # The symmetric mask maps real frames to real frames up to roundoff.
-            planes = filter2d.apply(planes, mask).astype(hnp.float32)
+            with stage("Spatial filter"):
+                planes = filter2d.apply(planes, mask).astype(hnp.float32)
             mask = None
         # Propagate only the selected complex frequencies or real PCA modes.
         planes = temporal_transform(planes, config, bins)
     elif bins and 0 not in bins and not filtering:
         # Subtract the same frame throughout the packet to reduce cancellation.
         # This changes only the excluded DC bin.
-        planes = frames.astype(hnp.float32)
-        planes = planes - planes[:1, :, :]
+        with stage("Temporal centering"):
+            planes = frames.astype(hnp.float32)
+            planes = planes - planes[:1, :, :]
 
     # ---- Computational adaptive optics ----------------------------------------------------------
     diagnostics = None
     if config.pipeline.cao:
         if mask is not None:
-            planes = filter2d.apply(planes, mask)
+            with stage("Spatial filter"):
+                planes = filter2d.apply(planes, mask)
             mask = None
-        planes, diagnostics = adaptive_optics.correct(planes, config, measure_only=not products.sources)
+        with stage("Adaptive optics"):
+            planes, diagnostics = adaptive_optics.correct(planes, config, measure_only=not products.sources)
         if not products.sources:
             original, _ = cao_branches(None, diagnostics, products, None)
             output(original, None, config)
@@ -126,6 +137,7 @@ def build_pipeline(config, end):
     output(original, averaged, config)
 
 
+@stage("Postprocessing")
 def postprocess(images, products, config, diagnostics=None):
     """Prepare original and averaged products in the requested order."""
     post = config.pipeline.postprocessing
@@ -171,6 +183,7 @@ def postprocess(images, products, config, diagnostics=None):
     return original, averaged
 
 
+@stage("Adaptive optics outputs")
 def cao_branches(group, diagnostics, products, ranges):
     """Keep diagnostics and original images on a single packet-aligned stream."""
     source = None
@@ -203,6 +216,7 @@ def cao_branches(group, diagnostics, products, ranges):
     return recording.queue_products(hnp.copy(original)), source
 
 
+@stage("Output")
 def output(original, averaged, config):
     """Stream finite results to the runner or discard steady-state downloads."""
     def deliver(group, name):
@@ -230,6 +244,11 @@ def output(original, averaged, config):
 def propagate(planes, config, mask):
     acquisition = config.acquisition
     propagation = config.pipeline.propagation
+    with stage("Angular spectrum" if propagation.method == "angular_spectrum" else "Fresnel"):
+        return _propagate(planes, acquisition, propagation, mask)
+
+
+def _propagate(planes, acquisition, propagation, mask):
     if propagation.method == "angular_spectrum":
         return angular_spectrum.propagate(
             planes,
@@ -256,18 +275,22 @@ def temporal_transform(field, config, bins):
     temporal_first = analysis.transform_order == "temporal_first"
     if analysis.method == "fft":
         if analysis.svd is not None and analysis.svd.enabled:
-            field = svd.filter_frames(field, config, queue_packets=recording.queue_capacity(config))
-        spectrum = temporal_fft(field, norm=analysis.normalization)
-        return select_bins(spectrum, bins) if temporal_first else spectrum
-    if temporal_first:
-        return pca.project_frames(
-            field,
-            analysis.components,
-            queue_packets=recording.queue_capacity(config),
-        )
-    return pca.project_field(field, analysis.components)
+            with stage("SVD"):
+                field = svd.filter_frames(field, config, queue_packets=recording.queue_capacity(config))
+        with stage("Temporal FFT"):
+            spectrum = temporal_fft(field, norm=analysis.normalization)
+            return select_bins(spectrum, bins) if temporal_first else spectrum
+    with stage("PCA"):
+        if temporal_first:
+            return pca.project_frames(
+                field,
+                analysis.components,
+                queue_packets=recording.queue_capacity(config),
+            )
+        return pca.project_field(field, analysis.components)
 
 
+@stage("Data extraction")
 def extract_data(field, config, names, bins, *, image_shape):
     analysis = config.pipeline.temporal_analysis
     if analysis.method == "fft":

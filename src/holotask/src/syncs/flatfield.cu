@@ -14,9 +14,11 @@
 
 #include "distance_input.hh"
 #include "holotask/syncs/flatfield.hh"
+#include "holoflow/runtime/detail/runtime_assets.hh"
 
 #include <algorithm>
 #include <array>
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -147,13 +149,8 @@ std::string get_compute_arch() {
 }
 
 std::vector<std::string> get_nvrtc_args() {
-  auto CUDA_PATH = std::getenv("CUDA_PATH");
-  if (CUDA_PATH == nullptr) {
-    throw std::runtime_error("CUDA_PATH environment variable not set");
-  }
-
   return {
-      "-I" + std::string{CUDA_PATH} + "/include",
+      "-I" + holoflow::runtime::detail::cuda_include_directory().string(),
       "-arch=" + get_compute_arch(),
       "--std=c++20",
       "--relocatable-device-code=true",
@@ -238,59 +235,92 @@ FocusGeometry focus_geometry(const nlohmann::json &settings) {
           geometry.at("extent_x").get<float>(), geometry.at("sigma_m").get<float>()};
 }
 
-__global__ void gaussian_horizontal_kernel(const float *__restrict__ input,
-                                           float *__restrict__ temp,
-                                           const SpatialFilterInfo *__restrict__ filter,
-                                           size_t total, int height, int width) {
-  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) {
-    return;
-  }
+constexpr int kSpatialThreads = 256;
+constexpr int kTileColumns    = 32;
+constexpr int kTileRows       = kSpatialThreads / kTileColumns;
+// All 2D kernels reaching the spatial path fit in this halo. The actual radii can change
+// between graph replays, so the launch geometry must depend only on the image shape.
+constexpr int kMaxSpatialRadius = (kMinFftKernelSize - 1) / 2;
 
-  const int    plane_size = height * width;
-  const int    local      = static_cast<int>(idx % static_cast<size_t>(plane_size));
-  const int    y          = local / width;
-  const int    x          = local - y * width;
-  const size_t base       = idx - static_cast<size_t>(local);
-  const int    radius     = filter->radius_x;
-
-  float sum = 0.0f;
-  for (int k = -radius; k <= radius; ++k) {
-    const int xk = x + k;
-    const int xx = xk < 0 ? 0 : (xk >= width ? width - 1 : xk);
-    sum += input[base + y * width + xx] * filter->kernel_x[k + radius];
-  }
-
-  temp[idx] = sum;
+__host__ __device__ bool use_spatial_tiles(size_t total, int height, int width) {
+  // 1D inputs may require arbitrarily long filters. Also retain a linear launch for
+  // images or batches exceeding the CUDA grid limits in y or z.
+  constexpr int max_grid_yz = 65535;
+  return height > 1 && width > 1 && height <= max_grid_yz &&
+         total <= size_t(height) * width * max_grid_yz;
 }
 
-// Applies the vertical pass on image axis -2 after the horizontal pass on axis -1. All leading
-// axes are treated as independent planes, matching scipy's sigma [0, ..., sigma_y, sigma_x].
-__global__ void gaussian_subtract_vertical_kernel(const float *__restrict__ input,
-                                                  const float *__restrict__ temp,
-                                                  float *__restrict__ output,
-                                                  const SpatialFilterInfo *__restrict__ filter,
-                                                  size_t total, int height, int width) {
-  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) {
+dim3 spatial_grid(bool vertical, size_t total, int height, int width) {
+  if (!use_spatial_tiles(total, height, width))
+    return dim3(static_cast<unsigned>((total - 1) / kSpatialThreads + 1));
+  const int columns = vertical ? kTileColumns : kSpatialThreads;
+  const int rows    = vertical ? kTileRows : 1;
+  return dim3((width - 1) / columns + 1, (height - 1) / rows + 1,
+              static_cast<unsigned>(total / (size_t(height) * width)));
+}
+
+// Clamp the offset before addition so right-hand halos near INT_MAX cannot overflow.
+__device__ int spatial_index(int origin, int offset, int length) {
+  return origin + min(max(offset, -origin), length - 1 - origin);
+}
+
+template <bool Vertical>
+__global__ void gaussian_spatial_kernel(const float *__restrict__ image, float *__restrict__ temp,
+                                        float *__restrict__ output,
+                                        const SpatialFilterInfo *__restrict__ filter, size_t total,
+                                        int height, int width) {
+  const float *input   = Vertical ? temp : image;
+  const float *weights = Vertical ? filter->kernel_y : filter->kernel_x;
+  const int    radius  = Vertical ? filter->radius_y : filter->radius_x;
+  const int    t       = threadIdx.x;
+  if (!use_spatial_tiles(total, height, width)) {
+    const size_t i = size_t(blockIdx.x) * kSpatialThreads + t;
+    if (i >= total)
+      return;
+    const int    length = Vertical ? height : width;
+    const size_t stride = Vertical ? width : 1;
+    const int    pos    = int(i / stride % length);
+    const size_t base   = i - pos * stride;
+    float        sum    = 0.f;
+    for (int k = -radius; k <= radius; ++k)
+      sum += input[base + spatial_index(pos, k, length) * stride] * weights[k + radius];
+    if constexpr (Vertical)
+      output[i] = image[i] - sum;
+    else
+      temp[i] = sum;
     return;
   }
 
-  const int    plane_size = height * width;
-  const int    local      = static_cast<int>(idx % static_cast<size_t>(plane_size));
-  const int    y          = local / width;
-  const int    x          = local - y * width;
-  const size_t base       = idx - static_cast<size_t>(local);
-  const int    radius     = filter->radius_y;
-
-  float background = 0.0f;
-  for (int k = -radius; k <= radius; ++k) {
-    const int yk = y + k;
-    const int yy = yk < 0 ? 0 : (yk >= height ? height - 1 : yk);
-    background += temp[base + yy * width + x] * filter->kernel_y[k + radius];
+  constexpr int    stride = Vertical ? kTileColumns : 1;
+  __shared__ float tile[kSpatialThreads + 2 * kMaxSpatialRadius * stride];
+  const size_t     base = size_t(blockIdx.z) * height * width;
+  const int        x    = blockIdx.x * (Vertical ? kTileColumns : kSpatialThreads);
+  const int        y    = blockIdx.y * (Vertical ? kTileRows : 1);
+  // Halve before pairing symmetric taps to avoid overflow on large finite inputs.
+  for (int j = t; j < kSpatialThreads + 2 * radius * stride; j += kSpatialThreads) {
+    const int ix = spatial_index(x, Vertical ? j % stride : j - radius, width);
+    const int iy = Vertical ? spatial_index(y, j / stride - radius, height) : y;
+    tile[j]      = 0.5f * input[base + size_t(iy) * width + ix];
   }
+  __syncthreads();
+  const int col = x + (Vertical ? t % stride : t);
+  const int row = y + (Vertical ? t / stride : 0);
+  if (col >= width || row >= height)
+    return;
 
-  output[idx] = input[idx] - background;
+  const int center = t + radius * stride;
+  float     sum    = tile[center] * weights[radius];
+  for (int k = 1; k <= radius; ++k)
+    sum = fmaf(tile[center - k * stride] + tile[center + k * stride], weights[radius + k], sum);
+  // A normalized blur of finite samples is bounded by FLT_MAX. Weight rounding can
+  // push the scaled sum just beyond half that bound. Preserve nonfinite inputs.
+  const float blurred =
+      isfinite(sum) && fabsf(sum) > 0.5f * FLT_MAX ? copysignf(FLT_MAX, sum) : 2.f * sum;
+  const size_t i = base + size_t(row) * width + col;
+  if constexpr (Vertical)
+    output[i] = image[i] - blurred;
+  else
+    temp[i] = blurred;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -398,9 +428,9 @@ private:
       }
       cudaKernelNodeParams params{};
       CUDA_CHECK(cudaGraphKernelNodeGetParams(node, &params));
-      if (params.func == reinterpret_cast<void *>(gaussian_horizontal_kernel)) {
+      if (params.func == reinterpret_cast<void *>(gaussian_spatial_kernel<false>)) {
         horizontal = node;
-      } else if (params.func == reinterpret_cast<void *>(gaussian_subtract_vertical_kernel)) {
+      } else if (params.func == reinterpret_cast<void *>(gaussian_spatial_kernel<true>)) {
         vertical = node;
       }
     }
@@ -597,11 +627,11 @@ private:
       return holoflow::core::OpResult::Ok;
     }
 
-    constexpr int block = 256;
-    const int     grid  = static_cast<int>((total_ + block - 1) / block);
-    gaussian_horizontal_kernel<<<grid, block, 0, stream_>>>(
-        idata, d_temp_.get(), d_spatial_filter_info_.get(), total_, height_, width_);
-    gaussian_subtract_vertical_kernel<<<grid, block, 0, stream_>>>(
+    const auto horizontal = spatial_grid(false, total_, height_, width_);
+    const auto vertical   = spatial_grid(true, total_, height_, width_);
+    gaussian_spatial_kernel<false><<<horizontal, kSpatialThreads, 0, stream_>>>(
+        idata, d_temp_.get(), odata, d_spatial_filter_info_.get(), total_, height_, width_);
+    gaussian_spatial_kernel<true><<<vertical, kSpatialThreads, 0, stream_>>>(
         idata, d_temp_.get(), odata, d_spatial_filter_info_.get(), total_, height_, width_);
 
     CUDA_CHECK(cudaGetLastError());
@@ -674,26 +704,18 @@ private:
     auto *temp        = d_temp_.get();
     auto *filter_info = d_spatial_filter_info_.get();
 
-    constexpr int block             = 256;
-    const int     grid              = static_cast<int>((total_ + block - 1) / block);
-    void         *horizontal_args[] = {&idata, &temp, &filter_info, &total_, &height_, &width_};
+    void *args[] = {&idata, &temp, &odata, &filter_info, &total_, &height_, &width_};
     const cudaKernelNodeParams horizontal_params{
-        .func           = reinterpret_cast<void *>(gaussian_horizontal_kernel),
-        .gridDim        = {static_cast<unsigned int>(grid), 1, 1},
-        .blockDim       = {block, 1, 1},
+        .func           = reinterpret_cast<void *>(gaussian_spatial_kernel<false>),
+        .gridDim        = spatial_grid(false, total_, height_, width_),
+        .blockDim       = {kSpatialThreads, 1, 1},
         .sharedMemBytes = 0,
-        .kernelParams   = horizontal_args,
+        .kernelParams   = args,
         .extra          = nullptr,
     };
-    void *vertical_args[] = {&idata, &temp, &odata, &filter_info, &total_, &height_, &width_};
-    const cudaKernelNodeParams vertical_params{
-        .func           = reinterpret_cast<void *>(gaussian_subtract_vertical_kernel),
-        .gridDim        = {static_cast<unsigned int>(grid), 1, 1},
-        .blockDim       = {block, 1, 1},
-        .sharedMemBytes = 0,
-        .kernelParams   = vertical_args,
-        .extra          = nullptr,
-    };
+    auto vertical_params    = horizontal_params;
+    vertical_params.func    = reinterpret_cast<void *>(gaussian_spatial_kernel<true>);
+    vertical_params.gridDim = spatial_grid(true, total_, height_, width_);
     spatial_graph_.update(horizontal_params, vertical_params, addresses);
   }
   FlatfieldSettings                  settings_;

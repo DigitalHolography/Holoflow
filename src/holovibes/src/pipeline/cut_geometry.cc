@@ -19,8 +19,8 @@
 
 namespace holovibes::pipeline {
 
-CutGeometry::CutGeometry(int depth, int height, int width)
-    : depth_(depth), height_(height), width_(width) {}
+CutGeometry::CutGeometry(int depth, int height, int width, bool mirror_z)
+    : depth_(depth), height_(height), width_(width), mirror_z_(mirror_z) {}
 
 Band CutGeometry::clamp(Band band, int extent) const {
   const int begin = std::clamp(band.begin, 0, extent - 1);
@@ -32,6 +32,17 @@ Band CutGeometry::centred(double normalized, int width_cells, int extent) const 
   const int centre = static_cast<int>(std::floor(normalized * extent));
   const int begin  = std::clamp(centre - count / 2, 0, extent - count);
   return {.begin = begin, .end = begin + count};
+}
+
+Band CutGeometry::centred_z(double normalized, int width_cells) const {
+  if (!mirror_z_)
+    return centred(normalized, width_cells, depth_);
+  // The second interval is [N-end, N-begin). Map its cells in reverse
+  // order, including the final cell at the far edge of the volume.
+  const int cell = std::clamp(int(std::floor(normalized * depth_)), 0, depth_ - 1);
+  const int bin = std::min(cell, depth_ - 1 - cell);
+  const auto extent = selectable_depth();
+  return centred((bin + 0.5) / extent, width_cells, extent);
 }
 
 Band CutGeometry::resized(Band band, int delta, int extent) const {

@@ -1,5 +1,9 @@
 # Fusion study
 
+The [compiler playground](PLAYGROUND.md) checks graph coverage, replay
+correctness and the effect of choosing an algebraic form after fusion.
+It can resume a bounded run on the same inputs and binary.
+
 Use [run.py](run.py) to [check one edit](#check-one-edit) or compare candidate schedules. The [fusion corpus](CORPUS.md) covers primitive graphs, cooperative hosts and the Min study. Both use the same `_fusion_gpu` module.
 
 The first experiment takes a contiguous complex64 volume in `(z, y, x)` order and computes `np.abs(volume).mean(axis=0, keepdims=True)`, producing a float32 image of shape `(1, y, x)`. It crosses depths 8, 16, 32 and 64 with images of 24 × 32, 63 × 65 and 320 × 512 pixels. The twelve inputs include the 32 × 320 × 512 volume. The report and SQLite index retain the full input shape for both the current experiment and earlier batched runs. [Experiment definition](mean_abs.py)
@@ -48,8 +52,8 @@ example/HoloDoppler/.venv/Scripts/python.exe bench/fusion/linear_examples.py
 
 | Expression | Compiler choice to verify |
 |---|---|
-| Share `frames.astype(float32)` between a Gram product and a 15-mode projection | Keep one conversion with cooperative fusion on or off. |
-| Change only the projection to 16 modes | Fuse both products when enabled. Keep one conversion when disabled. |
+| Share `frames.astype(float32)` between a Gram product and a 15-mode projection | Fuse both products when enabled, including the partial output tile. Keep one conversion when disabled. |
+| Change only the projection to 16 modes | Verify the same choices with a full output tile. |
 | Select FFT bins after a one-frame circular delay | Compose the Fourier rows with the delay matrix. |
 | Select FFT bins after `X - B @ (A @ X)` | Compose two distinct rectangular maps and the residual. |
 | Select FFT bins after `C @ (B @ (A @ X))` | Compose all three factors in order. |
@@ -67,6 +71,100 @@ On 2026-12-17 the RTX 3090 passed four queue checks and twenty FFT checks. Both 
 The cancellation example uses unscaled FFTs and two deviations of opposite sign from a background of 128. With deviations of ±64 at frames 4 and 20, subtracting nearly equal Fourier coefficients in float32 lost 29% of the signal at bin 7. A bound on the time-domain signal alone cannot prevent cancellation at individual frequencies. The [replay tests](../../example/HoloDoppler/tests/test_svd.py) run all ten FFT examples in both modes.
 
 A separate check exposed a limit of the original float32 FFT. In the first `weak_residual` packet, changing the sign of the single perturbation to `-2**-24` gave zero at DC and Nyquist with both planner settings. The double-precision reference gives 3.81e−6 at both bins. This case failed the double-precision tolerance even with all rewrites disabled. It is excluded from the passing counts above. The positive perturbation and paired negative perturbations passed the original tolerance.
+
+### Spatial Filter2D
+
+Holovibes builds the [annular response](../../src/holovibes/src/pipeline/processing/filter2d.hh)
+from NumPy arrays before the current and delayed CAO readers. On real PCA
+planes it uses a packed RFFT2, multiplies by a real response, then calls
+IRFFT2 with the original height and width. The inverse is unscaled for F32.
+For F16 storage the graph widens to F32, normalizes the inverse by the
+pixel count and rounds back to F16. SM120 retains the native half path.
+Complex input keeps the historical `1+i` response and swaps four equal
+quadrants, preserving any odd trailing row and column. Angular spectrum
+continues to incorporate the filter in its own transfer function.
+
+The generic `packed_pair` schedule accepts private forward and weighted
+spectra when the forward transform is unscaled and the output has the
+original image dimensions. A compact F32 weight of shape
+`(height, width//2 + 1)` broadcasts across leading dimensions. The
+`cufft-rfft2-irfft2-load` implementation binds the current weight pointer
+on the execution stream before the inverse. If load callbacks are
+disabled, unavailable or guarded by a downstream decision such as
+Shack–Hartmann peak selection, `fft-rfft2-irfft2-separate` multiplies
+the private spectrum in place. Both keep the potentially destructive
+inverse off externally visible buffers. An exported spectrum or another
+consumer keeps the corresponding primitive operations.
+
+The `GraphBuilderTest.Filter2D*` checks cover CAO placement and compare
+the expression with the full double-precision inverse DFT of the filter
+response. `CompilerTest.test_packed_spatial_pair` checks lowering and
+replay with rotating images and weights, odd widths, an offset view,
+disabled callbacks, protected outputs and exported intermediates.
+
+Run `python bench/fusion/pca_filter2d.py --width 512` from the repository
+root after building `_fusion_gpu`. Repeat with `--width 1024`. Supply
+`--holo path/to/recording.holo` for matching U8 data or omit it for seeded
+random bytes. The defaults use B=4 windows of 32 frames, K=16 modes starting
+at column 0 and two hard inner radii, 3 and 10 pixels. Use `--radius 3` for
+one radius. The outer cutoff at 1024 pixels lies outside both spectra.
+
+The [experiment](pca_filter2d.py) compares native Filter2D and the packed pair
+with two [research kernels](pca_filter2d_kernels.cuh). For radius r, a basis
+of 2r−1 real Fourier vectors per axis spans the rejected disk. The first
+schedule reconstructs and subtracts the disk from each PCA plane. The second
+extracts those frequencies from the U8 frames, applies the temporal projection
+to their coefficients, and subtracts the reconstruction inside the full
+projection. Neither schedule is deployed.
+
+All four schedules time resident GPU data from Gram and Eigh through Fresnel
+magnitude. Each checks both rotating slots against FP64 using the same verified
+GPU eigenvectors. Seven interleaved timing rounds follow warmup. The reported
+times exclude transfers, queueing, CAO, focus updates and display.
+
+### Byte products and weighted FFT2
+
+The [product-fft suite](PLAYGROUND.md) runs 11 development graphs per size
+against FP64. The odd size exercises fallback. The 320 × 512 and 800 × 1024
+images exercise the two supported FFT schedules on SM86. The compiler joins
+a U8 matrix product with a weighted forward FFT2 only when intervening
+reshapes are private, compact views. The weight may be any compact complex64
+image. Both complex output and a final float32 magnitude are supported.
+An exported product, explicit copy, disabled callback or protected precision
+decision keeps separate operations. HoloDoppler opts into alternate FP32
+rounding for the combined projection and its blurred float correction.
+Zero-radius correction and uint8 recording retain the original safeguards.
+
+Each of **B** windows contains 32 frames. **K** is the number of selected
+rows of the coefficient matrix (1–32). **G** is the number of output modes
+sharing each input load within a row block. The compiler chooses G = 1 for
+K = 1, G = 4 for K = 2–4 and G = 8 otherwise. The last group runs FFTs
+only for valid rows. Row blocks read the image ceil(K/G) times per window.
+The [logical traffic estimate](PLAYGROUND.md) counts a single input read.
+
+Run these examples from the repository root with a matching Release
+`_fusion_gpu` build. The shared cuFFTDx object compiles one architecture,
+preferring SM86 in multi-architecture builds. To study SM120, configure
+both `-DPROJECT_CUDA_ARCHS=120` and `-DFRESNEL_BENCH_CUDA_ARCH=120`.
+SM120 supports the experimental schedules only. Production selection
+remains disabled there pending validation.
+
+```powershell
+.\.codex-msvc.cmd .\.venv\Scripts\python.exe -B bench/fusion/playground.py --suite product-fft --selection joint --out build/study/product-fft
+.\.codex-msvc.cmd .\.venv\Scripts\python.exe -B bench/fusion/pca_chirp.py --width 512 --batch 4 --start 15 --retained 17
+.\.codex-msvc.cmd .\.venv\Scripts\python.exe -B bench/fusion/pca_chirp_holovibes.py --width 1024 --batch 1 --start 1 --retained 7
+```
+
+[pca_chirp.py](pca_chirp.py) compares complex spectra using supplied or
+seeded bases. Its compiler baseline exports the projected planes to keep
+the FP32 projection and cuFFT load callback separate. The `dx-split`
+control keeps that projection and changes the FFT schedule. Compare it
+with `dx-four` and `dx-eight` to isolate the gain from sharing projection
+and row FFT work. [pca_chirp_holovibes.py](pca_chirp_holovibes.py) includes
+Gram, eigensolving and magnitude. Its baseline uses per-window cuFFT load
+and store callbacks. Both scripts validate two rotating inputs before
+seven interleaved timing rounds and report GPU time per batch. These timings
+exclude transfers, queueing, display, and focus-update latency.
 
 ### SVD projection
 

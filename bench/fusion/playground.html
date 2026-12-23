@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Holoflow · Compiler study</title>
+  <link rel="stylesheet" href="playground.css">
+  <script defer src="playground.js"></script>
+  <script defer src="data/overview.js"></script>
+</head>
+<body>
+  <header class="mast">
+    <div class="frame bar">
+      <div class="brand">
+        <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+          <g fill="none" stroke="#7ee8cb" stroke-width="1.8">
+            <ellipse cx="16" cy="16" rx="14" ry="7" transform="rotate(-45 16 16)"/>
+            <ellipse cx="16" cy="16" rx="14" ry="7" transform="rotate(45 16 16)"/>
+            <circle cx="16" cy="16" r="13"/>
+          </g>
+          <circle cx="16" cy="16" r="2.5" fill="#fffffe"/>
+        </svg>
+        Holoflow <span>Research</span>
+      </div>
+      <nav id="nav" aria-label="Report sections"></nav>
+      <span class="offline">Offline study</span>
+    </div>
+  </header>
+  <main class="frame">
+    <div class="heading">
+      <div>
+        <h1 id="title">Compiler study</h1>
+        <p id="subtitle">Opening the local evidence…</p>
+      </div>
+      <div id="primary"></div>
+    </div>
+    <div role="alert" id="error" hidden></div>
+    <section id="controls" aria-label="Filters" hidden>
+      <div class="filters">
+        <input id="search" type="search" aria-label="Search rows" placeholder="Search a graph, backend or ID">
+        <div class="filters" id="filters"></div>
+        <button id="reset" type="button" class="link">Reset filters</button>
+      </div>
+      <div class="filters" id="advanced" hidden></div>
+    </section>
+    <div id="context" aria-live="polite"></div>
+    <section id="dashboard" aria-label="Selection summary"></section>
+    <section id="table" aria-label="Detailed records"></section>
+  </main>
+  <dialog id="detail" aria-labelledby="detailTitle">
+    <div class="dialogHead">
+      <div><p id="detailLabel"></p><h2 id="detailTitle">Configuration</h2></div>
+      <button id="close" type="button">Close</button>
+    </div>
+    <div id="detailBody"></div>
+  </dialog>
+  <noscript>Enable JavaScript to inspect the local study.</noscript>
+</body>
+</html>

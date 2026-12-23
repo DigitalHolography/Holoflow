@@ -14,15 +14,14 @@
 
 #include "logger.hh"
 
-#include <spdlog/sinks/stdout_color_sinks.h>
+#include "../../logging/console_sink.hh"
 #include <spdlog/spdlog.h>
 
 namespace holocam {
 
 std::shared_ptr<spdlog::logger> logger() {
   static std::shared_ptr<spdlog::logger> logger = [] {
-    auto sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
-    sink->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%n] [thread %t] [%^%l%$] %v");
+    auto sink = holoflow::logging::console_sink();
 
     auto log = std::make_shared<spdlog::logger>("holocam", sink);
     log->set_level(spdlog::default_logger()->level());

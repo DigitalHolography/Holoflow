@@ -29,6 +29,7 @@
 #include <memory>
 #include <optional>
 #include <queue>
+#include <set>
 #include <span>
 #include <sstream>
 #include <string>
@@ -1086,3 +1087,70 @@ std::string to_dot(const GraphSpec &g, const GraphSpecDumpPreferences &dump_pref
 }
 
 } // namespace holoflow::core
+
+namespace holoflow::runtime::detail {
+std::string stages_dot(const core::GraphSpec &source, const StageLabels &labels,
+                       const StageRegions &regions, const StagePaths &paths,
+                       const core::GraphSpecDumpPreferences &preferences) {
+  // Both front ends append producers before readers. Merging only contiguous
+  // runs preserves that order, including repeated calls to the same stage.
+  core::GraphSpec summary;
+  std::vector<size_t> owner(num_vertices(source));
+  std::map<std::string, size_t> by_name;
+  for (size_t first = 0, end; first < owner.size(); first = end) {
+    end = first + 1;
+    auto label = labels.find(first);
+    if (label != labels.end())
+      while (end < owner.size() && labels.contains(end) && labels.at(end) == label->second)
+        ++end;
+    const auto id = num_vertices(summary);
+    auto title = label == labels.end() ? source[first].kind : label->second;
+    auto range = end == first + 1 ? std::format("v{}", first)
+                                  : std::format("{} operations, v{}-v{}", end - first, first, end - 1);
+    add_vertex(core::NodeSpec{std::format("S{}  {}", id, title), range, {}}, summary);
+    for (size_t i = first; i < end; ++i) {
+      owner[i] = id;
+      by_name.emplace(source[i].name, id);
+    }
+  }
+  for (const auto &[name, members] : regions) {
+    std::set<size_t> origins;
+    for (const auto &member : members)
+      if (auto it = by_name.find(member); it != by_name.end())
+        origins.insert(it->second);
+    if (origins.size() > 1) {
+      auto &title = summary[*origins.begin()].name;
+      title += "\nShared " + name;
+      if (auto path = paths.find(name); path != paths.end())
+        title += "  " + path->second;
+      for (auto index : origins) {
+        title += std::format("  S{}", index);
+        if (index != *origins.begin())
+          summary[index].name += std::format("\nShares {} with S{}", name, *origins.begin());
+      }
+    }
+  }
+  std::ostringstream out;
+  core::write_graph_header(out, preferences);
+  // The compact graph's title and source range are its navigation keys.
+  // Node name/kind preferences apply to the detailed graph only.
+  auto labels_visible = preferences;
+  labels_visible.dump_node_name = true;
+  labels_visible.dump_node_kind = true;
+  core::write_nodes(out, summary, labels_visible);
+  for (auto e : boost::make_iterator_range(edges(source))) {
+    auto u = boost::source(e, source), v = boost::target(e, source);
+    if (owner[u] == owner[v])
+      continue;
+    out << std::format("  v{} -> v{}", owner[u], owner[v]);
+    // Keep source vertex and port together, so fan-out of an output and
+    // independent inputs to the same stage remain distinguishable.
+    if (preferences.dump_edge_indices)
+      out << std::format(" [taillabel=\"v{}:{}\" headlabel=\"v{}:{}\"]",
+                         u, source[e].out_idx, v, source[e].in_idx);
+    out << ";\n";
+  }
+  out << "}\n";
+  return out.str();
+}
+} // namespace holoflow::runtime::detail

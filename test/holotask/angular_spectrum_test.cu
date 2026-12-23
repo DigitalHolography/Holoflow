@@ -14,7 +14,11 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <complex>
 #include <cstring>
+#include <numbers>
+#include <utility>
 #include <optional>
 #include <vector>
 
@@ -124,6 +128,26 @@ TEST_F(AngularSpectrumInferTest, PaddingChangesTrailingShapeAndDisablesInPlace) 
   EXPECT_TRUE(r.in_place.empty());
 }
 
+TEST_F(AngularSpectrumInferTest, ChecksBothBatchCountsBeforeNarrowing) {
+  auto config = zero_distance_settings();
+  config["signed_planes"] = {1};
+  const std::vector<TDesc> large{device_desc({65536, 32768, 1, 1}, DType::CF32)};
+  EXPECT_THROW(factory.infer(large, config), std::invalid_argument);
+  const std::vector<TDesc> repeated{device_desc({1ULL << 30, 1, 1, 1}, DType::CF32)};
+  EXPECT_NO_THROW(factory.infer(repeated, config));
+  config["signed_planes"] = {1, -1};
+  EXPECT_THROW(factory.infer(repeated, config), std::invalid_argument);
+  const std::vector<TDesc> plane{device_desc({1, 1, 65536, 32768}, DType::CF32)};
+  EXPECT_THROW(factory.infer(plane, config), std::invalid_argument);
+  const std::vector<TDesc> small{device_desc({1, 2, 3, 5}, DType::CF32)};
+  for (int bad : {0, 3, -3}) {
+    config["signed_planes"] = {bad};
+    EXPECT_THROW(factory.infer(small, config), std::invalid_argument);
+  }
+  config["signed_planes"] = {0x100000001ULL};
+  EXPECT_THROW(factory.infer(small, config), std::invalid_argument);
+}
+
 TEST_F(AngularSpectrumInferTest, RejectsPaddingSmallerThanInput) {
   const std::vector<TDesc> in = {device_desc({4, 4}, DType::F32)};
 
@@ -157,6 +181,96 @@ TEST_F(AngularSpectrumExecuteTest, RealInputUsesComplexOutput) {
 
   expect_cf32_near(run.output_bytes[0],
                    std::vector<CF32>{{4.0f, 0.0f}, {8.0f, 0.0f}, {12.0f, 0.0f}, {16.0f, 0.0f}});
+}
+
+TEST_F(AngularSpectrumExecuteTest, ComplexImpulsePreservesAbsolutePhaseAndUnequalPitches) {
+  using Settings = holotask::syncs::AngularSpectrumSettings;
+  for (auto [height, width] : {std::pair{4, 8}, std::pair{3, 5}}) {
+    const auto desc = device_desc({size_t(height), size_t(width)}, DType::CF32);
+    std::vector<CF32> impulse(height * width);
+    impulse[0] = {1.f, -0.5f};
+    for (float distance : {-0.1f, 0.1f}) {
+      for (bool filter : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << height << "x" << width << " z=" << distance
+                                           << " filter=" << filter);
+        Settings settings{.lambda = 852e-9f, .dx = 6.75e-6f, .dy = 20e-6f, .z = distance};
+        if (filter)
+          settings.filter = Settings::Filter{.r_inner = 0, .r_outer = 2, .s_inner = 0, .s_outer = 0};
+        const auto run = holonp_test::run_sync_factory(factory, std::vector<TDesc>{desc},
+                                                       std::vector<std::vector<std::byte>>{as_bytes(impulse)}, settings);
+        std::vector<CF32> expected;
+        // The forward transform is flat. Sum the inverse DFT directly in physical
+        // frequency order, without shifting or normalizing the complex field.
+        for (int y = 0; y < height; ++y) {
+          for (int x = 0; x < width; ++x) {
+            std::complex<double> sum{};
+            for (int j = -height / 2; j < (height + 1) / 2; ++j) {
+              for (int i = -width / 2; i < (width + 1) / 2; ++i) {
+                if (filter && i * i + j * j >= 4)
+                  continue;
+                const double u = i / (double(width) * settings.dx);
+                const double v = j / (double(height) * settings.dy);
+                const double inv_lambda = 1. / settings.lambda;
+                const double w = std::sqrt(inv_lambda * inv_lambda - u * u - v * v);
+                const double turns = distance * w + double(i * x) / width + double(j * y) / height;
+                sum += std::polar(1., 2. * std::numbers::pi * turns);
+              }
+            }
+            sum *= std::complex<double>{1., -0.5};
+            expected.push_back({float(sum.real()), float(sum.imag())});
+          }
+        }
+        expect_cf32_near(run.output_bytes.at(0), expected, 3e-5f);
+      }
+    }
+  }
+}
+
+TEST_F(AngularSpectrumExecuteTest, SignedPlanesMatchExplicitExpansionAfterUpdate) {
+  // Change only the mapping. A stale plan has identical input and output
+  // dimensions and would silently deliver fields in the wrong order.
+  // The factory can re-enter create for a changed mapping. Use an ordinary
+  // delegate for the two operations to avoid recursively applying the update.
+  struct Updated final : holotask::syncs::AngularSpectrumFactory {
+    std::unique_ptr<holoflow::core::ISyncTask>
+    create(std::span<const TDesc> input, const nlohmann::json &settings,
+           const holoflow::core::SyncCreateCtx &ctx) const override {
+      holotask::syncs::AngularSpectrumFactory delegate;
+      auto initial = settings;
+      initial["signed_planes"] = {1, 2, 1, -2};
+      auto task = delegate.create(input, initial, ctx);
+      return delegate.update(std::move(task), input, settings, ctx);
+    }
+  } updated;
+  constexpr int pixels = 3 * 5;
+  std::vector<CF32> compact(2 * 2 * pixels);
+  for (int i = 0; i < int(compact.size()); ++i)
+    compact[i] = {float(i % 11 - 5) / 8, float((7 * i) % 17 - 8) / 16};
+  const std::vector<int> lookup{-2, 1, -1, -2};
+  std::vector<CF32> expanded;
+  for (int batch = 0; batch < 2; ++batch)
+    for (int k : lookup)
+      for (int i = 0; i < pixels; ++i) {
+        auto value = compact[(batch * 2 + std::abs(k) - 1) * pixels + i];
+        expanded.push_back({value.re, k < 0 ? -value.im : value.im});
+      }
+  using Settings = holotask::syncs::AngularSpectrumSettings;
+  auto settings = zero_distance_padded_settings(7, 5);
+  settings["z"] = -0.117f;
+  settings["dx"] = 6.75e-6f;
+  settings["filter"] = Settings::Filter{.r_inner = 0, .r_outer = 3, .s_inner = 0, .s_outer = 0};
+  const auto ordinary = holonp_test::run_sync_factory(
+      factory, std::vector{device_desc({2, 4, 3, 5}, DType::CF32)},
+      std::vector<std::vector<std::byte>>{as_bytes(expanded)}, settings);
+  settings["signed_planes"] = lookup;
+  const auto mapped = holonp_test::run_sync_factory(
+      updated, std::vector{device_desc({2, 2, 3, 5}, DType::CF32)},
+      std::vector<std::vector<std::byte>>{as_bytes(compact)}, settings);
+  ASSERT_EQ(mapped.output_descs.at(0).shape, (std::vector<size_t>{2, 4, 5, 7}));
+  std::vector<CF32> expected(2 * 4 * 5 * 7);
+  ASSERT_EQ(ordinary.output_bytes.at(0).size(), expected.size() * sizeof(CF32));
+  std::memcpy(expected.data(), ordinary.output_bytes.at(0).data(), ordinary.output_bytes.at(0).size());
+  expect_cf32_near(mapped.output_bytes.at(0), expected, 3e-5f);
 }
 
 TEST_F(AngularSpectrumExecuteTest, CentersRealInputInZeroPaddedOutput) {

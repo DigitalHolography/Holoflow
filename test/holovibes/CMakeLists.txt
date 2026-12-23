@@ -44,11 +44,14 @@ set(SOURCES
     ../../src/holovibes/src/pipeline/graph_builder_tasks.cc
     ../../src/holovibes/src/pipeline/cut_geometry.cc
     ../../src/holovibes/src/settings_loader.cc
+    ../../src/holovibes/src/ui/graph_visualizer_widget.cc
+    ../../src/holovibes/src/ui/pipeline_queue_estimator.cc
     ../../src/holovibes/src/ui/settings_browser_widget.cc
     ../../src/holovibes/src/ui/recording_name.cc
     ../../src/holovibes/src/ui/widgets/export_widget.cc
     ../../src/holovibes/src/ui/widgets/auto_focus_widget.cc
     ../../src/holovibes/src/ui/widgets/image_rendering_widget.cc
+    ../../src/holovibes/src/ui/widgets/view_widget.cc
     ../../src/holovibes/src/ui/settings_file_service.cc
     ../../src/holovibes/src/ui/settings_file_ui_state.cc
     ../../src/holovibes/src/ui/source_info_reader.cc
@@ -74,6 +77,7 @@ target_link_libraries(${TARGET}
     holotask
     holofile
     holonp
+    numpy
     nlohmann_json::nlohmann_json
     GTest::gtest_main
     holoflow_event
@@ -83,6 +87,7 @@ target_link_libraries(${TARGET}
     Qt6::Network
     Qt6::OpenGL
     Qt6::OpenGLWidgets
+    Qt6::SvgWidgets
 )
 
 if(TARGET holoflow_ffmpeg)
@@ -99,7 +104,11 @@ if(TARGET holoflow_ffmpeg)
     endforeach()
 endif()
 
-set(live_focus_tests "ManagerFocusTest.*:GraphBuilderTest.LiveFocusReachesPreviewAcrossCaoAndBothFlatfields")
+string(JOIN ":" live_focus_tests
+    "ManagerFocusTest.*"
+    "GraphBuilderTest.LiveFocusReachesPreviewAcrossCaoAndBothFlatfields"
+    "GraphBuilderTest.LiveFresnelOnOddRectanglesMatchesDoublePrecision"
+)
 holoflow_discover_tests(${TARGET}
     LABELS fast
     TIMEOUT 15

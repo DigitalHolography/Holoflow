@@ -40,6 +40,10 @@ class Artifacts:
         return self.directory / "descriptor.dot"
 
     @property
+    def stages_dot(self):
+        return self.directory / "stages.dot"
+
+    @property
     def compiled_dot(self):
         return self.directory / "compilation_success.dot"
 

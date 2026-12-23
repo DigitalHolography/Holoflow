@@ -6,6 +6,8 @@
 #include "holoflow/runtime/graph_display.hh"
 #include "holoflow/runtime/graph_exec_types.hh"
 #include <filesystem>
+#include <map>
+#include <vector>
 
 namespace holoflow::runtime {
 
@@ -26,6 +28,20 @@ void dump_compiled_graph_async(const std::filesystem::path &dot_path, const Comp
                                std::string failure_context, GraphFailureKind failure_kind) noexcept;
 
 namespace detail {
+// Source construction intervals are display metadata. They are never part
+// of the task settings, cache keys, or the graph handed to the compiler.
+using StageLabels  = std::map<size_t, std::string>;
+using StageRegions = std::map<std::string, std::vector<std::string>>;
+using StagePaths   = std::map<std::string, std::string>;
+StageRegions stage_regions(const GraphPlan &graph);
+std::string stages_dot(const core::GraphSpec &source, const StageLabels &labels,
+                       const StageRegions &regions = {}, const StagePaths &paths = {},
+                       const core::GraphSpecDumpPreferences &preferences = {});
+void dump_stages_async(const std::filesystem::path &log_dir, const core::GraphSpec &source,
+                       const StageLabels &labels, const core::GraphSpecDumpPreferences &preferences,
+                       const CompilerOutput *compiled = nullptr);
+void precompile_failure(const std::filesystem::path &log_dir, bool source_available) noexcept;
+
 std::shared_ptr<const GraphCompiledDumpSnapshot>
 make_graph_compiled_dump_snapshot(const GraphPlan &graph, const std::vector<Section> &sections,
                                   const ExecResouces &resources);

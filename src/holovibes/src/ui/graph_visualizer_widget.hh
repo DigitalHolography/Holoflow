@@ -49,7 +49,7 @@ private:
   QProcess       *process_        = nullptr;
   QSvgRenderer   *renderer_       = nullptr;
   QToolButton    *reload_button_  = nullptr;
-  bool            reload_enabled_ = false;
+  bool            reload_enabled_ = true;
 };
 
 } // namespace holovibes::ui

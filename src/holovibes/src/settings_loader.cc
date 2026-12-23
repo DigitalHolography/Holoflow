@@ -100,6 +100,7 @@ void write_advanced(json &j, const Settings &s) {
   auto &advanced = j["compute_settings"]["advanced"];
 
   advanced["buffer_size"]["manual_queue_depths"] = s.manual_queue_depths;
+  advanced["enable_f16"]                         = s.enable_f16;
 
   advanced["filter2d_smooth"]["low"]  = s.filter_smooth_inner;
   advanced["filter2d_smooth"]["high"] = s.filter_smooth_outer;
@@ -140,7 +141,8 @@ void write_image_rendering(json &j, const Settings &s) {
   rendering["propagation_distance"] = s.spacial_z;
 
   rendering["space_transformation"]                   = to_legacy_space_transform(s.spacial_method);
-  rendering["fresnel_use_numpy"]                      = s.fresnel_use_numpy;
+  rendering["algebraic_simplification"]               = s.algebraic_simplification;
+  rendering["cooperative_fusion"]                     = s.cooperative_fusion;
   rendering["angular_spectrum"]["padding"]["enabled"] = s.asp_padding_enabled;
   rendering["angular_spectrum"]["padding"]["width"]   = s.asp_padded_width;
   rendering["angular_spectrum"]["padding"]["height"]  = s.asp_padded_height;
@@ -219,6 +221,7 @@ void read_advanced(Settings &s, const json &advanced) {
   s.filter_smooth_inner = val(smooth, "low", s.filter_smooth_inner);
   s.filter_smooth_outer = val(smooth, "high", s.filter_smooth_outer);
 
+  s.enable_f16      = val(advanced, "enable_f16", s.enable_f16);
   s.recording_count = val(advanced, "nb_frames_to_record", s.recording_count);
 
   const int input_fps_limit = val(advanced, "input_fps_limit", s.load_fps_limit.value_or(0));
@@ -233,7 +236,9 @@ void read_image_rendering(Settings &s, const json &rendering) {
   s.spacial_method    = from_legacy_space_transform(val(rendering, "space_transformation", "NONE"));
   s.spacial_lambda    = val(rendering, "lambda", s.spacial_lambda);
   s.spacial_z         = val(rendering, "propagation_distance", s.spacial_z);
-  s.fresnel_use_numpy = val(rendering, "fresnel_use_numpy", s.fresnel_use_numpy);
+  s.algebraic_simplification =
+      val(rendering, "algebraic_simplification", s.algebraic_simplification);
+  s.cooperative_fusion = val(rendering, "cooperative_fusion", s.cooperative_fusion);
 
   const auto &angular_spectrum = child_or_empty(rendering, "angular_spectrum");
   const auto &padding          = child_or_empty(angular_spectrum, "padding");

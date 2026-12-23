@@ -3,16 +3,13 @@
 
 #include "array_collector.hh"
 #include "curaii/cuda.hh"
-#include "fft_fusion.hh"
 #include "finite_graph.hh"
 #include "holoflow/runtime/cooperative_fusion.hh"
 #include "holoflow/runtime/probes.hh"
 #include "holonp/cooperative.hh"
 #include "holonp/fft2.hh"
 #include "holonp/sum.hh"
-#include "phase_fusion.hh"
-#include "slope_fusion.hh"
-#include "spatial_flatfield_fusion.hh"
+#include "legacy_fusion.hh"
 #include <algorithm>
 #include <condition_variable>
 #include <cstdint>
@@ -27,6 +24,7 @@
 
 #include "holofile/holofile.hh"
 #include "holoflow/core/registry.hh"
+#include "holoflow/core/tensor_transport.hh"
 #include "holoflow/runtime/compiler.hh"
 #include "holoflow/runtime/diagnostics.hh"
 #include "holoflow/runtime/graph_display.hh"
@@ -79,7 +77,6 @@
 #include "holotask/syncs/filter2d.hh"
 #include "holotask/syncs/flatfield.hh"
 #include "holotask/syncs/fresnel_diffraction.hh"
-#include "holotask/syncs/matmul_lowering.hh"
 #include "holotask/syncs/memcpy.hh"
 #include "holotask/syncs/normalize.hh"
 #include "holotask/syncs/pca.hh"
@@ -89,6 +86,7 @@
 #include "holotask/syncs/wrap2pi.hh"
 #include "holotask/syncs/zernike_from_slopes.hh"
 #include "holotask/syncs/zernike_phase.hh"
+#include "numpy/detail/decision.hh"
 #include "numpy/nodes.hh"
 #include "numpy/optimizer.hh"
 #include "scipy/nodes.hh"
@@ -128,7 +126,7 @@ public:
   bool         supports_cuda_graph() const noexcept override { return true; }
   void         record_cuda_graph(hc::CudaGraphCtx &) override {}
 };
-class VoidFactory final : public hc::ISyncTaskFactory {
+class VoidFactory final : public hc::ISyncTaskFactory, public hc::TensorTransport {
 public:
   hc::InferResult infer(std::span<const hc::TDesc> inputs, const Json &) const override {
     if (inputs.size() != 1)
@@ -150,44 +148,33 @@ public:
 std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) {
   auto r = std::make_unique<hc::Registry>();
   scipy::register_nodes(*r);
-  using FFT2 = holonp::FFT2Factory;
-  numpy::register_nodes(*r, std::make_unique<FFT2>(FFT2::AtomicSum::Automatic),
-                        std::make_unique<holonp::SumFactory>(),
+  numpy::register_nodes(*r, holonp::fusion::make_array_fft2_host(),
+                        holonp::fusion::make_array_sum_host(),
                         holonp::fusion::make_matmul_reduction_host());
-  if (include_lowered_tasks) {
-    r->register_sync("FusedSpatialFlatfield",
-                     std::make_unique<holotask::syncs::FusedSpatialFlatfieldFactory>());
-    r->register_sync("FusedPhaseCorrection",
-                     std::make_unique<holotask::syncs::FusedPhaseCorrectionFactory>());
+  if (include_lowered_tasks)
     r->register_sync("CooperativeFusion",
                      numpy::optimizer(*r, std::make_unique<holonp::fusion::Factory>(*r)));
-    r->register_sync("FusedFFT2", std::make_unique<holoflow::python::FusedFft2Factory>(*r));
-    r->register_sync("FusedMatmul", std::make_unique<holotask::syncs::FusedMatmulFactory>());
-    r->register_sync("FusedFilter2D", std::make_unique<holotask::syncs::Filter2DFactory>(true));
-    r->register_sync("FusedShackHartmannSlopes",
-                     std::make_unique<holotask::syncs::ShackHartmannSlopesFactory>());
-    r->register_sync("FusedZernikeFromSlopes",
-                     std::make_unique<holotask::syncs::ZernikeFromSlopesFactory>());
-  }
   r->register_sync("ArrayCollector", std::make_unique<holoflow::python::ArrayCollectorFactory>());
   r->register_sync("ArrayStream", std::make_unique<holoflow::python::ArrayStreamFactory>());
   r->register_sync("NpyStream", std::make_unique<holoflow::python::NpyStreamFactory>());
   r->register_sync("Holofile", std::make_unique<holotask::sources::HolofileFactory>());
   r->register_sync("HolofileWriter", std::make_unique<holotask::sinks::HolofileFactory>());
-  r->register_sync("Memcpy", std::make_unique<holotask::syncs::MemcpyFactory>());
-  r->register_sync("Conversion", std::make_unique<holotask::syncs::ConversionFactory>());
+  r->register_sync("Memcpy", hc::detail::transport_factory<holotask::syncs::MemcpyFactory>());
+  r->register_sync("Conversion", numpy::detail::decision_strategy<holotask::syncs::ConversionFactory>(
+                                     holotask::syncs::ConversionSettings::Strategy::Argument));
   r->register_sync("Reshape", std::make_unique<holonp::ReshapeFactory>());
   r->register_sync("Mean", std::make_unique<holonp::MeanFactory>());
   r->register_sync("Min", std::make_unique<holonp::MinFactory>());
   r->register_sync("Max", std::make_unique<holonp::MaxFactory>());
   r->register_sync("Subtract", std::make_unique<holonp::SubtractFactory>());
-  r->register_sync("Divide", std::make_unique<holonp::DivideFactory>());
+  r->register_sync("Divide", numpy::detail::decision_input<holonp::DivideFactory, 1>());
   r->register_sync("Filter2D", std::make_unique<holotask::syncs::Filter2DFactory>());
   r->register_sync("Pad", std::make_unique<holonp::PadFactory>());
   r->register_sync("SlidingWindowView", std::make_unique<holonp::SlidingWindowViewFactory>());
   r->register_sync("Correlate1d", std::make_unique<holonp::Correlate1dFactory>());
   r->register_sync("HoldFirst", std::make_unique<holonp::HoldFirstFactory>());
-  r->register_sync("CorrelationPeak", std::make_unique<holonp::CorrelationPeakFactory>());
+  using numpy::detail::decision_factory;
+  r->register_sync("CorrelationPeak", decision_factory<holonp::CorrelationPeakFactory>());
   r->register_sync("RegistrationPhaseRamp",
                    std::make_unique<holonp::RegistrationPhaseRampFactory>());
   r->register_sync("Sum", std::make_unique<holonp::SumFactory>());
@@ -195,7 +182,7 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
   r->register_sync("IRFFT2", std::make_unique<holonp::IRFFT2Factory>());
   r->register_sync("Flatfield", std::make_unique<holotask::syncs::FlatfieldFactory>());
   r->register_sync("Matmul", std::make_unique<holonp::MatmulFactory>());
-  r->register_sync("Eigh", std::make_unique<holotask::syncs::EighFactory>());
+  r->register_sync("Eigh", decision_factory<holotask::syncs::EighFactory>());
 #ifdef HOLOFLOW_PCA_STUDIES
   download_study::register_tasks(*r);
   eigh_study::register_tasks(*r);
@@ -209,10 +196,10 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
                    std::make_unique<holotask::syncs::FresnelDiffractionFactory>());
   r->register_sync("PcaCovariance", std::make_unique<holotask::syncs::PcaCovarianceFactory>());
   r->register_sync("SymmetricEigendecomposition",
-                   std::make_unique<holotask::syncs::SymmetricEigendecompositionFactory>());
+                   decision_factory<holotask::syncs::SymmetricEigendecompositionFactory>());
   r->register_async("MultiReaderBatchQueue",
-                    std::make_unique<holotask::asyncs::MultiReaderBatchQueueFactory>());
-  r->register_async("BatchQueue", std::make_unique<holotask::asyncs::BatchQueueFactory>());
+                    hc::detail::transport_factory<holotask::asyncs::MultiReaderBatchQueueFactory>());
+  r->register_async("BatchQueue", hc::detail::transport_factory<holotask::asyncs::BatchQueueFactory>());
   r->register_async("SlidingAverage", std::make_unique<holotask::asyncs::SlidingAverageFactory>());
   r->register_sync("Arange", std::make_unique<holonp::ArangeFactory>());
   r->register_sync("AsArray", std::make_unique<holonp::AsArrayFactory>());
@@ -232,20 +219,20 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
            std::pair{"Roll", ArrayOperation::Roll},
            std::pair{"AddAt", ArrayOperation::AddAt},
            std::pair{"Greater", ArrayOperation::Greater},
-           std::pair{"Solve", ArrayOperation::Solve},
        })
     r->register_sync(name, std::make_unique<holonp::ArrayOperationFactory>(operation));
+  r->register_sync("Solve", decision_factory<holonp::ArrayOperationFactory>(ArrayOperation::Solve));
   r->register_sync("Meshgrid", std::make_unique<holonp::MeshgridFactory>());
   r->register_sync("Square", std::make_unique<holonp::SquareFactory>());
   r->register_sync("Add", std::make_unique<holonp::AddFactory>());
   r->register_sync("Multiply", std::make_unique<holonp::MultiplyFactory>());
-  r->register_sync("Remainder", std::make_unique<holonp::RemainderFactory>());
+  r->register_sync("Remainder", decision_factory<holonp::RemainderFactory>());
   r->register_sync("Exp", std::make_unique<holonp::ExpFactory>());
   r->register_sync("FFT2", std::make_unique<holonp::FFT2Factory>());
   r->register_sync("FFT", std::make_unique<holonp::FFTFactory>());
-  r->register_sync("Sqrt", std::make_unique<holonp::SqrtFactory>());
-  r->register_sync("Log", std::make_unique<holonp::LogFactory>());
-  r->register_sync("Angle", std::make_unique<holonp::AngleFactory>());
+  r->register_sync("Sqrt", decision_factory<holonp::SqrtFactory>());
+  r->register_sync("Log", decision_factory<holonp::LogFactory>());
+  r->register_sync("Angle", decision_factory<holonp::AngleFactory>());
   r->register_sync("Isfinite", std::make_unique<holonp::IsfiniteFactory>());
   r->register_sync("Maximum", std::make_unique<holonp::MaximumFactory>());
   r->register_sync("Minimum", std::make_unique<holonp::MinimumFactory>());
@@ -256,7 +243,7 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
   r->register_sync("Void", std::make_unique<VoidFactory>());
   hr::register_probes(*r);
   r->register_async("DualReaderBatchQueue",
-                    std::make_unique<holotask::asyncs::DualReaderBatchQueueFactory>());
+                    hc::detail::transport_factory<holotask::asyncs::DualReaderBatchQueueFactory>());
   r->register_sync("ShortTimeFresnelDiffraction",
                    std::make_unique<holotask::syncs::ShortTimeFresnelDiffractionFactory>());
   r->register_sync("CausalSlidingAverage",
@@ -268,7 +255,7 @@ std::unique_ptr<hc::Registry> make_registry(bool include_lowered_tasks = false) 
   r->register_sync("ZernikePhase", std::make_unique<holotask::syncs::ZernikePhaseFactory>());
   r->register_sync("CorrectPhase", std::make_unique<holotask::syncs::CorrectPhaseFactory>());
   r->register_sync("Normalize", std::make_unique<holotask::syncs::NormalizeFactory>());
-  r->register_sync("Wrap2Pi", std::make_unique<holotask::syncs::Wrap2PiFactory>());
+  r->register_sync("Wrap2Pi", decision_factory<holotask::syncs::Wrap2PiFactory>());
   r->register_sync("Copy", std::make_unique<holonp::CopyFactory>());
   r->register_sync("Transpose", std::make_unique<holonp::TransposeFactory>());
   r->register_sync("Slice", std::make_unique<holonp::SliceFactory>());
@@ -316,51 +303,37 @@ private:
   std::unique_ptr<hr::tracing::ScopedTrace> trace_;
 };
 
+hr::Compiler::Config compiler_config(const std::string &log_dir, bool fuse, bool cooperative,
+                                     bool specialized_fft, bool specialized,
+                                     std::optional<bool> algebra, bool legacy) {
+  hr::Compiler::Config config{.log_dir             = log_dir,
+                              .dump_dot_on_failure = !log_dir.empty(),
+                              .verbose_tracing     = false,
+                              .enable_profiling    = false};
+  const bool fusion = fuse && cooperative;
+  numpy::configure_passes(config, algebra.value_or(fusion), fusion, !legacy);
+  // Only an explicitly legacy trace uses the old pattern rewrites. A normal
+  // graph can contain a mix of array tasks and native implementations.
+  if (legacy && fuse && specialized)
+    holoflow::python::legacy::configure(config, fusion, specialized_fft);
+  return config;
+}
+
 class Executable {
 public:
   explicit Executable(const hc::GraphSpec &spec, const std::string &log_dir, bool capture,
                       std::unique_ptr<hr::CompilerOutput> previous = {}, bool fuse_tasks = true,
-                      bool cooperative_fusion = false, bool fuse_specialized_fft = true,
+                      bool cooperative_fusion = true, bool fuse_specialized_fft = true,
                       bool                fuse_specialized_tasks   = true,
-                      std::optional<bool> algebraic_simplification = {})
+                      std::optional<bool> algebraic_simplification = {}, bool legacy = false)
       : capture_(!log_dir.empty() && capture ? std::make_unique<ProfileCapture>(log_dir) : nullptr),
         log_dir_(log_dir), registry_(make_registry(true)),
         compiler_(std::make_unique<hr::Compiler>(
-            *registry_,
-            hr::Compiler::Config{
-                .log_dir             = log_dir,
-                .dump_dot_on_failure = !log_dir.empty(),
-                .verbose_tracing     = false,
-                .enable_profiling    = false,
-                .lower_tasks =
-                    fuse_tasks && fuse_specialized_tasks && fuse_specialized_fft
-                        ? (cooperative_fusion ? holoflow::python::lower_specialized_fft_tasks
-                                              : holoflow::python::lower_fft_tasks)
-                        : nullptr,
-                .lower_matmul_tasks = fuse_tasks && fuse_specialized_tasks
-                                          ? holotask::syncs::lower_matmul_tasks
-                                          : nullptr,
-                .lower_phase_tasks  = fuse_tasks && fuse_specialized_tasks
-                                          ? holoflow::python::lower_phase_tasks
-                                          : nullptr,
-                .lower_spatial_flatfield_tasks =
-                    fuse_tasks && fuse_specialized_tasks
-                        ? holoflow::python::lower_spatial_flatfield_tasks
-                        : nullptr,
-                .lower_slope_tasks = fuse_tasks && fuse_specialized_tasks
-                                         ? holoflow::python::lower_slope_tasks
-                                         : nullptr,
-                .lower_cooperative_tasks =
-                    fuse_tasks && cooperative_fusion ? numpy::lower_cooperative : nullptr,
-                .simplify_tasks =
-                    [enabled = algebraic_simplification.value_or(fuse_tasks && cooperative_fusion),
-                     cooperative = fuse_tasks && cooperative_fusion](
-                        const hr::GraphPlan &g,
-                        const hc::Registry  &registry) -> std::optional<hc::GraphSpec> {
-                  if (!enabled)
-                    return {};
-                  return numpy::simplify(g, registry, cooperative);
-                }})) {
+            *registry_, compiler_config(log_dir, fuse_tasks, cooperative_fusion,
+                                        fuse_specialized_fft, fuse_specialized_tasks,
+                                        algebraic_simplification, legacy))) {
+    if (legacy && fuse_tasks && fuse_specialized_tasks)
+      holoflow::python::legacy::register_factories(*registry_);
     for (const auto v : boost::make_iterator_range(vertices(spec))) {
       if (spec[v].kind.starts_with("numpy._") || spec[v].kind == "CooperativeFusion" ||
           spec[v].kind == "FusedFFT2" || spec[v].kind == "FusedMatmul" ||
@@ -383,8 +356,15 @@ public:
         const auto &task = *output_->resources.tasks.at(node.name);
         cooperative_stages_[node.name] =
             node.settings.at("absorbed").get<std::vector<std::string>>();
-        cooperative_paths_[node.name] =
-            dynamic_cast<const holonp::fusion::ExecutionPath &>(task).execution_path();
+        auto &path = cooperative_paths_[node.name];
+        path = dynamic_cast<const holonp::fusion::ExecutionPath &>(task).execution_path();
+        // A recipe can have a preferred backend and a fallback. Only attribute
+        // an algorithm whose annotation belongs to the task actually created.
+        auto notes = node.settings.find("annotations");
+        if (notes != node.settings.end() && notes->contains(path) &&
+            node.settings.contains("algorithm") && notes->at(path).contains("summary") &&
+            notes->at(path).at("summary") == node.settings.at("algorithm"))
+          cooperative_algorithms_[node.name] = node.settings.at("algorithm").get<std::string>();
       }
     }
     scheduler_ = std::make_unique<hr::Scheduler>(
@@ -394,6 +374,8 @@ public:
   }
   const std::map<std::string, std::string> &cooperative_paths() const { return cooperative_paths_; }
   const auto &cooperative_stages() const { return cooperative_stages_; }
+  auto stage_regions() const { return hr::detail::stage_regions(output_->graph); }
+  const auto &cooperative_algorithms() const { return cooperative_algorithms_; }
   ~Executable() {
     try {
       if (scheduler_ && scheduler_->is_running()) {
@@ -646,6 +628,7 @@ private:
   }
 
   std::map<std::string, std::string>              cooperative_paths_;
+  std::map<std::string, std::string>              cooperative_algorithms_;
   std::map<std::string, std::vector<std::string>> cooperative_stages_;
   // Destruction order matters: scheduler borrows output; compiler borrows registry.
   std::unique_ptr<ProfileCapture>             capture_;
@@ -667,23 +650,32 @@ private:
 
 class Graph {
 public:
-  explicit Graph(hc::GraphSpec spec) : spec_(std::move(spec)) {}
-  explicit Graph(const std::string &json) : spec_(hc::from_json(Json::parse(json))) {}
+  Graph(hc::GraphSpec spec, bool legacy) : spec_(std::move(spec)), legacy_(legacy) {}
+  explicit Graph(const std::string &json) : spec_(hc::from_json(Json::parse(json))), imported_(true) {}
+  std::unique_ptr<Graph> legacy_import() const {
+    return imported_ ? std::make_unique<Graph>(spec_, true) : nullptr;
+  }
   std::string                 json() const { return hc::to_json(spec_).dump(); }
   std::string                 dot() const { return hc::to_dot(spec_); }
+  std::string stages_dot(const hr::detail::StageLabels &labels,
+                         const hr::detail::StageRegions &regions,
+                         const hr::detail::StagePaths &paths) const {
+    return hr::detail::stages_dot(spec_, labels, regions, paths);
+  }
   std::unique_ptr<Executable> compile(const std::string &log_dir, bool capture,
                                       Executable *previous, bool fuse_tasks,
-                                      bool cooperative_fusion, bool fuse_specialized_fft,
+                                      std::optional<bool> cooperative_fusion, bool fuse_specialized_fft,
                                       bool                fuse_specialized_tasks,
                                       std::optional<bool> algebraic_simplification) const {
     auto output = previous ? previous->take_compilation() : nullptr;
     return std::make_unique<Executable>(spec_, log_dir, capture, std::move(output), fuse_tasks,
-                                        cooperative_fusion, fuse_specialized_fft,
-                                        fuse_specialized_tasks, algebraic_simplification);
+                                        cooperative_fusion.value_or(!legacy_), fuse_specialized_fft,
+                                        fuse_specialized_tasks, algebraic_simplification, legacy_);
   }
 
 private:
   hc::GraphSpec spec_;
+  bool          legacy_ = false, imported_ = false;
 };
 
 class Builder {
@@ -691,7 +683,7 @@ public:
   Builder() : registry_(make_registry()) {}
   std::pair<size_t, std::vector<hc::TDesc>>
   add(const std::string &kind, const std::vector<std::pair<size_t, size_t>> &inputs,
-      const std::string &settings_json, const std::optional<std::string> &node_id) {
+      const std::string &settings_json, const std::optional<std::string> &node_id, bool legacy) {
     if (finished_)
       throw std::invalid_argument("Trace is already finalized");
     if (node_id && (node_id->empty() || explicit_ids_.contains(*node_id)))
@@ -714,6 +706,7 @@ public:
     if (node_id)
       explicit_ids_.insert(*node_id);
     outputs_.push_back(inferred.output_descs);
+    legacy_only_ &= legacy;
     return {v, std::move(inferred.output_descs)};
   }
 
@@ -755,7 +748,7 @@ public:
       spec_[step].name = std::move(id);
     }
     finished_ = true;
-    return std::make_unique<Graph>(spec_);
+    return std::make_unique<Graph>(spec_, legacy_only_);
   }
 
 private:
@@ -765,6 +758,7 @@ private:
   std::vector<std::vector<hc::TDesc>> outputs_;
   std::set<std::string>               explicit_ids_;
   bool                                finished_ = false;
+  bool                                legacy_only_ = true;
 };
 } // namespace
 
@@ -823,22 +817,28 @@ PYBIND11_MODULE(_native, m) {
         });
   py::class_<Builder>(m, "Builder")
       .def(py::init<>())
-      .def("add", &Builder::add)
+      .def("add", &Builder::add, py::arg("kind"), py::arg("inputs"), py::arg("settings_json"),
+           py::arg("node_id"), py::arg("legacy") = false)
       .def("_group_slope_recipe", &Builder::group_slope_recipe)
       .def("finalize", &Builder::finalize);
   py::class_<Graph>(m, "Graph")
       .def(py::init<const std::string &>())
+      .def("_legacy_import", &Graph::legacy_import)
       .def("to_json", &Graph::json)
       .def("to_dot", &Graph::dot)
+      .def("_stages_dot", &Graph::stages_dot, py::arg("labels"),
+           py::arg("regions") = hr::detail::StageRegions{}, py::arg("paths") = hr::detail::StagePaths{})
       .def("compile", &Graph::compile, py::arg("log_dir") = "", py::arg("capture") = true,
            py::arg("previous") = nullptr, py::arg("fuse_tasks") = true,
-           py::arg("cooperative_fusion") = false, py::arg("fuse_specialized_fft") = true,
+           py::arg("cooperative_fusion") = py::none(), py::arg("fuse_specialized_fft") = true,
            py::arg("fuse_specialized_tasks")   = true,
            py::arg("algebraic_simplification") = py::none(),
            py::call_guard<py::gil_scoped_release>());
   py::class_<Executable>(m, "Executable", py::release_gil_before_calling_cpp_dtor())
       .def_property_readonly("cooperative_stages", &Executable::cooperative_stages)
+      .def_property_readonly("_stage_regions", &Executable::stage_regions)
       .def_property_readonly("cooperative_paths", &Executable::cooperative_paths)
+      .def_property_readonly("_cooperative_algorithms", &Executable::cooperative_algorithms)
       .def("start", &Executable::start, py::call_guard<py::gil_scoped_release>())
       .def("stop", &Executable::stop)
       .def("wait", &Executable::wait, py::call_guard<py::gil_scoped_release>())

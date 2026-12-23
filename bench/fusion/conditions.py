@@ -15,7 +15,7 @@
 """Cache-relative cases and resident GPU benchmark conditions."""
 
 from copy import deepcopy
-from math import ceil, prod
+from math import ceil, isfinite, prod
 from statistics import median
 
 from corpus import Graph, SIZES, identifier
@@ -152,9 +152,10 @@ def time_programs(programs, results, modes, sweep):
         if results[mode][cid]["status"] in ("validated", "fallback")
     ]
     for r in range(7):
-        order = jobs[r % len(jobs) :] + jobs[: r % len(jobs)] if jobs else []
-        if r % 2:
-            order.reverse()
+        # Rotate the starting job independently of direction. Reversing
+        # an already rotated pair would always execute A before B.
+        direction = -1 if r % 2 else 1
+        order = [jobs[(r + direction * i) % len(jobs)] for i in range(len(jobs))]
         for cid, mode in order:
             row = results[mode][cid]
             if row["status"] == "execution-error":
@@ -165,7 +166,9 @@ def time_programs(programs, results, modes, sweep):
                     work, pre = programs[cid].sample_mode(
                         n, mode == "rotating", sweep if mode == "evicted" else None
                     )
-                    if work + pre >= 20 and work > 0:
+                    if not isfinite(work + pre) or work <= 0 or pre < 0:
+                        raise RuntimeError("Invalid GPU work or sweep duration")
+                    if work + pre >= 20:
                         break
                     n = max(n + 1, ceil(n * 22 / max(work + pre, 0.001)))
                 counts[cid, mode] = n

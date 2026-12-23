@@ -21,7 +21,7 @@
 
 #include "holoflow/runtime/tracing.hh"
 
-#include "native_logging.hh"
+#include "console_sink.hh"
 #include "registered_trace_name.hh"
 #include <atomic>
 #include <exception>
@@ -65,7 +65,7 @@ uint8_t category_id(std::string_view category) {
 
 void warn(const char *action, const std::exception &error) noexcept {
   try {
-    holoflow::logging::diagnostics()->warn("Could not {} Perfetto trace: {}", action, error.what());
+    holoflow::logging::sink_diagnostics()->warn("Could not {} Perfetto trace: {}", action, error.what());
   } catch (...) {
   }
 }
@@ -79,9 +79,9 @@ void initialize() {
     args.log_message_callback = [](perfetto::LogMessageCallbackArgs message) {
       try {
         if (message.level == perfetto::base::kLogError)
-          holoflow::logging::diagnostics()->error("[Perfetto] {}", message.message);
+          holoflow::logging::sink_diagnostics()->error("[Perfetto] {}", message.message);
         else if (message.level == perfetto::base::kLogImportant)
-          holoflow::logging::diagnostics()->warn("[Perfetto] {}", message.message);
+          holoflow::logging::sink_diagnostics()->warn("[Perfetto] {}", message.message);
       } catch (...) {
       }
     };

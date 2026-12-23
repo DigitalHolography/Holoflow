@@ -96,6 +96,7 @@ static py::bytes download_bytes(const void *source, size_t size) {
 #include "oct_plans.hh"
 #include "cache_study.hh"
 #include "min_schedules.hh"
+#include "pca_chirp_dx.hh"
 
 namespace fusion_study {
 void projection_reference(const void *, const void *, void *, int, cudaStream_t);
@@ -147,6 +148,18 @@ static std::pair<double, double> measure(cudaStream_t stream, int count, const R
   return {work, eviction};
 }
 
+// Fault injection for the tile fallback test. Inference and primitive execution
+// stay identical to Square. Only the optional generated scalar is unavailable.
+class UncompilableSquare final : public holonp::SquareFactory {
+public:
+  Pointwise pointwise(std::span<const core::TDesc> inputs, const Json &settings) const override {
+    auto scalar = holonp::SquareFactory::pointwise(inputs, settings);
+    if (scalar)
+      scalar->device_source = "\n#error intentional tile setup failure\n";
+    return scalar;
+  }
+};
+
 // The host fixtures run the same discovery, selection and factories as the compiler.
 static const core::Registry &host_registry() {
   static const auto registry = [] {
@@ -170,7 +183,7 @@ static const core::Registry &host_registry() {
     r->register_sync("Subtract", std::make_unique<holonp::SubtractFactory>());
     r->register_sync("Correlate1d", std::make_unique<holonp::Correlate1dFactory>());
     r->register_sync("Add", std::make_unique<holonp::AddFactory>());
-    r->register_sync("Divide", std::make_unique<holonp::DivideFactory>());
+    r->register_sync("Divide", numpy::detail::decision_input<holonp::DivideFactory, 1>());
     r->register_sync("Maximum", std::make_unique<holonp::MaximumFactory>());
     r->register_sync("Slice", std::make_unique<holonp::SliceFactory>());
     r->register_sync("Concatenate", std::make_unique<holonp::ConcatenateFactory>());
@@ -179,6 +192,7 @@ static const core::Registry &host_registry() {
     r->register_sync("Abs", std::make_unique<holonp::AbsFactory>());
     r->register_sync("Sqrt", std::make_unique<holonp::SqrtFactory>());
     r->register_sync("Square", std::make_unique<holonp::SquareFactory>());
+    r->register_sync("UncompilableSquare", std::make_unique<UncompilableSquare>());
     r->register_sync("CooperativeFusion", std::make_unique<holonp::fusion::Factory>(*r));
     return r;
   }();
@@ -340,6 +354,33 @@ public:
     return {output, info.dump()};
   }
 
+  Buffer pca_chirp(const Buffer &x, const Buffer &basis, const Buffer &qx, const Buffer &qy,
+                   int strategy, int retained = 16, int start = 0, bool magnitude = false) {
+    const bool project = strategy != 2;
+    if (!x || !qx || !qy || x->desc().rank() != 4 || project != bool(basis))
+      throw std::invalid_argument("PCA chirp requires rank-four input and chirps, plus basis for U8");
+    const auto &s = x->desc().shape;
+    if (!s[0] || !s[2] || !s[3] || s[0] > INT_MAX / 32 / s[2] / s[3] ||
+        s[1] != (project ? 32u : size_t(retained)) ||
+        x->desc().dtype != (project ? core::DType::U8 : core::DType::F32) ||
+        (project && (basis->desc().dtype != core::DType::F32 ||
+                     basis->desc().shape != std::vector<size_t>{s[0], 32, 32})) ||
+        qx->desc().dtype != core::DType::CF32 || qx->desc().shape != std::vector<size_t>{s[3]} ||
+        qy->desc().dtype != core::DType::CF32 || qy->desc().shape != std::vector<size_t>{s[2]})
+      throw std::invalid_argument("Expected U8 X and F32 basis or F32 planes, CF32 Qx[W], Qy[H]");
+    auto launch = fusion_study::make_pca_chirp(int(s[0]), int(s[2]), int(s[3]), strategy,
+                                              stream_.get(), retained, start, magnitude);
+    auto tmp = allocate({s[0], size_t(retained), s[2], s[3]}, "CF32");
+    auto out = allocate({s[0], size_t(retained), s[2], s[3]}, magnitude ? "F32" : "CF32");
+    steps_.push_back([this, x, basis, qx, qy, tmp, out, launch] {
+      launch(view(x).data(), basis ? reinterpret_cast<const float *>(view(basis).data()) : nullptr,
+             reinterpret_cast<const float2 *>(view(qx).data()),
+             reinterpret_cast<const float2 *>(view(qy).data()),
+             reinterpret_cast<float2 *>(view(tmp).data()), view(out).data());
+    });
+    return out;
+  }
+
   Buffer projection_reference(const Buffer &field, const Buffer &basis) {
     const auto &a = field->desc(), &b = basis->desc();
     if (a.rank() != 2 || a.shape[0] != 32 || !a.shape[1] || a.shape[1] > INT_MAX / 32 ||
@@ -361,22 +402,42 @@ public:
   std::pair<Buffer, std::string> compiled_graph(const std::map<std::string, Buffer> &inputs,
                                                 const std::string &stages, bool cooperative,
                                                 const std::set<std::string> &constants) {
+    auto [outputs, details] =
+        compiled_outputs(inputs, stages, std::nullopt, cooperative, cooperative, constants, false);
+    return {outputs.at(0), std::move(details)};
+  }
+  std::pair<Buffers, std::string> compiled_outputs(
+      const std::map<std::string, Buffer> &inputs, const std::string &stages,
+      std::optional<fusion_study::Exports> exports, bool algebra, bool cooperative,
+      const std::set<std::string> &constants, bool joint) {
     if (!steps_.empty() || graph_)
       throw std::logic_error("Compiled region requires a fresh program");
     std::map<std::string, core::TDesc> descs;
-    for (const auto &[name, buffer] : inputs)
+    std::map<const core::Tensor *, bool> bindings;
+    for (const auto &[name, buffer] : inputs) {
+      // The single-output API permits one read-only argument under two names.
+      // A mutable replay must never overwrite a compiled constant, though.
+      auto [same, fresh] = bindings.emplace(buffer.get(), constants.contains(name));
+      if (!buffer || (!fresh && (exports || same->second != constants.contains(name))))
+        throw std::invalid_argument("Expected distinct resident buffers. Reuse an input name instead");
       descs.emplace(name, buffer->desc());
-    auto region = std::make_shared<fusion_study::CompiledRegion>(descs, Json::parse(stages),
-                                                                 cooperative, constants);
-    stream_     = region->take_stream();
-    auto output = std::make_shared<core::Tensor>(region->output_desc());
-    steps_.push_back([this, region, inputs, output] {
+    }
+    auto region = std::make_shared<fusion_study::CompiledRegion>(
+        descs, Json::parse(stages), std::move(exports), algebra, cooperative, constants, joint);
+    stream_ = region->take_stream();
+    Buffers outputs;
+    for (auto tid : region->outputs())
+      outputs.push_back(std::make_shared<core::Tensor>(region->desc(tid)));
+    steps_.push_back([this, region, inputs, outputs] {
       std::map<std::string, core::TView> views;
       for (const auto &[name, buffer] : inputs)
         views.emplace(name, view(buffer));
-      region->enqueue(views, view(output), cancelled_);
+      std::vector<core::TView> slots;
+      for (const auto &output : outputs)
+        slots.push_back(view(output));
+      region->enqueue(views, slots, cancelled_);
     });
-    return {output, region->evidence.dump()};
+    return {std::move(outputs), region->evidence.dump()};
   }
   std::string fallback;
   Buffer map(const std::string &source, const Buffers &inputs, const std::vector<size_t> &shape,
@@ -675,12 +736,27 @@ public:
     });
     return outputs;
   }
-  Buffers host(const std::string &settings, const Buffers &inputs) {
+  Buffers host(const std::string &settings, const Buffers &inputs, int window = -1) {
     holonp::fusion::Factory  factory(host_registry());
     auto                     recipe = Json::parse(settings);
     std::vector<core::TDesc> desc;
-    for (auto &b : inputs)
+    for (auto &b : inputs) {
+      if (!b)
+        throw std::invalid_argument("Missing host input");
       desc.push_back(b->desc());
+    }
+    if (window < -1 || (window >= 0 && desc.empty()))
+      throw std::invalid_argument("Invalid host window");
+    size_t window_bytes = 0;
+    if (window >= 0) {
+      auto &d = desc.front();
+      if (d.rank() != 4 || size_t(window) >= d.shape[0] || d.mem_loc != core::MemLoc::Device ||
+          d.offset || d.strides != core::TDesc(d.shape, d.dtype, d.mem_loc).strides ||
+          !d.logical_bytes())
+        throw std::invalid_argument("Expected a valid window in compact device input [B,K,H,W]");
+      d.shape[0]   = 1;
+      window_bytes = d.logical_bytes();
+    }
     Buffers outputs;
     for (const auto &d : factory.infer(desc, recipe).output_descs)
       outputs.push_back(std::make_shared<core::Tensor>(d));
@@ -690,10 +766,20 @@ public:
       fallback = "Tile setup fell back to the original primitive tasks";
     if (observed_host == "fft-separate-map" || observed_host == "fft2-separate-map")
       fallback = "FFT scalar operations executed as separate maps";
-    steps_.push_back([this, inputs, outputs, task]() {
+    steps_.push_back([this, inputs, outputs, task, window, window_bytes]() {
       std::vector<core::TView> in;
       for (const auto &b : inputs)
         in.push_back(view(b));
+      // Queue slots present a fresh base address after ring rebinding, with zero view offset.
+      core::Storage slot{};
+      if (window >= 0) {
+        auto &v = in.front();
+        if (!v.storage || !v.storage->ptr || size_t(window) >= v.storage->bytes / window_bytes)
+          throw std::out_of_range("Host window exceeds rebound storage");
+        slot = {core::MemLoc::Device, window_bytes, v.data() + size_t(window) * window_bytes};
+        v.desc.shape[0] = 1;
+        v.storage       = &slot;
+      }
       std::vector<core::TView> out;
       for (const auto &output : outputs)
         out.push_back(view(output));
@@ -935,6 +1021,8 @@ public:
 };
 
 PYBIND11_MODULE(_fusion_gpu, m) {
+  m.attr("playground_abi") = 1;
+  m.attr("joint_selection_abi") = 2;
   py::class_<core::Tensor, Buffer>(m, "Buffer")
       .def("overwrite",
            [](core::Tensor &t, py::buffer source) {
@@ -1003,8 +1091,14 @@ PYBIND11_MODULE(_fusion_gpu, m) {
       .def(py::init<>())
       .def("task", &Program::task)
       .def("projection_reference", &Program::projection_reference)
+      .def("pca_chirp", &Program::pca_chirp, py::arg("x"), py::arg("basis"), py::arg("qx"),
+           py::arg("qy"), py::arg("strategy"), py::arg("retained") = 16, py::arg("start") = 0,
+           py::arg("magnitude") = false)
       .def("compiled_region", &Program::compiled_region)
       .def("compiled_graph", &Program::compiled_graph)
+      .def("compiled_outputs", &Program::compiled_outputs, py::arg("inputs"), py::arg("stages"),
+           py::arg("exports"), py::arg("algebra"), py::arg("fusion"), py::arg("constants"),
+           py::arg("joint") = false)
       .def("bidirectional", &Program::bidirectional)
       .def("oct_r2c", &Program::oct_r2c)
       .def("kernel_count", &Program::kernel_count)
@@ -1020,7 +1114,7 @@ PYBIND11_MODULE(_fusion_gpu, m) {
       .def("eager_us", &Program::eager_us)
       .def("cub_min_max_mean", &Program::cub_min_max_mean)
       .def("pctclip_tails", &Program::pctclip_tails)
-      .def("host", &Program::host)
+      .def("host", &Program::host, py::arg("settings"), py::arg("inputs"), py::arg("window") = -1)
       .def_readonly("observed_host", &Program::observed_host)
       .def("map", &Program::map)
       .def("map_outputs", &Program::map_outputs)

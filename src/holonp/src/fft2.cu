@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "holonp/fft2.hh"
+#include "holoflow/core/scaled_transform.hh"
 #include "utils/fft_callback.hh"
 #include "utils/tensor_common.hh"
 
@@ -21,7 +22,7 @@
 #include <cmath>
 #include <cuComplex.h>
 #include <numeric>
-#include <spdlog/spdlog.h>
+#include "../../logging/console_sink.hh"
 #include <stdexcept>
 #include <vector>
 
@@ -197,15 +198,15 @@ struct CallbackBuffers {
 };
 )";
 
-CachedLto projection_lto(bool magnitude, const fusion::ScalarChain *chain) {
+CachedLto projection_lto(bool magnitude, const fusion::ScalarChain *chain, float scale) {
   if (chain) {
     auto src = fusion::scalar_definitions(*chain) + callback_preamble + R"(
 __device__ void store_projection(void *, unsigned long long offset, cuFloatComplex element,
                                  void *caller_info, void *) {
   const auto *info = static_cast<const CallbackBuffers *>(caller_info);
-  auto value = make_cuFloatComplex(element.x * info->scale, element.y * info->scale);
   const float sample = )" +
-               fusion::scalar_expression(*chain, "value") + ";";
+               fusion::scalar_expression(*chain, scale == 1.f ? "element" :
+                   "make_cuFloatComplex(element.x * info->scale, element.y * info->scale)") + ";";
     if (chain->reduction) {
       auto pixels = chain->input.num_elements() / chain->input.shape.front();
       // Global float atomicAdd flushes subnormal contributions and partial sums to zero.
@@ -305,12 +306,14 @@ public:
        curaii::unique_device_ptr<cuFloatComplex>  projection_scratch,
        curaii::unique_device_ptr<CallbackBuffers> callback_buffers,
        std::array<std::vector<char>, 2> lto, std::unique_ptr<fusion::core::ISyncTask> post,
-       bool has_load_chain, std::unique_ptr<fusion::core::ISyncTask> pre, bool reduce)
+       bool has_load_chain, std::unique_ptr<fusion::core::ISyncTask> pre, bool reduce, float scale,
+       curaii::unique_device_ptr<uint8_t> aligned)
       : settings_(std::move(settings)), idesc_(std::move(idesc)), plan_(std::move(plan)),
         n_fft_(n_fft), offsets_(std::move(offsets)), stream_(stream), load_(load_op(settings_)),
         load_scratch_(std::move(load_scratch)), projection_scratch_(std::move(projection_scratch)),
         callback_buffers_(std::move(callback_buffers)), lto_(std::move(lto)),
-        post_(std::move(post)), has_load_chain_(has_load_chain), pre_(std::move(pre)), reduce_(reduce) {}
+        post_(std::move(post)), has_load_chain_(has_load_chain), pre_(std::move(pre)), reduce_(reduce),
+        scale_(scale), aligned_(std::move(aligned)) {}
 
   const holoflow::core::TDesc &idesc() const { return idesc_; }
   const FFT2Settings          &settings() const { return settings_; }
@@ -333,6 +336,8 @@ private:
   bool                                       has_load_chain_;
   std::unique_ptr<fusion::core::ISyncTask>   pre_;
   bool                                       reduce_;
+  float                                      scale_;
+  curaii::unique_device_ptr<uint8_t>          aligned_;
 };
 
 } // namespace
@@ -362,6 +367,14 @@ void FFT2::enqueue(std::span<holoflow::core::TView> inputs, holoflow::core::TVie
   const auto    total = idesc_.num_elements();
   constexpr int block = 256;
   const auto    grid  = static_cast<unsigned int>((total + block - 1) / block);
+
+  if (aligned_ && reinterpret_cast<uintptr_t>(idata_base) % alignof(cuFloatComplex)) {
+    // A compact prefix of a rotating queue slot can start between complex
+    // elements. cuFFT still requires complex alignment for a custom load.
+    CUDA_CHECK(cudaMemcpyAsync(aligned_.get(), idata_base, inputs.front().desc.logical_bytes(),
+                               cudaMemcpyDeviceToDevice, stream_));
+    idata_base = aligned_.get();
+  }
 
   if (load_scratch_) {
     auto *prepared = load_scratch_.get();
@@ -406,7 +419,7 @@ void FFT2::enqueue(std::span<holoflow::core::TView> inputs, holoflow::core::TVie
   }
 
   // Normalization applies to the entire contiguous output buffer at once
-  const float scale = get_norm_scale(settings_.norm, n_fft_, settings_.inverse);
+  const float scale = scale_;
   if (post_) {
     using namespace holoflow::core;
     Storage storage{MemLoc::Device, idesc_.num_bytes(),
@@ -489,7 +502,8 @@ holoflow::core::InferResult FFT2Factory::infer(std::span<const holoflow::core::T
 
 std::unique_ptr<holoflow::core::ISyncTask>
 create_fft2(std::span<const holoflow::core::TDesc> input_descs, const nlohmann::json &jsettings,
-            const holoflow::core::SyncCreateCtx &ctx, const fusion::ScalarChain *chain) {
+            const holoflow::core::SyncCreateCtx &ctx, const fusion::ScalarChain *chain,
+            std::optional<float> primitive_scale = {}) {
   const auto   settings  = jsettings.get<FFT2Settings>();
   const auto   load      = load_op(settings);
   const auto  &idesc     = input_descs[0];
@@ -499,6 +513,8 @@ create_fft2(std::span<const holoflow::core::TDesc> input_descs, const nlohmann::
   const size_t h           = idesc.shape[ndim - 2];
   const size_t w           = idesc.shape[ndim - 1];
   const size_t n_fft_elems = h * w;
+  const auto scale =
+      primitive_scale.value_or(get_norm_scale(settings.norm, n_fft_elems, settings.inverse));
 
   // Output is physically dense
   std::vector<size_t> out_strides_bytes(ndim);
@@ -602,7 +618,8 @@ create_fft2(std::span<const holoflow::core::TDesc> input_descs, const nlohmann::
         curaii::make_unique_device_ptr<cuFloatComplex>(idesc.num_elements(), ctx.stream);
   if (pre_chain || load != LoadOp::None || project) {
     try {
-      if (chain && !jsettings.value("allow_store_callback", true))
+      if (chain && (!jsettings.value("allow_store_callback", true) ||
+                    (pre_chain && !jsettings.value("allow_load_callback", true))))
         throw std::runtime_error("Callbacks disabled for this host");
       if (pre_chain) {
         auto source = fusion::fft_load_function(*chain) + callback_preamble + R"(
@@ -615,10 +632,9 @@ __device__ cuFloatComplex load_registration(void *field, unsigned long long offs
       } else if (load != LoadOp::None)
         load_lto = registration_load_lto(load, n_fft_elems);
       if (project)
-        store_lto = projection_lto(settings.projection == "abs", chain);
+        store_lto = projection_lto(settings.projection == "abs", chain, scale);
       callback_buffers = curaii::make_unique_device_ptr<CallbackBuffers>(1, ctx.stream);
-      const CallbackBuffers info{get_norm_scale(settings.norm, n_fft_elems, settings.inverse),
-                                 nullptr, nullptr, nullptr};
+      const CallbackBuffers info{scale, nullptr, nullptr, nullptr};
       CUDA_CHECK(cudaMemcpyAsync(callback_buffers.get(), &info, sizeof(info),
                                  cudaMemcpyHostToDevice, ctx.stream));
       configure_callback_plan(plan, ctx.stream, {&load_lto, &store_lto}, [&] {
@@ -632,7 +648,7 @@ __device__ cuFloatComplex load_registration(void *field, unsigned long long offs
         make_plan();
       });
     } catch (const std::exception &error) {
-      spdlog::warn(
+      holoflow::logging::sink_diagnostics()->warn(
           "[FFT2] Callbacks unavailable (load='{}', projection='{}'), using separate kernels: {}",
           settings.load, settings.projection, error.what());
       plan = curaii::CufftHandle{};
@@ -649,17 +665,18 @@ __device__ cuFloatComplex load_registration(void *field, unsigned long long offs
     make_plan();
   }
 
-  auto post =
-      chain && project && !callback_buffers
-          ? fusion::make_fft_post(
-                *chain, get_norm_scale(settings.norm, n_fft_elems, settings.inverse), false, ctx)
-          : nullptr;
+  curaii::unique_device_ptr<uint8_t> aligned;
+  if (callback_buffers && pre_chain && chain->field &&
+      holoflow::core::size_of(chain->field->dtype) < alignof(cuFloatComplex))
+    aligned = curaii::make_unique_device_ptr<uint8_t>(chain->field->logical_bytes(), ctx.stream);
+  auto post = chain && project && !callback_buffers
+                  ? fusion::make_fft_post(*chain, scale, false, ctx) : nullptr;
   auto pre = pre_chain && !callback_buffers ? fusion::make_fft_pre(*chain, ctx) : nullptr;
   return std::unique_ptr<holoflow::core::ISyncTask>(
       new FFT2(settings, idesc, std::move(plan), n_fft_elems, std::move(offsets), ctx.stream,
                std::move(load_scratch), std::move(projection_scratch), std::move(callback_buffers),
                {load_lto.take(), store_lto.take()}, std::move(post), pre_chain, std::move(pre),
-               chain && chain->reduction.has_value()));
+               chain && chain->reduction.has_value(), scale, std::move(aligned)));
 }
 
 std::unique_ptr<holoflow::core::ISyncTask>
@@ -691,6 +708,22 @@ std::unique_ptr<fusion::core::ISyncTask>
 FFT2Factory::build(const fusion::ScalarChain &chain, const nlohmann::json  &json,
                    std::span<const int>, const fusion::core::SyncCreateCtx &ctx) const {
   return create_fft2(std::span(&chain.input, 1), json, ctx, &chain);
+}
+
+namespace {
+struct ArrayFFT2Host final : FFT2Factory, holoflow::core::fusion::detail::ScaledTransform {
+  ArrayFFT2Host() : FFT2Factory(AtomicSum::Automatic) {}
+  std::unique_ptr<fusion::core::ISyncTask>
+  build_scaled(const fusion::ScalarChain &chain, const nlohmann::json &settings,
+               std::span<const int>, const fusion::core::SyncCreateCtx &ctx,
+               float scale) const override {
+    return create_fft2(std::span(&chain.input, 1), settings, ctx, &chain, scale);
+  }
+};
+} // namespace
+
+std::unique_ptr<fusion::Host> fusion::make_array_fft2_host() {
+  return std::make_unique<ArrayFFT2Host>();
 }
 
 std::unique_ptr<holoflow::core::ISyncTask>

@@ -72,6 +72,14 @@ TEST(NumPyOptimizer, SymmetricPortsAndCancellation) {
   EXPECT_EQ(choose({{128, 256, 32}, 4, 3, {64, 1}}).transforms, 3u);
   EXPECT_EQ(choose({{128, 256, 32}, 3, 3, {768, 2}}).cost.launches, 0u);
 }
+TEST(NumPyOptimizer, ObservableImaginaryZeroAllowsAbsorptionWithoutToggling) {
+  EXPECT_FALSE(choose({{128, 256, 32}, 7, 0, {832, 3}, true}).improves);
+  EXPECT_FALSE(choose({{128, 256, 32}, 3, 0, {768, 2}, true}).improves);
+  auto same_sign = choose({{128, 256, 32}, 7, 1, {832, 3}, true});
+  EXPECT_TRUE(same_sign.improves);
+  EXPECT_EQ(same_sign.transforms, 7u);
+  EXPECT_EQ(same_sign.cost.bytes, 576u);
+}
 TEST(NumPyOptimizer, PreservesTiesAndRejectsExpensivePlans) {
   EXPECT_FALSE(choose({{128, 128, 128}, 1, 2, {256, 1}}).improves);
   EXPECT_FALSE(choose({{128, 128, 256}, 1, 2, {256, 1}}).improves);

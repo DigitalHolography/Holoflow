@@ -1,20 +1,24 @@
 # Production FP16 PCA and Fresnel
 
-The basic PCA/Fresnel/M0 pipeline enables FP16 through
-`src/holovibes/src/pipeline/precision_options.hh`. All four switches default to `true`:
+In Holovibes, open **Preferences > Advanced** and clear **Allow F16
+computations** to use FP32 for PCA, spatial filtering, phase correction
+and Fresnel propagation. This also disables fast FP16 products with FP32
+buffers. The option defaults to enabled. Saved settings use
+`compute_settings.advanced.enable_f16`.
+
+When enabled, the application selects eligible mixed-precision paths
+according to the input, device and build options in
+[`precision_options.hh`](../src/holovibes/src/pipeline/precision_options.hh).
 
 - `enable_f16_pca`: U8 covariance and projection with CUTLASS tensor operations, FP32 accumulation and the existing FP32 eigensolver; F16 projected output.
 - `enable_f16_filter2d`: normalized real spatial filtering with F16 input/output and native FFTs on validated devices.
 - `enable_f16_fresnel`: runtime-compiled cuFFTDx FFTs with F16 complex intermediates.
 - `fuse_fresnel_mean`: combine magnitude and component mean; F32 reduced output.
 
-Set all switches to `false` and rebuild to restore the previous graph. PCA and
-Fresnel can also be disabled independently. F16 PCA output is widened before legacy
-Fresnel when its switch is disabled.
-
 The initial application scope is U8 windows `[32,320,512]`, PCA selection of 1-16
 components, Fresnel propagation and M0, without 3D cuts. Other
-configurations retain FP32 PCA. Optimized Fresnel supports contiguous real F16/F32
+configurations can use FP32 storage with mixed-precision matrix products.
+Optimized Fresnel supports contiguous real F16/F32
 with trailing 320x512 dimensions on SM86/SM120. Unsupported Fresnel configurations
 or runtime setup failures use legacy FP32 computation, widening F16 input and
 preserving the requested reduced F32 output shape.
@@ -26,7 +30,7 @@ unnormalized Gram matrix. The eigensolver and component ordering are unchanged.
 Autofocus retains the eligible FP16 PCA queue and its input format across
 toggles. The Shack–Hartmann Fresnel callback and phase correction load F16
 fields and compute in FP32. Corrected fields normally use CF32, including
-multi-pass correction. For a single pass on SM120, the default-off
+multi-pass correction. For a single pass on SM120, the
 `enable_cf16_correction` option in `precision_options.hh` enables CF16 storage
 between phase correction and fused Fresnel. Its fallback widens the field to
 CF32 and preserves the requested magnitude output and reduction.

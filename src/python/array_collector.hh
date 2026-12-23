@@ -5,6 +5,7 @@
 
 #include "curaii/cuda.hh"
 #include "holoflow/core/tasks.hh"
+#include "holoflow/core/tensor_transport.hh"
 #include "holotask/sinks/npyfile.hh"
 #include <algorithm>
 #include <chrono>
@@ -139,7 +140,7 @@ private:
   std::vector<std::byte>                  scratch_;
 };
 
-class ArrayCollectorFactory final : public core::ISyncTaskFactory {
+class ArrayCollectorFactory final : public core::ISyncTaskFactory, public core::TensorTransport {
 public:
   core::InferResult infer(std::span<const core::TDesc> inputs,
                           const nlohmann::json        &s) const override {
@@ -225,7 +226,7 @@ private:
   std::optional<npyfile::Writer> writer_;
 };
 
-class NpyStreamFactory final : public core::ISyncTaskFactory {
+class NpyStreamFactory final : public core::ISyncTaskFactory, public core::TensorTransport {
 public:
   core::InferResult infer(std::span<const core::TDesc> inputs,
                           const nlohmann::json        &settings) const override {
@@ -328,7 +329,7 @@ private:
   bool                    finished_ = false;
 };
 
-class ArrayStreamFactory final : public core::ISyncTaskFactory {
+class ArrayStreamFactory final : public core::ISyncTaskFactory, public core::TensorTransport {
 public:
   core::InferResult infer(std::span<const core::TDesc> inputs,
                           const nlohmann::json        &settings) const override {

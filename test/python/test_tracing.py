@@ -148,6 +148,9 @@ class TracingTest(unittest.TestCase):
         self.assertIs(nodes["enabled"]["params"]["allow_atomic_sum"], True)
         self.assertIs(nodes["disabled"]["params"]["allow_atomic_sum"], False)
         self.assertNotIn("allow_atomic_sum", nodes["inverse"]["params"])
+        for value in ("False", "True", 0, 1, [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(TypeError, "allow_atomic_sum"):
+                hf.trace(lambda: hf.numpy.fft.fft2(hf.arange(0, 12).reshape((3, 4)), allow_atomic_sum=value))
 
     def test_single_operation_override(self):
         mapping = hf.numpy._operation_names

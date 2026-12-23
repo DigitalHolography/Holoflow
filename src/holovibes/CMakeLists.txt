@@ -67,6 +67,7 @@ target_link_libraries(holovibes PRIVATE
     holoflow
     holotask
     holonp
+    numpy
     curaii
     holofile
     holocam

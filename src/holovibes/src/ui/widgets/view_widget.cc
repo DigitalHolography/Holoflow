@@ -17,9 +17,11 @@
 
 #include <QGridLayout>
 #include <QLabel>
+#include <QSignalBlocker>
 #include <QSpacerItem>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <limits>
 
 namespace holovibes::ui {
 
@@ -99,6 +101,17 @@ void ViewWidget::set_y_origin(int value) { y_spin_->setValue(value); }
 void ViewWidget::set_y_width(int value) { y_width_spin_->setValue(value); }
 void ViewWidget::set_z_origin(int value) { z_spin_->setValue(value); }
 void ViewWidget::set_z_width(int value) { z_width_spin_->setValue(value); }
+
+void ViewWidget::set_z_band(int origin, int width) {
+  const int previous_origin = get_z_origin(), previous_width = get_z_width();
+  {
+    const QSignalBlocker block(this);
+    set_z_origin(origin);
+    set_z_width(width);
+  }
+  if (previous_origin != get_z_origin() || previous_width != get_z_width())
+    emit settings_changed();
+}
 void ViewWidget::set_flatfield_enabled(bool enabled) {
   flatfield_check_->setChecked(enabled);
   flatfield_cutoff_period_um_->setEnabled(enabled);
@@ -179,6 +192,11 @@ void ViewWidget::setup_ui() {
   add_axis_row("X", x_spin_, x_width_spin_);
   add_axis_row("Y", y_spin_, y_width_spin_);
   add_axis_row("Z", z_spin_, z_width_spin_);
+  // Accept the full one-sided spectrum of the largest time window.
+  // Independent edits must also keep origin + width representable.
+  constexpr auto max_z = std::numeric_limits<int>::max() / 2;
+  z_spin_->setMaximum(max_z);
+  z_width_spin_->setMaximum(max_z + 1);
   const auto xy_tooltip = tr("Columns (X) and rows (Y) averaged by the YZ and XZ cuts.");
   x_spin_->setToolTip(xy_tooltip);
   x_width_spin_->setToolTip(xy_tooltip);

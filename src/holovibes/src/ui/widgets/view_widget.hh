@@ -57,6 +57,7 @@ public:
   void set_y_width(int value);
   void set_z_origin(int value);
   void set_z_width(int value);
+  void set_z_band(int origin, int width);
   void set_flatfield_enabled(bool enabled);
   void set_accumulation(int value);
   void set_flatfield_cutoff_period_um(double value);

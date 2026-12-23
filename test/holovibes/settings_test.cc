@@ -26,6 +26,7 @@
 #include "settings_loader.hh"
 #include "ui/recording_updates.hh"
 #include "ui/widgets/image_rendering_widget.hh"
+#include "ui/widgets/view_widget.hh"
 
 namespace holovibes::pipeline {
 
@@ -79,13 +80,52 @@ TEST(FocusSettingsTest, DefersAllEditsUntilLastCameraWriterFinishes) {
   EXPECT_FALSE(updates.pending());
 }
 
+TEST(FocusSettingsTest, PausedEditsWaitForRawWritersAndSurvivePauseAcknowledgement) {
+  ui::RecordingUpdates updates;
+  using Resume = ui::RecordingUpdates::Resume;
+  EXPECT_EQ(updates.request_resume(false, false), Resume::reuse);
+  updates.camera_started();
+  EXPECT_TRUE(updates.defer_if_busy(false));
+  updates.camera_finished(); // Before pause acknowledgement.
+  EXPECT_EQ(updates.request_resume(false, false), Resume::rebuild);
+  EXPECT_FALSE(updates.pending());
+  updates.camera_started();
+  updates.camera_started();
+  EXPECT_EQ(updates.request_resume(true, false), Resume::wait);
+  EXPECT_TRUE(updates.resume_pending());
+  updates.camera_finished();
+  EXPECT_EQ(updates.request_resume(false, false), Resume::wait);
+  updates.camera_finished();
+  EXPECT_EQ(updates.request_resume(false, false), Resume::rebuild);
+  EXPECT_FALSE(updates.resume_pending());
+  EXPECT_EQ(updates.request_resume(true, true), Resume::wait);
+  updates.cancel_resume();
+  EXPECT_FALSE(updates.resume_pending());
+}
+
+TEST(FocusSettingsTest, PauseKeepsTheRouterAliveThroughTheLastCameraClose) {
+  ui::RecordingUpdates updates;
+  EXPECT_FALSE(updates.busy(false));
+  EXPECT_TRUE(updates.busy(true)); // Queued start, before the writer reports success.
+  updates.camera_started();
+  EXPECT_TRUE(updates.busy(false)); // Acquisition ended, writing continues.
+  updates.camera_started();
+  EXPECT_TRUE(updates.defer_if_busy(true));
+  updates.camera_finished();
+  EXPECT_TRUE(updates.busy(false));
+  updates.camera_finished();
+  EXPECT_FALSE(updates.busy(false));
+  EXPECT_TRUE(updates.pending());
+  EXPECT_EQ(updates.request_resume(false, false), ui::RecordingUpdates::Resume::rebuild);
+  EXPECT_FALSE(updates.resume_pending());
+}
+
 TEST(FocusSettingsTest, UsesLiveFocusForOpticalPreviewAndRebuildsForRecording) {
   Settings settings{};
   settings.spacial_method = SpacialMethod::FRESNEL_DIFFRACTION;
   EXPECT_FALSE(settings.focus_requires_graph_update());
   settings.autofocus_enabled = true;
   settings.pp_flatfield      = true;
-  settings.fresnel_use_numpy = true;
   EXPECT_FALSE(settings.focus_requires_graph_update());
   settings.recording_method = RecordingMethod::PROCESSED;
   EXPECT_TRUE(settings.focus_requires_graph_update());
@@ -240,24 +280,54 @@ TEST(AngularSpectrumPaddingSettingsTest, MissingLegacyFieldsKeepDefaults) {
   EXPECT_EQ(restored.asp_padded_height, 1536);
 }
 
-TEST(FresnelImplementationSettingsTest, LegacyJsonRoundTripPreservesImplementationChoice) {
+TEST(FresnelImplementationSettingsTest, CompilerPassesDefaultOnIndependentlyOfFresnel) {
+  const auto defaults = old_json_to_settings(nlohmann::json::object(), Settings{});
+  EXPECT_TRUE(defaults.algebraic_simplification);
+  EXPECT_TRUE(defaults.cooperative_fusion);
+
+  Settings off{};
+  off.cooperative_fusion       = false;
+  off.algebraic_simplification = false;
+  const auto restored = old_json_to_settings(settings_to_old_json(off), Settings{});
+  EXPECT_FALSE(restored.cooperative_fusion);
+  EXPECT_FALSE(restored.algebraic_simplification);
+}
+
+TEST(FresnelImplementationSettingsTest, AdvancedPrecisionDefaultsOnAndRetainsUnspecifiedValue) {
+  Settings defaults{};
+  EXPECT_TRUE(defaults.enable_f16);
+  defaults.enable_f16 = false;
+  auto json = settings_to_old_json(defaults);
+  EXPECT_EQ(json.at("compute_settings").at("advanced").at("enable_f16"), false);
+  EXPECT_FALSE(old_json_to_settings(json, Settings{}).enable_f16);
+  json["compute_settings"]["advanced"].erase("enable_f16");
+  EXPECT_FALSE(old_json_to_settings(json, defaults).enable_f16);
+  EXPECT_TRUE(old_json_to_settings(json, Settings{}).enable_f16);
+}
+
+TEST(FresnelImplementationSettingsTest, IgnoresLegacyFresnelOverrideAndKeepsPassesIndependent) {
   Settings settings{};
-  settings.fresnel_use_numpy = true;
+  settings.cooperative_fusion = true;
+  settings.algebraic_simplification = false;
 
-  const auto json     = settings_to_old_json(settings);
+  auto json = settings_to_old_json(settings);
+  auto &rendering = json.at("compute_settings").at("image_rendering");
+  EXPECT_FALSE(rendering.contains("fresnel_use_numpy"));
+  rendering["fresnel_use_numpy"] = false;
   const auto restored = old_json_to_settings(json, Settings{});
-
-  EXPECT_TRUE(json.at("compute_settings").at("image_rendering").at("fresnel_use_numpy"));
-  EXPECT_TRUE(restored.fresnel_use_numpy);
+  EXPECT_TRUE(restored.cooperative_fusion);
+  EXPECT_FALSE(restored.algebraic_simplification);
 }
 
 TEST(FresnelImplementationSettingsTest, MissingLegacyFieldKeepsDefault) {
   Settings defaults{};
-  defaults.fresnel_use_numpy = false;
+  defaults.cooperative_fusion = false;
+  defaults.algebraic_simplification = true;
 
   const auto restored = old_json_to_settings(nlohmann::json::object(), defaults);
 
-  EXPECT_FALSE(restored.fresnel_use_numpy);
+  EXPECT_FALSE(restored.cooperative_fusion);
+  EXPECT_TRUE(restored.algebraic_simplification);
 }
 
 TEST(AngularSpectrumPaddingSettingsTest, ValidationRejectsInvalidResolution) {
@@ -655,6 +725,79 @@ TEST(CutSettingsTest, DepthFollowsTheTimeTransformOutput) {
   EXPECT_EQ(time_transform_depth(settings), 64);
   settings.time_method = TimeMethod::RFFT;
   EXPECT_EQ(time_transform_depth(settings), 33);
+}
+
+TEST(CutSettingsTest, FftUsesTheFirstHalfAndRejectsNegativeStarts) {
+  Settings s{};
+  s.view_type = ViewType::PROCESSED;
+  for (int window : {31, 32, 64}) {
+    s.time_window = window;
+    for (auto method : {TimeMethod::FFT, TimeMethod::RFFT, TimeMethod::PRINCIPAL_COMPONENT_ANALYSIS}) {
+      s.time_method = method;
+      const auto limit = method == TimeMethod::FFT ? window / 2
+                         : method == TimeMethod::RFFT ? window / 2 + 1 : window;
+      s.time_z_begin = limit - 1;
+      s.time_z_end = limit;
+      EXPECT_FALSE(has_issue(validate_settings(s, {}), "time_z_range_out_of_bounds"));
+      ++s.time_z_end;
+      EXPECT_TRUE(has_issue(validate_settings(s, {}), "time_z_range_out_of_bounds"));
+      s.time_z_begin = -1;
+      s.time_z_end = 1;
+      EXPECT_TRUE(has_issue(validate_settings(s, {}), "time_z_range_out_of_bounds"));
+    }
+  }
+}
+
+TEST(CutSettingsTest, InvalidFftBandFlagsBothFieldsWithoutChangingTheSelection) {
+  int          argc   = 3;
+  char         name[] = "holovibes_test", option[] = "-platform", platform[] = "offscreen";
+  char        *argv[] = {name, option, platform, nullptr};
+  QApplication application(argc, argv);
+  ui::ViewWidget view;
+  Settings s{};
+  s.view_type   = ViewType::PROCESSED;
+  s.time_method = TimeMethod::FFT;
+  s.time_window = 32;
+  const auto validate_band = [&] {
+    s.time_z_begin = view.get_z_origin();
+    s.time_z_end   = s.time_z_begin + view.get_z_width();
+    return validate_settings(s, {});
+  };
+  int changes = 0;
+  QObject::connect(&view, &ui::ViewWidget::settings_changed, [&] { ++changes; });
+  view.set_z_band(0, 16);
+  EXPECT_EQ(changes, 1);
+  view.z_spin()->setValue(15);
+  EXPECT_EQ(view.get_z_origin(), 15);
+  EXPECT_EQ(view.get_z_width(), 16);
+  const auto invalid = validate_band();
+  EXPECT_FALSE(invalid.issues_for(SettingsField::TimeZBegin).empty());
+  EXPECT_FALSE(invalid.issues_for(SettingsField::TimeZEnd).empty());
+  EXPECT_EQ(changes, 2);
+  view.set_z_band(2, 14);
+  EXPECT_EQ(view.get_z_origin(), 2);
+  EXPECT_EQ(view.get_z_width(), 14);
+  EXPECT_EQ(changes, 3);
+  const auto valid = validate_band();
+  EXPECT_TRUE(valid.issues_for(SettingsField::TimeZBegin).empty());
+  EXPECT_TRUE(valid.issues_for(SettingsField::TimeZEnd).empty());
+  s.time_window = 16;
+  EXPECT_TRUE(has_issue(validate_band(), "time_z_range_out_of_bounds"));
+  EXPECT_EQ(view.get_z_width(), 14);
+  s.time_window = 32;
+  view.set_z_band(16, 1);
+  EXPECT_EQ(view.get_z_origin(), 16);
+  EXPECT_EQ(changes, 4);
+  EXPECT_TRUE(has_issue(validate_band(), "time_z_range_out_of_bounds"));
+  s.time_method = TimeMethod::RFFT;
+  EXPECT_FALSE(has_issue(validate_band(), "time_z_range_out_of_bounds"));
+  s.time_window = std::numeric_limits<int>::max();
+  const auto last = s.time_window / 2;
+  view.set_z_band(last, 1);
+  EXPECT_EQ(view.get_z_origin(), last);
+  view.set_z_band(0, last + 1);
+  EXPECT_EQ(view.get_z_width(), last + 1);
+  EXPECT_EQ(view.z_spin()->maximum() + view.z_width_spin()->maximum(), s.time_window);
 }
 
 TEST(CutSettingsTest, DetectsUpdatesThatOnlyMoveTheCuts) {

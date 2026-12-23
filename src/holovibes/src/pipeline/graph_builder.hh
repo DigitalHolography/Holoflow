@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -30,6 +31,9 @@ namespace holovibes::pipeline {
 
 struct Settings;
 
+// The two explicit study arms override automatic application selection.
+enum class MomentsImplementation { task, numpy, automatic };
+
 /// Node of the 3D cuts: it takes "set_cut_ranges" events, so the X, Y and Z bands move live.
 inline constexpr const char *kCutsNodeName = "cuts";
 
@@ -40,6 +44,8 @@ inline constexpr const char *kCutsNodeName = "cuts";
 class GraphBuilder {
 public:
   GraphBuilder(const Settings &settings, holoflow::core::Registry &registry);
+  GraphBuilder(const Settings &settings, holoflow::core::Registry &registry,
+               MomentsImplementation moments);
   ~GraphBuilder();
 
   GraphBuilder(GraphBuilder &&) noexcept;
@@ -49,6 +55,7 @@ public:
   GraphBuilder &operator=(const GraphBuilder &) = delete;
 
   holoflow::core::GraphSpec build();
+  [[nodiscard]] const std::map<size_t, std::string> &stage_labels() const;
   [[nodiscard]] std::size_t frame_bytes() const noexcept;
   [[nodiscard]] std::size_t effective_source_batch() const noexcept;
 

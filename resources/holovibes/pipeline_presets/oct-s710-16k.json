@@ -57,7 +57,6 @@
         "inner_radius": 40,
         "outer_radius": 362
       },
-      "fresnel_use_numpy": false,
       "image_mode": "HOLOGRAM",
       "lambda": 8.509999815942138e-07,
       "propagation_distance": 0.0010000000474974513,

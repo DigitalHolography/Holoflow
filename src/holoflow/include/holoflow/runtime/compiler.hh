@@ -26,6 +26,7 @@
 #include "holoflow/core/graph_spec.hh"
 #include "holoflow/core/registry.hh"
 #include "holoflow/runtime/graph_exec.hh"
+#include "holoflow/runtime/plan_selection.hh"
 
 namespace holoflow::runtime {
 
@@ -68,6 +69,7 @@ public:
         lower_cooperative_tasks;
     std::function<std::optional<core::GraphSpec>(const GraphPlan &, const core::Registry &)>
         simplify_tasks;
+    PlanSelection selection;
   };
 
   explicit Compiler(core::Registry &registry, Config config = {});

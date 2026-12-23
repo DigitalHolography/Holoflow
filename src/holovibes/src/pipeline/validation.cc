@@ -62,7 +62,9 @@ int recording_batch_size(const Settings &settings) {
   return settings.recording_method == RecordingMethod::RAW ? settings.load_batch : 1;
 }
 
-int max_time_z_end(const Settings &settings) { return time_transform_depth(settings); }
+int max_time_z_end(const Settings &settings) {
+  return time_band_end(settings.time_method, settings.time_window);
+}
 
 // Width and height of the image the 3D cuts are taken from, when the source size is known. Fresnel
 // diffraction keeps the source size, like Angular Spectrum without padding.
@@ -495,7 +497,10 @@ ValidationResult validate_settings(const Settings &settings, const ValidationCon
 
   if (requires_processed_pipeline(settings) && !settings.pp_spatial_contrast &&
       settings.time_method != TimeMethod::NONE) {
-    if (settings.time_z_end <= settings.time_z_begin) {
+    if (settings.time_z_begin < 0) {
+      add_issue(result, ValidationSeverity::Error, "time_z_range_out_of_bounds",
+                "Z start must be non-negative.", {SettingsField::TimeZBegin});
+    } else if (settings.time_z_end <= settings.time_z_begin) {
       add_issue(result, ValidationSeverity::Error, "time_z_range_invalid",
                 "Z range width must be strictly positive.",
                 {SettingsField::TimeZBegin, SettingsField::TimeZEnd});

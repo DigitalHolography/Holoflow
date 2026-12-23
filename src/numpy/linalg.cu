@@ -23,30 +23,41 @@ struct Matrix {
   int               ld;
 };
 Matrix matrix(const hc::TDesc &a) {
-  require(a.shape.size() == 2, "matmul expects matrices");
+  require(a.rank() == 2 || (a.rank() == 3 && a.dtype == D::F32),
+          "matmul expects matrices or batches of F32 matrices");
   require(!a.has_negative_strides(), "unsupported matrix strides");
   auto size = hc::size_of(a.dtype);
-  if (size_t(a.strides[1]) == size && size_t(a.strides[0]) >= a.shape[1] * size)
-    return {CUBLAS_OP_N, narrow(a.strides[0] / size)};
-  require(size_t(a.strides[0]) == size && size_t(a.strides[1]) >= a.shape[0] * size,
+  auto row  = a.rank() - 2;
+  auto col  = row + 1;
+  for (auto stride : a.strides)
+    require(stride % size == 0, "unaligned matrix stride");
+  if (size_t(a.strides[col]) == size && size_t(a.strides[row]) >= a.shape[col] * size)
+    return {CUBLAS_OP_N, narrow(a.strides[row] / size)};
+  require(size_t(a.strides[row]) == size && size_t(a.strides[col]) >= a.shape[row] * size,
           "unsupported matrix strides");
-  return {CUBLAS_OP_T, narrow(a.strides[1] / size)};
+  return {CUBLAS_OP_T, narrow(a.strides[col] / size)};
 }
 struct Matmul {
+  static constexpr auto primitive = opt::Primitive::matrix_product;
   static Result infer(Inputs in, const Json &) {
     require(in.size() == 2, "matmul operands");
     auto &a = in[0], &b = in[1];
     matrix(a);
     matrix(b);
     require(a.dtype == b.dtype && (a.dtype == D::F32 || a.dtype == D::CF32) &&
-                a.shape[1] == b.shape[0],
+                a.rank() == b.rank() && a.shape.back() == b.shape[b.rank() - 2] &&
+                (a.rank() == 2 || a.shape.front() == b.shape.front()),
             "incompatible matrices");
-    return result(in, {dense({a.shape[0], b.shape[1]}, a.dtype)});
+    auto shape   = a.shape;
+    shape.back() = b.shape.back();
+    return result(in, {dense(shape, a.dtype)});
   }
   static Launch prepare(const Result &r, const Json &, cudaStream_t s, unsigned conjugations = 0) {
     auto a = r.input_descs[0], b = r.input_descs[1];
     auto x = matrix(a), y = matrix(b);
-    int  m = narrow(a.shape[0]), n = narrow(b.shape[1]), k = narrow(a.shape[1]);
+    int  m = narrow(a.shape[a.rank() - 2]), n = narrow(b.shape.back()), k = narrow(a.shape.back());
+    auto batches = a.rank() == 2 ? size_t{1} : a.shape.front();
+    auto da = a.strides[0] / sizeof(float), db = b.strides[0] / sizeof(float);
     if (conjugations & 1)
       x.op = CUBLAS_OP_C;
     if (conjugations & 2)
@@ -61,14 +72,17 @@ struct Matmul {
             ptr<cuFloatComplex>(c.inputs[0]), x.ld, &zero, ptr<cuFloatComplex>(c.outputs[0]), n));
       } else {
         float one = 1, zero = 0;
-        CUBLAS_CHECK(cublasSgemm(h->get(), y.op, x.op, n, m, k, &one, ptr<float>(c.inputs[1]), y.ld,
-                                 ptr<float>(c.inputs[0]), x.ld, &zero, ptr<float>(c.outputs[0]),
-                                 n));
+        for (size_t i = 0; i < batches; ++i)
+          CUBLAS_CHECK(cublasSgemm(h->get(), y.op, x.op, n, m, k, &one,
+                                   ptr<float>(c.inputs[1]) + i * db, y.ld,
+                                   ptr<float>(c.inputs[0]) + i * da, x.ld, &zero,
+                                   ptr<float>(c.outputs[0]) + i * m * n, n));
       }
     };
   }
 };
 struct TransformedMatmul : Matmul {
+  static constexpr auto primitive = opt::Primitive::opaque;
   static Result infer(Inputs in, const Json &j) {
     auto     r    = Matmul::infer(in, j);
     unsigned mask = j.at("conjugations");
@@ -118,6 +132,7 @@ template <class T> struct Transpose {
   __device__ void operator()(size_t i) const { y[i] = x[l.offset((i % n) * n + i / n)]; }
 };
 struct Eigh {
+  static constexpr auto primitive = opt::Primitive::eigenbasis;
   static Result infer(Inputs in, const Json &j) {
     require(in.size() == 1 && (in[0].dtype == D::CF32 || in[0].dtype == D::F32),
             "eigh requires float32 or complex64");

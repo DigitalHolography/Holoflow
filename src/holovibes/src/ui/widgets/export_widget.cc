@@ -368,8 +368,12 @@ void ExportWidget::set_camera_recording_enabled(bool enabled) {
   update_record_queue_count_spin();
 }
 
+bool ExportWidget::supports_multiple_queues() const {
+  return camera_recording_enabled_ && get_format() == "holo" && get_image_type() == "Raw Image";
+}
+
 void ExportWidget::update_record_queue_count_spin() {
-  if (camera_recording_enabled_ && get_format() == "holo" && get_image_type() == "Raw Image") {
+  if (supports_multiple_queues()) {
     queues_spin_->setEnabled(true);
   } else {
     queues_spin_->setValue(1);

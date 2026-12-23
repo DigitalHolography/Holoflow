@@ -43,6 +43,7 @@ public:
   bool    is_frame_count_enabled() const;
   int     get_frame_count() const;
   int     get_queue_count() const;
+  bool    supports_multiple_queues() const;
   bool    isChecked() const;
 
   // Setters

@@ -154,6 +154,130 @@ def test_u8_projection_replay(tmp_path, hf):
         np.testing.assert_array_equal(np.abs(y), raw[packet, 7:23])
 
 
+@pytest.mark.parametrize("replay", [False, True])
+def test_u8_gram_from_odd_queue_slots(tmp_path, hf, replay):
+    # The descriptor offset stays zero but the actual input pointer advances
+    # by 5,247,489 bytes between consecutive slots. Wrap the queue twice.
+    values = np.arange(1, 7, dtype=np.uint8)
+    raw = np.broadcast_to(values[:, None, None], (len(values), 2049, 2561)).copy()
+    source = write_packets(tmp_path, raw)
+
+    def graph():
+        frames = hf.sources.holofile(source, batch_size=1, loop=False).to("device")
+        packet = hf.batch_queue(frames, 3, 1, 1)
+        prefix = packet.reshape((-1,), copy=False)[:32*320*512]
+        x = prefix.reshape((32, 320*512), copy=False).astype(hf.numpy.float32)
+        gram = x.T.T @ x.T
+        # A downstream queue isolates the product from the ordinary host
+        # collector so both dispatch modes exercise the same input slots.
+        return hf.sinks.numpy(hf.batch_queue(gram, 64, 32, 32) if replay else gram)
+
+    with hf.trace(graph).compile(tmp_path, capture=False, cooperative_fusion=True,
+                                 algebraic_simplification=False, fuse_specialized_tasks=False) as execution:
+        node, = [name for name, path in execution.cooperative_paths.items() if path == "cuda-u8-gram"]
+        assert execution._get()._cooperative_algorithms[node] == "wide integer"
+        execution.start()
+        actual = execution.result().reshape(len(values), 32, 32)
+    hf._native.flush_diagnostics()
+    sections = json.loads((execution.artifacts.directory / "section_cuda_graphs.json").read_text())
+    section, = [s for s in sections if any(task["name"] == node for task in s["tasks"])]
+    assert (section["launches"] > 0) == replay, section
+    assert section["launches" if replay else "ordinary_iterations"] >= len(values), section
+    expected = values.astype(np.float64)**2 * (320*512)
+    np.testing.assert_array_equal(actual, np.broadcast_to(expected[:, None, None], actual.shape))
+
+
+@pytest.mark.parametrize("solver", ["numpy.linalg.eigh", "Eigh", "SymmetricEigendecomposition"])
+def test_u8_gram_source_rounding_across_queue(tmp_path, hf, solver):
+    # Distinct full-range packets expose low-bit differences hidden by
+    # sparse inputs. Six packets wrap the input, covariance and sink queues.
+    packets = 6
+    raw = np.random.default_rng(42).integers(0, 256, (packets * 32, 320, 512), dtype=np.uint8)
+    source = write_packets(tmp_path, raw)
+
+    def graph():
+        frames = hf.sources.holofile(source, batch_size=32, loop=False).to("device")
+        # Isolate file reads and host upload from the captured product.
+        frames = hf.batch_queue(frames, 64, 32, 32)
+        x = frames.reshape((32, -1), copy=False).astype(hf.numpy.float32)
+        gram = x @ x.T
+        if solver == "Eigh":
+            gram = hf.numpy.copy(gram)
+        gram = hf.batch_queue(gram, 64, 32, 32)
+        matrix = gram if solver == "numpy.linalg.eigh" else gram.reshape((1, 32, 32), copy=False)
+        if solver == "SymmetricEigendecomposition":
+            outputs = (hf.symmetric_eigendecomposition(matrix),)
+        else:
+            outputs = hf.numpy.linalg.eigh(matrix)
+
+        def collect(y):
+            n = y.shape[0]
+            return hf.sinks.numpy(hf.batch_queue(y, 2 * n, n, n))
+
+        # The tap goes straight to the host. A second arithmetic reader here
+        # would mask a failure to follow the solver's view and queue edges.
+        return (hf.sinks.numpy(gram), *(collect(y) for y in outputs))
+
+    trace = hf.trace(graph)
+    assert solver in {node["type"] for node in trace.to_json()["nodes"].values()}
+    for fusion in (False, True):
+        with trace.compile(tmp_path, capture=False, cooperative_fusion=fusion,
+                           algebraic_simplification=fusion, fuse_specialized_tasks=False) as execution:
+            if fusion:
+                node, = [name for name, path in execution.cooperative_paths.items()
+                         if path == "cuda-u8-gram"]
+                assert execution._get()._cooperative_algorithms[node] == "source SGEMM"
+            execution.start()
+            result = execution.result()
+        if not fusion:
+            reference = result
+            x = raw[:32].reshape(32, -1)
+            wide = np.einsum("ik,jk->ij", x, x, dtype=np.float64).astype(np.float32)
+            assert np.any(wide != reference[0][:32])
+            assert not np.array_equal(reference[0][:32], reference[0][-32:])
+            continue
+        for actual, expected in zip(result, reference, strict=True):
+            np.testing.assert_array_equal(actual, expected)
+        hf._native.flush_diagnostics()
+        dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
+        assert "source SGEMM" in dot
+        report = execution.artifacts.directory / "section_cuda_graphs.json"
+        section, = [s for s in json.loads(report.read_text())
+                    if any(task["name"] == node for task in s["tasks"])]
+        assert section["launches"] > 0, section["blockers"]
+
+
+@pytest.mark.parametrize("instrument", [False, True])
+def test_standalone_u8_gram_through_transports(tmp_path, hf, instrument):
+    raw = np.random.default_rng(42).integers(0, 256, (64, 320, 512), dtype=np.uint8)
+    source = write_packets(tmp_path, raw)
+
+    def graph():
+        frames = hf.sources.holofile(source, batch_size=32, loop=False)
+        if instrument:
+            frames = hf.latency_start(frames, node_id="ingress")
+        x = frames.to("device").reshape((32, -1), copy=False).astype(hf.numpy.float32)
+        gram = hf.numpy.copy(x @ x.T)
+        if instrument:
+            gram = hf.batch_queue(gram.to("host"), 64, 32, 32)
+            gram = hf.throughput(gram, node_id="fps", interval_ms=60_000)
+            gram = hf.latency_end(gram, source_node_id="ingress", node_id="egress",
+                                  window_frames=32, stride_frames=32, interval_ms=60_000)
+        return hf.sinks.numpy(gram)
+
+    with hf.trace(graph).compile(capture=False, cooperative_fusion=True,
+                                 fuse_specialized_tasks=False) as execution:
+        node, = [name for name, path in execution.cooperative_paths.items() if path == "cuda-u8-gram"]
+        assert execution._get()._cooperative_algorithms[node] == "wide integer"
+        execution.start()
+        observed = execution.result()
+        if instrument:
+            assert execution.latency("egress")["matched_outputs"] == 2
+    expected = [np.einsum("ik,jk->ij", frame, frame, dtype=np.float64).astype(np.float32)
+                for frame in raw.reshape(2, 32, -1)]
+    np.testing.assert_array_equal(observed, np.concatenate(expected))
+
+
 @pytest.mark.parametrize("export", [False, True])
 def test_u8_gram_saturated_and_exported(tmp_path, hf, export):
     raw = np.full((32, 320, 512), 255, np.uint8)
@@ -179,6 +303,46 @@ def test_u8_gram_saturated_and_exported(tmp_path, hf, export):
         np.testing.assert_allclose(result, expected, rtol=2e-4)
     else:
         np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("collision", [False, True])
+def test_shared_cast_crosses_each_readers_private_views(tmp_path, hf, collision):
+    values = np.arange(1, 7, dtype=np.uint8)
+    raw = np.broadcast_to(values[:, None, None, None], (len(values), 32, 320, 512))
+    source = write_packets(tmp_path, raw.reshape(-1, 320, 512).copy())
+
+    def graph():
+        with hf._graph._stage("Input"):
+            frames = hf.sources.holofile(source, batch_size=32, loop=False).to("device")
+            matrix = hf.numpy.copy(frames.reshape((32, -1), copy=False),
+                                   node_id="samples_reader_1" if collision else None)
+            shared = matrix.astype(hf.numpy.float32, node_id="samples")
+            direct, viewed = hf.multi_reader_batch_queue(shared, 128, 32, 32, 2)
+        with hf._graph._stage("Products"):
+            viewed = viewed.reshape((32, 320, 512), copy=False).reshape((32, -1), copy=False)
+            return tuple(hf.sinks.numpy(hf.batch_queue(x @ x.T, 64, 32, 32)) for x in (direct, viewed))
+
+    with hf.trace(graph).compile(tmp_path, capture=False, cooperative_fusion=True,
+                                 algebraic_simplification=False, fuse_specialized_tasks=False) as execution:
+        products = [name for name, path in execution.cooperative_paths.items() if path == "cuda-u8-gram"]
+        assert len(products) == 2
+        assert {stage for name in products for stage in execution.cooperative_stages[name]
+                if stage.startswith("samples")} == {"samples", "samples_reader_1_" if collision
+                                                     else "samples_reader_1"}
+        overview = execution.artifacts.stages_dot.read_text(encoding="utf-8")
+        for name in products:
+            assert f"Shared {name}  cuda-u8-gram  S0  S1" in overview
+            assert f"Shares {name} with S0" in overview
+        execution.start()
+        outputs = execution.result()
+    hf._native.flush_diagnostics()
+    sections = json.loads((execution.artifacts.directory / "section_cuda_graphs.json").read_text())
+    for product, result in zip(products, outputs, strict=True):
+        section, = [s for s in sections if any(task["name"] == product for task in s["tasks"])]
+        assert section["launches"] >= len(values), section
+        expected = np.square(values.astype(np.float64)) * (320*512)
+        np.testing.assert_array_equal(result.reshape(len(values), -1),
+                                      np.broadcast_to(expected[:, None], (len(values), 32*32)))
 
 
 @pytest.mark.parametrize("modes", [15, 16])
@@ -246,8 +410,8 @@ def test_shared_cast_preserves_upload_ownership(tmp_path, hf, boundary):
 @pytest.mark.parametrize("dtype,width,order,fusion,modes,direct", [
     (np.uint8, 512, "temporal_first", True, 16, True),
     (np.uint8, 512, "temporal_first", False, 16, False),
-    (np.uint8, 511, "temporal_first", True, 16, False),
-    (np.uint8, 512, "temporal_first", True, 15, False),
+    (np.uint8, 511, "temporal_first", True, 16, True),
+    (np.uint8, 512, "temporal_first", True, 15, True),
     (np.uint16, 512, "temporal_first", True, 16, False),
     (np.uint8, 512, "spatial_first", True, 16, False),
 ])
@@ -280,12 +444,47 @@ def test_fast_pca_upload(tmp_path, hf, dtype, width, order, fusion, modes, direc
                        algebraic_simplification=False, fuse_specialized_tasks=False) as execution:
         paths = execution.cooperative_paths.values()
         assert ("cuda-u8-gram" in paths) == direct
-        assert ("cuda-u8-projection" in paths) == direct
+        # A combined transform replaces only the projection on supported GPUs.
+        combined = "cufftdx-product-fft2" in paths
+        assert not combined or (direct and width == 512)
+        assert ("cuda-u8-projection" in paths) == (direct and not combined)
+        for name, path in execution.cooperative_paths.items():
+            if path in ("cuda-u8-projection", "cuda-u8-gram"):
+                assert execution._get()._cooperative_algorithms[name] == "source SGEMM"
         if order == "temporal_first" and not direct:
             hf._native.flush_diagnostics()
             dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
             assert dot.count("(numpy.astype)") == 1
             assert cast + "_reader_" not in dot
+
+
+@pytest.mark.parametrize("guard", ["zero-radius", "uint8"])
+def test_fast_pca_preserves_protected_decisions(tmp_path, hf, guard):
+    from holodoppler.config.profiles import profiles
+    from holodoppler.runtime.recording import recording_graph
+
+    cfg = profiles()["fast_pca"]
+    cfg.input.path = write_packets(tmp_path, np.zeros((32, 320, 512), np.uint8))
+    cfg.pipeline.partitioning.window_size = 32
+    cfg.pipeline.postprocessing.sliding_average = None
+    cfg.outputs.products = ["pca_sum_ff"]
+    cfg.steady_state = True
+    cfg.outputs.export_hdf5 = False
+    if guard == "zero-radius":
+        cfg.pipeline.postprocessing.flatfield.sigma_px = 0.1
+    else:
+        cfg.outputs.uint8_ranges = "auto"
+    trace = hf.trace(recording_graph, cfg, 32)
+    nodes = trace.to_json()["nodes"]
+    assert "flatfield_divide" in nodes
+    assert any(node["type"] == "numpy.astype" and node["params"]["target"] == "U8"
+               for node in nodes.values()) == (guard == "uint8")
+    with trace.compile(tmp_path, capture=False, cooperative_fusion=True,
+                       algebraic_simplification=True, fuse_specialized_tasks=False) as execution:
+        paths = execution.cooperative_paths
+        assert "cufftdx-product-fft2" not in paths.values()
+        projection, = [name for name, path in paths.items() if path == "cuda-u8-projection"]
+        assert execution._get()._cooperative_algorithms[projection] == "source SGEMM"
 
 
 @pytest.mark.parametrize("mode,step", [("fast_f16", 1), (1, 1), ("default", 2)])

@@ -14,6 +14,14 @@
 
 set(TARGET holoflow)
 
+# A development build can run outside the environment used to configure it.
+# Only the shared runtime resolver needs the fallback toolkit location.
+if(DEFINED ENV{CUDA_PATH} AND NOT "$ENV{CUDA_PATH}" STREQUAL "")
+    file(TO_CMAKE_PATH "$ENV{CUDA_PATH}/include" HOLOFLOW_CUDA_INCLUDE_DIR)
+    set_source_files_properties(src/runtime/runtime_assets.cc PROPERTIES
+        COMPILE_DEFINITIONS "HOLOFLOW_CUDA_INCLUDE_DIR=\"${HOLOFLOW_CUDA_INCLUDE_DIR}\"")
+endif()
+
 file(GLOB_RECURSE HOLOFLOW_PUBLIC_HEADERS 
     ${CMAKE_CURRENT_SOURCE_DIR}/include/holoflow/*.hh
     ${CMAKE_CURRENT_SOURCE_DIR}/include/holoflow/*.hxx

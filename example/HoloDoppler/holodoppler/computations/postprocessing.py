@@ -83,7 +83,15 @@ def flatfield(image, settings):
         background = periodic_background(image, settings.sigma_px)
     else:
         background = gaussian_filter(image, settings.sigma_px, axes=(-2, -1))
-    return divide_or_zero(image, background, node_id="flatfield_divide")
+    # The unblurred x/x changes by one when a zero acquires a rounding residue.
+    if int(4 * settings.sigma_px + 0.5) == 0:
+        return divide_or_zero(image, background, node_id="flatfield_divide")
+    # This float correction accepts the rounding of a combined product/FFT.
+    # Quantized recording and independent predicates retain their own veto.
+    rounding = {"_allow_product_fft_rounding": True}
+    quotient = hf._graph.operation("Divide", (image, background), rounding)
+    return hf._graph.operation("Where", (background, quotient, hnp.asarray(0.0)), rounding,
+                               node_id="flatfield_divide")
 
 
 def pack_products(products, sources):

@@ -15,7 +15,7 @@
 """Streaming sink graph operations; commands are sent through executable events."""
 
 from os import fspath
-from ._graph import Tensor, ArrayResult, operation, _active
+from ._graph import Tensor, ArrayResult, operation, _active, _add
 from ._ops import copy
 import json
 import operator
@@ -89,6 +89,6 @@ def numpy(x: Tensor, *, axis: int = 0, length: int | None = None,
             itemsize *= dim
         if x.strides == tuple(reversed(strides)):
             x = x.to("host")
-    vertex, _ = builder.add("ArrayCollector", [(x._vertex, x._port)],
-                            json.dumps({"axis": axis, "length": length}), node_id)
+    vertex, _ = _add(builder, "ArrayCollector", [(x._vertex, x._port)],
+                     json.dumps({"axis": axis, "length": length}), node_id)
     return ArrayResult(builder, vertex)

@@ -63,6 +63,12 @@ void from_json(const nlohmann::json &j, BatchQueueSettings &bqs) {
 
 namespace {
 
+// Exact subdivisions never combine data from different parameter revisions.
+bool preserves_parameter(size_t input, const BatchQueueSettings &settings) {
+  return settings.output_size > 0 && settings.output_stride == settings.output_size &&
+         input % settings.output_size == 0;
+}
+
 class BatchQueue : public holoflow::core::IAsyncTask {
 public:
   BatchQueue(BatchQueueSettings settings, holoflow::core::TDesc idesc, holoflow::core::TDesc odesc,
@@ -71,9 +77,7 @@ public:
       : settings_(std::move(settings)), idesc_(std::move(idesc)), odesc_(std::move(odesc)),
         h_buf_(std::move(h_buf)), d_buf_(std::move(d_buf)), buf_(buf), nb_slots_(nb_slots),
         input_size_(input_size), element_size_(element_size), readers_(settings_.reader_count),
-        parameters_(input_size == settings_.output_stride && input_size == settings_.output_size
-                        ? nb_slots / input_size
-                        : 0) {}
+        parameters_(preserves_parameter(input_size, settings_) ? nb_slots / input_size : 0) {}
 
   std::optional<holoflow::core::TView> acquire_input(int index) override;
   void                                 release_output(int index) override;
@@ -431,8 +435,7 @@ BatchQueueFactory::infer(std::span<const holoflow::core::TDesc> input_descs,
       .output_groups           = std::move(groups),
       .read_only_outputs       = settings.reader_count > 1,
       .reserved_pop_eof        = true,
-      .carries_parameter       = settings.output_stride == input_descs[0].shape[0] &&
-                                 settings.output_size == input_descs[0].shape[0],
+      .carries_parameter       = preserves_parameter(input_descs[0].shape[0], settings),
   };
 }
 

@@ -3,6 +3,7 @@
 """Discover small pointwise schedules from factory contributions and graph boundaries."""
 
 from graphlib import CycleError, TopologicalSorter
+from itertools import combinations
 from math import prod
 
 from corpus import Graph, SIZES, candidate, identifier
@@ -110,15 +111,22 @@ def schedule_key(nodes, regions):
 
 
 def discover(
-    x, facts, *, policy=None, hidden_scalar=None, hidden_layout=None, hidden_uses=None
+    x, facts, *, policy=None, hidden_scalar=None, hidden_layout=None, hidden_uses=None,
+    horizontal=False,
 ):
-    """Merge adjacent units and prune cyclic contractions. An opaque singleton may stay outside."""
+    """Merge adjacent units and optionally siblings reading a common value."""
     if policy is not None and policy not in POLICIES:
         raise ValueError(f"Unknown pointwise policy {policy}")
     graph = x["graph"]
     order = ordered_nodes(graph)
     positions = {n: i for i, n in enumerate(order)}
     edges = [(e["from"], e["to"]) for e in graph["edges"] if e["from"] in positions]
+    siblings = []
+    if horizontal:
+        consumers = {}
+        for e in graph["edges"]:
+            consumers.setdefault((e["from"], e["out"]), set()).add(e["to"])
+        siblings = [pair for users in consumers.values() for pair in combinations(sorted(users), 2)]
     inputs_using_layout = {
         e["to"] for e in graph["edges"] if e["from"] == hidden_layout
     }
@@ -149,6 +157,8 @@ def discover(
                 yield ordered
             if policy == POLICIES[0]:
                 return
+        # A shared read allows grouping but imposes no execution order.
+        links.update((owners[a], owners[b]) for a, b in siblings if owners[a] != owners[b])
         for a, b in sorted(links):
             merged = tuple(sorted((*groups[a], *groups[b]), key=positions.get))
             if hidden_scalar in merged or inputs_using_layout.intersection(merged):
@@ -176,7 +186,7 @@ def is_chain(x, group):
         for e in x["graph"]["edges"]
         if e["from"] in group and e["to"] in group
     }
-    return all(
+    return len(internal) == len(group) - 1 and all(
         sum(a == n for a, _ in internal) <= 1 and sum(b == n for _, b in internal) <= 1
         for n in group
     )

@@ -202,9 +202,22 @@ def test_recording_flatfield(tmp_path, hf, method, primary, window):
             assert not np.allclose(pre, expected[0], rtol=1e-3)
     if cfg.outputs.export_graphs:
         report, = tmp_path.glob("input_graphs/run-*/section_cuda_graphs.json")
+        sections = json.loads(report.read_text())
+        tasks = [(task["kind"], section) for section in sections for task in section["tasks"]]
+        if cfg.cooperative_fusion:
+            # The quotient and the zero-background guard execute in one map.
+            section, = (s for s in sections for t in s["tasks"]
+                        if t["name"] == "flatfield_divide" and t["kind"] == "CooperativeFusion")
+            dot = report.with_name("compilation_success.dot").read_text(encoding="utf-8")
+            recipes = [json.loads(line.strip()[3:]) for line in dot.splitlines()
+                       if line.strip().startswith("// {")]
+            recipe, = (r for r in recipes if "flatfield_divide" in r.get("absorbed", []))
+            kinds = [stage["kind"] for stage in recipe["stages"]]
+            assert kinds == ["numpy.divide", "numpy.where"]
+            assert recipe["stages"][1]["args"][1] == 0
+            tasks.extend((kind, section) for kind in kinds)
         for kind, count in (("scipy.ndimage.correlate1d", 2), ("numpy.divide", 1), ("numpy.where", 1)):
-            stages = [section for section in json.loads(report.read_text())
-                      for task in section["tasks"] if task["kind"] == kind]
+            stages = [section for operation, section in tasks if operation == kind]
             assert len(stages) == count and all(s["launches"] > 0 for s in stages)
 
     cfg.outputs.export_graphs = False

@@ -1,0 +1,136 @@
+/* Copyright 2026 Digital Holography Foundation
+ * SPDX-License-Identifier: Apache-2.0 */
+:root {
+  --ink: #172f43;
+  --muted: #546b7e;
+  --rule: #d7e1e6;
+  --green: #00745c;
+  --blue: #185fa0;
+  --mono: "Cascadia Mono", Consolas, monospace;
+  color: var(--ink);
+  background: #f3f6f7;
+  font: 14px/1.5 "Segoe UI", "Helvetica Neue", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+* {box-sizing: border-box}
+[hidden] {display: none !important}
+body, h1, h2, h3, p {margin: 0}
+.frame {width: min(1540px, 94%); margin: auto}
+main {padding: 25px 0 70px}
+h1 {font-size: clamp(24px, 2.4vw, 34px); font-weight: 640; letter-spacing: -.8px}
+h2 {font-size: 19px; line-height: 1.3; font-weight: 640; letter-spacing: -.3px}
+h3 {font-size: 16px; font-weight: 640}
+p, small {color: var(--muted)}
+small, .small {font-size: 12px}
+button, input, select {font: inherit; color: inherit; border: 1px solid #c5d3db; border-radius: 6px; background: white; padding: 7px 10px}
+button, select, summary {cursor: pointer}
+button:disabled {opacity: .45; cursor: default}
+button:hover:not(:disabled), select:hover {border-color: var(--blue); color: var(--blue)}
+button:focus-visible, summary:focus-visible, select:focus-visible, input:focus-visible {
+  outline: 3px solid #61beea; outline-offset: 2px
+}
+.link {background: none; border: 0; color: var(--blue); font-weight: 600; padding: 1px 3px}
+.mast {background: #102b3c; color: #f7fffe}
+.bar, .brand, nav, .heading, .row, .filters, .dialogHead, .pager {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 12px
+}
+.bar {min-height: 64px; gap: 34px}
+.brand {font-weight: 650; font-size: 19px; letter-spacing: -.45px; gap: 8px}
+.brand span {font-weight: 400; color: #afd0d9}
+nav {align-self: stretch; gap: 4px}
+nav button {height: 100%; color: #c1d5df; border: 0; background: none; border-bottom: 3px solid transparent; border-radius: 0; padding: 15px}
+nav button.active, nav button:hover:not(:disabled) {border-color: #7ee8cb; color: white; background: #1a3b4d}
+.offline {margin-left: auto; font-size: 12px; color: #bbd5df}
+.offline::before {display: inline-block; content: ""; height: 7px; width: 7px; border-radius: 50%; background: #7ee8cb; margin-right: 7px}
+.heading, .row, .dialogHead {justify-content: space-between}
+.heading {margin-bottom: 19px}
+#subtitle {max-width: 930px}
+#primary select {font-weight: 600; max-width: min(475px, 85vw); border-color: #8ca3b1}
+#controls {background: #e7eef1; border-radius: 9px; padding: 12px 14px}
+.filters {gap: 9px; align-items: flex-end; font-size: 13px}
+#filters {display: contents}
+#advanced {margin-top: 11px}
+#search {width: 235px; min-height: 36px}
+#controls button {min-height: 36px}
+select {max-width: 185px; min-height: 36px}
+label, .eyebrow {color: var(--muted); font-size: 12px; font-weight: 600}
+label select {display: block; color: var(--ink); margin-top: 2px; font-weight: 400; font-size: 13px}
+label.chosen select {border-color: var(--green); color: var(--green); background: #f4fffb}
+#context {font-size: 13px; color: var(--muted); margin: 14px 0}
+.panel, .cards {
+  background: white; border: 1px solid var(--rule); border-radius: 10px;
+  margin-bottom: 16px; min-width: 0; overflow: hidden
+}
+.panel {padding: 18px 20px}
+.cards {display: grid; grid-template-columns: repeat(auto-fit, minmax(176px, 1fr))}
+.card {min-width: 0; padding: 16px 19px; border-right: 1px solid var(--rule)}
+.card:last-child {border: none}
+.stat {margin: 3px 0; font-size: 27px; font-weight: 630; line-height: 1.28; letter-spacing: -.65px; overflow-wrap: anywhere}
+.card p {font-size: 12px}
+.good {color: #00735d}
+.bad {color: #b63d2b}
+.warn {color: #996200}
+.grid {display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px; align-items: stretch}
+.panel p {font-size: 13px; margin-top: 6px}
+.note, #error {padding: 10px 14px; background: #e1eef9; border-radius: 5px; font-size: 13px; margin: 10px 0}
+#error {background: #ffebe8; color: #8e2d20}
+.legend {display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px}
+.legend button {padding: 0; border: 0; font-size: 12px; color: var(--muted)}
+.legend button::before {content: ""; background: var(--color); width: 9px; height: 9px; display: inline-block; border-radius: 2px; margin-right: 6px}
+.trackLabel {display: flex; justify-content: space-between; gap: 7px; margin: 14px 0 5px; font-size: 13px}
+.barTrack {display: flex; width: 100%; background: #edf2f4; border-radius: 5px; overflow: hidden; height: 21px}
+.barTrack button {min-width: 0; padding: 0; border: 0; border-radius: 0; background: var(--color); color: white; font-size: 12px}
+.barTrack button:hover:not(:disabled) {filter: brightness(.89); color: white}
+.scroll {overflow: auto; max-width: 100%; margin-top: 13px}
+table {border-collapse: collapse; width: 100%; border-spacing: 0; text-align: left; font-size: 13px; white-space: nowrap}
+tr {border-bottom: 1px solid #e6ecef}
+tbody tr:last-child {border-bottom: none}
+th, td {padding: 8px 10px; text-align: right}
+th {background: #f2f6f8; color: var(--muted); font-size: 12px; font-weight: 600}
+th:first-child, td:first-child, .left {text-align: left}
+th button {font: inherit; border: 0; padding: 0; background: none}
+tbody tr:hover {background: #f3f9fa}
+td.wrap {white-space: normal; min-width: 150px; overflow-wrap: anywhere; max-width: 410px; text-align: left}
+.code {font-family: var(--mono); font-size: 12px}
+.pill {display: inline-block; font-size: 12px; font-weight: 600; background: #eef2f4; color: #4a6374; border-radius: 5px; padding: 2px 6px}
+.pill.good {color: #006451; background: #dcf4ec}
+.pill.bad {color: #aa3125; background: #ffebe8}
+.pill.warn {color: #8d5d00; background: #fff3da}
+.pager {justify-content: end; padding-top: 13px; font-size: 13px}
+.pager p {margin: 0 5px}
+details {margin-top: 14px}
+summary {font-size: 13px; color: var(--blue); font-weight: 600}
+pre {font-family: var(--mono); font-size: 12px; line-height: 1.5; background: #f2f6f8; border-radius: 5px; padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 55vh; overflow-y: auto}
+.matrixScroll {overflow: auto; max-height: 75vh; margin-top: 12px}
+.matrix {display: grid; gap: 2px; width: max-content}
+.matrix button {min-width: 0; border: 0; padding: 0; border-radius: 2px; height: 22px; background: var(--color)}
+.matrix button:hover:not(:disabled) {outline: 2px solid var(--ink)}
+.matrix button:disabled {opacity: .12}
+.matrix span {font-size: 11px; font-family: var(--mono); position: sticky; left: 0; padding: 0 5px; background: white; text-align: right}
+.matrix span.vertical {top: 0; left: auto; writing-mode: vertical-rl; padding: 3px; z-index: 1}
+.matrix .visuallyHidden {position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%)}
+#pairHover {min-height: 23px; margin-top: 7px; font-size: 13px; color: var(--blue)}
+dialog {width: min(1150px, 95vw); max-width: 95vw; max-height: 93vh; border: 0; border-radius: 12px; padding: 0; color: var(--ink); background: #f3f6f7}
+dialog::backdrop {background: #0c223d80}
+.dialogHead {position: sticky; top: 0; z-index: 2; background: white; border-bottom: 1px solid var(--rule); padding: 18px 23px}
+#detailLabel {font-size: 12px; margin-bottom: 4px; font-family: var(--mono)}
+#detailBody {padding: 20px}
+#detailBody h3 {margin-top: 15px}
+@media (max-width: 1100px) {
+  .grid {grid-template-columns: 1fr; gap: 0}
+  .bar {gap: 15px}
+  .offline {display: none}
+}
+@media (max-width: 710px) {
+  .mast .frame {padding-top: 12px}
+  .bar {gap: 4px}
+  nav {width: 100%; overflow: auto; flex-wrap: nowrap}
+  nav button {white-space: nowrap; padding: 12px 8px}
+  .panel, #detailBody {padding: 12px}
+  .card {padding: 11px}
+  .cards {grid-template-columns: 1fr 1fr}
+  .stat {font-size: 23px}
+  #search {width: 100%}
+  label {flex: 1}
+  label select {width: 100%; max-width: 100%}
+}

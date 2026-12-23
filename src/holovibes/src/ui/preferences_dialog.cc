@@ -39,6 +39,7 @@
 
 #include "pipeline/manager.hh"
 #include "ui/settings_browser_widget.hh"
+#include "ui/settings_file_service.hh"
 #include "ui/theme.hh"
 #include "ui/theme_editor_dialog.hh"
 
@@ -189,10 +190,11 @@ public:
   using GraphCompiledDumpPreferences = holoflow::runtime::GraphCompiledDumpPreferences;
 
   PreferencesDialog(QWidget *parent, holovibes::pipeline::Manager &manager,
-                    std::function<void()>         on_auto_count_changed,
+                    ArrayProcessingOptions       &options,
+                    std::function<void(bool)>     on_processing_changed,
                     std::function<void(int, int)> on_focus_slider_range_changed)
-      : QDialog(parent), manager_(manager),
-        on_auto_count_changed_(std::move(on_auto_count_changed)),
+      : QDialog(parent), manager_(manager), options_(options),
+        on_processing_changed_(std::move(on_processing_changed)),
         on_focus_slider_range_changed_(std::move(on_focus_slider_range_changed)) {
     setWindowTitle(tr("Preferences"));
     setMinimumSize(640, 420);
@@ -235,6 +237,28 @@ public:
     add_control_row(image_rendering_form, focus_slider_max_spin_, tr("Focus slider's max"));
     image_rendering_group_box->setLayout(image_rendering_form);
     add_category(image_rendering_group_box);
+
+    auto *advanced = new QGroupBox(tr("Advanced"), this);
+    auto *advanced_form = new QFormLayout(advanced);
+    enable_f16_checkbox_ = new QCheckBox(this);
+    enable_f16_checkbox_->setChecked(options_.f16);
+    enable_f16_checkbox_->setToolTip(
+        tr("Allow half precision for compatible PCA, Fresnel, spatial filter and phase correction "
+           "operations. Turn off to use F32. Applying this change rebuilds the pipeline."));
+    add_checkbox_row(advanced_form, enable_f16_checkbox_, tr("Allow F16 computations"));
+    fusion_checkbox_ = new QCheckBox(this);
+    fusion_checkbox_->setChecked(options_.fusion);
+    fusion_checkbox_->setToolTip(
+        tr("Combine compatible operations to avoid temporary buffers and kernel launches. "
+           "Use decomposed Fresnel propagation when supported."));
+    add_checkbox_row(advanced_form, fusion_checkbox_, tr("Cooperative fusion"));
+    algebra_checkbox_ = new QCheckBox(this);
+    algebra_checkbox_->setChecked(options_.algebra);
+    algebra_checkbox_->setToolTip(
+        tr("Simplify equivalent expressions before execution. With fusion enabled, "
+           "the compiler can compare alternative expressions."));
+    add_checkbox_row(advanced_form, algebra_checkbox_, tr("Algebraic optimization"));
+    add_category(advanced);
 
     auto *recording_group_box = new QGroupBox(tr("Recording"), this);
     auto *recording_form      = new QFormLayout();
@@ -580,6 +604,15 @@ private:
     QSettings  settings;
     const bool auto_count_changed = settings.value(kAutoProcessedRecordCountKey, true).toBool() !=
                                     auto_processed_record_count_checkbox_->isChecked();
+    const auto previous = options_;
+    options_.f16        = enable_f16_checkbox_->isChecked();
+    options_.fusion     = fusion_checkbox_->isChecked();
+    options_.algebra    = algebra_checkbox_->isChecked();
+    if (previous != options_) {
+      settings.beginGroup("preferences");
+      options_.save(settings);
+      settings.endGroup();
+    }
     settings.setValue(kKeepCurrentConfigKey, keep_current_config_checkbox_->isChecked());
     settings.setValue(kAutoProcessedRecordCountKey,
                       auto_processed_record_count_checkbox_->isChecked());
@@ -594,8 +627,8 @@ private:
     save_graph_preferences(settings, graph_spec_dump_preferences, graph_compiled_dump_preferences);
     settings.sync();
     apply_saved_theme(*qApp, settings);
-    if (auto_count_changed)
-      on_auto_count_changed_();
+    if (auto_count_changed || previous != options_)
+      on_processing_changed_(auto_count_changed);
     if (old_focus_slider_min != focus_slider_min || old_focus_slider_max != focus_slider_max)
       on_focus_slider_range_changed_(focus_slider_min, focus_slider_max);
   }
@@ -660,6 +693,8 @@ private:
             });
     connect(keep_current_config_checkbox_, &QCheckBox::toggled, this,
             [this](bool) { apply_button_->setEnabled(true); });
+    for (auto *option : {enable_f16_checkbox_, fusion_checkbox_, algebra_checkbox_})
+      connect(option, &QCheckBox::toggled, this, [this](bool) { apply_button_->setEnabled(true); });
     connect(auto_processed_record_count_checkbox_, &QCheckBox::toggled, this,
             [this](bool) { apply_button_->setEnabled(true); });
     connect(save_controls_layout_checkbox_, &QCheckBox::toggled, this,
@@ -672,7 +707,8 @@ private:
   }
 
   holovibes::pipeline::Manager &manager_;
-  std::function<void()>         on_auto_count_changed_;
+  ArrayProcessingOptions       &options_;
+  std::function<void(bool)>     on_processing_changed_;
   std::function<void(int, int)> on_focus_slider_range_changed_;
 
   QPushButton *apply_button_ = nullptr;
@@ -715,6 +751,9 @@ private:
   GraphCompiledDumpPreferencesWidgets graph_compiled_dump_preferences_widgets_;
   QCheckBox                          *runtime_failure_graph_checkbox_       = nullptr;
   QCheckBox                          *keep_current_config_checkbox_         = nullptr;
+  QCheckBox                          *enable_f16_checkbox_                  = nullptr;
+  QCheckBox                          *fusion_checkbox_                      = nullptr;
+  QCheckBox                          *algebra_checkbox_                     = nullptr;
   QCheckBox                          *auto_processed_record_count_checkbox_ = nullptr;
   QCheckBox                          *save_controls_layout_checkbox_        = nullptr;
   QSpinBox                           *focus_slider_min_spin_                = nullptr;
@@ -726,9 +765,10 @@ private:
 } // namespace
 
 void show_preferences_dialog(QWidget *parent, pipeline::Manager &manager,
-                             std::function<void()>         on_auto_count_changed,
+                             ArrayProcessingOptions       &options,
+                             std::function<void(bool)>     on_processing_changed,
                              std::function<void(int, int)> on_focus_slider_range_changed) {
-  PreferencesDialog dialog(parent, manager, std::move(on_auto_count_changed),
+  PreferencesDialog dialog(parent, manager, options, std::move(on_processing_changed),
                            std::move(on_focus_slider_range_changed));
   dialog.exec();
 }

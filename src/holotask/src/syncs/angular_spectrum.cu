@@ -14,7 +14,7 @@
 
 #include "holotask/syncs/angular_spectrum.hh"
 
-#include <cstdlib>
+#include <climits>
 #include <ranges>
 #include <string>
 #include <utility>
@@ -28,6 +28,7 @@
 #include "curaii/cuda.hh"
 #include "curaii/cufft.hh"
 #include "holoflow/runtime/detail/cached_lto.hh"
+#include "holoflow/runtime/detail/runtime_assets.hh"
 
 template <typename T> using DevPtr = curaii::unique_device_ptr<T>;
 
@@ -108,6 +109,7 @@ namespace {
 // Minimized CallerInfo struct. Dimensions are injected via macros.
 struct ApplyTransferFunctionCallerInfo {
   cuFloatComplex *transfer_function;
+  const int      *signed_planes;
 };
 
 // -------------------------------------------------------------------------------------------------
@@ -136,6 +138,36 @@ bool is_c_contiguous(const holoflow::core::TDesc &desc) {
   return true;
 }
 
+// cuFFT uses an int batch here. Both plane kernels and the plan's
+// distance use int pixel indices. Validate before narrowing either.
+int fft_batch(const std::vector<size_t> &shape) {
+  int batch = 1;
+  for (size_t i = 0; i + 2 < shape.size(); ++i) {
+    check(shape[i] && shape[i] <= size_t(INT_MAX / batch), "batch exceeds FFT limits");
+    batch *= static_cast<int>(shape[i]);
+  }
+  auto h = shape[shape.size() - 2], w = shape.back();
+  check(h && w && h <= INT_MAX / w, "spatial plane exceeds FFT limits");
+  return batch;
+}
+
+std::vector<int> plane_indices(const nlohmann::json &settings) {
+  if (!settings.contains("signed_planes"))
+    return {};
+  const auto &indices = settings.at("signed_planes");
+  check(indices.is_array() && indices.size() <= INT_MAX, "invalid signed plane list");
+  std::vector<int> result;
+  result.reserve(indices.size());
+  for (const auto &k : indices) {
+    check(k.is_number_integer() && (!k.is_number_unsigned() || k.get<uint64_t>() <= INT_MAX),
+          "invalid signed plane index");
+    const auto index = k.get<int64_t>();
+    check(index != 0 && index >= -INT_MAX && index <= INT_MAX, "invalid signed plane index");
+    result.push_back(static_cast<int>(index));
+  }
+  return result;
+}
+
 // -------------------------------------------------------------------------------------------------
 // NVRTC / JIT-callback compilation
 // -------------------------------------------------------------------------------------------------
@@ -149,11 +181,8 @@ std::string get_compute_arch() {
 }
 
 std::vector<std::string> get_nvrtc_args() {
-  auto CUDA_PATH = std::getenv("CUDA_PATH");
-  HOLOVIBES_CHECK(CUDA_PATH != nullptr, "CUDA_PATH environment variable not set");
-
   return {
-      "-I" + std::string{CUDA_PATH} + "/include",
+      "-I" + holoflow::runtime::detail::cuda_include_directory().string(),
       "-arch=" + get_compute_arch(),
       "--std=c++20",
       "--relocatable-device-code=true",
@@ -211,10 +240,13 @@ __device__ cuFloatComplex load_angular_spectrum_input_callback(
   return compile_source_to_lto(src, "load_angular_spectrum_input_callback.cu");
 }
 
-CachedLto apply_transfer_function_lto(int width, int height) {
+CachedLto apply_transfer_function_lto(int width, int height, int compact, int expanded) {
   std::string src = "#define WIDTH " + std::to_string(width) + "ull\n" + "#define HEIGHT " +
                     std::to_string(height) + "ull\n" +
                     "#define TRANSFER_FUNCTION_SIZE (WIDTH * HEIGHT)\n";
+  if (expanded)
+    src += "#define COMPACT " + std::to_string(compact) + "ull\n#define EXPANDED " +
+           std::to_string(expanded) + "ull\n";
 
   // Common header — struct definition shared with the host side
   src += R"(
@@ -222,13 +254,29 @@ CachedLto apply_transfer_function_lto(int width, int height) {
 
 struct ApplyTransferFunctionCallerInfo {
   cuFloatComplex *transfer_function;
+  const int      *signed_planes;
 };
 
 __device__ cuFloatComplex apply_transfer_function_callback(
     void *data, unsigned long long offset, void *callerInfo, void *sharedPtr) {
   auto *info = (ApplyTransferFunctionCallerInfo *)callerInfo;
   const unsigned long long transfer_idx = offset % TRANSFER_FUNCTION_SIZE;
+#ifdef EXPANDED
+  // F(conj(x))[q] = conj(F(x)[-q]). Reflect both spatial axes before
+  // applying the transfer, which can be complex and asymmetric.
+  const auto plane = offset / TRANSFER_FUNCTION_SIZE;
+  int index = info->signed_planes[plane % EXPANDED];
+  const auto source = (plane / EXPANDED) * COMPACT + (index < 0 ? -index : index) - 1;
+  auto p = transfer_idx;
+  if (index < 0) {
+    auto x = p % WIDTH, y = p / WIDTH;
+    p = (y ? HEIGHT-y : 0)*WIDTH + (x ? WIDTH-x : 0);
+  }
+  auto val = ((cuFloatComplex *)data)[source * TRANSFER_FUNCTION_SIZE + p];
+  if (index < 0) val.y = -val.y;
+#else
   const auto val = ((cuFloatComplex *)data)[offset];
+#endif
 
   return cuCmulf(val, info->transfer_function[transfer_idx]);
 }
@@ -241,6 +289,12 @@ __device__ cuFloatComplex apply_transfer_function_callback(
 // Device kernels
 // -------------------------------------------------------------------------------------------------
 
+// Generate the transfer in cuFFT storage order. Swapping equal-sized
+// quadrants cannot represent the final row/column for odd lengths.
+__device__ int frequency_bin(int index, int length) {
+  return index <= (length - 1) / 2 ? index : index - length;
+}
+
 __global__ void spectral_lens_kernel(cuFloatComplex *lens, int width, int height, float lambda,
                                      float z, float dx, float dy) {
   int col = blockIdx.x * blockDim.x + threadIdx.x;
@@ -248,16 +302,18 @@ __global__ void spectral_lens_kernel(cuFloatComplex *lens, int width, int height
   if (col >= width || row >= height)
     return;
 
-  float du = 1.0f / (width * dx);
-  float dv = 1.0f / (height * dy);
-  float u  = (col - width / 2) * du;
-  float v  = (row - height / 2) * dv;
-
-  float tmp = 1.0f - (lambda * lambda) * (u * u + v * v);
-  tmp       = fmaxf(tmp, 0.0f);
-
-  float phase             = 2.0f * CUDART_PI_F * z / lambda * sqrtf(tmp);
-  lens[row * width + col] = make_cuComplex(cosf(phase), sinf(phase));
+  // z / wavelength is commonly > 100,000 turns. A float phase loses
+  // optical detail before sin/cos. Round only the final complex transfer.
+  const double du         = 1.0 / (width * static_cast<double>(dx));
+  const double dv         = 1.0 / (height * static_cast<double>(dy));
+  const double u          = frequency_bin(col, width) * du;
+  const double v          = frequency_bin(row, height) * dv;
+  const double wavelength = lambda;
+  const double axial      = fmax(0.0, 1.0 - wavelength * wavelength * (u * u + v * v));
+  const double phase      = 2.0 * CUDART_PI * z / wavelength * sqrt(axial);
+  double sine, cosine;
+  sincos(phase, &sine, &cosine);
+  lens[row * width + col] = make_cuComplex(static_cast<float>(cosine), static_cast<float>(sine));
 }
 
 __global__ void multiply_filter_2d_kernel(cuFloatComplex *transfer_function, const uint32_t width,
@@ -271,9 +327,8 @@ __global__ void multiply_filter_2d_kernel(cuFloatComplex *transfer_function, con
   if (x >= width || y >= height)
     return;
 
-  // Center the coordinates
-  const float r_x  = static_cast<float>(x) - static_cast<float>(width) / 2.0f;
-  const float r_y  = static_cast<float>(y) - static_cast<float>(height) / 2.0f;
+  const float r_x  = static_cast<float>(frequency_bin(x, width));
+  const float r_y  = static_cast<float>(frequency_bin(y, height));
   const float dist = hypotf(r_x, r_y);
 
   // Transition boundaries
@@ -312,38 +367,6 @@ __global__ void multiply_filter_2d_kernel(cuFloatComplex *transfer_function, con
   transfer_function[idx].y *= weight;
 }
 
-__global__ void swap_corners_kernel(cuFloatComplex *in, cuFloatComplex *out, int width, int height,
-                                    int batch) {
-  int x = blockIdx.x * blockDim.x + threadIdx.x;
-  int y = blockIdx.y * blockDim.y + threadIdx.y;
-  int z = blockIdx.z;
-
-  int width_half  = width / 2;
-  int height_half = height / 2;
-
-  if (x >= width_half || y >= height_half || z >= batch)
-    return;
-
-  int             batch_offset = z * width * height;
-  cuFloatComplex *in_frame     = in + batch_offset;
-  cuFloatComplex *out_frame    = out + batch_offset;
-
-  // Swap top-left with bottom-right
-  int top_left_idx     = x + y * width;
-  int bottom_right_idx = (x + width_half) + (y + height_half) * width;
-
-  cuFloatComplex tmp          = in_frame[top_left_idx];
-  out_frame[top_left_idx]     = in_frame[bottom_right_idx];
-  out_frame[bottom_right_idx] = tmp;
-
-  // Swap top-right with bottom-left
-  int top_right_idx   = (x + width_half) + y * width;
-  int bottom_left_idx = x + (y + height_half) * width;
-
-  tmp                        = in_frame[top_right_idx];
-  out_frame[top_right_idx]   = in_frame[bottom_left_idx];
-  out_frame[bottom_left_idx] = tmp;
-}
 
 DevPtr<cuFloatComplex> make_transfer_function(int width, int height,
                                               const AngularSpectrumSettings &settings) {
@@ -363,8 +386,6 @@ DevPtr<cuFloatComplex> make_transfer_function(int width, int height,
         static_cast<uint32_t>(f.s_inner), static_cast<uint32_t>(f.s_outer));
   }
 
-  swap_corners_kernel<<<grid, block>>>(d_transfer_function.get(), d_transfer_function.get(), width,
-                                       height, 1);
   CUDA_CHECK(cudaGetLastError());
   return d_transfer_function;
 }
@@ -383,6 +404,11 @@ public:
 
   // -- Device resources ---------------------------------------------------------------------------
   DevPtr<cuFloatComplex> d_transfer_function;
+  // The inverse reads arbitrary representatives. Keep its input separate
+  // from every output, including for a permutation with no size change.
+  DevPtr<cuFloatComplex> spectrum;
+  DevPtr<int>            d_planes;
+  std::vector<int>       signed_planes;
   DevPtr<void>           d_caller_info;
   std::vector<char>      load_lto;
   std::vector<char>      transfer_function_lto;
@@ -404,14 +430,17 @@ public:
                                          : static_cast<int>(idesc.shape[idesc.rank() - 2]),
             settings);
         d_transfer_function = std::move(updated);
-        ApplyTransferFunctionCallerInfo info{.transfer_function = d_transfer_function.get()};
+        ApplyTransferFunctionCallerInfo info{d_transfer_function.get(), d_planes.get()};
         CUDA_CHECK(cudaMemcpyAsync(d_caller_info.get(), &info, sizeof(info), cudaMemcpyHostToDevice,
                                    stream_));
       }
     }
     auto *odata = reinterpret_cast<cuFloatComplex *>(ctx.outputs[0].data());
 
-    if (settings.padding.has_value()) {
+    if (spectrum) {
+      CUFFT_CHECK(cufftXtExec(fwd_plan.get(), ctx.inputs[0].data(), spectrum.get(), CUFFT_FORWARD));
+      CUFFT_CHECK(cufftXtExec(inv_plan.get(), spectrum.get(), odata, CUFFT_INVERSE));
+    } else if (settings.padding.has_value()) {
       if (idesc.dtype == holoflow::core::DType::F32) {
         auto *idata = reinterpret_cast<float *>(ctx.inputs[0].data());
         CUFFT_CHECK(cufftXtExec(fwd_plan.get(), idata, odata, CUFFT_FORWARD));
@@ -456,6 +485,7 @@ AngularSpectrumFactory::infer(std::span<const holoflow::core::TDesc> input_descs
   check(input_descs.size() == 1, "expected exactly one input");
   const auto &idesc = input_descs[0];
   check(idesc.rank() >= 2, "input must be a tensor of rank 2 or higher");
+  auto forward_batch = fft_batch(idesc.shape);
   check(idesc.dtype == holoflow::core::DType::CF32 || idesc.dtype == holoflow::core::DType::F32, "input must be complex float32 or real float32");
   check(idesc.mem_loc == holoflow::core::MemLoc::Device, "input must be in device memory");
   check(is_c_contiguous(idesc), "input must be C-contiguous");
@@ -476,13 +506,26 @@ AngularSpectrumFactory::infer(std::span<const holoflow::core::TDesc> input_descs
   // clang-format on
 
   auto output_shape = idesc.shape;
+  auto planes = plane_indices(jsettings);
+  if (!planes.empty()) {
+    check(idesc.rank() >= 3 && idesc.dtype == holoflow::core::DType::CF32,
+          "signed spatial planes require a complex stack");
+    auto &depth = output_shape[idesc.rank() - 3];
+    for (auto k : planes)
+      check(k >= -int(depth) && k <= int(depth), "invalid signed plane index");
+    depth = planes.size();
+  }
   if (settings.padding.has_value()) {
     output_shape[output_shape.size() - 2] = static_cast<size_t>(settings.padding->height);
     output_shape[output_shape.size() - 1] = static_cast<size_t>(settings.padding->width);
   }
+  auto inverse_batch = fft_batch(output_shape);
+  auto pixels = output_shape[output_shape.size() - 2] * output_shape.back();
+  check(size_t((std::max)(forward_batch, inverse_batch)) <= SIZE_MAX / sizeof(cuFloatComplex) / pixels,
+        "padded spectrum exceeds allocation limits");
   holoflow::core::TDesc odesc(output_shape, holoflow::core::DType::CF32, idesc.mem_loc);
   std::vector<holoflow::core::InPlace> in_place;
-  if (idesc.dtype == holoflow::core::DType::CF32 && !settings.padding.has_value()) {
+  if (planes.empty() && idesc.dtype == holoflow::core::DType::CF32 && !settings.padding.has_value()) {
     in_place.push_back({0, 0});
   }
 
@@ -505,12 +548,8 @@ AngularSpectrumFactory::create(std::span<const holoflow::core::TDesc> input_desc
   const auto &idesc       = input_descs[0];
   const auto  tensor_rank = idesc.rank();
   const bool  is_real     = idesc.dtype == holoflow::core::DType::F32;
-  (void)infer;
-
-  int B = 1;
-  for (size_t i = 0; i + 2 < tensor_rank; ++i) {
-    B *= static_cast<int>(idesc.shape[i]);
-  }
+  const int B = fft_batch(idesc.shape);
+  const int inverse_batch = fft_batch(infer.output_descs.front().shape);
   const int H  = static_cast<int>(idesc.shape[tensor_rank - 2]);
   const int W  = static_cast<int>(idesc.shape[tensor_rank - 1]);
   const int OH = settings.padding.has_value() ? settings.padding->height : H;
@@ -519,11 +558,26 @@ AngularSpectrumFactory::create(std::span<const holoflow::core::TDesc> input_desc
   // -- JIT callback -------------------------------------------------------------------------------
   const bool needs_input_callback = is_real || settings.padding.has_value();
   auto       load_lto = needs_input_callback ? load_input_lto(is_real, W, H, OW, OH) : CachedLto{};
-  auto       transfer_function_lto = apply_transfer_function_lto(OW, OH);
+  auto       planes = plane_indices(jsettings);
+  const int  depth = planes.empty() ? 0 : int(idesc.shape[tensor_rank - 3]);
+  auto       transfer_function_lto = apply_transfer_function_lto(OW, OH, depth, int(planes.size()));
   auto       d_transfer_function   = make_transfer_function(OW, OH, settings);
+  auto task = std::make_unique<AngularSpectrum>();
+  if (!planes.empty()) {
+    // Both cuFFT calls have a valid nominal allocation even if the lookup
+    // selects fewer output planes than there are representatives.
+    task->spectrum = curaii::make_unique_device_ptr<cuFloatComplex>(
+        size_t((std::max)(B, inverse_batch)) * OW * OH, ctx.stream);
+    task->signed_planes = std::move(planes);
+    task->d_planes = curaii::make_unique_device_ptr<int>(task->signed_planes.size(), ctx.stream);
+    CUDA_CHECK(cudaMemcpyAsync(task->d_planes.get(), task->signed_planes.data(),
+                               task->signed_planes.size() * sizeof(int), cudaMemcpyHostToDevice,
+                               ctx.stream));
+  }
 
   ApplyTransferFunctionCallerInfo info{
       .transfer_function = d_transfer_function.get(),
+      .signed_planes = task->d_planes.get(),
   };
   auto d_info = curaii::make_unique_device_ptr<ApplyTransferFunctionCallerInfo>(1);
   auto e = cudaMemcpyAsync(d_info.get(), &info, sizeof(info), cudaMemcpyHostToDevice, ctx.stream);
@@ -562,12 +616,11 @@ AngularSpectrumFactory::create(std::span<const holoflow::core::TDesc> input_desc
                                       transfer_function_lto.data(), transfer_function_lto.size(),
                                       CUFFT_CB_LD_COMPLEX, &d_info_ptr));
     CUFFT_CHECK(cufftXtMakePlanMany(inv_plan.get(), rank, n, inembed, istride, idist, inputtype,
-                                    onembed, ostride, odist, outputtype, batch, &work_size,
+                                    onembed, ostride, odist, outputtype, inverse_batch, &work_size,
                                     executiontype));
   });
 
   // Construct task directly
-  auto task                   = std::make_unique<AngularSpectrum>();
   task->settings              = settings;
   task->idesc                 = idesc;
   task->fwd_plan              = std::move(fwd_plan);
@@ -595,7 +648,8 @@ AngularSpectrumFactory::update(std::unique_ptr<holoflow::core::ISyncTask> old_ta
   const auto &old_idesc = old_angular->idesc;
   auto        settings  = jsettings.get<AngularSpectrumSettings>();
 
-  bool same_settings = settings == old_angular->settings;
+  bool same_settings = settings == old_angular->settings &&
+                       plane_indices(jsettings) == old_angular->signed_planes;
   bool same_shape    = (new_idesc.shape == old_idesc.shape);
   bool same_strides  = (new_idesc.strides == old_idesc.strides);
   bool same_dtype    = (new_idesc.dtype == old_idesc.dtype);

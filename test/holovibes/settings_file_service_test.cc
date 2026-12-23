@@ -26,6 +26,73 @@ using holovibes::ui::parse_settings_file;
 using holovibes::ui::serialize_settings_file;
 using holovibes::ui::SettingsFileData;
 
+TEST(SettingsFileService, FocusEditPreservesImportedArrayOptions) {
+  const holovibes::pipeline::Settings defaults{};
+  for (bool enabled : {false, true}) {
+    SettingsFileData source{};
+    source.processing.enable_f16               = !enabled;
+    source.processing.algebraic_simplification = !enabled;
+    source.processing.cooperative_fusion       = enabled;
+    auto imported = parse_settings_file(serialize_settings_file(source), defaults);
+    holovibes::ui::ArrayProcessingOptions choices(imported.processing);
+    SettingsFileData edited{};
+    choices.apply(edited.processing);
+    edited.processing.spacial_z = 0.125f;
+    auto saved = parse_settings_file(serialize_settings_file(edited), defaults);
+    EXPECT_EQ(saved.processing.enable_f16, !enabled);
+    EXPECT_EQ(saved.processing.algebraic_simplification, !enabled);
+    EXPECT_EQ(saved.processing.cooperative_fusion, enabled);
+    EXPECT_FLOAT_EQ(saved.processing.spacial_z, 0.125f);
+  }
+}
+
+TEST(SettingsFileService, PendingArrayChoiceClearsOnceSubmitted) {
+  using holovibes::ui::ArrayProcessingOptions;
+  for (auto field : {&ArrayProcessingOptions::fusion, &ArrayProcessingOptions::algebra,
+                     &ArrayProcessingOptions::f16}) {
+    holovibes::pipeline::Settings submitted{};
+    ArrayProcessingOptions edited(submitted);
+    EXPECT_EQ(edited, ArrayProcessingOptions(submitted));
+    edited.*field = !(edited.*field);
+    EXPECT_NE(edited, ArrayProcessingOptions(submitted));
+    edited.apply(submitted);
+    EXPECT_EQ(edited, ArrayProcessingOptions(submitted));
+  }
+}
+
+TEST(SettingsFileService, ArrayOptionsSurviveRestartAndPreserveUnspecifiedDefaults) {
+  using holovibes::ui::ArrayProcessingOptions;
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto file = directory.filePath("options.ini");
+  holovibes::pipeline::Settings defaults{};
+  defaults.algebraic_simplification = false;
+  defaults.cooperative_fusion       = true;
+  {
+    QSettings settings(file, QSettings::IniFormat);
+    settings.beginGroup("preferences");
+    ArrayProcessingOptions options(defaults);
+    options.restore(settings);
+    EXPECT_TRUE(options.f16);
+    EXPECT_FALSE(options.algebra);
+    EXPECT_TRUE(options.fusion);
+    options.f16     = false;
+    options.algebra = true;
+    options.fusion  = false;
+    options.save(settings);
+    settings.sync();
+    ASSERT_EQ(settings.status(), QSettings::NoError);
+  }
+  QSettings settings(file, QSettings::IniFormat);
+  settings.beginGroup("preferences");
+  ArrayProcessingOptions loaded(defaults);
+  loaded.restore(settings);
+  loaded.apply(defaults);
+  EXPECT_FALSE(defaults.enable_f16);
+  EXPECT_TRUE(defaults.algebraic_simplification);
+  EXPECT_FALSE(defaults.cooperative_fusion);
+}
+
 TEST(SettingsFileService, RestoresUiValuesWithoutMode) {
   SettingsFileData source;
   source.image_mode = QStringLiteral("Complex");

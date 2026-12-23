@@ -16,6 +16,10 @@ Placement choose(const Product &p) {
   // Applying conjugation simultaneously to all ports preserves the relation.
   // Common GEMM traffic cancels. Charge every remaining materialized transform.
   for (unsigned mask : {p.conjugations, p.conjugations ^ 7u}) {
+    // Cancelling products can have an exactly zero imaginary component.
+    // Flipping the output conjugation also flips this zero's sign.
+    if (p.preserve_imaginary_sign && mask != p.conjugations)
+      continue;
     Cost cost{};
     for (unsigned i = 0; i < 3; ++i)
       if ((mask & ~p.absorbable) & (1u << i))

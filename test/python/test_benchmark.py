@@ -66,6 +66,33 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(report.steady_input_frames, 0)
         self.assertIsNone(report.input_frames_per_second)
 
+    def test_benchmark_pass_controls(self):
+        def pipeline():
+            x = hf.sources.holofile(self.input, batch_size=32, loop=False).to("device")
+            y = hf.numpy.conj(x.astype(hf.float32).astype(hf.complex64))
+            return hf.sinks.numpy(hf.numpy.square(hf.numpy.abs(y)))
+
+        settings = [(dict(cooperative_fusion=f, algebraic_simplification=a), a, f)
+                    for a in (True, False) for f in (True, False)]
+        for options, algebra, fusion in [({}, True, True), (dict(fuse_tasks=False), False, False),
+                                        (dict(fuse_tasks=False, algebraic_simplification=True), True, False),
+                                        *settings]:
+            with self.subTest(options=options):
+                report = hf.benchmark(pipeline, log_dir=self.root, warmup_seconds=0, **options)
+                self.assertEqual(report.results[0, 0, 0], 2348**2)
+                dot = report.artifacts.compiled_dot.read_text(encoding="utf-8")
+                self.assertEqual("CooperativeFusion" in dot, fusion)
+                self.assertEqual("numpy.conj" in dot, not algebra)
+                path = report.artifacts.directory / "plan_selection.json"
+                selection = json.loads(path.read_text())
+                if algebra and fusion:
+                    self.assertEqual(selection["status"], "completed")
+                    self.assertGreaterEqual(selection["fusion_trials"], 1)
+                    self.assertGreaterEqual(selection["forms"][0]["regions"], 1)
+                else:
+                    self.assertEqual(selection["status"], "not_applicable")
+                    self.assertNotIn("selected", selection)
+
     def assert_preparation_accounted(self, report):
         phases = ("trace_seconds", "compile_seconds", "preparation_seconds",
                   "startup_seconds", "execution_seconds")

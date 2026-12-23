@@ -15,16 +15,18 @@
 """Finite native stream, EOF draining, and NumPy ownership integration tests."""
 from pathlib import Path
 import json
+import os
 import struct
 import tempfile
 import subprocess
 import sys
 import threading
+import time
 import unittest
 
 import numpy as np
 import holoflow as hf
-from holoflow._graph import _legacy_operations, operation
+from holoflow._graph import _legacy_operations, _stage, operation
 from fixture import write_holo
 
 
@@ -46,6 +48,176 @@ class FiniteTest(unittest.TestCase):
 
     def source(self, **kwargs):
         return hf.sources.holofile(self.path, batch_size=8, loop=False, **kwargs)
+
+    def test_default_map_compiles_without_toolkit_environment(self):
+        # Start with a cold process to bypass in-process and disk NVRTC caches.
+        script = """
+import sys
+import numpy as np
+import holoflow as hf
+
+def pipeline():
+    x = hf.sources.holofile(sys.argv[1], batch_size=8, loop=False).to("device").astype(hf.float32)
+    return hf.sinks.numpy(hf.numpy.square(hf.numpy.abs(x)))
+
+with hf.trace(pipeline).compile(capture=False) as execution:
+    assert "cuda-map" in execution.cooperative_paths.values(), execution.cooperative_paths
+    execution.start()
+    expected = np.fromfile(sys.argv[1], np.uint16, offset=64).reshape(96, 3, 4)
+    np.testing.assert_array_equal(execution.result(), np.square(expected.astype(np.float32)))
+"""
+        env = dict(os.environ, HOLOFLOW_NVRTC_CACHE_DISABLE="1")
+        env.pop("CUDA_PATH", None)
+        child = subprocess.run([sys.executable, "-c", script, str(self.path)], env=env,
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+
+    def test_leading_float_fft_matches_same_plan_on_middle_axis(self):
+        packets = 6  # Revisit the same graph with different input packets.
+        for n, norm, inverse, offset in (
+            (2, "forward", False, 0), (15, "ortho", True, 1), (16, "forward", False, 0),
+            (32, "backward", False, 1), (33, "ortho", False, 0),
+            (33, "backward", True, 0),
+        ):
+            with self.subTest(n=n, norm=norm, inverse=inverse, offset=offset):
+                packet = n + offset
+                write_holo(self.path, frames=packets * packet, height=5, width=7)
+
+                def transform(x, axis, name):
+                    if inverse:
+                        # Public ifft promotes F32 to CF32 before reaching the primitive.
+                        return operation("FFT", (x,), dict(axis=axis, inverse=True, norm=norm), name)
+                    return hf.fft.fft(x, axis=axis, norm=norm, node_id=name)
+
+                def pipeline():
+                    frames = hf.sources.holofile(self.path, batch_size=packet, loop=False).to("device")
+                    frames = hf.batch_queue(frames, 2 * packet, packet, packet)
+                    x = frames.astype(hf.float32) - hf.asarray(2048.)
+                    if offset:
+                        x = x[offset:]
+                    leading = transform(x, 0, "leading")
+                    # The singleton keeps the cuFFT length, strides and batches identical
+                    # while the middle axis uses the general packing implementation.
+                    view = x.reshape((1, n, 5, 7), copy=False)
+                    middle = transform(view, 1, "middle").reshape((n, 5, 7), copy=False)
+                    return tuple(hf.sinks.numpy(hf.batch_queue(y, 2 * n, n, n))
+                                 for y in (leading, middle))
+
+                with hf.trace(pipeline).compile(log_dir=self.directory.name, capture=False, fuse_tasks=False,
+                                                cooperative_fusion=False, algebraic_simplification=False) as run:
+                    run.start()
+                    actual, control = run.result()
+                hf._native.flush_diagnostics()
+                report = run.artifacts.directory / "section_cuda_graphs.json"
+                sections = json.loads(report.read_text())
+                for name in ("leading", "middle"):
+                    section, = (s for s in sections if any(t["name"] == name for t in s["tasks"]))
+                    self.assertGreaterEqual(section["launches"], packets, section["blockers"])
+                self.assertEqual(actual.dtype, np.complex64)
+                self.assertEqual(control.dtype, np.complex64)
+                np.testing.assert_array_equal(actual.view(np.uint32), control.view(np.uint32))
+                raw = np.fromfile(self.path, np.uint16, offset=64).reshape(packets, packet, 5, 7)
+                samples = raw[:, offset:].astype(np.float64) - 2048.
+                fft = np.fft.ifft if inverse else np.fft.fft
+                expected = fft(samples, axis=1, norm=norm).reshape(packets * n, 5, 7)
+                np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-6 * abs(expected).max())
+
+    def test_fft_remainder_keeps_the_primitive_side_of_each_boundary(self):
+        # An amplitude within a single ULP of the divisor can change a modulo
+        # result by an entire period. Exercise two different packets.
+        for n in (15, 16, 32):
+            raw = np.random.default_rng(42).integers(0, 511, (2*n, 3, 5), dtype=np.uint16)
+            self.path.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 5, 3,
+                                              len(raw), raw.nbytes, 0, bytes(35)) + raw.tobytes())
+
+            def pipeline(divisor):
+                samples = hf.sources.holofile(self.path, batch_size=n, loop=False).to("device")
+                x = samples.astype(hf.float32) - hf.asarray(256.)
+                amp = hf.abs(hf.numpy.fft.fft(x, axis=0, norm="ortho"))
+                return hf.sinks.numpy(amp), hf.sinks.numpy(hf.remainder(amp, hf.asarray(divisor)))
+
+            def run(divisor, algebra, fusion):
+                graph = hf.trace(pipeline, divisor)
+                with graph.compile(capture=False, algebraic_simplification=algebra,
+                                   cooperative_fusion=fusion) as exe:
+                    exe.start()
+                    return exe.result()
+
+            amp, _ = run(np.ones((n, 3, 5), np.float32), False, False)
+            divisor = np.where(amp[:n] > 0, amp[:n], np.float32(1))
+            wide = np.abs(np.fft.fft(raw.astype(np.float64).reshape(2, n, 3, 5) - 256,
+                                     axis=1, norm="ortho")).reshape(raw.shape)
+            np.testing.assert_allclose(amp, wide, rtol=3e-5, atol=5e-5)
+            _, reference = run(divisor, False, False)
+            np.testing.assert_array_equal(reference[:n], np.zeros_like(divisor))
+            for algebra, fusion in ((False, True), (True, False), (True, True)):
+                with self.subTest(n=n, algebra=algebra, fusion=fusion):
+                    observed, result = run(divisor, algebra, fusion)
+                    np.testing.assert_array_equal(observed, amp)
+                    np.testing.assert_array_equal(result, reference)
+
+    def test_positive_only_division_keeps_the_native_zero_boundary(self):
+        def magnitude():
+            samples = self.source().to("device").astype(hf.float32) - hf.asarray(2048.)
+            return hf.abs(hf.numpy.fft.fft(samples, axis=0, norm="ortho"))
+
+        with hf.trace(lambda: hf.sinks.numpy(magnitude())).compile(
+                algebraic_simplification=False, cooperative_fusion=False, capture=False) as run:
+            run.start()
+            amp = run.result()
+        bias = amp[:8].copy()
+        bias[1::3] = np.nextafter(bias[1::3], np.float32(np.inf))
+        bias[2::3] = np.nextafter(bias[2::3], -np.float32(np.inf))
+        d = amp.reshape(-1, *bias.shape) - bias
+        self.assertTrue((d == 0).any() and (d > 0).any() and (d < 0).any())
+        expected = np.divide(amp.reshape(d.shape), d, where=d > 0, out=np.zeros_like(d))
+
+        def pipeline():
+            a = magnitude()
+            residual = a - hf.asarray(bias)
+            ratio = operation("Divide", (a, residual), {"positive_only": True}, "safe_ratio")
+            return hf.sinks.numpy(ratio)
+
+        graph = hf.trace(pipeline)
+        node = graph.to_json()["nodes"]["safe_ratio"]
+        self.assertEqual(node["type"], "Divide")
+        self.assertTrue(node["params"]["positive_only"])
+        for algebra, fusion in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(algebra=algebra, fusion=fusion):
+                with graph.compile(log_dir=self.directory.name, capture=False,
+                                   algebraic_simplification=algebra, cooperative_fusion=fusion) as run:
+                    run.start()
+                    actual = run.result()
+                hf._native.flush_diagnostics()
+                self.assertIn("(numpy.fft.fft)", run.artifacts.compiled_dot.read_text(encoding="utf-8"))
+                np.testing.assert_array_equal(actual.reshape(d.shape), expected)
+
+    def test_phase_and_wrapping_keep_the_source_transform(self):
+        import holoflow.numpy as hn
+
+        def pipeline():
+            x = self.source().to("device").astype(hn.float32)
+            f = hn.fft.fft(x, axis=0, norm="ortho")
+            phase = f.astype(hn.float32, "argument") if argument else hf.wrap2pi(hn.abs(f))
+            return hf.sinks.numpy(phase)
+
+        for argument in (False, True):
+            reference = None
+            for algebra, fusion in ((False, False), (True, False), (False, True), (True, True)):
+                with self.subTest(argument=argument, algebra=algebra, fusion=fusion):
+                    with hf.trace(pipeline).compile(log_dir=self.directory.name, capture=False,
+                                                    algebraic_simplification=algebra,
+                                                    cooperative_fusion=fusion) as run:
+                        run.start()
+                        actual = run.result()
+                    hf._native.flush_diagnostics()
+                    dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+                    self.assertIn("(numpy.fft.fft)", dot)
+                    if reference is None:
+                        reference = actual
+                        self.assertTrue(np.isfinite(actual).all())
+                        self.assertGreater(np.ptp(actual), 1)
+                    np.testing.assert_array_equal(actual, reference)
 
     def test_filter2d_real_and_complex_against_fft(self):
         for complex_input in (False, True):
@@ -78,6 +250,266 @@ class FiniteTest(unittest.TestCase):
                 run.set_parameter("z", 3.0)
                 run.start()
                 np.testing.assert_array_equal(run.result(), self.expected.astype(np.float32) * 81.0)
+
+    def test_shared_prepared_array_across_queue(self):
+        def pipeline():
+            x = hf.numpy.copy(self.source().to("device").astype(hf.float32))
+            gain = hf.semi_constant("gain", 1.0)
+            weights = hf.arange(0, 8 * 3 * 4).reshape(x.shape) * gain
+            queued = hf.batch_queue(x, 16, 8, 8)
+            left = hf.multiply(x, weights, node_id="before_queue")
+            right = hf.multiply(queued, weights, node_id="after_queue")
+            return hf.sinks.numpy(left), hf.sinks.numpy(right)
+
+        weights = np.arange(8 * 3 * 4, dtype=np.float32).reshape(8, 3, 4)
+        for capture, gain in ((False, 2.0), (True, 3.0)):
+            with self.subTest(capture=capture), hf.trace(pipeline).compile(
+                    capture=capture, cooperative_fusion=True) as run:
+                for group in run.cooperative_stages.values():
+                    self.assertFalse({"before_queue", "after_queue"}.issubset(group))
+                run.set_parameter("gain", gain)
+                run.start()
+                left, right = run.result()
+                expected = self.expected.astype(np.float32).reshape(-1, 8, 3, 4) * (weights * gain)
+                for actual in (left, right):
+                    np.testing.assert_array_equal(actual, expected.reshape(self.expected.shape))
+
+    def test_joint_selection_keeps_live_packet_revisions(self):
+        # A finite source deliberately rejects edits after start. Loop a
+        # constant input and record both outputs in one bounded acquisition.
+        self.path.write_bytes(self.path.read_bytes()[:64] +
+                              np.full_like(self.expected, 2).tobytes())
+        recording = self.path.with_name("revisions.holo")
+
+        def pipeline():
+            raw = hf.sources.holofile(self.path, batch_size=8, loop=True, max_fps=128)
+            x = raw.to("device").astype(hf.float32)
+            x = hf.batch_queue(x, 16, 8, 8).astype(hf.complex64)
+            field = hf.abs(hf.numpy.conj(hf.numpy.conj(x)))
+            gain = hf.semi_constant("gain", 1.0, positive=True)
+            factor = hf.multiply(gain, gain, node_id="prepared")
+            left = hf.multiply(field, factor, node_id="product")
+            right = hf.add(field, factor, node_id="offset")
+            packet = hf.concatenate((left, right), axis=2).astype(hf.uint8)
+            host = hf.batch_queue(packet, 16, 8, 8).to("host")
+            hf.sinks.holofile(host, recording, count=96, node_id="writer")
+
+        with hf.trace(pipeline).compile(log_dir=self.directory.name, capture=False,
+                                        cooperative_fusion=True, algebraic_simplification=True) as run:
+            groups = [set(group) for group in run.cooperative_stages.values()]
+            self.assertTrue(any({"product", "offset"} <= group for group in groups), groups)
+            self.assertFalse(any("prepared" in group for group in groups))
+            run.start()
+            self.assertTrue(run.send_event("writer", {"type": "start_recording",
+                                                       "record_path": str(recording)}))
+            deadline = time.monotonic() + 10
+            first = run.progress()["successful_emissions"]["writer"]
+            while run.progress()["successful_emissions"]["writer"] < first + 3:
+                run.receive_event()
+                if time.monotonic() >= deadline:
+                    self.fail("First packet did not reach the output")
+                time.sleep(.005)
+            run.set_parameter("gain", 2.)
+            while time.monotonic() < deadline:
+                event = run.receive_event()
+                if event is None:
+                    time.sleep(.005)
+                elif event.node_id == "writer":
+                    self.assertNotEqual(event.data["type"], "recording_failed", event.data)
+                    if event.data["type"] == "recording_finished":
+                        break
+            else:
+                self.fail("Recording did not complete")
+            run.stop()
+            run.wait()
+        self.assert_replayed(run, "cuda-map")
+        report = json.loads((run.artifacts.directory / "plan_selection.json").read_text())
+        self.assertTrue(report["live"])
+        self.assertEqual(report["selected"], "heuristic")
+        self.assertEqual({f["label"] for f in report["forms"]}, {"original", "heuristic"})
+        data = np.frombuffer(recording.read_bytes(), np.uint8, count=96*3*8, offset=64)
+        left, right = np.split(data.reshape(96, 3, 8), 2, axis=2)
+        expected = np.full_like(self.expected, 2)
+        # Both exports must observe the same prepared value throughout a
+        # packet, with exactly one transition across the recording.
+        revisions = (right - expected).reshape(-1, 8, 3, 4)[:, 0, 0, 0]
+        self.assertEqual((revisions[0], revisions[-1]), (1., 4.))
+        self.assertEqual(np.count_nonzero(np.diff(revisions)), 1)
+        factor = np.repeat(revisions, 8)[:, None, None]
+        np.testing.assert_array_equal(left, expected * factor)
+        np.testing.assert_array_equal(right, expected + factor)
+
+    def test_horizontal_maps_respect_reader_ports(self):
+        def collect(x):
+            return hf.sinks.numpy(hf.batch_queue(x, 16, 8, 8))
+
+        def pipeline():
+            x = self.source().to("device").astype(hf.float32)
+            a, b = hf.multi_reader_batch_queue(x, 32, 8, 8, 2)
+            return (collect(hf.abs(a, node_id="first")),
+                    collect(hf.abs(b, node_id="second")),
+                    collect(hf.square(b, node_id="power")))
+
+        with hf.trace(pipeline).compile(log_dir=self.directory.name, capture=False,
+                                        cooperative_fusion=True, fuse_specialized_tasks=False) as run:
+            groups = [set(group) for group in run.cooperative_stages.values()]
+            self.assertIn({"second", "power"}, groups)
+            self.assertFalse(any("first" in group for group in groups))
+            run.start()
+            first, second, power = run.result()
+        self.assert_replayed(run, "cuda-map")
+        x = self.expected.astype(np.float32)
+        np.testing.assert_array_equal(first, x)
+        np.testing.assert_array_equal(second, x)
+        np.testing.assert_array_equal(power, x**2)
+
+    def test_joint_sums_offset_across_packet_wrap(self):
+        def pipeline():
+            frames = hf.sources.holofile(self.path, batch_size=24, loop=False).to("device")
+            packet = hf.batch_queue(frames, 48, 24, 24)
+            view = packet.astype(hf.float32).reshape((-1,), copy=False)[1:258]
+            square = hf.numpy.square(view)
+
+            def collect(y):
+                n = y.shape[0]
+                return hf.sinks.numpy(hf.batch_queue(y, 2*n, n, n))
+
+            return (collect(hf.numpy.sum(square, keepdims=True)), collect(square),
+                    collect(hf.numpy.sum(view, keepdims=True)))
+
+        graph = hf.trace(pipeline)
+        for enabled in (False, True):
+            with graph.compile(log_dir=self.directory.name, capture=False, cooperative_fusion=enabled,
+                               algebraic_simplification=enabled, fuse_specialized_tasks=False) as run:
+                run.start()
+                actual = run.result()
+            if not enabled:
+                reference = actual
+                view = self.expected.reshape(4, -1)[:, 1:258].astype(np.float32)
+                np.testing.assert_array_equal(reference[1].reshape(view.shape), view ** 2)
+                self.assertGreater(len(np.unique(reference[2])), 1)
+                continue
+            self.assert_replayed(run, "cuda-map-sums")
+            for result, expected in zip(actual, reference, strict=True):
+                np.testing.assert_array_equal(result, expected)
+
+    def test_stage_labels_only_change_diagnostics(self):
+        def pipeline(label):
+            with _stage("Input"):
+                packet = self.source().to("device").astype(hf.float32)
+                packet = hf.batch_queue(packet, 16, 8, 8)
+            with _stage(label):
+                square = hf.numpy.square(packet)
+            with _stage("Magnitude"):
+                result = hf.numpy.abs(square)
+            with _stage("Output"):
+                return hf.sinks.numpy(result)
+
+        first = hf.trace(pipeline, "Power")
+        renamed = hf.trace(pipeline, "Detector")
+        self.assertEqual(first.to_json(), renamed.to_json())
+        self.assertEqual(first.to_dot(), renamed.to_dot())
+        for graph, name in ((first, "Power"), (renamed, "Detector")):
+            with graph.compile(log_dir=self.directory.name, cooperative_fusion=True,
+                               algebraic_simplification=False) as execution:
+                execution.start()
+                actual = execution.result()
+            np.testing.assert_array_equal(actual, self.expected.astype(np.float32)**2)
+            overview = execution.artifacts.stages_dot.read_text(encoding="utf-8")
+            self.assertIn(name, overview)
+            self.assertIn("Magnitude", overview)
+            self.assertEqual(overview.count("Shared "), 1)
+            self.assertIn("S1  S2", overview)
+            self.assertNotIn("numpy.square", overview)
+            self.assertIn("numpy.square", execution.artifacts.descriptor_dot.read_text())
+
+    def test_joint_selection_and_recompile(self):
+        samples = np.zeros((2, 16, 5, 7), np.uint8)
+        samples[0, 0] = 1
+        samples[1, 3] = 2
+        self.path.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 8, 7, 5,
+                                          32, samples.nbytes, 0, bytes(35)) + samples.tobytes())
+
+        def pipeline():
+            raw = hf.sources.holofile(self.path, batch_size=16, loop=False).to("device")
+            spectrum = hf.numpy.fft.fft(raw.astype(hf.float32), axis=0)
+            power = hf.numpy.abs(spectrum)
+            for _ in range(4):
+                power = hf.numpy.square(power)
+            return hf.sinks.numpy(spectrum), hf.sinks.numpy(power)
+
+        graph = hf.trace(pipeline)
+        expected = np.fft.fft(samples.astype(np.float64), axis=1)
+
+        def validate(run):
+            run.start()
+            spectrum, power = run.result()
+            np.testing.assert_allclose(spectrum.reshape(samples.shape), expected, rtol=2e-5, atol=2e-6)
+            np.testing.assert_allclose(power.reshape(samples.shape), np.abs(expected)**16,
+                                       rtol=2e-5, atol=2e-6)
+
+        root = self.directory.name
+        with graph.compile(root, capture=False, cooperative_fusion=False,
+                           algebraic_simplification=True) as first:
+            validate(first)
+            self.assertFalse(first.cooperative_paths)
+            with graph._compile(hf.Artifacts.create(root), capture=False, previous=first) as run:
+                validate(run)
+                self.assertTrue({"cufft-sensor-load", "fft-sensor-convert"}
+                                & set(run.cooperative_paths.values()))
+        hf._native.flush_diagnostics()
+        first_log = first.artifacts.directory / "plan_selection.json"
+        self.assertEqual(json.loads(first_log.read_text())["status"], "not_applicable")
+        log = run.artifacts.directory / "plan_selection.json"
+        selection = json.loads(log.read_text())
+        self.assertEqual(selection["status"], "completed")
+        self.assertEqual(selection["compilation_generation"], 2)
+        self.assertEqual(selection["selected"], "original")
+        costs = {form["label"]: form["bytes"] for form in selection["forms"]}
+        self.assertLess(costs["original"], costs["heuristic"])
+        with graph._compile(run.artifacts, capture=False, cooperative_fusion=True,
+                            algebraic_simplification=False) as single:
+            validate(single)
+        hf._native.flush_diagnostics()
+        disabled = json.loads(log.read_text())
+        self.assertEqual(disabled["status"], "not_applicable")
+        self.assertNotIn("selected", disabled)
+        self.assertEqual(disabled["forms"], [])
+
+    def test_specialized_matchers_require_a_legacy_trace(self):
+        def tail(source):
+            x = source.to("device").astype(hf.float32)
+            y = hf.square(hf.abs(hf.fft.fft(x, axis=0)))
+            return hf.sinks.numpy(y)
+
+        def mixed():
+            source = self.source()
+            with _legacy_operations():
+                return tail(source)
+
+        with _legacy_operations():
+            legacy = hf.trace(lambda: tail(self.source()))
+        # Identical node names and settings must never enable legacy passes.
+        normal = hf.trace(mixed)
+        self.assertEqual(legacy.to_json(), normal.to_json())
+        restored = hf.Graph(hf._native.Graph(json.dumps(legacy.to_json())))
+        for graph, specialized, fused in ((legacy, True, True), (legacy, False, False),
+                                          (normal, True, False), (restored, True, False)):
+            with graph.compile(self.directory.name, capture=False, cooperative_fusion=False,
+                               fuse_specialized_tasks=specialized) as run:
+                run.start()
+                run.wait()
+            dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+            self.assertEqual("cuFFT power store callback" in dot, fused)
+        for graph in (legacy, normal, restored):
+            with graph.compile(self.directory.name, capture=False) as run:
+                run.start()
+                run.wait()
+            hf._native.flush_diagnostics()
+            dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+            self.assertEqual("cuFFT power store callback" in dot, graph is legacy)
+            selection = json.loads((run.artifacts.directory / "plan_selection.json").read_text())
+            self.assertEqual(selection["status"], "not_applicable" if graph is legacy else "completed")
 
     def test_typed_parameters_and_atomic_update(self):
         def pipeline():
@@ -467,10 +899,13 @@ class FiniteTest(unittest.TestCase):
                     paths = execution.cooperative_paths.values()
                     self.assertEqual("cufft-sensor-load" in paths, mode in ("callback", "view"))
                     self.assertEqual("fft-sensor-convert" in paths, mode in ("fallback", "unaligned", "offset"))
+                    self.assertEqual("cufft-sensor-load-store" in paths, mode == "ortho")
                     execution.start()
                     result = execution.result()
                 if mode in ("callback", "view"):
                     self.assert_replayed(execution, "cufft-sensor-load")
+                if mode == "ortho":
+                    self.assert_replayed(execution, "cufft-sensor-load-store")
                 if mode == "shared":
                     result, cast = result
                     np.testing.assert_array_equal(cast, samples)
@@ -505,13 +940,21 @@ class FiniteTest(unittest.TestCase):
             ("selected-paired", 8, np.uint8, "forward", paired),
             ("selected-explicit", 8, np.uint8, "backward", "fft-hermitian-separate"),
             ("filtered-product", 7, np.uint8, "backward", paired),
-            ("shared-factor", 7, np.uint8, "backward", None),
+            ("shared-factor", 7, np.uint8, "backward", load),
             ("shared", 8, np.uint8, "backward", None),
             ("complex", 7, np.uint8, "backward", None),
             ("disabled", 8, np.uint8, "backward", None),
+            ("asymmetric-tiny", 8, np.uint8, "backward", inverse),
+            ("fallback-tiny", 7, np.uint8, "backward", "fft-hermitian-separate"),
+            ("selected-explicit-tiny", 8, np.uint8, "backward", "fft-hermitian-separate"),
         ):
             with self.subTest(mode=mode):
-                h, w = 5, 6
+                # With callback bindings and fallback maps included, these
+                # compact forms save traffic at both image sizes.
+                small = mode.endswith("-tiny")
+                mode = mode.removesuffix("-tiny")
+                large = mode in ("asymmetric", "fallback", "selected-explicit")
+                h, w = (256, 320) if large and not small else (5, 6)
                 raw = rng.integers(0, 256, (6*n, h, w), dtype=dtype)
                 self.path.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, raw.itemsize * 8,
                                                   w, h, len(raw), raw.nbytes, 0, bytes(35))
@@ -580,14 +1023,37 @@ class FiniteTest(unittest.TestCase):
                     # Check the displayed labels, excluding the full recipe in DOT comments.
                     dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
                     labels = "\n".join(line for line in dot.splitlines() if not line.lstrip().startswith("//"))
-                    self.assertIn(rf"Backend: {path}\nHermitian symmetry", labels)
+                    if mode == "shared-factor":
+                        # The mask feeds both spatial products. Keep the compact
+                        # inverse separate and expand only on the last FFT load.
+                        self.assertIn("cufft-r2c-load", execution.cooperative_paths.values())
+                        self.assert_replayed(execution, "cufft-r2c-load")
+                        self.assertEqual(labels.count("(numpy._r2c)"), 1)
+                        self.assertEqual(labels.count("(numpy.fft.fft2)"), 3)
+                        mask, = [line.split()[0] for line in labels.splitlines()
+                                 if "(numpy.clip)" in line]
+                        products = [line.split()[0] for line in labels.splitlines()
+                                    if "(numpy.multiply)" in line]
+                        self.assertEqual(len(products), 2)
+                        readers = [line.split()[2] for line in labels.splitlines()
+                                   if line.lstrip().startswith(f"{mask} -> ")]
+                        self.assertCountEqual(readers, products)
+                        recipes = [json.loads(line.strip()[3:]) for line in dot.splitlines()
+                                   if line.strip().startswith("// {")]
+                        product, = [r for r in recipes if "lookup" in r.get("plan", {})]
+                        self.assertEqual(product["plan"]["lookup"], [1, 2, 3, 4, -4, -3, -2])
+                        self.assertEqual([s["kind"] for s in product["stages"]],
+                                         ["numpy._expand", "numpy.multiply", "numpy.fft.fft2"])
+                    else:
+                        self.assertIn(rf"Backend: {path}\nHermitian symmetry", labels)
                     self.assertIn(f"Exec: R2C | {n} -> {n//2+1} planes", labels)
                     if mode == "asymmetric":
                         self.assertIn("Exec: Forward | 5 transforms", labels)
                         self.assertIn("Exec: Inverse | 8 transforms", labels)
                         self.assertIn(r"Hermitian expansion 5 -> 8 planes\nInverse FFT load callback", labels)
                         self.assertIn("Exec: Inverse FFT store callback", labels)
-                        self.assertIn("Est. logical traffic: 8.44 -> 6.33 KiB (-25.0%)", labels)
+                        traffic = "8.44 -> 6.33 KiB" if small else "22.50 -> 16.88 MiB"
+                        self.assertIn(f"Est. logical traffic: {traffic} (-25.0%)", labels)
                     elif mode in ("real-asymmetric", "dynamic"):
                         self.assertIn(rf"R2C | {n} -> {n//2+1} planes\nF32 sample load callback", labels)
                     elif mode in ("filter", "filter-reversed"):
@@ -641,18 +1107,31 @@ class FiniteTest(unittest.TestCase):
                                            rtol=2e-5, atol=2e-6 * abs(expected).max())
 
     def test_algebra_across_shared_spectrum(self):
+        for n, image in ((16, (3, 4)), (32, (3, 4)), (32, (128, 128))):
+            with self.subTest(depth=n, image=image):
+                self.check_shared_spectrum(n, image)
+
+    def check_shared_spectrum(self, n, image):
         import holoflow.numpy as hn
 
+        h, w = image
+        samples = self.expected
+        if image != (3, 4):
+            samples = np.random.default_rng(128).integers(0, 4096, (96, h, w), dtype=np.uint16)
+            self.path.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, w, h, 96,
+                                              samples.nbytes, 0, bytes(35)) + samples.tobytes())
+
         def pipeline():
-            raw = hf.sources.holofile(self.path, batch_size=16, loop=False).to("device")
-            x = hf.batch_queue(raw, 32, 16, 16).astype(hn.float32)
+            raw = hf.sources.holofile(self.path, batch_size=n, loop=False).to("device")
+            x = hf.batch_queue(raw, 2*n, n, n).astype(hn.float32)
             spectrum = hn.fft.fft(x, axis=0)
             field = hn.fft.ifft2(hn.fft.fft2(spectrum) * hn.asarray(np.float32(0.5)))
             power = hn.square(hn.abs(field))
             return (hf.sinks.numpy(spectrum), hf.sinks.numpy(hn.copy(spectrum)), hf.sinks.numpy(power))
 
         traced = hf.trace(pipeline)
-        reference = np.fft.fft(self.expected.reshape(6, 16, 3, 4).astype(np.float64), axis=1)
+        reference = np.fft.fft(samples.reshape(-1, n, h, w).astype(np.float64), axis=1)
+        bins = n // 2 + 1
         for algebra in (False, True):
             for fusion in (False, True):
                 with self.subTest(algebra=algebra, fusion=fusion):
@@ -665,13 +1144,28 @@ class FiniteTest(unittest.TestCase):
                     hf._native.flush_diagnostics()
                     dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
                     labels = "\n".join(line for line in dot.splitlines() if not line.lstrip().startswith("//"))
-                    self.assertEqual("Physical [9,3,4]" in labels, algebra)
-                    self.assertEqual(labels.count("(numpy._expand)"), 2 if algebra else 0)
+                    compact = algebra and (not fusion or image == (128, 128))
+                    self.assertEqual(f"Physical [{bins},{h},{w}]" in labels, compact)
+                    self.assertEqual(labels.count("(numpy._expand)"), 2 if compact else 0)
                     self.assertEqual(bool(execution.cooperative_paths), fusion)
                     if fusion and algebra:
-                        self.assertTrue(set(execution.cooperative_paths.values()) &
-                                        {"cufft-r2c-load", "fft-r2c-separate"})
-                        self.assertEqual(labels.count("(numpy._r2c)"), 1)
+                        # The same two expansion writes and extra launches
+                        # have a higher relative cost on small images.
+                        evidence = execution.artifacts.directory / "plan_selection.json"
+                        report = json.loads(evidence.read_text())
+                        costs = {form["label"]: form["bytes"] for form in report["forms"]}
+                        common = 60 * n * h * w + 4
+                        self.assertEqual(costs["original"], common + 86 * n * h * w)
+                        self.assertEqual(costs["heuristic"], common + (26*n + 84*bins)*h*w)
+                        self.assertEqual(report["launch_bytes"], 1 << 20)
+                        for form in report["forms"]:
+                            self.assertEqual(form["score"], form["bytes"] + (form["launches"] << 20))
+                        winner = "heuristic" if compact else "original"
+                        self.assertEqual(report["selected"], winner)
+                        paths = ({"cufft-r2c-load", "fft-r2c-separate"} if compact else
+                                 {"cufft-sensor-load", "fft-sensor-convert"})
+                        self.assertTrue(set(execution.cooperative_paths.values()) & paths)
+                        self.assertEqual(labels.count("(numpy._r2c)"), int(compact))
                         spatial = [name for name, backend in execution.cooperative_paths.items()
                                    if backend in ("cufft2-store-callback", "fft2-separate-map")]
                         self.assertEqual(len(spatial), 1)
@@ -679,7 +1173,7 @@ class FiniteTest(unittest.TestCase):
                     for actual, expected, dtype in ((spectrum, reference, np.complex64),
                                                     (power, abs(reference * 0.5)**2, np.float32)):
                         self.assertEqual(actual.dtype, dtype)
-                        self.assertEqual(actual.shape, (96, 3, 4))
+                        self.assertEqual(actual.shape, samples.shape)
                         np.testing.assert_allclose(actual.reshape(expected.shape), expected,
                                                    rtol=2e-5, atol=2e-6 * abs(expected).max())
 
@@ -699,6 +1193,243 @@ class FiniteTest(unittest.TestCase):
                     execution.start()
                     actual = execution.result()
                 np.testing.assert_array_equal(actual, self.expected.reshape(96, 12) * (1+2j))
+
+    def test_projected_quarter_turns_cancel_exactly(self):
+        import holoflow.numpy as hn
+
+        raw = np.ones((96, 2, 2), np.uint16)
+        raw.reshape(3, 32, 2, 2)[:, [0, 16]] = 0
+        raw.reshape(3, 32, 2, 2)[:, [8, 24]] = 2
+        self.path.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 2, 2,
+                                          len(raw), raw.nbytes, 0, bytes(35)) + raw.tobytes())
+        mask = np.zeros((32, 32), np.float32)
+        mask[[8, 24], [8, 24]] = 1
+
+        def pipeline(amplify):
+            samples = hf.sources.holofile(self.path, batch_size=32, loop=False).to("device")
+            x = samples.astype(hn.float32).reshape((32, 4))
+            if amplify:
+                x = (x - 1.) * float(2**50)
+            centered = x - hn.mean(x, axis=0, keepdims=True)
+            y = hn.copy(hn.asarray(mask) @ centered).reshape((32, 2, 2))
+            f = hn.fft.fft(y, axis=0)
+            return hf.sinks.numpy(hn.take(f, hn.asarray([1], dtype=hn.uint32), axis=0))
+
+        for algebra, amplify in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(algebra=algebra, amplify=amplify):
+                with hf.trace(pipeline, amplify).compile(log_dir=self.directory.name, capture=False,
+                                                        cooperative_fusion=False,
+                                                        algebraic_simplification=algebra) as execution:
+                    execution.start()
+                    actual = execution.result()
+                hf._native.flush_diagnostics()
+                dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
+                self.assertEqual("Fourier rows" in dot, algebra and not amplify)
+                self.assertEqual(actual.shape, (3, 2, 2))
+                np.testing.assert_array_equal(actual, 0)
+
+    def test_projected_periodic_samples_and_zero_mask(self):
+        for eigen in (False, True):
+            with self.subTest(eigen=eigen):
+                self.check_projected_period(eigen)
+
+    def check_projected_period(self, eigen):
+        import holoflow.numpy as hn
+
+        raw = np.full((3, 32, 2, 2), 32767, np.uint16)
+        raw[:, [2, 3]], raw[:, [0, 1]] = 0, 65534
+        raw[1] = 65534 - raw[1]
+        self.path.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 2, 2,
+                                          96, raw.nbytes, 0, bytes(35)) + raw.tobytes())
+        mask = np.zeros((32, 32), np.float32)
+        mask[[1, 17], [0, 1]] = 1
+        x = raw.astype(np.float64).reshape((3, 32, 4))
+        y = mask @ (x - x.mean(axis=1, keepdims=True))
+        expected = np.fft.fft(y, axis=1)[:, 1].reshape((3, 2, 2))
+        np.testing.assert_array_equal(expected, 0)
+
+        def pipeline(decision):
+            samples = hf.sources.holofile(self.path, batch_size=32, loop=False).to("device")
+            x = samples.astype(hn.float32).reshape((32, 4))
+            if eigen:
+                # The two smallest eigenvalues select the same coordinates.
+                values = np.arange(2, 34, dtype=np.float32)
+                values[[1, 17]] = [0., 1.]
+                _, basis = hn.linalg.eigh(hn.asarray(np.diag(values)))
+                transform = basis * hn.where(hn.greater(2., hn.arange(0, 32)), 1., 0.)
+            else:
+                transform = hn.asarray(mask)
+            y = hn.copy(transform @ (x - hn.mean(x, axis=0, keepdims=True)))
+            f = hn.fft.fft(y.reshape((32, 2, 2)), axis=0)
+            z = hn.take(f, hn.asarray([1], dtype=hn.uint32), axis=0)
+            return hf.sinks.numpy(hn.greater(hn.abs(z), 0.) if decision else z)
+
+        for algebra, fusion in ((False, False), (True, False), (False, True), (True, True)):
+            for decision in (False, True):
+                with self.subTest(algebra=algebra, fusion=fusion, decision=decision):
+                    with hf.trace(pipeline, decision).compile(log_dir=self.directory.name, capture=False,
+                                                              cooperative_fusion=fusion,
+                                                              algebraic_simplification=algebra) as run:
+                        run.start()
+                        actual = run.result()
+                    hf._native.flush_diagnostics()
+                    dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+                    if decision or not algebra:
+                        self.assertNotIn("Fourier rows", dot)
+                    elif not fusion:
+                        self.assertIn("Fourier rows", dot)
+                    np.testing.assert_array_equal(actual, (np.abs(expected) > 0) if decision else expected)
+
+    def test_orthogonal_projection_preserves_periodic_quarters(self):
+        import holoflow.numpy as hn
+
+        raw = np.full((3, 32, 2, 2), 32767, np.uint16)
+        raw[:, [2, 3]] = 0
+        raw[:, 1] = 65534
+        for i, delta in enumerate((1, 3, 1)):
+            raw[i, 9] = 65534 - delta
+            raw[i, 25] = 32767 + delta
+        self.path.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, 16, 2, 2,
+                                          96, raw.nbytes, 0, bytes(35)) + raw.tobytes())
+        axes = [1, 9, 17, 25]
+        centered = raw.astype(np.float64) - raw.mean(axis=1, keepdims=True)
+        np.testing.assert_array_equal(centered[:, axes, 0, 0],
+                                      [[32767, 32766, 0, 1], [32767, 32764, 0, 3], [32767, 32766, 0, 1]])
+        projected = np.zeros_like(centered)
+        projected[:, axes] = centered[:, axes]
+        expected = np.fft.fft(projected, axis=1)[:, 2]
+        np.testing.assert_array_equal(expected, 0)
+
+        def pipeline(amplify):
+            samples = hf.sources.holofile(self.path, batch_size=32, loop=False).to("device")
+            x = samples.astype(hn.float32).reshape((32, 4))
+            values = np.arange(10, 42, dtype=np.float32)
+            values[axes] = np.arange(4)
+            _, vectors = hn.linalg.eigh(hn.asarray(np.diag(values)))
+            basis = vectors * hn.where(hn.greater(4., hn.arange(0, 32)), 1., 0.)
+            x = x - hn.mean(x, axis=0, keepdims=True)
+            y = hn.copy(basis @ (basis.T @ x)).reshape((32, 2, 2))
+            spectrum = hn.fft.fft(y, axis=0)
+            z = hn.take(spectrum, hn.asarray([2], dtype=hn.uint32), axis=0)
+            return hf.sinks.numpy(z * float(2**24) if amplify else z)
+
+        for amplify in (False, True):
+            for algebra, fusion in ((False, False), (True, False), (False, True), (True, True)):
+                with self.subTest(algebra=algebra, fusion=fusion, amplify=amplify):
+                    with hf.trace(pipeline, amplify).compile(log_dir=self.directory.name, capture=False,
+                                                             cooperative_fusion=fusion,
+                                                             algebraic_simplification=algebra) as run:
+                        run.start()
+                        np.testing.assert_array_equal(run.result(), expected)
+                    hf._native.flush_diagnostics()
+                    dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+                    if amplify and algebra:
+                        self.assertIn("DFT rows blocked | unbounded projection consumer", dot)
+                    if not amplify and algebra and not fusion:
+                        self.assertIn("Fourier rows", dot)
+
+    def test_amplified_projection_preserves_cancellation(self):
+        for amplify, positive in ((False, False), (True, False), (False, True)):
+            with self.subTest(amplify=amplify, positive=positive):
+                self.check_projected_cancellation(amplify, positive)
+
+    def check_projected_cancellation(self, amplify, positive):
+        import holoflow.numpy as hn
+
+        raw = np.ones((3, 32, 2, 2), np.uint16)
+        raw[::2, 0], raw[::2, 1] = 2, 0
+        raw[1::2, 0], raw[1::2, 1] = 0, 2
+        raw = raw.astype(np.uint8) if amplify else raw * (16384 if positive else 32767)
+        self.path.write_bytes(struct.pack("<IHHIIIQB35s", 0x4F4C4F48, 66, raw.itemsize * 8, 2, 2,
+                                          96, raw.nbytes, 0, bytes(35)) + raw.tobytes())
+        a = np.zeros((32, 32), np.float32)
+        b = np.zeros_like(a)
+        if positive:
+            a[0, [0, 2]] = a[4, [0, 3]] = a[8, [1, 3]] = a[16, [1, 2]] = 0.5
+            b[[0, 1], 0] = b[[2, 3], 1] = 0.5
+        else:
+            a[0, 0] = a[0, 1] = a[4, 0] = a[4, 2] = 0.5
+            b[0, 0] = b[2, 1] = 0.5
+            b[1, 0] = -0.5
+
+        def pipeline():
+            samples = hf.sources.holofile(self.path, batch_size=32, loop=False).to("device")
+            x = samples.astype(hn.float32).reshape((32, 4))
+            if amplify:
+                x = (x - 1.) * float(2**26)
+            centered = x - hn.mean(x, axis=0, keepdims=True)
+            y = hn.copy(hn.asarray(a) @ hn.copy(hn.asarray(b) @ centered))
+            f = hn.fft.fft(y.reshape((32, 2, 2)), axis=0)
+            return hf.sinks.numpy(hn.copy(f[1:2]))
+
+        x = raw.astype(np.float64).reshape((3, 32, 4))
+        if amplify:
+            x = (x - 1) * 2**26
+        transformed = a @ (b @ (x - x.mean(axis=1, keepdims=True)))
+        expected = np.fft.fft(transformed, axis=1)[:, 1].reshape((3, 2, 2))
+        np.testing.assert_array_equal(expected, 0)
+        for algebra, fusion in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(algebra=algebra, fusion=fusion):
+                with hf.trace(pipeline).compile(log_dir=self.directory.name, capture=False,
+                                                cooperative_fusion=fusion,
+                                                algebraic_simplification=algebra) as execution:
+                    execution.start()
+                    actual = execution.result()
+                hf._native.flush_diagnostics()
+                dot = execution.artifacts.compiled_dot.read_text(encoding="utf-8")
+                if amplify or not algebra:
+                    self.assertNotIn("Fourier rows", dot)
+                # The two original products stay in the data path even if
+                # the subsequent FFT and slice become selected rows.
+                self.assertGreaterEqual(dot.count("(numpy.matmul)") + dot.count("(numpy._matmul)"), 2)
+                np.testing.assert_array_equal(actual, expected)
+
+    def test_conjugate_products_preserve_negative_zero_and_branch_cuts(self):
+        import holoflow.numpy as hn
+
+        # Exact integer products cancel to +0j. The outer conjugation must
+        # expose -0j, placing negative real values below the branch cut.
+        raw = np.arange(self.expected.size, dtype=np.uint16).reshape(self.expected.shape) % 7 + 1
+        self.path.write_bytes(self.path.read_bytes()[:64] + raw.tobytes())
+        data = raw.reshape(-1, 8, 12).astype(np.float64)
+        for matrix, branch in ((False, None), (False, "angle"), (False, "sqrt"),
+                               (True, "angle"), (True, "sqrt"), (True, "argument"),
+                               (True, "greater")):
+            magnitude = 2 * (data.swapaxes(1, 2) @ data if matrix else data**2)
+            expected = (-magnitude).astype(np.complex128)
+            expected.imag = -0.
+
+            def pipeline():
+                x = self.source().to("device").astype(hn.float32).reshape((8, 12))
+                a, b = hn.conj(x * (1+1j)), hn.conj(x * (-1+1j))
+                z = hn.conj(a.transpose(1, 0) @ b if matrix else a * b)
+                if branch == "angle":
+                    z = hn.angle(z)
+                elif branch == "argument":
+                    z = z.astype(hn.float32, "argument")
+                elif branch == "sqrt":
+                    z = hn.sqrt(z)
+                elif branch == "greater":
+                    z = hn.greater(hn.abs(z), 240.)
+                return hf.sinks.numpy(z)
+
+            ref = {"angle": np.angle(expected), "argument": np.angle(expected), "sqrt": np.sqrt(expected),
+                   "greater": magnitude > 240., None: expected}[branch]
+            for algebra, fusion in ((False, False), (False, True), (True, False), (True, True)):
+                with self.subTest(matrix=matrix, branch=branch, algebra=algebra, fusion=fusion):
+                    with hf.trace(pipeline).compile(log_dir=self.directory.name, capture=False,
+                                                    algebraic_simplification=algebra,
+                                                    cooperative_fusion=fusion) as run:
+                        run.start()
+                        actual = run.result().reshape(ref.shape)
+                    if matrix:
+                        hf._native.flush_diagnostics()
+                        dot = run.artifacts.compiled_dot.read_text(encoding="utf-8")
+                        self.assertIn("(numpy.matmul)", dot)
+                        self.assertNotIn("(numpy._matmul)", dot)
+                    np.testing.assert_allclose(actual, ref, rtol=2e-6, atol=0)
+                    if branch is None:
+                        self.assertTrue(np.signbit(actual.imag).all())
 
     def test_algebra_matmul_without_fusion(self):
         import holoflow.numpy as hn

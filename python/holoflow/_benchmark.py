@@ -50,15 +50,18 @@ class BenchmarkReport:
 
 def benchmark(pipeline, *, args=(), kwargs=None, mode="finite", source_node_id=None,
               warmup_seconds=2.0, duration_seconds=10.0, log_dir=None, fuse_tasks=True,
-              latency_node_id=None):
+              latency_node_id=None, cooperative_fusion=None, algebraic_simplification=None):
     """Measure input frames/s and trace-to-completion wall time.
 
     Finite mode returns the pipeline's collected results. Looping mode stops after
     warmup plus duration_seconds. Diagnostics are opt-in and finalized on return.
     Source progress includes work admitted to queues, so use a long steady window.
+    Pass controls follow Graph.compile, including independent algebra and fusion runs.
     """
     if mode not in ("finite", "looping"):
         raise ValueError("mode must be 'finite' or 'looping'")
+    if algebraic_simplification is not None and type(algebraic_simplification) is not bool:
+        raise TypeError("algebraic_simplification must be a bool or None")
     if not math.isfinite(warmup_seconds) or warmup_seconds < 0:
         raise ValueError("warmup_seconds must be finite and nonnegative")
     if not math.isfinite(duration_seconds) or duration_seconds <= 0:
@@ -95,7 +98,9 @@ def benchmark(pipeline, *, args=(), kwargs=None, mode="finite", source_node_id=N
         batch_size = sources[source_node_id]["params"]["batch_size"]
         preparation = _native._BenchmarkPreparation()
         compile_started = perf_counter()
-        run = graph._compile(artifacts, capture=False, fuse_tasks=fuse_tasks)
+        run = graph._compile(artifacts, capture=False, fuse_tasks=fuse_tasks,
+                             cooperative_fusion=cooperative_fusion,
+                             algebraic_simplification=algebraic_simplification)
         compiled = perf_counter()
         timings["compile_seconds"] = compiled - compile_started
         preparation.complete()

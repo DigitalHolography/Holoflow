@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "detail.cuh"
+#include "global_sum.hh"
 #include "metadata.hh"
 #include <limits>
 #include <math_constants.h>
@@ -90,14 +91,15 @@ __global__ void reduce_rows(const typename Op::Value *x, typename Op::Value *y, 
 }
 template <class Op>
 __global__ void partial_reduce(const typename Op::Value *x, typename Op::Value *y, size_t n) {
-  __shared__ typename Op::Value values[256];
+  constexpr auto                threads = opt::GlobalSum::threads;
+  __shared__ typename Op::Value values[threads];
   unsigned                      t = threadIdx.x;
   auto                          v = Op::identity();
-  for (size_t i = size_t(blockIdx.x) * 256 + t; i < n; i += size_t(gridDim.x) * 256)
+  for (size_t i = size_t(blockIdx.x) * threads + t; i < n; i += size_t(gridDim.x) * threads)
     v = Op::combine(v, x[i]);
   values[t] = v;
   __syncthreads();
-  for (unsigned k = 128; k; k /= 2) {
+  for (unsigned k = threads / 2; k; k /= 2) {
     if (t < k)
       values[t] = Op::combine(values[t], values[t + k]);
     __syncthreads();
@@ -194,6 +196,7 @@ template <bool minimum> struct Extremum {
   }
 };
 struct Sum {
+  static constexpr auto primitive = opt::Primitive::sum;
   static Result infer(Inputs in, const Json &j) {
     require(in.size() == 1 && in[0].dtype == D::F32, "sum requires float32");
     return pure_result(in, {dense(Reduction(in[0], j).shape, D::F32)});
@@ -202,13 +205,14 @@ struct Sum {
     auto      a = r.input_descs[0];
     Reduction plan(a, j);
     if (compact(a) && plan.rows == 1) {
-      unsigned grid = std::min(blocks(plan.terms), 1024u);
+      unsigned grid = opt::GlobalSum::blocks(plan.terms);
       auto     temp = std::make_shared<curaii::unique_device_ptr<float>>(
           curaii::make_unique_device_ptr<float>(grid, s));
       return [=](Context &c) {
+        constexpr auto threads = opt::GlobalSum::threads;
         partial_reduce<FloatSum>
-            <<<grid, 256, 0, s>>>(ptr<float>(c.inputs[0]), temp->get(), plan.terms);
-        partial_reduce<FloatSum><<<1, 256, 0, s>>>(temp->get(), ptr<float>(c.outputs[0]), grid);
+            <<<grid, threads, 0, s>>>(ptr<float>(c.inputs[0]), temp->get(), plan.terms);
+        partial_reduce<FloatSum><<<1, threads, 0, s>>>(temp->get(), ptr<float>(c.outputs[0]), grid);
         CUDA_CHECK(cudaGetLastError());
       };
     }
@@ -233,7 +237,8 @@ struct Sum {
     };
   }
 };
-struct SumHost final : Hosted<Sum>, hc::fusion::Reduction {
+struct SumFactory final : Factory<Sum>, opt::GlobalSum {};
+struct SumHost final : Hosted<Sum>, hc::fusion::Reduction, opt::GlobalSum {
   using Hosted<Sum>::Hosted;
   hc::fusion::AdditiveReduction reduction(const Json &j) const override {
     return {j.value("axis", std::vector<int>{}), false, j.value("keepdims", false)};
@@ -273,6 +278,7 @@ __global__ void row_argmax(const float *input, uint32_t *output, size_t rows, si
 }
 
 struct RowArgmax {
+  static constexpr auto primitive = opt::Primitive::decision;
   static Result infer(Inputs in, const Json &j) {
     require(in.size() == 1 && in[0].rank() == 2 && in[0].dtype == D::F32 && compact(in[0]) &&
                 in[0].shape[1] - 1 <= UINT32_MAX && axis(j.at("axis").get<int>(), 2) == 1,
@@ -302,6 +308,6 @@ void register_reduction(hc::Registry &r, HostPtr host) {
   if (host)
     r.register_sync("numpy.sum", std::make_unique<SumHost>(std::move(host)));
   else
-    bind<Sum>(r, "numpy.sum");
+    r.register_sync("numpy.sum", std::make_unique<SumFactory>());
 }
 } // namespace numpy

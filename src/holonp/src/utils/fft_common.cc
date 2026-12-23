@@ -14,12 +14,12 @@
 
 #include "utils/fft_common.hh"
 
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
 #include "curaii/cuda.hh"
 #include "curaii/nvrtc.hh"
+#include "holoflow/runtime/detail/runtime_assets.hh"
 
 namespace holonp {
 
@@ -72,13 +72,8 @@ std::string get_compute_arch() {
 }
 
 std::vector<std::string> get_nvrtc_args() {
-  auto cuda_path = std::getenv("CUDA_PATH");
-  if (cuda_path == nullptr) {
-    throw std::runtime_error("FFT: CUDA_PATH environment variable not set");
-  }
-
   return {
-      "-I" + std::string{cuda_path} + "/include",
+      "-I" + holoflow::runtime::detail::cuda_include_directory().string(),
       "-arch=" + get_compute_arch(),
       "--std=c++20",
       "--relocatable-device-code=true",

@@ -176,7 +176,7 @@ private:
   // --- Graph Management ---
   void build_and_run(bool reuse_file_graph = false);
   void run_compiled_graph();
-  void build_graph_spec(const std::filesystem::path &log_dir);
+  void build_graph_spec(const std::filesystem::path &log_dir, std::map<size_t, std::string> &labels);
   void reset_graph_spec();
   void guess_optimizations();
   void guess_source_dims();

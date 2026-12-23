@@ -13,6 +13,9 @@
 // limitations under the License.
 
 #include "pipeline/manager.hh"
+#include "pipeline/array_compiler.hh"
+#include "holoflow/core/tensor_transport.hh"
+#include "numpy/detail/decision.hh"
 #include "pipeline/preview_latency.hh"
 
 #include <QCoreApplication>
@@ -122,7 +125,6 @@
 #include "holotask/syncs/flatfield.hh"
 #include "holotask/syncs/fresnel_diffraction.hh"
 #include "holotask/syncs/local_pca.hh"
-#include "holotask/syncs/matmul_lowering.hh"
 #include "holotask/syncs/mean_abs.hh"
 #include "holotask/syncs/memcpy.hh"
 #include "holotask/syncs/normalize.hh"
@@ -140,6 +142,8 @@
 #include "holotask/syncs/zernike_from_slopes.hh"
 #include "holotask/syncs/zernike_phase.hh"
 #include "logger.hh"
+#include "pipeline/processing/fresnel.hh"
+#include "pipeline/camera_frame.hh"
 #include "pipeline/validation.hh"
 #include "settings_loader.hh"
 #include "tasks/sinks/average_image.hh"
@@ -263,18 +267,26 @@ Manager::Manager(
 
 void Manager::register_components() {
   holoflow::runtime::register_probes(registry_);
-  reg_sync<syncs::EighFactory>(registry_, "Eigh");
+  register_array_compiler(registry_);
+  using numpy::detail::decision_factory;
+  registry_.register_sync("Eigh", decision_factory<syncs::EighFactory>());
   reg_sync<syncs::FusedMatmulFactory>(registry_, "FusedMatmul");
   reg_sync<syncs::PcaCovarianceFactory>(registry_, "PcaCovariance");
-  reg_sync<syncs::SymmetricEigendecompositionFactory>(registry_, "SymmetricEigendecomposition");
-  reg_async<asyncs::MultiReaderBatchQueueFactory>(registry_, "MultiReaderBatchQueue");
-  reg_async<asyncs::BatchQueueFactory>(registry_, "BatchQueue");
-  reg_async<asyncs::DualReaderBatchQueueFactory>(registry_, "DualReaderBatchQueue");
+  registry_.register_sync("SymmetricEigendecomposition",
+                          decision_factory<syncs::SymmetricEigendecompositionFactory>());
+  registry_.register_async("MultiReaderBatchQueue",
+                           holoflow::core::detail::transport_factory<asyncs::MultiReaderBatchQueueFactory>());
+  registry_.register_async("BatchQueue",
+                           holoflow::core::detail::transport_factory<asyncs::BatchQueueFactory>());
+  registry_.register_async("DualReaderBatchQueue",
+      holoflow::core::detail::transport_factory<asyncs::DualReaderBatchQueueFactory>());
   reg_async<asyncs::PcaDecompositionQueueFactory>(registry_, "PcaDecompositionQueue");
   reg_async<asyncs::SlidingAverageFactory>(registry_, "SlidingAverage");
   reg_async<asyncs::TemporalWindowFactory>(registry_, "TemporalWindow");
-  reg_sync<holovibes::tasks::sinks::DisplayTensorFactory>(registry_, "DisplayTensorXY",
-                                                          xy_processed_widget_);
+  struct PreviewDisplay final : tasks::sinks::DisplayTensorFactory, numpy::detail::PreviewSink {
+    using DisplayTensorFactory::DisplayTensorFactory;
+  };
+  reg_sync<PreviewDisplay>(registry_, "DisplayTensorXY", xy_processed_widget_);
   reg_sync<holovibes::tasks::sinks::DisplayTensorFactory>(registry_, "DisplayTensorXZ",
                                                           xz_processed_widget_);
   reg_sync<holovibes::tasks::sinks::DisplayTensorFactory>(registry_, "DisplayTensorYZ",
@@ -308,7 +320,7 @@ void Manager::register_components() {
   reg_sync<syncs::AngularSpectrumFactory>(registry_, "AngularSpectrum");
   reg_sync<syncs::CudaStreamSynchronizeFactory>(registry_, "CudaStreamSynchronize");
   reg_sync<syncs::CausalSlidingAverageFactory>(registry_, "CausalSlidingAverage");
-  reg_sync<syncs::ConversionFactory>(registry_, "Conversion");
+  reg_sync<PreviewConversion>(registry_, "Conversion");
   reg_sync<syncs::FresnelDiffractionFactory>(registry_, "FresnelDiffraction");
   reg_sync<syncs::MemcpyFactory>(registry_, "Memcpy");
   reg_sync<syncs::PcaFactory>(registry_, "Pca");
@@ -326,8 +338,9 @@ void Manager::register_components() {
   reg_sync<syncs::ResizeFactory>(registry_, "Resize");
   reg_sync<syncs::ShortTimeFresnelDiffractionFactory>(registry_, "ShortTimeFresnelDiffraction");
   reg_sync<syncs::Unfold2DFactory>(registry_, "Unfold2D");
-  reg_sync<syncs::Wrap2PiFactory>(registry_, "Wrap2Pi");
-  reg_sync<syncs::ShackHartmannSlopesFactory>(registry_, "ShackHartmannSlopes");
+  registry_.register_sync("Wrap2Pi", decision_factory<syncs::Wrap2PiFactory>());
+  // The maximum correlation bin determines the subpixel fit and its neighbours.
+  registry_.register_sync("ShackHartmannSlopes", decision_factory<syncs::ShackHartmannSlopesFactory>());
   reg_async<syncs::ZernikeDefocusZPropFactory>(registry_, "ZernikeDefocusZProp");
   reg_sync<syncs::ZernikeFromSlopesFactory>(registry_, "ZernikeFromSlopes");
   reg_sync<syncs::ZernikePhaseFactory>(registry_, "ZernikePhase");
@@ -339,11 +352,11 @@ void Manager::register_components() {
   reg_sync<StdFactory>(registry_, "Std");
   reg_sync<VarFactory>(registry_, "Var");
   reg_sync<ArgminFactory>(registry_, "Argmin");
-  reg_sync<SqrtFactory>(registry_, "Sqrt");
+  registry_.register_sync("Sqrt", decision_factory<SqrtFactory>());
   reg_sync<RealFactory>(registry_, "Real");
   reg_sync<ImagFactory>(registry_, "Imag");
-  reg_sync<AngleFactory>(registry_, "Angle");
-  reg_sync<LogFactory>(registry_, "Log");
+  registry_.register_sync("Angle", decision_factory<AngleFactory>());
+  registry_.register_sync("Log", decision_factory<LogFactory>());
   reg_sync<IsfiniteFactory>(registry_, "Isfinite");
   reg_sync<ClipFactory>(registry_, "Clip");
   reg_sync<MaximumFactory>(registry_, "Maximum");
@@ -383,7 +396,7 @@ void Manager::register_components() {
   reg_sync<MatmulFactory>(registry_, "Matmul");
   reg_sync<NormFactory>(registry_, "Norm");
   reg_sync<SubtractFactory>(registry_, "Subtract");
-  reg_sync<DivideFactory>(registry_, "Divide");
+  registry_.register_sync("Divide", numpy::detail::decision_input<DivideFactory, 1>());
   reg_sync<DiffFactory>(registry_, "Diff");
   reg_sync<GradientFactory>(registry_, "Gradient");
   reg_sync<SVDFactory>(registry_, "SVD");
@@ -649,6 +662,7 @@ void Manager::resume_pipeline(std::optional<float> focus) {
   try {
     if (focus && scheduler_ && scheduler_->has_parameter(kPropagationDistance)) {
       try {
+        processing::validate_live_focus(s_, *focus, src_height_, src_width_);
         scheduler_->set_parameter(kPropagationDistance, *focus);
         s_.spacial_z = *focus;
       } catch (const std::out_of_range &error) {
@@ -723,6 +737,10 @@ void Manager::update_focus(float z) {
 
   if (scheduler_->has_parameter(kPropagationDistance)) {
     try {
+      {
+        std::lock_guard lock(mtx_);
+        processing::validate_live_focus(s_, z, src_height_, src_width_);
+      }
       scheduler_->set_parameter(kPropagationDistance, z);
       std::lock_guard lock(mtx_);
       s_.spacial_z = z;
@@ -1124,33 +1142,37 @@ void Manager::build_and_run(bool reuse_file_graph) {
     std::filesystem::remove(log_root_ / "runtime_failure.dot", remove_ec);
   }
 
-  // Prepare the log directory before graph construction can write a failure graph.
-  build_graph_spec(log_root);
-
+  holoflow::runtime::detail::StageLabels labels;
   CompilerConfig config;
-  config.lower_matmul_tasks = holotask::syncs::lower_matmul_tasks;
-  {
-    ScopedTrace preparation("Prepare Compiler Configuration");
+  try {
+    build_graph_spec(log_root, labels);
+    numpy::configure_passes(config, s_.algebraic_simplification, s_.cooperative_fusion);
     {
-      ScopedTrace assignment("Assign Compiler Configuration", "detail");
-      config.log_dir             = log_root;
-      config.dump_dot_on_failure = dump_debug_graphs_ || dump_runtime_failure_graphs_;
-      config.verbose_tracing     = dump_debug_graphs_ || dump_runtime_failure_graphs_;
-    }
-    {
-      ScopedTrace environment("Read CUDA Graph Limit", "detail");
-      const auto  graph_limit = qEnvironmentVariable("HOLOFLOW_MAX_SECTION_CUDA_GRAPHS");
-      if (!graph_limit.isEmpty()) {
-        bool       valid = false;
-        const auto limit = graph_limit.toULongLong(&valid);
-        if (!valid || graph_limit.trimmed().startsWith('-') ||
-            limit > (std::numeric_limits<size_t>::max)()) {
-          throw std::invalid_argument(
-              "HOLOFLOW_MAX_SECTION_CUDA_GRAPHS must be a nonnegative integer");
+      ScopedTrace preparation("Prepare Compiler Configuration");
+      {
+        ScopedTrace assignment("Assign Compiler Configuration", "detail");
+        config.log_dir             = log_root;
+        config.dump_dot_on_failure = dump_debug_graphs_ || dump_runtime_failure_graphs_;
+        config.verbose_tracing     = dump_debug_graphs_ || dump_runtime_failure_graphs_;
+      }
+      {
+        ScopedTrace environment("Read CUDA Graph Limit", "detail");
+        const auto  graph_limit = qEnvironmentVariable("HOLOFLOW_MAX_SECTION_CUDA_GRAPHS");
+        if (!graph_limit.isEmpty()) {
+          bool       valid = false;
+          const auto limit = graph_limit.toULongLong(&valid);
+          if (!valid || graph_limit.trimmed().startsWith('-') ||
+              limit > (std::numeric_limits<size_t>::max)()) {
+            throw std::invalid_argument(
+                "HOLOFLOW_MAX_SECTION_CUDA_GRAPHS must be a nonnegative integer");
+          }
+          config.max_section_cuda_graphs = static_cast<size_t>(limit);
         }
-        config.max_section_cuda_graphs = static_cast<size_t>(limit);
       }
     }
+  } catch (...) {
+    holoflow::runtime::detail::precompile_failure(log_root, !labels.empty());
+    throw;
   }
 
   // Release the scheduler's references before the compiler migrates tasks and buffers.
@@ -1167,6 +1189,8 @@ void Manager::build_and_run(bool reuse_file_graph) {
   }
   if (compiler_output_ && !log_root_.empty()) {
     ScopedTrace dump("Dump Compiled Graph");
+    holoflow::runtime::detail::dump_stages_async(log_root_, spec_, labels,
+                                                  graph_spec_dump_prefs_, compiler_output_.get());
     holoflow::runtime::dump_compiled_graph_async(log_root_ / "compiled.dot", *compiler_output_,
                                                  graph_compiled_dump_prefs_, "compiled_pipeline");
   }
@@ -1322,7 +1346,8 @@ void Manager::dump_graph_logs(const std::filesystem::path &log_dir) {
                  log_dir.string());
 }
 
-void Manager::build_graph_spec(const std::filesystem::path &log_dir) {
+void Manager::build_graph_spec(const std::filesystem::path &log_dir,
+                               std::map<size_t, std::string> &labels) {
   ScopedTrace trace("Build Graph Spec");
   {
     ScopedTrace logging("Log Graph Spec Build Start", "detail");
@@ -1345,6 +1370,10 @@ void Manager::build_graph_spec(const std::filesystem::path &log_dir) {
       spec_                 = builder->build();
       planned_frame_bytes_  = builder->frame_bytes();
       planned_source_batch_ = std::max<std::size_t>(1, builder->effective_source_batch());
+      if (!log_dir.empty()) {
+        labels = builder->stage_labels();
+        holoflow::runtime::detail::dump_stages_async(log_dir, spec_, labels, graph_spec_dump_prefs_);
+      }
     }
   } catch (const std::exception &e) {
     std::string diagnostic_status;
@@ -1443,7 +1472,7 @@ void Manager::guess_source_dims() {
 
     auto cfg    = full_cfg.at(key);
     src_width_  = cfg.at("Width").get<int>();
-    src_height_ = cfg.at("Height").get<int>();
+    src_height_ = camera_frame_height(cfg);
     return;
   }
 

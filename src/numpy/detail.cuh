@@ -14,6 +14,7 @@
 
 #pragma once
 #include "curaii/cuda.hh"
+#include "primitive.hh"
 #include "registry.hh"
 #include <algorithm>
 #include <climits>
@@ -86,7 +87,12 @@ struct Task : hc::ISyncTask {
   }
   Launch launch;
 };
-template <class Op> struct Factory : hc::ISyncTaskFactory {
+template <class Op> struct Factory : hc::ISyncTaskFactory, opt::PrimitiveInfo {
+  opt::Primitive primitive() const noexcept final {
+    if constexpr (requires { Op::primitive; })
+      return Op::primitive;
+    return opt::Primitive::opaque;
+  }
   bool supports_negative_strides() const noexcept override {
     if constexpr (requires { Op::signed_strides; })
       return Op::signed_strides;

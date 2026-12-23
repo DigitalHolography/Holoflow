@@ -136,7 +136,7 @@ def check_queue(hf, folder):
             # Graph drawings include absorbed stages. Count executable tasks.
             tasks = [task["name"] for s in json.loads(report.read_text()) for task in s["tasks"]]
             casts = sum(name.startswith("samples") for name in tasks)
-            direct = fusion and modes == 16
+            direct = fusion
             if casts != int(not direct) or paths != (["cuda-u8-gram", "cuda-u8-projection"] if direct else []):
                 raise RuntimeError(f"Unexpected {modes}-mode products with fusion={fusion}: {paths}, {casts} casts")
             np.testing.assert_array_equal(actual, gram.reshape(-1, 32))

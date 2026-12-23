@@ -96,6 +96,59 @@ print("Python output")
         self.assertIn("[compiler]", appended[len(first):])
         self.assertTrue(next(artifacts.glob("*/compiler.log")).read_bytes())
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows standard handles")
+    def test_native_logs_follow_windows_stdout_redirection(self):
+        # Keep the first handle alive as a deterministic canary. A stale
+        # sink would append to that unrelated file after redirection.
+        script = """
+import ctypes
+from ctypes import wintypes
+import msvcrt
+from pathlib import Path
+import sys
+import time
+
+kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
+kernel.SetStdHandle.restype = wintypes.BOOL
+kernel.GetStdHandle.argtypes = [wintypes.DWORD]
+kernel.GetStdHandle.restype = wintypes.HANDLE
+stdout = -11
+old = kernel.GetStdHandle(stdout)
+source = Path(sys.argv[1])
+with (source.parent / "one.log").open("xb", buffering=0) as first, \\
+     (source.parent / "two.log").open("xb", buffering=0) as second:
+    try:
+        for target in (first, second):
+            if not kernel.SetStdHandle(stdout, msvcrt.get_osfhandle(target.fileno())):
+                raise ctypes.WinError(ctypes.get_last_error())
+            import holoflow as hf
+            def graph():
+                x = hf.sources.holofile(source, batch_size=32, loop=False).to("device")
+                return hf.sinks.numpy(hf.batch_queue(x, 64, 32, 32))
+            with hf.trace(graph).compile(capture=False) as execution:
+                execution.start()
+                execution.result()
+            deadline = time.monotonic() + 5
+            while b"[Scheduler::start] Starting scheduler" not in Path(target.name).read_bytes():
+                if time.monotonic() > deadline:
+                    raise TimeoutError(target.name)
+                time.sleep(0.01)
+    finally:
+        kernel.SetStdHandle(stdout, old)
+"""
+        env = os.environ.copy()
+        env.pop("HOLOFLOW_LOG_FILE", None)
+        result = subprocess.run([sys.executable, "-c", script, str(self.input)], env=env,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name in ("one.log", "two.log"):
+            data = (self.input.parent / name).read_bytes()
+            self.assertIn(b"[compiler]", data)
+            self.assertIn(b"[holofile]", data)
+            self.assertIn(b"[holoflow]", data)
+            self.assertEqual(data.count(b"[Scheduler::start] Starting scheduler"), 1)
+
     def test_pca_demo_records_and_cleans_up(self):
         graph = hf.trace(load_demo().simple_doppler, self.input, self.output)
         executable = graph.compile()

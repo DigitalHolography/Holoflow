@@ -77,11 +77,12 @@ def inputs_for(x):
         elif desc["values"] == "angular_transfer":
             optics = desc["optics"]
             h, w = shape
-            pitch, wavelength, z = (np.float32(optics[k]) for k in ("dx", "lambda", "z"))
-            u = np.fft.fftfreq(w, d=pitch).astype(np.float32)
-            v = np.fft.fftfreq(h, d=pitch).astype(np.float32)
-            root = np.sqrt(np.maximum(0, 1 - wavelength**2 * (u*u + (v*v)[:, None])))
-            phase = np.float32(2*np.pi) * z / wavelength * root
+            # The task accepts float32 settings. Preserve those quantized
+            # inputs, then evaluate the optical path in double precision.
+            dx, dy, wavelength, z = (float(np.float32(optics[k])) for k in ("dx", "dy", "lambda", "z"))
+            u, v = np.fft.fftfreq(w, d=dx), np.fft.fftfreq(h, d=dy)
+            root = np.sqrt(np.maximum(0., 1 - (u * wavelength)**2 - (v[:, None] * wavelength)**2))
+            phase = 2*np.pi * (z / wavelength) * root
             values = np.exp(1j * phase).astype(dtype)
         elif desc["values"] in ("frequency_m1", "frequency_m2"):
             # Same ordering as build_freq_weights for T=32 and bins [2,10).
@@ -141,14 +142,16 @@ def topological(x):
         ready.update(batch)
 
 
-def reference(x, inputs):
+def reference(x, inputs, *, exports_only=False):
     if "doppler" in x:
         from doppler_reference import reference as doppler_reference
         return doppler_reference(x, inputs)
     values = inputs.copy()
-    unary = {"Abs": np.abs, "Sqrt": np.sqrt, "Square": np.square, "Real": np.real, "Conj": np.conj}
+    unary = {"Abs": np.abs, "Sqrt": np.sqrt, "Square": np.square, "Real": np.real,
+             "Conj": np.conj, "Copy": np.copy}
     binary = {"Maximum": np.fmax, "Multiply": np.multiply, "Add": np.add,
               "Subtract": np.subtract, "Matmul": np.matmul}
+    last = {key: n for n in topological(x) for key in operands(x, n)} if exports_only else {}
     for name in topological(x):
         node = x["graph"]["nodes"][name]
         kind, p = node["type"], node["params"]
@@ -157,8 +160,14 @@ def reference(x, inputs):
             v = unary[kind](args[0])
         elif kind in binary:
             v = binary[kind](*args)
+        elif kind == "Greater":
+            v = np.greater(*args).astype(np.uint8)
+        elif kind == "Where":
+            v = np.where(*args)
         elif kind == "Transpose":
             v = args[0].transpose(p["axes"])
+        elif kind == "Reshape":
+            v = args[0].reshape(p["shape"])
         elif kind == "Conversion":
             if p.get("strategy") == "Scaled" and p["target"] == "U8":
                 v = scaled_u8(args[0])
@@ -190,6 +199,10 @@ def reference(x, inputs):
         else:
             raise ValueError(kind)
         values[name] = v
+        if exports_only:
+            for key in set(operands(x, name)):
+                if last[key] == name and key not in x["outputs"]:
+                    del values[key]
     return values
 
 

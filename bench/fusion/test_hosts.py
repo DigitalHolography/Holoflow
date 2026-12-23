@@ -461,8 +461,6 @@ class CooperativeExecutionTest(unittest.TestCase):
 
     def test_tile_setup_falls_back_to_primitives(self):
         import json
-        import os
-        from unittest.mock import patch
         from tile_study import offers, reference, regions_for, residual
 
         a = np.arange(93, dtype="f4").reshape(3, 31)
@@ -471,10 +469,13 @@ class CooperativeExecutionTest(unittest.TestCase):
         program = self.gpu.Program()
         field = self.gpu.upload(list(a.shape), "F32", a.tobytes())
         recipe = chosen["recipe"]
-        # The runner has its own generated timer. Fail only the host's NVRTC setup.
-        with patch.dict(os.environ):
-            os.environ.pop("CUDA_PATH", None)
-            ports = program.host(json.dumps(recipe), [field])
+        control = self.gpu.Program()
+        control.host(json.dumps(recipe), [field])
+        self.assertEqual(control.observed_host, "cuda-box-partials")
+        # Corrupt only the fused scalar. The primitive remains executable.
+        square, = (s for s in recipe["stages"] if s["kind"] == "Square")
+        square["kind"] = "UncompilableSquare"
+        ports = program.host(json.dumps(recipe), [field])
         self.assertEqual(program.observed_host, "tile-primitive-fallback")
         program.prepare()
         out = {recipe["absorbed"][i]: buf for i, buf in zip(recipe["exports"], ports, strict=True)}
